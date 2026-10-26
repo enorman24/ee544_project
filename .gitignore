@@ -33,3 +33,6 @@ verdiLog/
 *.swp
 *~
 .DS_Store
+
+# Per-user tool path overrides
+/mk/local.mk
