@@ -1,17 +1,22 @@
 SHELL := /bin/sh
 .DEFAULT_GOAL := help
-PYTHON ?= python3
 ROOT := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
+
+# All repository Python runs from .venv (created from requirements.txt).
+BASE_PYTHON ?= python3
+VENV := .venv
+PYTHON := PYTHONPATH= $(VENV)/bin/python
 
 include mk/env.mk
 include tb/sim/vcs.mk
 
-.PHONY: help check dirs clean
+.PHONY: help venv check dirs clean
 
 help:
 	@printf '%s\n' \
 	  'Available commands:' \
-	  '  make check      Check local Markdown file links (Python 3.8+)' \
+	  '  make venv       Create .venv and install requirements.txt' \
+	  '  make check      Check local Markdown file links' \
 	  '  make dirs       Create ignored build/ and runs/ directories' \
 	  '  make env        Show resolved tool paths and the license server' \
 	  '  make sim-build  Compile TEST with VCS into build/vcs/TEST/' \
@@ -23,7 +28,14 @@ help:
 	  'Variables: TEST=smoke SEED=0 WAVES=1 SIM_ARGS=' \
 	  'Tool paths: VCS_HOME, VERDI_HOME, SNPSLMD_LICENSE_FILE (see mk/env.mk)'
 
-check:
+venv: $(VENV)/.installed
+
+$(VENV)/.installed: requirements.txt
+	$(BASE_PYTHON) -m venv $(VENV)
+	PYTHONPATH= $(VENV)/bin/pip install --quiet --disable-pip-version-check -r requirements.txt
+	@touch $@
+
+check: $(VENV)/.installed
 	$(PYTHON) scripts/check_docs.py
 
 dirs:
