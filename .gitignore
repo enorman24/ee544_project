@@ -1,0 +1,35 @@
+# Build products and generated experiment output
+/build/
+/runs/
+
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# C/C++ intermediate files
+*.o
+*.a
+*.so
+*.d
+
+# VCS and waveform artifacts, including accidental in-tree runs
+csrc/
+simv
+simv.daidir/
+simv.vdb/
+ucli.key
+DVEfiles/
+verdiLog/
+*.vcd
+*.vpd
+*.fsdb
+
+# Local editor and OS files
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
