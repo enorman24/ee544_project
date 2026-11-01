@@ -9,6 +9,7 @@ PYTHON := PYTHONPATH= $(VENV)/bin/python
 
 include mk/env.mk
 include tb/sim/vcs.mk
+include model/model.mk
 
 .PHONY: help venv check dirs clean
 
@@ -17,6 +18,13 @@ help:
 	  'Available commands:' \
 	  '  make venv       Create .venv and install requirements.txt' \
 	  '  make check      Check local Markdown file links' \
+	  '  make model-build Build the standalone C++17 model tests and runner' \
+	  '  make model-test Run all model suites and runner integration tests' \
+	  '  make model-core-test Run atomic line-core tests only' \
+	  '  make model-replay-test Run scoreboard/replay/JSON tests only' \
+	  '  make model-poison-test Run allocation-failure poisoning tests only' \
+	  '  make model-runner-test Run Python runner/provenance tests only' \
+	  '  make model-run  Replay MODEL_CONFIG/MODEL_TRACE; save a result in runs/model/' \
 	  '  make dirs       Create ignored build/ and runs/ directories' \
 	  '  make env        Show resolved tool paths and the license server' \
 	  '  make sim-build  Compile TEST with VCS into build/vcs/TEST/' \

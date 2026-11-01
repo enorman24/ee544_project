@@ -1,0 +1,71 @@
+// model_runner --config PATH --trace PATH
+// Parses both complete inputs, replays them through the line model with the
+// byte scoreboard, and prints one success JSON object only after every record
+// passes. Diagnostics go to stderr: exit 2 for usage, 1 for any other failure.
+#include "dgc/result.hpp"
+
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <sstream>
+
+namespace {
+
+const char* const usage = "usage: model_runner --config PATH --trace PATH\n";
+
+template<class Parse> auto parse_file(const std::string& path, Parse parse) {
+    std::ifstream input(path, std::ios::binary); // Parsers handle LF/CRLF themselves.
+    if (!input.is_open()) throw dgc::InputError(path + ": cannot open");
+    try {
+        return parse(input);
+    } catch (const dgc::InputError& e) {
+        throw dgc::InputError(path + ": " + e.what());
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    std::map<std::string, std::string> paths;
+    for (int i = 1; i < argc; i += 2) {
+        const std::string option = argv[i];
+        if ((option != "--config" && option != "--trace") || i + 1 == argc ||
+            !paths.emplace(option, argv[i + 1]).second) {
+            std::cerr << "model_runner: invalid or duplicate argument '" << option << "'\n" << usage;
+            return 2;
+        }
+    }
+    if (paths.size() != 2) {
+        std::cerr << "model_runner: --config and --trace are required\n" << usage;
+        return 2;
+    }
+    const auto& config_path = paths.at("--config");
+    const auto& trace_path = paths.at("--trace");
+    try {
+        const auto config = parse_file(config_path, [](std::istream& in) { return dgc::parse_config(in); });
+        const auto records = parse_file(trace_path, [&](std::istream& in) { return dgc::parse_trace(in, config); });
+        dgc::ReplayResult result;
+        try {
+            result = dgc::replay(config, records);
+        } catch (const dgc::InputError& e) {
+            throw dgc::InputError(trace_path + ": " + e.what());
+        } catch (const dgc::ModelError& e) {
+            throw dgc::ModelError(trace_path + ": " + e.what());
+        }
+        std::ostringstream json;
+        dgc::write_result_json(json, config, result);
+        std::cout << json.str() << std::flush;
+        if (!std::cout) {
+            std::cerr << "model_runner: failed to write result to stdout\n";
+            return 1;
+        }
+        return 0;
+    } catch (const dgc::InputError& e) {
+        std::cerr << "model_runner: input error: " << e.what() << '\n';
+    } catch (const dgc::ModelError& e) {
+        std::cerr << "model_runner: run failed: " << e.what() << '\n';
+    } catch (const std::exception& e) {
+        std::cerr << "model_runner: internal error: " << e.what() << '\n';
+    }
+    return 1;
+}
