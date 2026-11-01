@@ -1,0 +1,14 @@
+# Sized for configs/workloads-small.yml. Non-square 64x32x48 with 4-byte
+# elements: A 192, B 96, C 128 lines; one 16x16 A+B tile pair is 32 lines
+# against a 64-line cache.
+pattern: gemm
+max_records: 1000000
+buffer_align: 4096
+m: 64
+n: 32
+k: 48
+elem_bytes: 4
+tile_m: 16
+tile_n: 16
+tile_k: 16
+iterations: 2

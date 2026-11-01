@@ -1,0 +1,12 @@
+# Needs configs/workloads-small.yml. 512 private lines per agent in 2-line
+# interleaved blocks (8x one cache), plus 16 lock-style shared lines.
+pattern: bulk_shared
+max_records: 1000000
+buffer_align: 4096
+private_bytes: 32768
+interleave_lines: 2
+shared_lines: 16
+shared_every: 64
+chunk_ops: 256
+passes: 4
+access_bytes: 8

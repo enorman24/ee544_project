@@ -41,9 +41,22 @@ diagnostic subset listed in the status note above, with `invalidated_lines` and
 version; original paths, captured names, SHA-256 and sizes of config, trace,
 binary and build manifest; the full build manifest (per-file and aggregate input
 hashes, compiler command/version, compile/link flags, Git commit and worktree
-flag); `config_seed` (from the result); and `trace_generator: unspecified` for
-traces supplied directly. Failed runs write `failure.json` with stage, message,
-and the same provenance instead; it is never a plot input.
+flag); `config_seed` (from the result); and `trace_generator`.
+`trace_generator` is `unspecified` for traces supplied directly. With
+`--trace-manifest` (added 2026-11-01; `make workload-run`, or `make model-run
+MODEL_TRACE_MANIFEST=...`), it is the generator's `manifest.json`, captured
+like the other inputs. The run fails at stage `trace_manifest` unless:
+- the manifest has every required field with the right type, with integer
+  schema_version 1 and `synthetic: true`;
+- its trace SHA-256 matches the trace;
+- its `line_bytes` and `agent_count` match the run configuration; and
+- its READ/WRITE/HANDOFF `record_counts` equal the replayed operation
+  counters.
+
+Mode and capacities may differ, since one trace replays in every mode. The
+parameters and source hashes are recorded as given, not re-derived. Failed
+runs write `failure.json` with stage, message, and the same provenance instead;
+it is never a plot input.
 
 ## Operations and lookups
 

@@ -54,9 +54,69 @@ class RunnerTest(unittest.TestCase):
         path.write_bytes(data if isinstance(data, bytes) else data.encode())
         return path
 
-    def run_model(self, config=CONFIG, trace=TRACE, binary=RUNNER, build_info=BUILD_INFO):
+    def run_model(self, config=CONFIG, trace=TRACE, binary=RUNNER, build_info=BUILD_INFO,
+                  manifest=None):
+        extra = () if manifest is None else ("--trace-manifest", manifest)
         return python("run_model.py", "--binary", binary, "--build-info", build_info,
-                      "--config", config, "--trace", trace, "--output-root", self.out)
+                      "--config", config, "--trace", trace, "--output-root", self.out, *extra)
+
+    def generated(self):
+        """A generated handoff-tiny trace and manifest in the temp directory."""
+        env = dict(os.environ, PYTHONPATH="")
+        process = subprocess.run(
+            [sys.executable, str(ROOT / "workloads/generators/generate.py"), "--preset",
+             str(ROOT / "workloads/generators/presets/handoff-tiny.yml"), "--config", str(CONFIG),
+             "--seed", "4", "--out-root", str(self.temp / "gen")],
+            capture_output=True, text=True, env=env)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        run = Path(process.stdout.strip())
+        return run / "trace", run / "manifest.json"
+
+    def test_trace_manifest_recorded(self):
+        trace, manifest = self.generated()
+        path, result = self.succeed(trace=trace, manifest=manifest)
+        provenance = result["provenance"]
+        self.assertEqual(provenance["trace_generator"], json.loads(manifest.read_text()))
+        self.assertEqual(provenance["trace_generator"]["seed"], 4)
+        captured = provenance["inputs"]["trace_manifest"]
+        self.assertEqual(captured["sha256"], sha256(manifest))
+        self.assertEqual(sha256(path.parent / captured["captured_path"]), sha256(manifest))
+        self.assertEqual(result["completed_records"], provenance["trace_generator"]["records"])
+
+    def test_rejected_trace_manifest(self):
+        trace, manifest = self.generated()
+        _, failure = self.reject("does not match its manifest", manifest=manifest)
+        self.assertEqual(failure["stage"], "trace_manifest")
+        self.reject("unreadable trace manifest", trace=trace,
+                    manifest=self.write("broken manifest.json", "{"))
+        data = json.loads(manifest.read_text())
+        for key, value in (("line_bytes", 128), ("agent_count", 3)):
+            changed = json.loads(json.dumps(data))
+            changed["geometry"][key] = value
+            _, failure = self.reject(f"generated for {key}", trace=trace,
+                                     manifest=self.write(f"{key}.json", json.dumps(changed)))
+            self.assertEqual(failure["stage"], "trace_manifest")
+        # Forged, incomplete or mistyped manifests never reach result.json.
+        forged = [("schema_version", v) for v in (2, True, 1.0)]
+        forged += [("synthetic", False), ("synthetic", 1), ("pattern", ""), ("seed", -1),
+                   ("generator_version", "1"), ("parameters", []), ("config", {}),
+                   ("record_counts", {"READ": 1}), ("generator_source", {})]
+        for key, value in forged:
+            with self.subTest(key=key, value=value):
+                _, failure = self.reject(f"missing or invalid {key}", trace=trace, manifest=self.write(
+                    "forged.json", json.dumps(dict(data, **{key: value}))))
+                self.assertEqual(failure["stage"], "trace_manifest")
+        for key in ("pattern", "description", "trace"):
+            missing = {k: v for k, v in data.items() if k != key}
+            self.reject(f"missing or invalid {key}", trace=trace,
+                        manifest=self.write("missing key.json", json.dumps(missing)))
+        self.reject("expected a JSON object", trace=trace, manifest=self.write("list.json", "[]"))
+        counts = dict(data, record_counts=dict(data["record_counts"], READ=0))
+        run, failure = self.reject("record_counts differ", trace=trace,
+                                   manifest=self.write("counts.json", json.dumps(counts)))
+        self.assertEqual(failure["provenance"]["trace_generator"]["record_counts"]["READ"], 0)
+        self.assertTrue((run / "model_runner").exists())  # every input still captured
+        self.reject("capture", trace=trace, manifest=self.temp / "missing.json")
 
     def succeed(self, **kwargs):
         process = self.run_model(**kwargs)

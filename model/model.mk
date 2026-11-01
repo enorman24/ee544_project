@@ -25,6 +25,7 @@ MODEL_POISON_TEST_FILTER ?=
 MODEL_CONFIG ?= configs/oct19-handoff.yml
 MODEL_TRACE ?= workloads/fixtures/producer-consumer-v1.trace
 MODEL_RUN_ROOT ?= runs/model
+MODEL_TRACE_MANIFEST ?=
 
 # Build identity: every object depends on a stamp hashing these inputs plus the
 # compiler and flags. The stamp is checked on every invocation but rewritten
@@ -45,6 +46,7 @@ model-test model-runner-test model-run: export DGC_MODEL_BUILD_INFO = $(MODEL_RU
 model-run: export DGC_RUN_CONFIG = $(MODEL_CONFIG)
 model-run: export DGC_RUN_TRACE = $(MODEL_TRACE)
 model-run: export DGC_RUN_ROOT = $(MODEL_RUN_ROOT)
+model-run: export DGC_RUN_TRACE_MANIFEST = $(MODEL_TRACE_MANIFEST)
 $(MODEL_BUILD_STAMP): export DGC_CXX = $(CXX)
 $(MODEL_BUILD_STAMP): export DGC_COMPILE_FLAGS = $(MODEL_COMPILE_FLAGS)
 $(MODEL_BUILD_STAMP): export DGC_LINK_FLAGS = $(MODEL_LINK_FLAGS)
@@ -60,6 +62,7 @@ model-test: model-build
 	$(MODEL_REPLAY_TEST) $(MODEL_REPLAY_TEST_FILTER)
 	$(MODEL_POISON_TEST) $(MODEL_POISON_TEST_FILTER)
 	$(PYTHON) scripts/test_model_runner.py
+	$(WORKLOAD_TEST)
 
 # The suite asserts that a repeated model-build is a no-op, so build it all first.
 model-runner-test: model-build
@@ -67,7 +70,8 @@ model-runner-test: model-build
 
 model-run: $(MODEL_RUNNER_INFO)
 	$(PYTHON) scripts/run_model.py --binary "$$DGC_MODEL_RUNNER" --build-info "$$DGC_MODEL_BUILD_INFO" \
-	  --config "$$DGC_RUN_CONFIG" --trace "$$DGC_RUN_TRACE" --output-root "$$DGC_RUN_ROOT"
+	  --config "$$DGC_RUN_CONFIG" --trace "$$DGC_RUN_TRACE" --output-root "$$DGC_RUN_ROOT" \
+	  $${DGC_RUN_TRACE_MANIFEST:+--trace-manifest "$$DGC_RUN_TRACE_MANIFEST"}
 
 model-build-inputs-check: ;
 

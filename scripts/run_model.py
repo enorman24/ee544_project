@@ -112,9 +112,17 @@ def capture(run_dir, name, source):
 def execute(run_dir, args, provenance):
     inputs = provenance["inputs"]
     _, inputs["config"] = capture(run_dir, "config.yml", args.config)
-    _, inputs["trace"] = capture(run_dir, "input.trace", args.trace)
+    trace, inputs["trace"] = capture(run_dir, "input.trace", args.trace)
+    if args.trace_manifest is not None:
+        manifest_data, inputs["trace_manifest"] = capture(run_dir, "trace.manifest.json",
+                                                          args.trace_manifest)
     binary, inputs["binary"] = capture(run_dir, "model_runner", args.binary)
     manifest_bytes, inputs["build_info"] = capture(run_dir, "model_runner.build.json", args.build_info)
+    generator = None
+    if args.trace_manifest is not None:
+        # Checked after every input is captured, so a failure keeps them all.
+        generator = check_trace_manifest(manifest_data, trace)
+        provenance["trace_generator"] = generator
     try:
         build = json.loads(manifest_bytes.decode("utf-8"))
         recorded = build["binary"]["sha256"]
@@ -143,7 +151,68 @@ def execute(run_dir, args, provenance):
         raise RunFailure("result", f"runner output is not JSON: {error}") from error
     check_result(result)
     provenance["config_seed"] = result["configuration"]["seed"]
+    if generator is not None:
+        # The handoff rules were checked at the generator's line size, so the
+        # run must use the same line size and agent count. Mode and capacity
+        # may differ: one trace replays in every mode. (This script never
+        # parses the config, so the check waits for the runner's result.)
+        for key in ("line_bytes", "agent_count"):
+            if generator["geometry"][key] != result["configuration"][key]:
+                raise RunFailure("trace_manifest", f"trace was generated for {key} "
+                                 f"{generator['geometry'][key]}, run uses "
+                                 f"{result['configuration'][key]}")
+        counted = {op: result["counters"][f"{op.lower()}_ops"] for op in ("READ", "WRITE", "HANDOFF")}
+        if counted != generator["record_counts"]:
+            raise RunFailure("trace_manifest", "manifest record_counts differ from the replay",
+                             manifest=generator["record_counts"], replay=counted)
     return result
+
+
+def is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+# Required manifest fields and their checks. Everything here reaches result
+# provenance, so a manifest missing any of them, or not labeled synthetic, is
+# rejected rather than recorded.
+MANIFEST_FIELDS = {
+    "schema_version": lambda v: is_int(v) and v == 1,
+    "synthetic": lambda v: v is True,
+    "pattern": lambda v: isinstance(v, str) and v != "",
+    "description": lambda v: isinstance(v, str) and v != "",
+    "generator_version": lambda v: is_int(v) and v >= 1,
+    "seed": lambda v: is_int(v) and 0 <= v < 1 << 32,
+    "parameters": lambda v: isinstance(v, dict),
+    "geometry": lambda v: isinstance(v, dict) and all(
+        is_int(v.get(k)) and v[k] > 0 for k in ("line_bytes", "memory_bytes", "agent_count")),
+    "record_counts": lambda v: isinstance(v, dict) and sorted(v) == ["HANDOFF", "READ", "WRITE"]
+        and all(count(n) for n in v.values()),
+    "trace": lambda v: isinstance(v, dict) and isinstance(v.get("sha256"), str),
+    "config": lambda v: isinstance(v, dict) and isinstance(v.get("sha256"), str),
+    "generator_source": lambda v: isinstance(v, dict) and isinstance(v.get("aggregate_sha256"), str),
+}
+
+
+def check_trace_manifest(data, trace):
+    """Return a complete synthetic-generator manifest for the captured trace.
+
+    It checks the manifest's form and trace hash; after the replay, execute()
+    checks geometry and record counts. The remaining fields (parameters,
+    source hashes) are recorded as given, not re-derived.
+    """
+    try:
+        manifest = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise RunFailure("trace_manifest", f"unreadable trace manifest: {error}") from error
+    if not isinstance(manifest, dict):
+        raise RunFailure("trace_manifest", "unreadable trace manifest: expected a JSON object")
+    bad = sorted(k for k, ok in MANIFEST_FIELDS.items() if k not in manifest or not ok(manifest[k]))
+    if bad:
+        raise RunFailure("trace_manifest", f"trace manifest: missing or invalid {', '.join(bad)}")
+    if manifest["trace"]["sha256"] != sha256(trace):
+        raise RunFailure("trace_manifest", "trace does not match its manifest",
+                         recorded_sha256=manifest["trace"]["sha256"], trace_sha256=sha256(trace))
+    return manifest
 
 
 def main(argv=None):
@@ -153,6 +222,7 @@ def main(argv=None):
     parser.add_argument("--config", required=True)
     parser.add_argument("--trace", required=True)
     parser.add_argument("--output-root", required=True)
+    parser.add_argument("--trace-manifest", help="generator manifest.json for --trace")
     args = parser.parse_args(argv)
 
     started = utc_now()
@@ -173,8 +243,9 @@ def main(argv=None):
         "invocation": {"argv": [sys.executable] + sys.argv, "cwd": os.getcwd()},
         "python": {"version": platform.python_version(), "executable": sys.executable},
         "inputs": {},
-        # A trace given on the command line has no recorded generator. The
+        # Without --trace-manifest a trace has no recorded generator. The
         # configuration seed alone does not prove how the trace was produced.
+        # With it, this becomes the checked generator manifest.
         "trace_generator": "unspecified",
     }
     try:
