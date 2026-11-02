@@ -1,0 +1,17 @@
+# Eviction fixture configuration (configuration contract v1).
+# Replay workloads/fixtures/line-evict-v1.trace in line mode. Two cache slots
+# and two directory entries force cache releases and directory replacement.
+schema_version: 1
+mode: line
+agent_count: 2
+address_bits: 32
+memory_bytes: 65536
+line_bytes: 64
+region_lines: 4
+cache_lines_per_agent: 2
+directory_line_entries: 2
+directory_region_entries: 4
+scheduling: global_serial
+replacement: round_robin
+initial_memory: zero
+seed: 0

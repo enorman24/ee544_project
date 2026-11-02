@@ -1,0 +1,20 @@
+# pkg_check configuration (configuration contract v1). Not for protocol
+# simulation. Every numeric field has a distinct value, so a swapped field is
+# caught; memory_bytes and directory_region_entries need more than 32 bits and
+# seed needs the top bit, so a truncated literal is caught. Those fields are
+# not allocated by the line model (memory is sparse), so dgc_open can still
+# build it. 64-byte lines keep the hand-computed struct widths.
+schema_version: 1
+mode: line
+agent_count: 2
+address_bits: 32
+memory_bytes: 4294967296
+line_bytes: 64
+region_lines: 67108864
+cache_lines_per_agent: 5
+directory_line_entries: 6
+directory_region_entries: 4294967297
+scheduling: global_serial
+replacement: round_robin
+initial_memory: zero
+seed: 4294967295

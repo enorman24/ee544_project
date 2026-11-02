@@ -29,7 +29,8 @@ std::string causes(const CauseCounts& c) {
 
 } // namespace
 
-void write_result_json(std::ostream& out, const Config& config, const ReplayResult& result) {
+void write_result_json(std::ostream& out, const Config& config, const ReplayResult& result,
+                       const RtlRun* rtl) {
     validate_config(config);
     if (config.mode != Mode::Line) throw InputError("mode: model results support only line mode");
     const auto& c = result.counters;
@@ -63,15 +64,20 @@ void write_result_json(std::ostream& out, const Config& config, const ReplayResu
         {"downgraded_lines", std::to_string(c.downgraded_lines)},
         {"invalidated_lines", causes(c.invalidated_lines)},
         {"dirty_writeback_lines", causes(c.dirty_writeback_lines)}}, "  ");
-    out << object({{"schema_version", "1"},
-                   {"status", word("success")},
-                   {"backend", word("model")},
-                   {"mode", word("line")},
-                   {"measurement_scope", word("line_diagnostics_v1")},
-                   {"completed_records", std::to_string(result.completed_records)},
-                   {"configuration", configuration},
-                   {"counters", counters}}, "")
-        << '\n';
+    Members envelope{{"schema_version", "1"},
+                     {"status", word("success")},
+                     {"backend", word(rtl ? "rtl" : "model")},
+                     {"mode", word("line")},
+                     {"measurement_scope", word("line_diagnostics_v1")},
+                     {"completed_records", std::to_string(result.completed_records)},
+                     {"configuration", configuration},
+                     {"counters", counters}};
+    if (rtl)
+        envelope.emplace_back("rtl", object({
+            {"fairness_bound_cycles", std::to_string(rtl->fairness_bound_cycles)},
+            {"watchdog_cycles", std::to_string(rtl->watchdog_cycles)},
+            {"simulation_seed", std::to_string(rtl->simulation_seed)}}, "  "));
+    out << object(envelope, "") << '\n';
 }
 
 } // namespace dgc

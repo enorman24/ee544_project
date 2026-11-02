@@ -1,19 +1,76 @@
-# VCS compile/run settings. Included by the top-level Makefile.
+# VCS compile/run settings. Included by the top-level Makefile after
+# model/model.mk, whose MODEL_SOURCES and MODEL_CFG_SV are used below.
 
 # TEST selects tb/sim/<TEST>/, which provides <TEST>.f (sources relative to the
-# repository root), an optional <TEST>_dpi.cc, and a top module named <TEST>_tb.
+# repository root), optional *.cc DPI-C sources, and a top module named <TEST>_tb.
+# A test directory that also contains a file named uses-model is model-linked;
+# see below.
 TEST ?= smoke
 SEED ?= 0
 WAVES ?= 1
 SIM_ARGS ?=
+# Model-linked tests only. Paths are relative to the repository root and must
+# not contain spaces.
+SIM_CONFIG ?= configs/oct19-handoff.yml
+SIM_TRACE ?= workloads/fixtures/producer-consumer-v1.trace
 
 SIM_SRC_DIR := tb/sim/$(TEST)
 SIM_FILELIST := $(SIM_SRC_DIR)/$(TEST).f
 SIM_TOP := $(TEST)_tb
 SIM_DPI_SRCS := $(wildcard $(SIM_SRC_DIR)/*.cc)
 SIM_SOURCES := $(shell sed -e 's/\#.*//' $(SIM_FILELIST) 2>/dev/null)
-
 SIM_BUILD_DIR := build/vcs/$(TEST)
+SIM_PRE_SOURCES :=
+SIM_EXTRA_DEPS :=
+SIM_PLUSARGS :=
+
+# Model-linked tests:
+# - build in build/vcs/<TEST>/<config-stem>-<sha8>/, keyed by SIM_CONFIG's
+#   content, so switching or editing the config recompiles;
+# - compile the generated dgc_cfg_pkg.sv first, then <TEST>.f;
+# - link the model library (MODEL_SOURCES) and the adapter tb/dpi/dgc_dpi.cc
+#   as DPI-C sources, then check the generated vc_hdrs.h prototypes against
+#   tb/dpi/dgc_dpi.hpp;
+# - pass absolute +config= and +trace= paths to simv, which runs in runs/<TEST>/.
+ifneq ($(wildcard $(SIM_SRC_DIR)/uses-model),)
+# Empty if SIM_CONFIG is missing; the package rule below then names the file.
+SIM_CONFIG_KEY := $(shell { sha256sum < '$(SIM_CONFIG)'; } 2>/dev/null | cut -c1-8)
+SIM_BUILD_DIR := build/vcs/$(TEST)/$(basename $(notdir $(SIM_CONFIG)))-$(SIM_CONFIG_KEY)
+SIM_CFG_PKG := $(SIM_BUILD_DIR)/dgc_cfg_pkg.sv
+SIM_PRE_SOURCES := $(SIM_CFG_PKG)
+# VCS compiles C sources inside its own build directory: use absolute paths.
+SIM_DPI_SRCS += $(abspath $(MODEL_SOURCES) tb/dpi/dgc_dpi.cc)
+SIM_EXTRA_DEPS := $(SIM_CFG_PKG) $(MODEL_SOURCES) \
+  $(wildcard model/include/dgc/*.hpp model/src/*.hpp tb/dpi/*.hpp)
+# vc_hdrs.h holds VCS's C prototypes for every DPI import. Force-including it
+# into the adapter makes any type or argument-count mismatch with dgc_dpi.hpp
+# a compile error. It can't see packed widths (every bit [N-1:0] becomes
+# const svBitVecVal*), missing imports or inout versus output; dpi_check and
+# the adapter's nbytes check cover the line width.
+SIM_DPI_HDR_CHECK = $(CXX) -std=c++17 -fsyntax-only -I$(VCS_HOME)/include -Imodel/include \
+  -include $(SIM_BUILD_DIR)/vc_hdrs.h tb/dpi/dgc_dpi.cc
+SIM_PLUSARGS := +config=$(abspath $(SIM_CONFIG)) +trace=$(abspath $(SIM_TRACE))
+
+# The hash is recomputed here and must still match the directory key. The
+# package is replaced only when its text changes, so a model rebuild that
+# leaves it identical (any doc in MODEL_BUILD_INPUTS, a touched config) does
+# not recompile VCS. The generator therefore reruns, quietly, on such builds.
+$(SIM_CFG_PKG): $(SIM_CONFIG) $(MODEL_CFG_SV)
+	@mkdir -p $(@D)
+	@sha=$$(sha256sum < '$(SIM_CONFIG)' | cut -d' ' -f1) && \
+	  case $$sha in $(SIM_CONFIG_KEY)*) ;; \
+	    *) echo "$(SIM_CONFIG) changed during the build; rerun make" >&2; exit 1;; esac && \
+	  $(MODEL_CFG_SV) --config '$(SIM_CONFIG)' --sha256 $$sha > $@.tmp \
+	  || { rm -f $@.tmp; rmdir $(@D) 2>/dev/null; exit 1; }
+	@if cmp -s $@.tmp $@; then rm -f $@.tmp; \
+	  else mv $@.tmp $@ && echo "dgc_cfg_sv: wrote $@ from $(SIM_CONFIG)"; fi
+endif
+
+# VCS compiles every DPI-C source into one csrc/ directory by file name.
+ifneq ($(words $(SIM_DPI_SRCS)),$(words $(sort $(notdir $(SIM_DPI_SRCS)))))
+$(error DPI-C sources for TEST=$(TEST) share a file name: $(SIM_DPI_SRCS))
+endif
+
 SIMV := $(SIM_BUILD_DIR)/simv
 SIM_RUN_DIR := runs/$(TEST)
 SIM_LOG := $(SIM_RUN_DIR)/sim.log
@@ -29,32 +86,75 @@ endif
 
 VCS_FLAGS := -full64 -sverilog -assert svaext -timescale=1ns/1ps \
   -debug_access+all -kdb -top $(SIM_TOP) $(WAVE_DEFINE) \
-  -CFLAGS "-std=c++17 -Wall -Wextra"
+  -CFLAGS "-std=c++17 -Wall -Wextra -I$(ROOT)/model/include"
 
-SIM_RUN_FLAGS := +ntb_random_seed=$(SEED) $(if $(filter 1,$(WAVES)),+waves) $(SIM_ARGS)
+# SIM_ARGS come first: simv uses the first matching plusarg, so SIM_ARGS can
+# override +config=/+trace=.
+SIM_RUN_FLAGS := +ntb_random_seed=$(SEED) $(if $(filter 1,$(WAVES)),+waves) $(SIM_ARGS) $(SIM_PLUSARGS)
 
 .PHONY: sim sim-build view env
 
 sim-build: $(SIMV)
 
-$(SIMV): $(SIM_FILELIST) $(SIM_SOURCES) $(SIM_DPI_SRCS) tb/sim/vcs.mk mk/env.mk
+# VCS ignores C++ headers twice over: its "design hasn't changed" check
+# (simv.daidir/.vcs.timestamp) and its csrc/ makefile both look only at the
+# .cc files. A header change therefore removes every VCS product (the
+# generated package stays) and VCS compiles from scratch. VCS leaves simv
+# untouched when it has nothing to relink; the final touch stops Make from
+# rerunning it every time.
+# VCS can also drop the SV sources from .vcs.timestamp after a C-only relink
+# and then ignore later SV edits ("The design hasn't changed"). Make already
+# decided something changed, so the timestamp is removed and VCS re-checks
+# everything; unchanged objects are still reused.
+$(SIMV): $(SIM_FILELIST) $(SIM_SOURCES) $(SIM_DPI_SRCS) $(SIM_EXTRA_DEPS) tb/sim/vcs.mk mk/env.mk
 	@test -x "$(VCS)" || { echo "VCS not found at $(VCS); set VCS_HOME" >&2; exit 1; }
 	@mkdir -p $(SIM_BUILD_DIR)
+	$(if $(filter %.hpp,$?),rm -rf $(SIM_BUILD_DIR)/csrc $(SIM_BUILD_DIR)/simv.daidir $(SIMV))
+	@rm -f $(SIM_BUILD_DIR)/simv.daidir/.vcs.timestamp
 	$(VCS) $(VCS_FLAGS) -Mdir=$(SIM_BUILD_DIR)/csrc -o $(SIMV) \
-	  -f $(SIM_FILELIST) $(SIM_DPI_SRCS) -l $(SIM_BUILD_DIR)/compile.log
+	  $(SIM_PRE_SOURCES) -f $(SIM_FILELIST) $(SIM_DPI_SRCS) -l $(SIM_BUILD_DIR)/compile.log
+	$(if $(SIM_DPI_HDR_CHECK),$(SIM_DPI_HDR_CHECK) || { rm -f $(SIMV); exit 1; })
+	@touch $@
 
 # A run passes only if the testbench prints the PASS token; simv's exit status
 # alone does not distinguish every failure mode.
+# simv.path records which build made the run, for view: model-linked tests
+# share runs/<TEST>/ across configs.
 sim: $(SIMV)
 	@rm -rf $(SIM_RUN_DIR) && mkdir -p $(SIM_RUN_DIR)
+	@echo '$(abspath $(SIMV))' > $(SIM_RUN_DIR)/simv.path
 	cd $(SIM_RUN_DIR) && $(abspath $(SIMV)) $(SIM_RUN_FLAGS) -l sim.log
 	@grep -q '^DGC_RESULT: PASS' $(SIM_LOG) \
 	  && echo "$(TEST): PASS (log: $(SIM_LOG))" \
 	  || { echo "$(TEST): FAIL (log: $(SIM_LOG))" >&2; exit 1; }
 
+# Line-RTL regression: every committed line-mode trace with its config, through
+# TEST=line_fixture. The producer/consumer fixture touches one line; the
+# eviction fixture covers releases and directory replacement. Each run
+# replaces runs/line_fixture/, so a failure stops the loop with its log intact.
+LINE_RTL_CASES := configs/oct19-handoff.yml:workloads/fixtures/producer-consumer-v1.trace \
+  configs/line-evict.yml:workloads/fixtures/line-evict-v1.trace \
+  configs/oct19-handoff.yml:workloads/fixtures/line-boundary-v1.trace
+
+.PHONY: line-rtl-test
+line-rtl-test:
+	@set -e; for c in $(LINE_RTL_CASES); do \
+	  $(MAKE) --no-print-directory sim TEST=line_fixture WAVES=0 SEED=$(SEED) \
+	    SIM_CONFIG=$${c%%:*} SIM_TRACE=$${c#*:}; \
+	done
+
+# Full RTL regression (plan stage 4): flow checks, the line fixtures and the
+# tiny presets on two configs, several seeds each; see scripts/rtl_test.py.
+# Logs and summary.json go to runs/rtl-test/.
+RTL_TEST_FILTER ?=
+.PHONY: rtl-test
+rtl-test:
+	@$(PYTHON) scripts/rtl_test.py $(if $(RTL_TEST_FILTER),--filter '$(RTL_TEST_FILTER)')
+
 view:
 	@test -f $(SIM_RUN_DIR)/$(WAVE_FILE) || { echo "No $(SIM_RUN_DIR)/$(WAVE_FILE); run make sim TEST=$(TEST) first" >&2; exit 1; }
-	cd $(SIM_RUN_DIR) && $(VERDI) -dbdir $(abspath $(SIMV)).daidir -ssf $(WAVE_FILE)
+	@test -f $(SIM_RUN_DIR)/simv.path || { echo "No $(SIM_RUN_DIR)/simv.path; rerun make sim TEST=$(TEST)" >&2; exit 1; }
+	cd $(SIM_RUN_DIR) && $(VERDI) -dbdir "$$(cat simv.path).daidir" -ssf $(WAVE_FILE)
 
 env:
 	@echo "VCS_HOME             = $(VCS_HOME)"

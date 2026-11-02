@@ -1,0 +1,170 @@
+// Shared widths, enums and per-channel message structs for the line-mode RTL
+// (decision 0003). Widths come from the generated dgc_cfg_pkg, which must be
+// compiled first. Fields a message doesn't use are driven to zero.
+//
+// Conventions:
+// - Addresses are full aligned byte addresses (ADDR_W bits).
+// - Line data byte i is data[8*i +: 8] (little-endian, like the trace and model).
+// - requester plus id is the transaction key; every dependent message echoes
+//   the directory's active transaction key.
+// - Opcode and state enums are 3 bits so later messages and transient states
+//   fit without resizing ports (0002). scope is 1 bit (0003).
+package dgc_pkg;
+
+  // ---- Widths ----
+  localparam int ADDR_W = int'(dgc_cfg_pkg::CFG_ADDRESS_BITS);
+  localparam int LINE_BYTES = int'(dgc_cfg_pkg::CFG_LINE_BYTES);
+  localparam int DATA_W = 8 * LINE_BYTES;
+  localparam int OFFSET_W = $clog2(LINE_BYTES);  // low address bits that must be zero
+  localparam int AGENTS = int'(dgc_cfg_pkg::CFG_AGENT_COUNT);
+  localparam int AGENT_W = (AGENTS > 1) ? $clog2(AGENTS) : 1;
+  localparam int ID_W = 32;    // protocol: 32-bit per-requester transaction IDs
+  localparam int SEQ_W = 32;   // trace seq (uint32 in the model)
+  localparam int WORD_W = 64;  // op channel data: up to 8 bytes
+  // A HANDOFF size is a byte count up to memory_bytes, which may be 2^32
+  // (trace format), so it needs one more bit than an address.
+  localparam int SIZE_W = ADDR_W + 1;
+
+  typedef logic [AGENT_W-1:0] agent_t;
+  typedef logic [ID_W-1:0] id_t;
+  typedef logic [ADDR_W-1:0] addr_t;
+  typedef logic [DATA_W-1:0] line_data_t;
+
+  // ---- Enums ----
+  // op_e, cache_state_e and dir_state_e use the C++ model's enum values
+  // (dgc::Op, dgc::CacheState, dgc::DirectoryState), so DPI can pass them as
+  // plain integers.
+  typedef enum logic [2:0] {GET_S = 3'd0, GET_M = 3'd1, PUT_S = 3'd2, PUT_M = 3'd3} req_op_e;
+  typedef enum logic [2:0] {GRANT_S = 3'd0, GRANT_M = 3'd1, RELEASE_ACK = 3'd2} grant_op_e;
+  typedef enum logic [2:0] {PROBE_S = 3'd0, PROBE_I = 3'd1} probe_op_e;
+  typedef enum logic [2:0] {PROBE_DATA = 3'd0, PROBE_DONE = 3'd1} presp_op_e;
+  typedef enum logic [2:0] {MEM_READ = 3'd0, MEM_WRITE = 3'd1} mem_op_e;
+  typedef enum logic [2:0] {MEM_DATA = 3'd0, MEM_ACK = 3'd1} mem_resp_op_e;
+  typedef enum logic [2:0] {OP_READ = 3'd0, OP_WRITE = 3'd1, OP_HANDOFF = 3'd2} op_e;
+  typedef enum logic {SCOPE_LINE = 1'b0, SCOPE_REGION = 1'b1} scope_e;
+  typedef enum logic [2:0] {CACHE_I = 3'd0, CACHE_S = 3'd1, CACHE_M = 3'd2} cache_state_e;
+  typedef enum logic [2:0] {DIR_U = 3'd0, DIR_S = 3'd1, DIR_M = 3'd2} dir_state_e;
+
+  // ---- Protocol channels (0003 section 1) ----
+  // Commit and CommitAck each have one message type, so their structs carry
+  // no opcode.
+
+  // cache -> dir: GetS, GetM, PutS, PutM. data only for PutM.
+  typedef struct packed {
+    req_op_e op;
+    agent_t requester;
+    id_t id;
+    addr_t line;
+    line_data_t data;
+  } req_t;
+
+  // dir -> cache: GrantS, GrantM, ReleaseAck. data only for grants. scope says
+  // whether the permission covers the target's region (a coarse unit in dual
+  // mode, where the requester then promotes its other S lines in that region)
+  // or only the line; line RTL always drives LINE. line is the target line in
+  // both cases (0003, amended 2026-11-01).
+  typedef struct packed {
+    grant_op_e op;
+    agent_t requester;
+    id_t id;
+    scope_e scope;
+    addr_t line;
+    line_data_t data;
+  } grant_t;
+
+  // dir -> cache: ProbeS, ProbeI. The target cache is the channel's array index.
+  typedef struct packed {
+    probe_op_e op;
+    agent_t requester;
+    id_t id;
+    scope_e scope;
+    addr_t base;
+  } probe_t;
+
+  // cache -> dir: ProbeData, ProbeDone. addr is the dirty line for ProbeData
+  // and the probe base for ProbeDone; data only for ProbeData.
+  typedef struct packed {
+    presp_op_e op;
+    agent_t requester;
+    id_t id;
+    agent_t responder;
+    scope_e scope;
+    addr_t addr;
+    line_data_t data;
+  } presp_t;
+
+  // cache -> dir: Commit.
+  typedef struct packed {
+    agent_t requester;
+    id_t id;
+    addr_t line;
+  } commit_t;
+
+  // dir -> cache: CommitAck.
+  typedef struct packed {
+    agent_t requester;
+    id_t id;
+    addr_t line;
+  } commit_ack_t;
+
+  // dir -> memory: MemRead, MemWrite. data only for MemWrite.
+  typedef struct packed {
+    mem_op_e op;
+    agent_t requester;
+    id_t id;
+    addr_t line;
+    line_data_t data;
+  } mem_req_t;
+
+  // memory -> dir: MemData, MemAck. data only for MemData.
+  typedef struct packed {
+    mem_resp_op_e op;
+    agent_t requester;
+    id_t id;
+    addr_t line;
+    line_data_t data;
+  } mem_resp_t;
+
+  // ---- Trace driver <-> cache operation channel (not a protocol message) ----
+  // size is 1, 2, 4 or 8 for READ/WRITE and the line-aligned byte count for
+  // HANDOFF. wdata and rdata hold size bytes, little-endian; higher bytes are 0.
+  typedef struct packed {
+    logic [SEQ_W-1:0] seq;
+    op_e op;
+    addr_t addr;
+    logic [SIZE_W-1:0] size;
+    logic [WORD_W-1:0] wdata;
+  } op_req_t;
+
+  typedef struct packed {
+    logic [SEQ_W-1:0] seq;
+    logic [WORD_W-1:0] rdata;
+  } op_done_t;
+
+  // ---- Measurement events (not protocol messages; plan stage 3) ----
+  // One-cycle pulses, true in the cycle of the accepted handshake or state
+  // change they count. dgc_line_counters turns them into the metrics.md line
+  // diagnostic counters. A probe carries no cause, so a cache's probe
+  // invalidation takes its cause from dir_ev_t.repl in the same cycle.
+
+  typedef struct packed {
+    logic op_read, op_write, op_handoff;           // op_done accepted
+    logic read_hit, write_hit, data_miss, perm_miss;  // op_req accepted
+    logic downgrade;      // a ProbeS turned an M line into S
+    logic inval_probe;    // a ProbeI invalidated a valid line
+    logic inval_release;  // a ReleaseAck invalidated the victim
+  } cache_ev_t;
+
+  typedef struct packed {
+    logic demand_lookup;   // GetS or GetM accepted
+    logic release_lookup;  // PutS or PutM accepted
+    logic mem_read;        // MemRead accepted
+    logic mem_write;       // MemWrite accepted
+    logic wb_probe;        // ProbeData accepted; cause from repl
+    logic wb_put;          // PutM accepted (cause cache_replacement)
+    logic repl;            // level: the probes in flight remove a replaced
+                           // directory entry (cause directory_replacement);
+                           // otherwise they serve the demand (coherence)
+  } dir_ev_t;
+
+endpackage
