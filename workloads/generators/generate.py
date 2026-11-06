@@ -4,9 +4,8 @@
 usage: generate.py --preset FILE.yml --config RUN.yml --seed N --out-root DIR
 
 The preset (full YAML, Python-only) names the pattern and every parameter; no
-defaults are hidden. From the flat run configuration only line_bytes,
-memory_bytes and agent_count are read; the trace never depends on mode or
-capacity fields. PyYAML is more lenient than the flat-subset C++ parser
+defaults are hidden. From the flat run configuration only line_bytes and
+memory_bytes are read; the trace never depends on mode or capacity fields. PyYAML is more lenient than the flat-subset C++ parser
 (it accepts hex, `_` separators, duplicate keys, and inline comments), so
 the C++ parser stays authoritative: replay rejects such a config even when
 generation succeeded. Output goes to a new directory under --out-root, which is
@@ -32,7 +31,7 @@ import bulk_shared
 import gemm
 import handoff
 import llm_decode
-from dgtrace import GenerationError, Layout, Rng, TraceBuilder, is_pow2
+from dgtrace import GenerationError, Layout, TraceBuilder, is_pow2, rng_stream
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -78,16 +77,14 @@ def check_preset(preset):
 
 def geometry(config):
     geo = {}
-    for key in ("line_bytes", "memory_bytes", "agent_count"):
+    for key in ("line_bytes", "memory_bytes"):
         if not is_int(config.get(key)):
             raise GenerationError(f"configuration {key} must be an integer")
         geo[key] = config[key]
-    if geo["agent_count"] != 2:
-        raise GenerationError("generators assume agent_count 2 (CPU 0, accelerator 1)")
     if not is_pow2(geo["line_bytes"]) or geo["line_bytes"] < 8:
         raise GenerationError("configuration line_bytes must be a power of two >= 8")
-    if not is_pow2(geo["memory_bytes"]) or geo["memory_bytes"] > 1 << 32:
-        raise GenerationError("configuration memory_bytes must be a power of two <= 2^32")
+    if not is_pow2(geo["memory_bytes"]) or geo["memory_bytes"] > 1 << 31:
+        raise GenerationError("configuration memory_bytes must be a power of two <= 2^31")
     return geo
 
 
@@ -98,8 +95,8 @@ def build(preset, config, seed, preset_name):
     module = check_preset(preset)
     geo = geometry(config)
     params = {k: preset[k] for k in module.PARAMS}
-    b = TraceBuilder(geo["line_bytes"], geo["memory_bytes"], geo["agent_count"],
-                     preset["max_records"], Rng.stream(seed, VALUE_STREAM))
+    b = TraceBuilder(geo["line_bytes"], geo["memory_bytes"], preset["max_records"],
+                     rng_stream(seed, VALUE_STREAM))
     layout = Layout(geo["memory_bytes"], preset["buffer_align"])
     module.generate(b, layout, params, seed)
     pattern = preset["pattern"]

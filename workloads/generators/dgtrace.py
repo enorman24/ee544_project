@@ -1,14 +1,14 @@
-"""Shared pieces for the synthetic trace generators: PRNG, layout, and builder.
+"""Shared random values, buffer addresses, and operation checks for trace generators.
 
 The builder emits trace v1 (docs/trace-format.md). It only writes traces; the
 C++ parser in model/ remains the single trace parser, and generated traces are
-validated by replaying them through model_runner. Each emitted record passes
-an emit-time guard (field ranges, alignment, memory bounds) and the
-handoff-validity checker described in
-docs/superpowers/plans/2026-10-31-workload-generators.md.
+validated by replaying them through model_runner. Before adding a record, the builder checks its fields, address alignment,
+memory bounds, and the handoff rules described below.
 """
 
-MASK64 = (1 << 64) - 1
+import random
+
+AGENT_COUNT = 2  # fixed by the protocol: CPU 0, accelerator 1
 ACCESS_SIZES = (1, 2, 4, 8)
 
 
@@ -16,53 +16,14 @@ class GenerationError(Exception):
     """Invalid parameters, or a trace that would break a generator rule."""
 
 
-GOLDEN = 0x9E3779B97F4A7C15
+def rng_stream(seed, index):
+    """Independent random stream `index` for a seed.
 
-
-def mix64(z):
-    """splitmix64 finalizer: a bijection on 64-bit values."""
-    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & MASK64
-    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & MASK64
-    return z ^ (z >> 31)
-
-
-class Rng:
-    """splitmix64, kept in-repo so old seeds stay reproducible.
-
-    Python's `random` guarantees a stable sequence only for random() with a
-    compatible seeder, so it is not used for anything that reaches a trace.
+    Python promises a stable sequence across versions only for random(). The
+    expected trace hashes in test_generators.py would catch a change in what we use, and
+    every manifest records the Python version.
     """
-
-    def __init__(self, state):
-        self.state = state & MASK64
-
-    @classmethod
-    def stream(cls, seed, index):
-        """Independent stream `index` for a 32-bit seed.
-
-        The start state is the finalizer of (index << 32 | seed): distinct for
-        every (seed, index) pair and scrambled, so two streams are not shifted
-        copies of each other. (A plain seed ^ index * GOLDEN start equals
-        seed + GOLDEN for seed 0 and 2^14 other seeds, making stream 1 the value
-        stream shifted by one draw.)
-        """
-        if not 0 <= seed < 1 << 32 or not 0 <= index < 1 << 32:
-            raise ValueError("stream() needs a 32-bit seed and index")
-        return cls(mix64(index << 32 | seed))
-
-    def next64(self):
-        self.state = (self.state + GOLDEN) & MASK64
-        return mix64(self.state)
-
-    def below(self, n):
-        """Uniform integer in [0, n), by rejection (no modulo bias)."""
-        if n <= 0:
-            raise ValueError("below() needs n > 0")
-        limit = (1 << 64) - ((1 << 64) % n)
-        while True:
-            x = self.next64()
-            if x < limit:
-                return x % n
+    return random.Random(f"{seed}/{index}")
 
 
 def is_pow2(n):
@@ -70,7 +31,7 @@ def is_pow2(n):
 
 
 class Layout:
-    """Bump allocator placing named buffers at `align`-byte boundaries."""
+    """Places named buffers one after another at `align`-byte boundaries."""
 
     def __init__(self, memory_bytes, align):
         if not is_pow2(align):
@@ -101,10 +62,9 @@ class TraceBuilder:
     `initial_memory: zero`.
     """
 
-    def __init__(self, line_bytes, memory_bytes, agent_count, max_records, value_rng):
+    def __init__(self, line_bytes, memory_bytes, max_records, value_rng):
         self.line_bytes = line_bytes
         self.memory_bytes = memory_bytes
-        self.agent_count = agent_count
         self.max_records = max_records
         self.rng = value_rng
         self.records = []
@@ -115,13 +75,13 @@ class TraceBuilder:
         self.synced = {}             # (agent, line) -> write_gen seen via HANDOFF
         self.unpublished = set()     # (agent, line) written, no HANDOFF by that agent since
 
-    # -- emit-time guard -------------------------------------------------
+    # Check operations before adding them to the trace.
     def _line(self, addr):
         return addr - addr % self.line_bytes
 
     def _check_agent(self, agent):
-        if not 0 <= agent < self.agent_count:
-            raise GenerationError(f"agent {agent} outside 0..{self.agent_count - 1}")
+        if not 0 <= agent < AGENT_COUNT:
+            raise GenerationError(f"agent {agent} outside 0..{AGENT_COUNT - 1}")
 
     def _check_access(self, agent, addr, size):
         self._check_agent(agent)
@@ -167,11 +127,11 @@ class TraceBuilder:
         self._check_synced(agent, addr, "writes")
         mask = (1 << (8 * size)) - 1
         old = self.peek(addr, size)
-        value = self.rng.next64() & mask
+        value = self.rng.getrandbits(64) & mask
         # Differ from the bytes being replaced, so a copy stale by one write
         # never matches. Older values can recur (1/2^(8*size) per write).
         while value == old:
-            value = self.rng.next64() & mask
+            value = self.rng.getrandbits(64) & mask
         for i in range(size):
             self.memory[addr + i] = (value >> (8 * i)) & 0xFF
         line = self._line(addr)

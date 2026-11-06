@@ -10,7 +10,7 @@ not products.
 
 from dgtrace import GenerationError
 
-VERSION = 1
+VERSION = 2  # 2: Python's random instead of an in-repo splitmix64
 DESCRIPTION = ("Synthetic tiled GEMM access pattern: CPU writes A and B, accelerator "
                "loads A/B tiles once per k-tile and writes each C element once, CPU "
                "reads C; A is rewritten per iteration. Values are random, not products.")

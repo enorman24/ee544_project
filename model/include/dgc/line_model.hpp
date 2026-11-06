@@ -70,17 +70,17 @@ struct DirectoryEntry {
 };
 
 struct ModelSnapshot {
-    std::array<CacheSnapshot, 2> caches;
+    std::array<CacheSnapshot, agent_count> caches;
     std::vector<DirectoryEntry> directory;
     std::size_t directory_next_slot{};
     std::map<std::uint64_t, Bytes> memory; // Absent lines contain zeroes.
-    // 64 bits retain the exhausted value 2^32 without wrapping a wire ID.
-    std::array<std::uint64_t, 2> next_transaction_id{};
+    // Wraps at 2^32, like the RTL's counter; no trace comes close.
+    std::array<std::uint32_t, agent_count> next_transaction_id{};
     std::uint64_t next_seq{};
 };
 
-// Stable metadata/data-authority checks, independent of transition code.
-// This is not the architectural byte scoreboard (which is a separate runner).
+// Checks cache permissions and directory/memory agreement after each operation.
+// The runner separately checks data against the trace writes with ByteScoreboard.
 void validate_snapshot(const Config&, const ModelSnapshot&);
 
 class LineModel {

@@ -1,10 +1,10 @@
 // Line-mode private cache controller (protocol "Cache behavior" and "Logical
-// interfaces and backpressure"; decision 0003; line-RTL plan stage 3).
+// interfaces and backpressure").
 //
-// Fully associative, write-back, write-allocate, C = cache_lines_per_agent
-// slots with a next-slot pointer. The state below must equal the C++ model's
-// snapshot after every trace record, so the allocation and pointer rules
-// follow model/src/line_model.cc exactly:
+// Fully associative, write-back, write-allocate, NumSlots =
+// cache_lines_per_agent slots with a next-slot pointer. The state below must
+// equal the C++ model's snapshot after every trace record, so the allocation
+// and pointer rules follow model/src/line_model.cc exactly:
 // - a miss on an absent line takes the first invalid slot scanning cyclically
 //   from the pointer, or the pointed-to slot if none is invalid, and the
 //   pointer moves past the chosen slot. An upgrade (WRITE on S) keeps its slot
@@ -24,76 +24,79 @@
 module dgc_line_cache
   import dgc_pkg::*;
 #(
-  parameter int AGENT_ID = 0
+  parameter int AgentId = 0
 ) (
-  input  logic        clk,
-  input  logic        rst,
+  input  logic        clk_i,
+  input  logic        rst_ni,
   // Trace driver
-  input  logic        op_req_valid,
-  output logic        op_req_ready,
-  input  op_req_t     op_req,
-  output logic        op_done_valid,
-  input  logic        op_done_ready,
-  output op_done_t    op_done,
+  input  logic        op_req_valid_i,
+  output logic        op_req_ready_o,
+  input  op_req_t     op_req_i,
+  output logic        op_done_valid_o,
+  input  logic        op_done_ready_i,
+  output op_done_t    op_done_o,
   // Directory
-  output logic        req_valid,
-  input  logic        req_ready,
-  output req_t        req,
-  input  logic        grant_valid,
-  output logic        grant_ready,
-  input  grant_t      grant,
-  input  logic        probe_valid,
-  output logic        probe_ready,
-  input  probe_t      probe,
-  output logic        presp_valid,
-  input  logic        presp_ready,
-  output presp_t      presp,
-  output logic        commit_valid,
-  input  logic        commit_ready,
-  output commit_t     commit,
-  input  logic        cack_valid,
-  output logic        cack_ready,
-  input  commit_ack_t cack,
+  output logic        req_valid_o,
+  input  logic        req_ready_i,
+  output req_t        req_o,
+  input  logic        grant_valid_i,
+  output logic        grant_ready_o,
+  input  grant_t      grant_i,
+  input  logic        probe_valid_i,
+  output logic        probe_ready_o,
+  input  probe_t      probe_i,
+  output logic        presp_valid_o,
+  input  logic        presp_ready_i,
+  output presp_t      presp_o,
+  output logic        commit_valid_o,
+  input  logic        commit_ready_i,
+  output commit_t     commit_o,
+  input  logic        cack_valid_i,
+  output logic        cack_ready_o,
+  input  commit_ack_t cack_i,
   // Measurement (dgc_line_counters)
-  output cache_ev_t   ev
+  output cache_ev_t   ev_o
 );
-  localparam int C = int'(dgc_cfg_pkg::CFG_CACHE_LINES_PER_AGENT);
-  localparam int SLOT_W = (C > 1) ? $clog2(C) : 1;
-  localparam agent_t ME = agent_t'(AGENT_ID);
-  typedef logic [SLOT_W-1:0] slot_t;
+  localparam int NumSlots = int'(dgc_cfg_pkg::CFG_CACHE_LINES_PER_AGENT);
+  localparam int SlotWidth = (NumSlots > 1) ? $clog2(NumSlots) : 1;
+  localparam agent_t Me = agent_t'(AgentId);
+  typedef logic [SlotWidth-1:0] slot_t;
 
   // ---- Stable state (the testbench reads it by hierarchical reference) ----
-  cache_state_e st[C];
-  logic dirty[C];
-  addr_t tag[C];
-  line_data_t data[C];
-  slot_t next_ptr;
-  id_t next_id;
-  logic id_exhausted;  // ID 2^32-1 was used; another request is fatal (0003)
+  cache_state_e state_d[NumSlots], state_q[NumSlots];
+  logic dirty_d[NumSlots], dirty_q[NumSlots];
+  addr_t tag_d[NumSlots], tag_q[NumSlots];
+  line_data_t data_d[NumSlots], data_q[NumSlots];
+  slot_t next_slot_d, next_slot_q;
+  id_t next_id_d, next_id_q;
 
   // ---- Demand side ----
   typedef enum logic [2:0] {
-    D_IDLE,    // ready for op_req
-    D_PUT,     // send PutS/PutM for the victim in slot_q
-    D_RACK,    // wait for ReleaseAck
-    D_GET,     // send GetS/GetM for line_q
-    D_GRANT,   // wait for GrantS/GrantM
-    D_COMMIT,  // send Commit
-    D_CACK,    // wait for CommitAck
-    D_DONE     // send op_done
-  } dstate_e;
-  dstate_e dstate;
-  op_req_t op_q;
-  addr_t line_q;
-  slot_t slot_q;
-  id_t get_id_q;
-  logic [WORD_W-1:0] rdata_q;
+    StDemIdle,
+    StDemPut,
+    StDemReleaseAck,
+    StDemGet,
+    StDemGrant,
+    StDemCommit,
+    StDemCommitAck,
+    StDemDone
+  } demand_state_e;
+  demand_state_e demand_state_d, demand_state_q;
+  op_req_t op_d, op_q;
+  addr_t line_d, line_q;
+  slot_t slot_d, slot_q;
+  id_t get_id_d, get_id_q;
+  logic [WORD_W-1:0] rdata_d, rdata_q;
 
   // ---- Probe side ----
-  typedef enum logic [1:0] {P_IDLE, P_DATA, P_DONE} pstate_e;
-  pstate_e pstate;
-  probe_t probe_q;
-  slot_t pslot_q;
+  typedef enum logic [1:0] {
+    StPrbIdle,
+    StPrbData,
+    StPrbDone
+  } probe_state_e;
+  probe_state_e probe_state_d, probe_state_q;
+  probe_t probe_d, probe_q;
+  slot_t probe_slot_d, probe_slot_q;
 
   // ---- Helpers ----
   function automatic addr_t line_of(addr_t a);
@@ -101,17 +104,26 @@ module dgc_line_cache
   endfunction
 
   function automatic slot_t following(slot_t s);
-    return (int'(s) == C - 1) ? slot_t'(0) : slot_t'(int'(s) + 1);
+    return (int'(s) == NumSlots - 1) ? slot_t'(0) : slot_t'(int'(s) + 1);
+  endfunction
+
+  // The slot k places after s, wrapping at the end of the array.
+  function automatic slot_t cyclic_slot(slot_t s, int k);
+    return slot_t'((int'(s) + k) % NumSlots);
   endfunction
 
   // size bytes at a's offset in the line, little-endian; higher bytes zero.
-  function automatic logic [WORD_W-1:0] read_bytes(line_data_t d, addr_t a, logic [SIZE_W-1:0] size);
+  function automatic logic [WORD_W-1:0] read_bytes(line_data_t d, addr_t a,
+                                                   logic [SIZE_W-1:0] size);
     logic [WORD_W-1:0] w;
     int off;
     w = '0;
     off = int'(a & addr_t'(LINE_BYTES - 1));
-    for (int i = 0; i < WORD_W / 8; i++)
-      if (i < size && off + i < LINE_BYTES) w[8*i +: 8] = d[8*(off+i) +: 8];
+    for (int i = 0; i < WORD_W / 8; i++) begin
+      if (i < size && off + i < LINE_BYTES) begin
+        w[8*i+:8] = d[8*(off+i)+:8];
+      end
+    end
     return w;
   endfunction
 
@@ -120,270 +132,335 @@ module dgc_line_cache
                                              logic [WORD_W-1:0] wdata);
     int off;
     off = int'(a & addr_t'(LINE_BYTES - 1));
-    for (int i = 0; i < WORD_W / 8; i++)
-      if (i < size && off + i < LINE_BYTES) d[8*(off+i) +: 8] = wdata[8*i +: 8];
+    for (int i = 0; i < WORD_W / 8; i++) begin
+      if (i < size && off + i < LINE_BYTES) begin
+        d[8*(off+i)+:8] = wdata[8*i+:8];
+      end
+    end
     return d;
   endfunction
 
   // ---- Lookups ----
-  logic hit_found, inv_found, pm_found, hit;
-  slot_t hit_slot, inv_slot, pm_slot;
-  int scan;
+  logic hit_found, invalid_found, probe_found, hit;
+  slot_t hit_slot, invalid_slot, probe_slot;
   always_comb begin
     // The operation's line in a valid slot.
     hit_found = 1'b0;
     hit_slot = '0;
-    for (int s = 0; s < C; s++)
-      if (!hit_found && st[s] != CACHE_I && tag[s] == line_of(op_req.addr)) begin
+    for (int s = 0; s < NumSlots; s++) begin
+      if (!hit_found && state_q[s] != CACHE_I && tag_q[s] == line_of(op_req_i.addr)) begin
         hit_found = 1'b1;
         hit_slot = slot_t'(s);
       end
-    hit = hit_found && (op_req.op == OP_READ || st[hit_slot] == CACHE_M);
+    end
+    hit = hit_found && (op_req_i.op == OP_READ || state_q[hit_slot] == CACHE_M);
     // First invalid slot, scanning cyclically from the pointer.
-    inv_found = 1'b0;
-    inv_slot = next_ptr;
-    for (int k = 0; k < C; k++) begin
-      scan = (int'(next_ptr) + k) % C;
-      if (!inv_found && st[scan] == CACHE_I) begin
-        inv_found = 1'b1;
-        inv_slot = slot_t'(scan);
+    invalid_found = 1'b0;
+    invalid_slot = next_slot_q;
+    for (int k = 0; k < NumSlots; k++) begin
+      if (!invalid_found && state_q[cyclic_slot(next_slot_q, k)] == CACHE_I) begin
+        invalid_found = 1'b1;
+        invalid_slot = cyclic_slot(next_slot_q, k);
       end
     end
     // The probe's line (a line probe matches at most one slot).
-    pm_found = 1'b0;
-    pm_slot = '0;
-    for (int s = 0; s < C; s++)
-      if (!pm_found && st[s] != CACHE_I && tag[s] == probe.base) begin
-        pm_found = 1'b1;
-        pm_slot = slot_t'(s);
+    probe_found = 1'b0;
+    probe_slot = '0;
+    for (int s = 0; s < NumSlots; s++) begin
+      if (!probe_found && state_q[s] != CACHE_I && tag_q[s] == probe_i.base) begin
+        probe_found = 1'b1;
+        probe_slot = slot_t'(s);
       end
+    end
   end
 
   // ---- Handshakes and the probe's local effect ----
-  logic op_acc, op_rw, done_hs, req_hs, grant_hs, commit_hs, cack_hs, probe_acc, presp_hs;
-  logic apply, apply_inv;
+  logic op_accepted, op_is_access, done_hs, req_hs, grant_hs, commit_hs, cack_hs;
+  logic probe_accepted, presp_hs;
+  logic apply, apply_invalidate;
   slot_t apply_slot;
   always_comb begin
-    op_acc = op_req_valid && op_req_ready;
-    op_rw = op_req.op != OP_HANDOFF;
-    done_hs = op_done_valid && op_done_ready;
-    req_hs = req_valid && req_ready;
-    grant_hs = grant_valid && grant_ready;
-    commit_hs = commit_valid && commit_ready;
-    cack_hs = cack_valid && cack_ready;
-    probe_acc = probe_valid && probe_ready;
-    presp_hs = presp_valid && presp_ready;
+    op_accepted = op_req_valid_i && op_req_ready_o;
+    op_is_access = op_req_i.op != OP_HANDOFF;
+    done_hs = op_done_valid_o && op_done_ready_i;
+    req_hs = req_valid_o && req_ready_i;
+    grant_hs = grant_valid_i && grant_ready_o;
+    commit_hs = commit_valid_o && commit_ready_i;
+    cack_hs = cack_valid_i && cack_ready_o;
+    probe_accepted = probe_valid_i && probe_ready_o;
+    presp_hs = presp_valid_o && presp_ready_i;
     // A clean or absent match changes at acceptance; a dirty one only after
     // its ProbeData is accepted (hold dirty data until the transfer).
-    if (pstate == P_IDLE) begin
-      apply = probe_acc && pm_found && !dirty[pm_slot];
-      apply_slot = pm_slot;
-      apply_inv = probe.op == PROBE_I;
+    if (probe_state_q == StPrbIdle) begin
+      apply = probe_accepted && probe_found && !dirty_q[probe_slot];
+      apply_slot = probe_slot;
+      apply_invalidate = probe_i.op == PROBE_I;
     end else begin
-      apply = pstate == P_DATA && presp_hs;
-      apply_slot = pslot_q;
-      apply_inv = probe_q.op == PROBE_I;
+      apply = probe_state_q == StPrbData && presp_hs;
+      apply_slot = probe_slot_q;
+      apply_invalidate = probe_q.op == PROBE_I;
     end
   end
 
   // ---- Outputs ----
   always_comb begin
-    op_req_ready = dstate == D_IDLE;
+    op_req_ready_o = demand_state_q == StDemIdle;
 
-    op_done_valid = dstate == D_DONE;
-    op_done = '0;
-    if (op_done_valid) begin
-      op_done.seq = op_q.seq;
-      op_done.rdata = rdata_q;
+    op_done_valid_o = demand_state_q == StDemDone;
+    op_done_o = '0;
+    if (op_done_valid_o) begin
+      op_done_o.seq = op_q.seq;
+      op_done_o.rdata = rdata_q;
     end
 
-    req_valid = dstate == D_PUT || dstate == D_GET;
-    req = '0;
-    if (dstate == D_PUT) begin
-      req.op = dirty[slot_q] ? PUT_M : PUT_S;
-      req.requester = ME;
-      req.id = next_id;
-      req.line = tag[slot_q];
-      if (dirty[slot_q]) req.data = data[slot_q];
-    end else if (dstate == D_GET) begin
-      req.op = (op_q.op == OP_WRITE) ? GET_M : GET_S;
-      req.requester = ME;
-      req.id = next_id;
-      req.line = line_q;
+    req_valid_o = demand_state_q == StDemPut || demand_state_q == StDemGet;
+    req_o = '0;
+    if (demand_state_q == StDemPut) begin
+      req_o.op = dirty_q[slot_q] ? PUT_M : PUT_S;
+      req_o.requester = Me;
+      req_o.id = next_id_q;
+      req_o.line = tag_q[slot_q];
+      if (dirty_q[slot_q]) begin
+        req_o.data = data_q[slot_q];
+      end
+    end else if (demand_state_q == StDemGet) begin
+      req_o.op = (op_q.op == OP_WRITE) ? GET_M : GET_S;
+      req_o.requester = Me;
+      req_o.id = next_id_q;
+      req_o.line = line_q;
     end
 
-    grant_ready = dstate == D_RACK || dstate == D_GRANT;
+    grant_ready_o = demand_state_q == StDemReleaseAck || demand_state_q == StDemGrant;
 
-    commit_valid = dstate == D_COMMIT;
-    commit = '0;
-    if (commit_valid) begin
-      commit.requester = ME;
-      commit.id = get_id_q;
-      commit.line = line_q;
+    commit_valid_o = demand_state_q == StDemCommit;
+    commit_o = '0;
+    if (commit_valid_o) begin
+      commit_o.requester = Me;
+      commit_o.id = get_id_q;
+      commit_o.line = line_q;
     end
 
-    cack_ready = dstate == D_CACK;
+    cack_ready_o = demand_state_q == StDemCommitAck;
 
-    probe_ready = pstate == P_IDLE;
-    presp_valid = pstate != P_IDLE;
-    presp = '0;
-    if (pstate != P_IDLE) begin
-      presp.requester = probe_q.requester;  // echo the directory's active key
-      presp.id = probe_q.id;
-      presp.responder = ME;
-      presp.scope = SCOPE_LINE;
-      if (pstate == P_DATA) begin
-        presp.op = PROBE_DATA;
-        presp.addr = tag[pslot_q];
-        presp.data = data[pslot_q];
+    probe_ready_o = probe_state_q == StPrbIdle;
+    presp_valid_o = probe_state_q != StPrbIdle;
+    presp_o = '0;
+    if (probe_state_q != StPrbIdle) begin
+      presp_o.requester = probe_q.requester;  // echo the directory's active key
+      presp_o.id = probe_q.id;
+      presp_o.responder = Me;
+      presp_o.scope = SCOPE_LINE;
+      if (probe_state_q == StPrbData) begin
+        presp_o.op = PROBE_DATA;
+        presp_o.addr = tag_q[probe_slot_q];
+        presp_o.data = data_q[probe_slot_q];
       end else begin
-        presp.op = PROBE_DONE;
-        presp.addr = probe_q.base;
+        presp_o.op = PROBE_DONE;
+        presp_o.addr = probe_q.base;
       end
     end
 
-    ev = '0;
-    ev.read_hit = op_acc && op_rw && hit && op_req.op == OP_READ;
-    ev.write_hit = op_acc && op_rw && hit && op_req.op == OP_WRITE;
-    ev.perm_miss = op_acc && op_rw && !hit && hit_found;
-    ev.data_miss = op_acc && op_rw && !hit_found;
-    ev.op_read = done_hs && op_q.op == OP_READ;
-    ev.op_write = done_hs && op_q.op == OP_WRITE;
-    ev.op_handoff = done_hs && op_q.op == OP_HANDOFF;
-    ev.inval_probe = apply && apply_inv;
-    ev.downgrade = apply && !apply_inv && st[apply_slot] == CACHE_M;
-    ev.inval_release = grant_hs && dstate == D_RACK;
+    ev_o = '0;
+    ev_o.read_hit = op_accepted && op_is_access && hit && op_req_i.op == OP_READ;
+    ev_o.write_hit = op_accepted && op_is_access && hit && op_req_i.op == OP_WRITE;
+    ev_o.perm_miss = op_accepted && op_is_access && !hit && hit_found;
+    ev_o.data_miss = op_accepted && op_is_access && !hit_found;
+    ev_o.op_read = done_hs && op_q.op == OP_READ;
+    ev_o.op_write = done_hs && op_q.op == OP_WRITE;
+    ev_o.op_handoff = done_hs && op_q.op == OP_HANDOFF;
+    ev_o.inval_probe = apply && apply_invalidate;
+    ev_o.downgrade = apply && !apply_invalidate && state_q[apply_slot] == CACHE_M;
+    ev_o.inval_release = grant_hs && demand_state_q == StDemReleaseAck;
+  end
+
+  // ---- Next state ----
+  always_comb begin
+    state_d = state_q;
+    dirty_d = dirty_q;
+    tag_d = tag_q;
+    data_d = data_q;
+    next_slot_d = next_slot_q;
+    next_id_d = next_id_q;
+    demand_state_d = demand_state_q;
+    op_d = op_q;
+    line_d = line_q;
+    slot_d = slot_q;
+    get_id_d = get_id_q;
+    rdata_d = rdata_q;
+    probe_state_d = probe_state_q;
+    probe_d = probe_q;
+    probe_slot_d = probe_slot_q;
+
+    if (req_hs) begin
+      next_id_d = next_id_q + 1'b1;
+    end
+
+    unique case (demand_state_q)
+      // StDemIdle: ready for op_req
+      StDemIdle: begin
+        if (op_accepted) begin
+          op_d = op_req_i;
+          line_d = line_of(op_req_i.addr);
+          rdata_d = '0;
+          if (!op_is_access) begin
+            demand_state_d = StDemDone;
+          end else if (hit) begin
+            if (op_req_i.op == OP_READ) begin
+              rdata_d = read_bytes(data_q[hit_slot], op_req_i.addr, op_req_i.size);
+            end else begin
+              data_d[hit_slot] = write_bytes(data_q[hit_slot], op_req_i.addr, op_req_i.size,
+                                             op_req_i.wdata);
+              dirty_d[hit_slot] = 1'b1;
+            end
+            demand_state_d = StDemDone;
+          end else if (hit_found) begin  // upgrade: same slot, pointer unchanged
+            slot_d = hit_slot;
+            demand_state_d = StDemGet;
+          end else if (invalid_found) begin
+            slot_d = invalid_slot;
+            next_slot_d = following(invalid_slot);
+            demand_state_d = StDemGet;
+          end else begin  // full: release the pointed-to slot first
+            slot_d = next_slot_q;
+            next_slot_d = following(next_slot_q);
+            demand_state_d = StDemPut;
+          end
+        end
+      end
+      // StDemPut: send PutS or PutM for the victim in slot_q
+      StDemPut: if (req_hs) demand_state_d = StDemReleaseAck;
+      // StDemReleaseAck: wait for ReleaseAck, keeping the victim until then
+      StDemReleaseAck: begin
+        if (grant_hs) begin
+          state_d[slot_q] = CACHE_I;
+          dirty_d[slot_q] = 1'b0;
+          demand_state_d = StDemGet;
+        end
+      end
+      // StDemGet: send GetS or GetM for line_q
+      StDemGet: begin
+        if (req_hs) begin
+          get_id_d = next_id_q;
+          demand_state_d = StDemGrant;
+        end
+      end
+      // StDemGrant: wait for the grant, install the full line, then do the access
+      StDemGrant: begin
+        if (grant_hs) begin
+          state_d[slot_q] = (grant_i.op == GRANT_M) ? CACHE_M : CACHE_S;
+          tag_d[slot_q] = line_q;
+          if (op_q.op == OP_READ) begin
+            data_d[slot_q] = grant_i.data;
+            dirty_d[slot_q] = 1'b0;
+            rdata_d = read_bytes(grant_i.data, op_q.addr, op_q.size);
+          end else begin
+            data_d[slot_q] = write_bytes(grant_i.data, op_q.addr, op_q.size, op_q.wdata);
+            dirty_d[slot_q] = 1'b1;
+          end
+          demand_state_d = StDemCommit;
+        end
+      end
+      // StDemCommit: send Commit
+      StDemCommit: if (commit_hs) demand_state_d = StDemCommitAck;
+      // StDemCommitAck: wait for CommitAck
+      StDemCommitAck: if (cack_hs) demand_state_d = StDemDone;
+      // StDemDone: send op_done
+      StDemDone: if (done_hs) demand_state_d = StDemIdle;
+      default: demand_state_d = StDemIdle;
+    endcase
+
+    unique case (probe_state_q)
+      // StPrbIdle: ready for a probe
+      StPrbIdle: begin
+        if (probe_accepted) begin
+          probe_d = probe_i;
+          probe_slot_d = probe_slot;
+          probe_state_d = (probe_found && dirty_q[probe_slot]) ? StPrbData : StPrbDone;
+        end
+      end
+      // StPrbData: send ProbeData for the dirty match
+      StPrbData: if (presp_hs) probe_state_d = StPrbDone;
+      // StPrbDone: send ProbeDone
+      StPrbDone: if (presp_hs) probe_state_d = StPrbIdle;
+      default: probe_state_d = StPrbIdle;
+    endcase
+
+    // ProbeS leaves a clean S copy; ProbeI invalidates. Written after the
+    // demand side, which never touches the same slot in the same cycle
+    // (ProbeVsInstall_A and ProbeVsHit_A below).
+    if (apply) begin
+      state_d[apply_slot] = apply_invalidate ? CACHE_I : CACHE_S;
+      dirty_d[apply_slot] = 1'b0;
+    end
   end
 
   // ---- State ----
-  always_ff @(posedge clk) begin
-    if (rst) begin
-      for (int s = 0; s < C; s++) begin
-        st[s] <= CACHE_I;
-        dirty[s] <= 1'b0;
-        tag[s] <= '0;
-        data[s] <= '0;
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      for (int s = 0; s < NumSlots; s++) begin
+        state_q[s] <= CACHE_I;
+        dirty_q[s] <= 1'b0;
+        tag_q[s] <= '0;
+        data_q[s] <= '0;
       end
-      next_ptr <= '0;
-      next_id <= '0;
-      id_exhausted <= 1'b0;
-      dstate <= D_IDLE;
+      next_slot_q <= '0;
+      next_id_q <= '0;
+      demand_state_q <= StDemIdle;
       op_q <= '0;
       line_q <= '0;
       slot_q <= '0;
       get_id_q <= '0;
       rdata_q <= '0;
-      pstate <= P_IDLE;
+      probe_state_q <= StPrbIdle;
       probe_q <= '0;
-      pslot_q <= '0;
+      probe_slot_q <= '0;
     end else begin
-      if (req_hs) begin
-        next_id <= next_id + 1'b1;
-        if (next_id == '1) id_exhausted <= 1'b1;
-      end
-
-      unique case (dstate)
-        D_IDLE: if (op_acc) begin
-          op_q <= op_req;
-          line_q <= line_of(op_req.addr);
-          rdata_q <= '0;
-          if (!op_rw) begin
-            dstate <= D_DONE;
-          end else if (hit) begin
-            if (op_req.op == OP_READ) begin
-              rdata_q <= read_bytes(data[hit_slot], op_req.addr, op_req.size);
-            end else begin
-              data[hit_slot] <= write_bytes(data[hit_slot], op_req.addr, op_req.size, op_req.wdata);
-              dirty[hit_slot] <= 1'b1;
-            end
-            dstate <= D_DONE;
-          end else if (hit_found) begin  // upgrade: same slot, pointer unchanged
-            slot_q <= hit_slot;
-            dstate <= D_GET;
-          end else if (inv_found) begin
-            slot_q <= inv_slot;
-            next_ptr <= following(inv_slot);
-            dstate <= D_GET;
-          end else begin  // full: release the pointed-to slot first
-            slot_q <= next_ptr;
-            next_ptr <= following(next_ptr);
-            dstate <= D_PUT;
-          end
-        end
-        D_PUT: if (req_hs) dstate <= D_RACK;
-        D_RACK: if (grant_hs) begin  // keep the victim until ReleaseAck
-          st[slot_q] <= CACHE_I;
-          dirty[slot_q] <= 1'b0;
-          dstate <= D_GET;
-        end
-        D_GET: if (req_hs) begin
-          get_id_q <= next_id;
-          dstate <= D_GRANT;
-        end
-        D_GRANT: if (grant_hs) begin  // install the full line, then the access
-          st[slot_q] <= (grant.op == GRANT_M) ? CACHE_M : CACHE_S;
-          tag[slot_q] <= line_q;
-          if (op_q.op == OP_READ) begin
-            data[slot_q] <= grant.data;
-            dirty[slot_q] <= 1'b0;
-            rdata_q <= read_bytes(grant.data, op_q.addr, op_q.size);
-          end else begin
-            data[slot_q] <= write_bytes(grant.data, op_q.addr, op_q.size, op_q.wdata);
-            dirty[slot_q] <= 1'b1;
-          end
-          dstate <= D_COMMIT;
-        end
-        D_COMMIT: if (commit_hs) dstate <= D_CACK;
-        D_CACK: if (cack_hs) dstate <= D_DONE;
-        D_DONE: if (done_hs) dstate <= D_IDLE;
-        default: dstate <= D_IDLE;
-      endcase
-
-      unique case (pstate)
-        P_IDLE: if (probe_acc) begin
-          probe_q <= probe;
-          pslot_q <= pm_slot;
-          pstate <= (pm_found && dirty[pm_slot]) ? P_DATA : P_DONE;
-        end
-        P_DATA: if (presp_hs) pstate <= P_DONE;
-        P_DONE: if (presp_hs) pstate <= P_IDLE;
-        default: pstate <= P_IDLE;
-      endcase
-
-      // ProbeS leaves a clean S copy; ProbeI invalidates. Written after the
-      // demand side, which never touches the same slot in the same cycle
-      // (a_probe_vs_install and a_probe_vs_hit below).
-      if (apply) begin
-        st[apply_slot] <= apply_inv ? CACHE_I : CACHE_S;
-        dirty[apply_slot] <= 1'b0;
-      end
+      state_q <= state_d;
+      dirty_q <= dirty_d;
+      tag_q <= tag_d;
+      data_q <= data_d;
+      next_slot_q <= next_slot_d;
+      next_id_q <= next_id_d;
+      demand_state_q <= demand_state_d;
+      op_q <= op_d;
+      line_q <= line_d;
+      slot_q <= slot_d;
+      get_id_q <= get_id_d;
+      rdata_q <= rdata_d;
+      probe_state_q <= probe_state_d;
+      probe_q <= probe_d;
+      probe_slot_q <= probe_slot_d;
     end
   end
 
 `ifndef SYNTHESIS
+  // verilog_format: off (the formatter breaks multi-line assertions badly)
   // v1 has no transient states. Under global serialization the directory
-  // never probes a line while this cache has a request outstanding for it
-  // (0002). This is where transient states (for example IS_D or IM_AD in the
-  // Primer's chapter 8 tables) go when concurrent requests are added.
-  a_no_probe_on_outstanding: assert property (@(posedge clk) disable iff (rst)
-      probe_valid && (dstate == D_GRANT || dstate == D_COMMIT || dstate == D_CACK) |-> probe.base != line_q)
+  // never probes a line while this cache has a request outstanding for it.
+  // This is where transient states (for example IS_D or IM_AD in the Primer's
+  // chapter 8 tables) go when concurrent requests are added.
+  NoProbeOnOutstanding_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+      probe_valid_i && (demand_state_q == StDemGrant || demand_state_q == StDemCommit ||
+                        demand_state_q == StDemCommitAck) |-> probe_i.base != line_q)
     else $fatal(1, "cache %0d: probe for 0x%h while its own request for that line is outstanding",
-                AGENT_ID, $sampled(probe.base));
-  a_no_probe_on_release: assert property (@(posedge clk) disable iff (rst)
-      probe_valid && dstate == D_RACK |-> probe.base != tag[slot_q])
-    else $fatal(1, "cache %0d: probe for 0x%h while releasing it", AGENT_ID, $sampled(probe.base));
-  a_id_not_exhausted: assert property (@(posedge clk) disable iff (rst) req_valid |-> !id_exhausted)
-    else $fatal(1, "cache %0d: transaction IDs exhausted; cold reset required", AGENT_ID);
-  a_store_has_m: assert property (@(posedge clk) disable iff (rst)
-      grant_hs && dstate == D_GRANT && op_q.op == OP_WRITE |-> grant.op == GRANT_M)
-    else $fatal(1, "cache %0d: store granted without M permission", AGENT_ID);
+                AgentId, $sampled(probe_i.base));
+  NoProbeOnRelease_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+      probe_valid_i && demand_state_q == StDemReleaseAck |-> probe_i.base != tag_q[slot_q])
+    else $fatal(1, "cache %0d: probe for 0x%h while releasing it", AgentId, $sampled(probe_i.base));
+  StoreHasM_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+      grant_hs && demand_state_q == StDemGrant && op_q.op == OP_WRITE |-> grant_i.op == GRANT_M)
+    else $fatal(1, "cache %0d: store granted without M permission", AgentId);
   // The demand side writes a slot on a grant, a ReleaseAck or a write hit.
-  a_probe_vs_install: assert property (@(posedge clk) disable iff (rst)
-      apply && grant_hs && (dstate == D_GRANT || dstate == D_RACK) |-> apply_slot != slot_q)
-    else $fatal(1, "cache %0d: probe and grant update slot %0d in one cycle", AGENT_ID, $sampled(slot_q));
-  a_probe_vs_hit: assert property (@(posedge clk) disable iff (rst)
-      apply && op_acc && hit |-> apply_slot != hit_slot)
-    else $fatal(1, "cache %0d: probe and a hit update slot %0d in one cycle", AGENT_ID, $sampled(hit_slot));
+  ProbeVsInstall_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+      apply && grant_hs && (demand_state_q == StDemGrant || demand_state_q == StDemReleaseAck) |->
+          apply_slot != slot_q)
+    else $fatal(1, "cache %0d: probe and grant update slot %0d in one cycle", AgentId,
+                $sampled(slot_q));
+  ProbeVsHit_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+      apply && op_accepted && hit |-> apply_slot != hit_slot)
+    else $fatal(1, "cache %0d: probe and a hit update slot %0d in one cycle", AgentId,
+                $sampled(hit_slot));
+  // verilog_format: on
 `endif
 
 endmodule

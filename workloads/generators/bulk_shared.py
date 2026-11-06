@@ -12,14 +12,14 @@ data in one buffer, so a region of more than k lines holds both agents' lines
 (same region, different lines) even though no line is ever shared.
 """
 
-from dgtrace import ACCESS_SIZES, GenerationError, Rng
+from dgtrace import ACCESS_SIZES, GenerationError, rng_stream
 
-VERSION = 2  # 2: independent PRNG streams, preset name no longer in the trace
+VERSION = 3  # 3: Python's random instead of an in-repo splitmix64
 DESCRIPTION = ("Synthetic bulk private data with a small shared subset: per-agent "
                "streaming read-modify-writes plus occasional lock-style shared updates.")
 PARAMS = ("private_bytes", "interleave_lines", "shared_lines", "shared_every",
           "chunk_ops", "passes", "access_bytes")
-SHARED_STREAM = 1  # Rng stream for shared-line choice, separate from write values
+SHARED_STREAM = 1  # random stream for shared-line choice, separate from write values
 
 AGENTS = (0, 1)
 
@@ -51,7 +51,7 @@ def generate(b, layout, p, seed):
             blk, off = divmod(local_line, k)
             return base + ((2 * blk + agent) * k + off) * line + within
     shared = layout.alloc("shared", p["shared_lines"] * line)
-    choose = Rng.stream(seed, SHARED_STREAM)
+    choose = rng_stream(seed, SHARED_STREAM)
 
     def stream(agent):
         count = 0
@@ -71,7 +71,7 @@ def generate(b, layout, p, seed):
                     del streams[agent]
                     break
                 if addr is None:
-                    addr = shared + choose.below(p["shared_lines"]) * line
+                    addr = shared + choose.randrange(p["shared_lines"]) * line
                     writer = b.last_writer_of(addr)
                     if writer is not None and writer != agent:
                         b.handoff(writer, agent, addr, line)

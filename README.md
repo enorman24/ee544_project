@@ -1,81 +1,110 @@
 # Dual-Granularity Directory Coherence
 
+CSE 548 project by Elliot Norman and Joydeep Saha.
 
-## Current status
+CPUs and accelerators increasingly share memory coherently, but tracking
+coherence per cache line is expensive for programs with lots of private,
+data-parallel data. Tracking coarser regions saves directory storage and lookups,
+at the cost of false invalidations on small or irregular shared data. Many systems
+give up and manage coherence in software instead.
 
-The repository scaffold is in place, and a draft specification covers protocol
-behavior, trace/configuration formats, counters, and a hand-checkable
-producer/consumer fixture (`workloads/fixtures/producer-consumer-v1.trace` with
-`configs/oct19-handoff.yml`). The selected starting point is MSI, two agents,
-globally serialized operations, and splitting on another agent's access.
-Line-mode rules are accepted; region, dual-grain, and software rules remain
-under review.
+This project asks whether one hardware directory that tracks both granularities
+gets some of the benefit of each. It starts a region as one coarse entry and splits
+it into line entries when another agent touches a line inside it. We compare four
+configurations (line-only, region-only, dual-grain, and software-managed) on four
+synthetic workload patterns (GEMM, CPU-to-accelerator data passing, LLM decode, and
+bulk data with a few shared lines), measuring storage, false invalidations, latency,
+and flushes.
 
-The VCS/Verdi Make flow runs a smoke test only. The C++ configuration and trace
-parsers, rejection tests, and atomic line-mode protocol core are implemented.
-Core tests check data and stable metadata at operation boundaries. Fixture
-replay with an independent byte scoreboard/counters, RTL, and workload generators
-are not implemented. Fixture counter expectations remain hand-derived.
+## How it fits together
 
-## Getting started
-
-From the repository root, with GNU Make and Python 3:
-
-```sh
-make help
-make venv
-make check
-make model-test
-make env
-make sim
+```text
+generators or hand-written test traces  -->  trace + config
+                                              |
+              +-------------------------------+
+              |                               |
+     C++ model (model/)                RTL in VCS (rtl/, tb/)
+     replays the trace;                replays the same trace; after every
+     result.json has the counters      record the testbench sends its state
+                                       through DPI-C to the same C++ model,
+                                       which must match exactly
 ```
 
-- `make venv` creates `.venv/` and installs `requirements.txt`. All repository
-  Python runs from it; Python targets create it automatically when missing.
-  `BASE_PYTHON=python3.12 make venv` selects the interpreter used to create it.
-- `make check` checks relative file links in Markdown documentation. It does
-  not run model or RTL verification.
-- `make model-build` builds the standalone C++17 model tests and
-  `build/model/model_runner`, with a build manifest identifying its inputs.
-- `make model-test` runs the parser, line-core, replay/scoreboard, and
-  allocation-failure (poison) suites, then the Python runner and provenance
-  integration tests.
-  `make model-test MODEL_TEST_FILTER=config-lexical` selects one parser group
-  while still running the other suites.
-  These targets use system g++ and the `.venv` Python standard library for build
-  identity; they need no VCS installation or license.
-- `make model-core-test` runs only the core tests; append
-  `MODEL_CORE_TEST_FILTER=sharing` to select the dirty-sharing transition test.
-  `make model-replay-test`, `make model-poison-test`, and
-  `make model-runner-test` run the other suites alone.
-- `make model-run` replays `MODEL_CONFIG`/`MODEL_TRACE` (default: the
-  producer/consumer fixture) and saves `result.json` with provenance in a new
-  directory under `runs/model/`. See [model/](model/README.md).
-- `make env` prints the resolved VCS/Verdi paths and license server.
-- `make sim` compiles and runs `TEST` (default `smoke`, a simulator flow check)
-  with VCS; `make view` opens its waveform in Verdi. See
-  [tb/sim/](tb/sim/README.md) for variables, tool versions, and overrides.
-- `make dirs` creates ignored `build/` and `runs/`; `make clean` removes them
-  (it keeps `.venv/`).
+A trace is a globally serial list of READ, WRITE, and HANDOFF records, so one
+operation runs at a time. Every execution is therefore trivially sequentially
+consistent, and the project measures coherence costs, not consistency behavior. The
+protocol is MSI with two agents and writes dirty data back through memory.
 
-The simulator targets default to the UW ECE lab VCS Q-2020.03-SP1 and Verdi
-installations and need the UW Synopsys license server. Standalone model code
-uses C++17 built with GNU Make (system g++ 8.5).
+A dirty cache line has writes that have not reached memory. A probe asks a cache
+to give up write permission or invalidate its copy so another agent can access
+the line safely. The scoreboard checks returned bytes against earlier writes;
+SystemVerilog assertions (SVA) check message handling between completed operations.
+
+## Status
+
+- **Line mode works:** the model and the RTL agree after every record, with a
+  data scoreboard and SVA, across the test traces and small generated workloads
+  in `make rtl-test`.
+- **Workload generators** cover all four patterns. Their traces are synthetic access
+  patterns, not application executions.
+- **Region, dual, and software modes are not implemented,** and their protocol rules
+  are still proposed. There are no comparison results yet.
+
+## Where to start reading
+
+1. [The protocol](docs/protocol.md): states, messages, and transitions.
+2. [The trace walkthrough](workloads/tests/README.md): one small trace, step by
+   step, with the expected result of each record.
+3. [`model/src/line_model.cc`](model/src/line_model.cc): the whole line protocol in
+   about 250 lines of C++, with no timing.
+4. [`rtl/directory/dgc_line_dir.sv`](rtl/directory/dgc_line_dir.sv) and
+   [`rtl/cache/dgc_line_cache.sv`](rtl/cache/dgc_line_cache.sv): the same protocol as
+   hardware, with real channels and backpressure.
+5. [`tb/dpi/dgc_dpi.hpp`](tb/dpi/dgc_dpi.hpp): what is compared between RTL and model.
+
+[`docs/`](docs/README.md) holds the specifications, including
+[trace format](docs/trace-format.md), [configuration](docs/configuration.md), and
+[metrics](docs/metrics.md), and a map of
+[what must change together](docs/README.md#change-these-together).
+[`docs/tasks.md`](docs/tasks.md) has the current state and open decisions, and
+[`AGENTS.md`](AGENTS.md) has the development rules for agents and humans.
+
+## Running it
+
+From the repository root, with GNU Make and Python 3. `make help` lists every target.
+
+| Command | What it does |
+| --- | --- |
+| `make venv` | Create `.venv/`; all repository Python runs from it |
+| `make model-test` | Build and test the C++ model and generators (no VCS needed) |
+| `make model-only-test` | Run `model-test` with the VCS and Verdi paths hidden, to confirm the model doesn't depend on them |
+| `make model-run` | Replay the default trace and config; saves `result.json` under `runs/model/` |
+| `make workload-run WORKLOAD_PRESET=gemm-tiny` | Generate a synthetic trace and replay it in the model |
+| `make sim TEST=line_trace` | Run the line RTL against the model on one trace |
+| `make rtl-test` | Run the full RTL regression; logs go to `runs/rtl-test/` |
+| `make view TEST=line_trace` | Open the waveform in Verdi |
+| `make sv-lint`, `make sv-format-check` | Check SystemVerilog style with Verible |
+| `make check` | Check Markdown links |
+
+The simulator targets default to the UW ECE lab VCS Q-2020.03-SP1 and Verdi and need
+the UW Synopsys license server; see [`tb/sim/`](tb/sim/README.md). The model builds
+with the system g++ and needs no license; see [`model/`](model/README.md). For
+generator options, see [`workloads/generators/`](workloads/generators/README.md).
+Verible isn't on the lab machines: install a
+[release](https://github.com/chipsalliance/verible/releases) on your `PATH`, or set
+`VERIBLE_FORMAT` and `VERIBLE_LINT`.
 
 ## Layout
 
 | Path | Purpose |
 | --- | --- |
-| `docs/` | Protocol, trace format, metrics, and design decisions |
-| `rtl/` | Directory RTL, shared types, and private caches |
-| `tb/` | Agents, scoreboard, assertions, directed/random tests |
-| [`tb/sim/`](tb/sim/README.md) | VCS/Verdi Make flow and the smoke flow check |
-| `mk/` | Tool paths (`env.mk`) and optional ignored `local.mk` overrides |
-| `model/` | Standalone C++ reference model and tests |
-| `workloads/` | Trace generators and small reference fixtures |
-| `configs/` | Reproducible mode and geometry configurations |
-| `scripts/` | Repository checks and future experiment tools |
-| `results/` | Curated measurements and reproduction records |
-| `report/` | Report source, selected figures, and demo notes |
-| `build/`, `runs/` | Disposable build products and generated run artifacts |
-
+| `docs/` | Protocol, trace format, configuration, metrics, and design decisions |
+| `rtl/` | Directory, private caches, shared types, and counters |
+| `tb/` | Testbench memory, assertions, the DPI adapter, and test tops in `sim/` |
+| `model/` | C++ reference model and its tests |
+| `workloads/` | Trace generators and hand-written test traces |
+| `configs/` | Mode and geometry configurations |
+| `scripts/` | Model runner, RTL regression, and doc checks |
+| `mk/` | Tool paths; per-user overrides go in the ignored `mk/local.mk` |
+| `results/` | Curated results (empty so far) |
+| `build/`, `runs/` | Disposable build products and run output |

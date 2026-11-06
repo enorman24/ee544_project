@@ -21,9 +21,9 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER = Path(os.environ.get("DGC_MODEL_RUNNER", ROOT / "build/model/model_runner"))
 BUILD_INFO = Path(os.environ.get("DGC_MODEL_BUILD_INFO", str(RUNNER) + ".build.json"))
-CONFIG = ROOT / "configs/oct19-handoff.yml"
-TRACE = ROOT / "workloads/fixtures/producer-consumer-v1.trace"
-FIXTURE_COUNTERS = {
+CONFIG = ROOT / "configs/default.yml"
+TRACE = ROOT / "workloads/tests/producer-consumer-v1.trace"
+HANDOFF_COUNTERS = {
     "read_ops": 3, "write_ops": 2, "handoff_ops": 2, "cache_read_hits": 1,
     "cache_write_hits": 0, "cache_data_misses": 3, "cache_permission_misses": 1,
     "directory_demand_lookups": 4, "directory_release_lookups": 0,
@@ -90,12 +90,11 @@ class RunnerTest(unittest.TestCase):
         self.reject("unreadable trace manifest", trace=trace,
                     manifest=self.write("broken manifest.json", "{"))
         data = json.loads(manifest.read_text())
-        for key, value in (("line_bytes", 128), ("agent_count", 3)):
-            changed = json.loads(json.dumps(data))
-            changed["geometry"][key] = value
-            _, failure = self.reject(f"generated for {key}", trace=trace,
-                                     manifest=self.write(f"{key}.json", json.dumps(changed)))
-            self.assertEqual(failure["stage"], "trace_manifest")
+        changed = json.loads(json.dumps(data))
+        changed["geometry"]["line_bytes"] = 128
+        _, failure = self.reject("generated for line_bytes", trace=trace,
+                                 manifest=self.write("line_bytes.json", json.dumps(changed)))
+        self.assertEqual(failure["stage"], "trace_manifest")
         # Forged, incomplete or mistyped manifests never reach result.json.
         forged = [("schema_version", v) for v in (2, True, 1.0)]
         forged += [("synthetic", False), ("synthetic", 1), ("pattern", ""), ("seed", -1),
@@ -139,12 +138,12 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(failure["status"], "failure")
         return runs[0], failure
 
-    def test_raw_cli_fixture(self):
+    def test_raw_cli_handoff(self):
         process = subprocess.run([str(RUNNER), "--config", str(CONFIG), "--trace", str(TRACE)],
                                  capture_output=True, text=True)
         self.assertEqual(process.returncode, 0, process.stderr)
         result = json.loads(process.stdout)
-        self.assertEqual(result["counters"], FIXTURE_COUNTERS)
+        self.assertEqual(result["counters"], HANDOFF_COUNTERS)
         self.assertNotIn("provenance", result)
         for args in ([], ["--config", str(CONFIG)], ["--config", "a", "--config", "b", "--trace", "c"],
                      ["--config", str(CONFIG), "--trace", str(TRACE), "--extra"], ["--trace"]):
@@ -152,14 +151,14 @@ class RunnerTest(unittest.TestCase):
             self.assertEqual(process.returncode, 2, args)
             self.assertEqual(process.stdout, "")
 
-    def test_fixture_result_and_provenance(self):
+    def test_handoff_result_and_provenance(self):
         path, result = self.succeed()
         self.assertEqual(result["schema_version"], 1)
         self.assertEqual((result["status"], result["backend"], result["mode"]), ("success", "model", "line"))
         self.assertEqual(result["measurement_scope"], "line_diagnostics_v1")
         self.assertEqual(result["completed_records"], 7)
-        self.assertEqual(result["counters"], FIXTURE_COUNTERS)
-        self.assertEqual(len(result["configuration"]), 14)
+        self.assertEqual(result["counters"], HANDOFF_COUNTERS)
+        self.assertEqual(len(result["configuration"]), 8)
         self.assertEqual(result["configuration"]["cache_lines_per_agent"], 8)
         text = path.read_text()
         for word in ("latency", "cycle"):
@@ -190,7 +189,7 @@ class RunnerTest(unittest.TestCase):
         hashes = {sha256(TRACE)}
         for trace in (crlf, comment):
             _, result = self.succeed(trace=trace)
-            self.assertEqual(result["counters"], FIXTURE_COUNTERS)
+            self.assertEqual(result["counters"], HANDOFF_COUNTERS)
             hashes.add(result["provenance"]["inputs"]["trace"]["sha256"])
         self.assertEqual(len(hashes), 3)
 
@@ -330,7 +329,7 @@ class BuildInfoTest(unittest.TestCase):
         self.assertNotIn(" -o ", process.stdout)
         result = json.loads(Path(process.stdout.strip().splitlines()[-1]).read_text())
         self.assertEqual(result["provenance"]["inputs"]["trace"]["original_path"], str(trace))
-        self.assertEqual(result["counters"], FIXTURE_COUNTERS)
+        self.assertEqual(result["counters"], HANDOFF_COUNTERS)
         self.assertFalse((ROOT / "injected").exists() or (folder / "injected").exists())
 
 

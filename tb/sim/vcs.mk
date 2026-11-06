@@ -11,12 +11,14 @@ WAVES ?= 1
 SIM_ARGS ?=
 # Model-linked tests only. Paths are relative to the repository root and must
 # not contain spaces.
-SIM_CONFIG ?= configs/oct19-handoff.yml
-SIM_TRACE ?= workloads/fixtures/producer-consumer-v1.trace
+SIM_CONFIG ?= configs/default.yml
+SIM_TRACE ?= workloads/tests/producer-consumer-v1.trace
 
 SIM_SRC_DIR := tb/sim/$(TEST)
 SIM_FILELIST := $(SIM_SRC_DIR)/$(TEST).f
 SIM_TOP := $(TEST)_tb
+# Further top-level modules, one per line in tb/sim/<TEST>/extra-tops (bindfiles).
+SIM_EXTRA_TOPS := $(shell cat $(SIM_SRC_DIR)/extra-tops 2>/dev/null)
 SIM_DPI_SRCS := $(wildcard $(SIM_SRC_DIR)/*.cc)
 SIM_SOURCES := $(shell sed -e 's/\#.*//' $(SIM_FILELIST) 2>/dev/null)
 SIM_BUILD_DIR := build/vcs/$(TEST)
@@ -51,15 +53,12 @@ SIM_DPI_HDR_CHECK = $(CXX) -std=c++17 -fsyntax-only -I$(VCS_HOME)/include -Imode
   -include $(SIM_BUILD_DIR)/vc_hdrs.h tb/dpi/dgc_dpi.cc
 SIM_PLUSARGS := +config=$(abspath $(SIM_CONFIG)) +trace=$(abspath $(SIM_TRACE))
 
-# The hash is recomputed here and must still match the directory key. The
-# package is replaced only when its text changes, so a model rebuild that
+# The package is replaced only when its text changes, so a model rebuild that
 # leaves it identical (any doc in MODEL_BUILD_INPUTS, a touched config) does
 # not recompile VCS. The generator therefore reruns, quietly, on such builds.
 $(SIM_CFG_PKG): $(SIM_CONFIG) $(MODEL_CFG_SV)
 	@mkdir -p $(@D)
 	@sha=$$(sha256sum < '$(SIM_CONFIG)' | cut -d' ' -f1) && \
-	  case $$sha in $(SIM_CONFIG_KEY)*) ;; \
-	    *) echo "$(SIM_CONFIG) changed during the build; rerun make" >&2; exit 1;; esac && \
 	  $(MODEL_CFG_SV) --config '$(SIM_CONFIG)' --sha256 $$sha > $@.tmp \
 	  || { rm -f $@.tmp; rmdir $(@D) 2>/dev/null; exit 1; }
 	@if cmp -s $@.tmp $@; then rm -f $@.tmp; \
@@ -85,7 +84,7 @@ WAVE_FILE := waves.vcd
 endif
 
 VCS_FLAGS := -full64 -sverilog -assert svaext -timescale=1ns/1ps \
-  -debug_access+all -kdb -top $(SIM_TOP) $(WAVE_DEFINE) \
+  -debug_access+all -kdb $(addprefix -top ,$(SIM_TOP) $(SIM_EXTRA_TOPS)) $(WAVE_DEFINE) \
   -CFLAGS "-std=c++17 -Wall -Wextra -I$(ROOT)/model/include"
 
 # SIM_ARGS come first: simv uses the first matching plusarg, so SIM_ARGS can
@@ -106,7 +105,8 @@ sim-build: $(SIMV)
 # and then ignore later SV edits ("The design hasn't changed"). Make already
 # decided something changed, so the timestamp is removed and VCS re-checks
 # everything; unchanged objects are still reused.
-$(SIMV): $(SIM_FILELIST) $(SIM_SOURCES) $(SIM_DPI_SRCS) $(SIM_EXTRA_DEPS) tb/sim/vcs.mk mk/env.mk
+$(SIMV): $(SIM_FILELIST) $(SIM_SOURCES) $(SIM_DPI_SRCS) $(SIM_EXTRA_DEPS) \
+  $(wildcard $(SIM_SRC_DIR)/extra-tops) tb/sim/vcs.mk mk/env.mk
 	@test -x "$(VCS)" || { echo "VCS not found at $(VCS); set VCS_HOME" >&2; exit 1; }
 	@mkdir -p $(SIM_BUILD_DIR)
 	$(if $(filter %.hpp,$?),rm -rf $(SIM_BUILD_DIR)/csrc $(SIM_BUILD_DIR)/simv.daidir $(SIMV))
@@ -129,21 +129,21 @@ sim: $(SIMV)
 	  || { echo "$(TEST): FAIL (log: $(SIM_LOG))" >&2; exit 1; }
 
 # Line-RTL regression: every committed line-mode trace with its config, through
-# TEST=line_fixture. The producer/consumer fixture touches one line; the
-# eviction fixture covers releases and directory replacement. Each run
-# replaces runs/line_fixture/, so a failure stops the loop with its log intact.
-LINE_RTL_CASES := configs/oct19-handoff.yml:workloads/fixtures/producer-consumer-v1.trace \
-  configs/line-evict.yml:workloads/fixtures/line-evict-v1.trace \
-  configs/oct19-handoff.yml:workloads/fixtures/line-boundary-v1.trace
+# TEST=line_trace. The producer/consumer test trace touches one line; the
+# eviction test trace covers releases and directory replacement. Each run
+# replaces runs/line_trace/, so a failure stops the loop with its log intact.
+LINE_RTL_CASES := configs/default.yml:workloads/tests/producer-consumer-v1.trace \
+  configs/line-evict.yml:workloads/tests/line-evict-v1.trace \
+  configs/default.yml:workloads/tests/line-boundary-v1.trace
 
 .PHONY: line-rtl-test
 line-rtl-test:
 	@set -e; for c in $(LINE_RTL_CASES); do \
-	  $(MAKE) --no-print-directory sim TEST=line_fixture WAVES=0 SEED=$(SEED) \
+	  $(MAKE) --no-print-directory sim TEST=line_trace WAVES=0 SEED=$(SEED) \
 	    SIM_CONFIG=$${c%%:*} SIM_TRACE=$${c#*:}; \
 	done
 
-# Full RTL regression (plan stage 4): flow checks, the line fixtures and the
+# Full RTL regression: flow checks, the line test traces and the
 # tiny presets on two configs, several seeds each; see scripts/rtl_test.py.
 # Logs and summary.json go to runs/rtl-test/.
 RTL_TEST_FILTER ?=

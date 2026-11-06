@@ -1,27 +1,32 @@
-// Line-mode DUT: the directory, AGENTS private caches and the counters
-// (decision 0003, plan stage 3). Memory is outside, behind mem_req/mem_resp,
-// and each cache takes trace operations on op_req and answers on op_done.
+// Line-mode DUT: the directory, AGENTS private caches and the counters. Memory
+// is outside, behind mem_req/mem_resp, and each cache takes trace operations on
+// op_req and answers on op_done.
 module dgc_line_top
   import dgc_pkg::*;
 (
-  input  logic              clk,
-  input  logic              rst,
-  input  logic [AGENTS-1:0] op_req_valid,
-  output logic [AGENTS-1:0] op_req_ready,
-  input  op_req_t           op_req[AGENTS],
-  output logic [AGENTS-1:0] op_done_valid,
-  input  logic [AGENTS-1:0] op_done_ready,
-  output op_done_t          op_done[AGENTS],
-  output logic              mem_req_valid,
-  input  logic              mem_req_ready,
-  output mem_req_t          mem_req,
-  input  logic              mem_resp_valid,
-  output logic              mem_resp_ready,
-  input  mem_resp_t         mem_resp
+  input  logic                   clk_i,
+  input  logic                   rst_ni,
+  input  logic      [AGENTS-1:0] op_req_valid_i,
+  output logic      [AGENTS-1:0] op_req_ready_o,
+  input  op_req_t                op_req_i        [AGENTS],
+  output logic      [AGENTS-1:0] op_done_valid_o,
+  input  logic      [AGENTS-1:0] op_done_ready_i,
+  output op_done_t               op_done_o       [AGENTS],
+  output logic                   mem_req_valid_o,
+  input  logic                   mem_req_ready_i,
+  output mem_req_t               mem_req_o,
+  input  logic                   mem_resp_valid_i,
+  output logic                   mem_resp_ready_o,
+  input  mem_resp_t              mem_resp_i
 );
-  initial
-    if (dgc_cfg_pkg::CFG_MODE != dgc_cfg_pkg::CFG_MODE_LINE)
-      $fatal(1, "dgc_line_top implements mode: line only; the config says %s", dgc_cfg_pkg::CFG_MODE.name());
+`ifndef SYNTHESIS
+  initial begin
+    if (dgc_cfg_pkg::CFG_MODE != dgc_cfg_pkg::CFG_MODE_LINE) begin
+      $fatal(1, "dgc_line_top implements mode: line only; the config says %s",
+             dgc_cfg_pkg::CFG_MODE.name());
+    end
+  end
+`endif
 
   // dgc_pkg and the controllers narrow 64-bit config values to int. A value
   // that doesn't fit would silently shrink a width (for example line_bytes
@@ -30,7 +35,7 @@ module dgc_line_top
       64'(DATA_W) != 64'(8) * dgc_cfg_pkg::CFG_LINE_BYTES ||
       dgc_cfg_pkg::CFG_CACHE_LINES_PER_AGENT > 64'(32'h7FFF_FFFF) ||
       dgc_cfg_pkg::CFG_DIRECTORY_LINE_ENTRIES > 64'(32'h7FFF_FFFF)) begin : g_width_check
-    $fatal(1, "config line_bytes, cache_lines_per_agent or directory_line_entries too large for the RTL widths");
+    $fatal(1, "config line_bytes or a slot count is too large for the RTL widths");
   end
 
   logic [AGENTS-1:0] req_valid, req_ready, grant_valid, grant_ready, probe_valid, probe_ready;
@@ -45,33 +50,74 @@ module dgc_line_top
   dir_ev_t dir_ev;
 
   dgc_line_dir u_dir (
-    .clk, .rst,
-    .req_valid, .req_ready, .req,
-    .grant_valid, .grant_ready, .grant,
-    .probe_valid, .probe_ready, .probe,
-    .presp_valid, .presp_ready, .presp,
-    .commit_valid, .commit_ready, .commit,
-    .cack_valid, .cack_ready, .cack,
-    .mem_req_valid, .mem_req_ready, .mem_req,
-    .mem_resp_valid, .mem_resp_ready, .mem_resp,
-    .ev(dir_ev)
+    .clk_i,
+    .rst_ni,
+    .req_valid_i   (req_valid),
+    .req_ready_o   (req_ready),
+    .req_i         (req),
+    .grant_valid_o (grant_valid),
+    .grant_ready_i (grant_ready),
+    .grant_o       (grant),
+    .probe_valid_o (probe_valid),
+    .probe_ready_i (probe_ready),
+    .probe_o       (probe),
+    .presp_valid_i (presp_valid),
+    .presp_ready_o (presp_ready),
+    .presp_i       (presp),
+    .commit_valid_i(commit_valid),
+    .commit_ready_o(commit_ready),
+    .commit_i      (commit),
+    .cack_valid_o  (cack_valid),
+    .cack_ready_i  (cack_ready),
+    .cack_o        (cack),
+    .mem_req_valid_o,
+    .mem_req_ready_i,
+    .mem_req_o,
+    .mem_resp_valid_i,
+    .mem_resp_ready_o,
+    .mem_resp_i,
+    .ev_o          (dir_ev)
   );
 
   for (genvar a = 0; a < AGENTS; a++) begin : g_cache
-    dgc_line_cache #(.AGENT_ID(a)) u_cache (
-      .clk, .rst,
-      .op_req_valid(op_req_valid[a]), .op_req_ready(op_req_ready[a]), .op_req(op_req[a]),
-      .op_done_valid(op_done_valid[a]), .op_done_ready(op_done_ready[a]), .op_done(op_done[a]),
-      .req_valid(req_valid[a]), .req_ready(req_ready[a]), .req(req[a]),
-      .grant_valid(grant_valid[a]), .grant_ready(grant_ready[a]), .grant(grant[a]),
-      .probe_valid(probe_valid[a]), .probe_ready(probe_ready[a]), .probe(probe[a]),
-      .presp_valid(presp_valid[a]), .presp_ready(presp_ready[a]), .presp(presp[a]),
-      .commit_valid(commit_valid[a]), .commit_ready(commit_ready[a]), .commit(commit[a]),
-      .cack_valid(cack_valid[a]), .cack_ready(cack_ready[a]), .cack(cack[a]),
-      .ev(cache_ev[a])
+    dgc_line_cache #(
+      .AgentId(a)
+    ) u_cache (
+      .clk_i,
+      .rst_ni,
+      .op_req_valid_i (op_req_valid_i[a]),
+      .op_req_ready_o (op_req_ready_o[a]),
+      .op_req_i       (op_req_i[a]),
+      .op_done_valid_o(op_done_valid_o[a]),
+      .op_done_ready_i(op_done_ready_i[a]),
+      .op_done_o      (op_done_o[a]),
+      .req_valid_o    (req_valid[a]),
+      .req_ready_i    (req_ready[a]),
+      .req_o          (req[a]),
+      .grant_valid_i  (grant_valid[a]),
+      .grant_ready_o  (grant_ready[a]),
+      .grant_i        (grant[a]),
+      .probe_valid_i  (probe_valid[a]),
+      .probe_ready_o  (probe_ready[a]),
+      .probe_i        (probe[a]),
+      .presp_valid_o  (presp_valid[a]),
+      .presp_ready_i  (presp_ready[a]),
+      .presp_o        (presp[a]),
+      .commit_valid_o (commit_valid[a]),
+      .commit_ready_i (commit_ready[a]),
+      .commit_o       (commit[a]),
+      .cack_valid_i   (cack_valid[a]),
+      .cack_ready_o   (cack_ready[a]),
+      .cack_i         (cack[a]),
+      .ev_o           (cache_ev[a])
     );
   end
 
-  dgc_line_counters u_cnt (.clk, .rst, .cache_ev, .dir_ev);
+  dgc_line_counters u_cnt (
+    .clk_i,
+    .rst_ni,
+    .cache_ev_i(cache_ev),
+    .dir_ev_i  (dir_ev)
+  );
 
 endmodule

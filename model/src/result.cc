@@ -6,8 +6,8 @@
 namespace dgc {
 namespace {
 
-// Values are preformatted JSON: integers, nested objects, or fixed words that
-// validate_config restricts to [a-z_], so no string escaping is needed.
+// Values are preformatted JSON: integers, nested objects, or fixed words, so no
+// string escaping is needed.
 using Members = std::vector<std::pair<const char*, std::string>>;
 
 std::string word(const std::string& text) { return '"' + text + '"'; }
@@ -31,23 +31,15 @@ std::string causes(const CauseCounts& c) {
 
 void write_result_json(std::ostream& out, const Config& config, const ReplayResult& result,
                        const RtlRun* rtl) {
-    validate_config(config);
-    if (config.mode != Mode::Line) throw InputError("mode: model results support only line mode");
     const auto& c = result.counters;
     const auto configuration = object({
-        {"schema_version", std::to_string(config.schema_version)},
         {"mode", word("line")},
-        {"agent_count", std::to_string(config.agent_count)},
-        {"address_bits", std::to_string(config.address_bits)},
         {"memory_bytes", std::to_string(config.memory_bytes)},
         {"line_bytes", std::to_string(config.line_bytes)},
         {"region_lines", std::to_string(config.region_lines)},
         {"cache_lines_per_agent", std::to_string(config.cache_lines_per_agent)},
         {"directory_line_entries", std::to_string(config.directory_line_entries)},
         {"directory_region_entries", std::to_string(config.directory_region_entries)},
-        {"scheduling", word(config.scheduling)},
-        {"replacement", word(config.replacement)},
-        {"initial_memory", word(config.initial_memory)},
         {"seed", std::to_string(config.seed)}}, "  ");
     const auto counters = object({
         {"read_ops", std::to_string(c.read_ops)},
@@ -64,7 +56,7 @@ void write_result_json(std::ostream& out, const Config& config, const ReplayResu
         {"downgraded_lines", std::to_string(c.downgraded_lines)},
         {"invalidated_lines", causes(c.invalidated_lines)},
         {"dirty_writeback_lines", causes(c.dirty_writeback_lines)}}, "  ");
-    Members envelope{{"schema_version", "1"},
+    Members fields{{"schema_version", "1"},
                      {"status", word("success")},
                      {"backend", word(rtl ? "rtl" : "model")},
                      {"mode", word("line")},
@@ -73,11 +65,11 @@ void write_result_json(std::ostream& out, const Config& config, const ReplayResu
                      {"configuration", configuration},
                      {"counters", counters}};
     if (rtl)
-        envelope.emplace_back("rtl", object({
+        fields.emplace_back("rtl", object({
             {"fairness_bound_cycles", std::to_string(rtl->fairness_bound_cycles)},
             {"watchdog_cycles", std::to_string(rtl->watchdog_cycles)},
             {"simulation_seed", std::to_string(rtl->simulation_seed)}}, "  "));
-    out << object(envelope, "") << '\n';
+    out << object(fields, "") << '\n';
 }
 
 } // namespace dgc

@@ -21,11 +21,9 @@ void check(bool condition, const std::string& what) {
 #define CHECK(condition) check((condition), #condition)
 
 const std::string config_text =
-    "schema_version: 1\nmode: line\nagent_count: 2\naddress_bits: 32\n"
-    "memory_bytes: 65536\nline_bytes: 64\nregion_lines: 4\n"
+    "mode: line\nmemory_bytes: 65536\nline_bytes: 64\nregion_lines: 4\n"
     "cache_lines_per_agent: 8\ndirectory_line_entries: 16\n"
-    "directory_region_entries: 4\nscheduling: global_serial\n"
-    "replacement: round_robin\ninitial_memory: zero\nseed: 0\n";
+    "directory_region_entries: 4\nseed: 0\n";
 
 std::string changed(const std::string& key, const std::string& value) {
     auto text = config_text;
@@ -56,18 +54,15 @@ void rejects(const std::function<void()>& action, const std::string& context) {
     throw std::runtime_error("accepted invalid input: " + context);
 }
 
-void fixture_parsing() {
-    std::ifstream cfg_input("configs/oct19-handoff.yml");
+void handoff_parsing() {
+    std::ifstream cfg_input("configs/default.yml");
     CHECK(cfg_input.is_open());
     const auto cfg = dgc::parse_config(cfg_input);
-    CHECK(cfg.schema_version == 1 && cfg.mode == dgc::Mode::Line);
-    CHECK(cfg.agent_count == 2 && cfg.address_bits == 32);
+    CHECK(cfg.mode == dgc::Mode::Line);
     CHECK(cfg.memory_bytes == 65536 && cfg.line_bytes == 64 && cfg.region_lines == 4);
     CHECK(cfg.cache_lines_per_agent == 8 && cfg.directory_line_entries == 16);
     CHECK(cfg.directory_region_entries == 4 && cfg.seed == 0);
-    CHECK(cfg.scheduling == "global_serial" && cfg.replacement == "round_robin");
-    CHECK(cfg.initial_memory == "zero");
-    std::ifstream input("workloads/fixtures/producer-consumer-v1.trace");
+    std::ifstream input("workloads/tests/producer-consumer-v1.trace");
     CHECK(input.is_open());
     const auto rows = dgc::parse_trace(input, cfg);
     CHECK(rows.size() == 7);
@@ -92,7 +87,7 @@ void config_valid_forms() {
              {"line", dgc::Mode::Line}, {"region", dgc::Mode::Region},
              {"dual", dgc::Mode::Dual}, {"software", dgc::Mode::Software}})
         CHECK(config(changed("mode", pair.first)).mode == pair.second);
-    CHECK(config(changed("memory_bytes", "4294967296")).memory_bytes == 4294967296ULL);
+    CHECK(config(changed("memory_bytes", "2147483648")).memory_bytes == 2147483648ULL);
     CHECK(config(changed("directory_line_entries", "1")).directory_line_entries == 1);
     CHECK(config(changed("cache_lines_per_agent", "3")).cache_lines_per_agent == 3);
     CHECK(config(changed("cache_lines_per_agent", "18446744073709551615"))
@@ -121,10 +116,8 @@ void config_lexical_rejections() {
 
 void config_semantic_rejections() {
     const std::vector<std::pair<std::string, std::string>> cases{
-        {"schema_version", "2"}, {"agent_count", "1"}, {"agent_count", "4294967296"},
-        {"address_bits", "64"}, {"mode", "other"}, {"scheduling", "concurrent"},
-        {"replacement", "lru"}, {"initial_memory", "random"}, {"seed", "4294967296"},
-        {"memory_bytes", "0"}, {"memory_bytes", "65535"}, {"memory_bytes", "8589934592"},
+        {"mode", "other"}, {"seed", "4294967296"},
+        {"memory_bytes", "0"}, {"memory_bytes", "65535"}, {"memory_bytes", "4294967296"},
         {"memory_bytes", "128"}, {"line_bytes", "0"}, {"line_bytes", "4"},
         {"line_bytes", "24"}, {"line_bytes", "131072"}, {"region_lines", "0"},
         {"region_lines", "3"}, {"region_lines", "2048"},
@@ -135,9 +128,6 @@ void config_semantic_rejections() {
     auto cfg = config();
     cfg.mode = static_cast<dgc::Mode>(99);
     rejects([&] { dgc::validate_config(cfg); }, "mode");
-    cfg = config();
-    cfg.line_bytes = 0;
-    rejects([&] { trace("DGTRACE 1\n", cfg); }, "line_bytes");
 }
 
 void encoding_and_line_endings() {
@@ -154,7 +144,7 @@ void encoding_and_line_endings() {
         rejects([&] { config(std::string(prefix) + config_text); }, "line 1");
     auto lone_cr = config_text;
     lone_cr.back() = '\r';
-    rejects([&] { config(lone_cr); }, "line 14");
+    rejects([&] { config(lone_cr); }, "line 8");
     rejects([] { trace("DGTRACE 1\r"); }, "line 1");
     rejects([] { trace(u8"# café\nDGTRACE 1\n"); }, "line 1");
 }
@@ -174,13 +164,13 @@ void trace_valid_forms() {
     CHECK(rows[3].value == std::numeric_limits<std::uint64_t>::max());
     CHECK(rows[4].size == 256 && rows[4].peer == 1);
     CHECK(trace("DGTRACE 1\n0 0 READ 0xfff8 8 - -\n").size() == 1);
-    auto cfg = config(changed("memory_bytes", "4294967296"));
-    const auto edge = trace("DGTRACE 1\n0 0 READ 0xfffffff8 8 - -\n"
-                            "1 0 HANDOFF 0x0 4294967296 - 1\n", cfg);
-    CHECK(edge[1].size == 4294967296ULL);
-    cfg.line_bytes = 4294967296ULL;
+    auto cfg = config(changed("memory_bytes", "2147483648"));
+    const auto edge = trace("DGTRACE 1\n0 0 READ 0x7ffffff8 8 - -\n"
+                            "1 0 HANDOFF 0x0 2147483648 - 1\n", cfg);
+    CHECK(edge[1].size == 2147483648ULL);
+    cfg.line_bytes = 2147483648ULL;
     cfg.region_lines = 1;
-    CHECK(trace("DGTRACE 1\n0 0 HANDOFF 0x0 4294967296 - 1\n", cfg).size() == 1);
+    CHECK(trace("DGTRACE 1\n0 0 HANDOFF 0x0 2147483648 - 1\n", cfg).size() == 1);
 }
 
 void trace_header_rejections() {
@@ -257,7 +247,7 @@ void complete_input_and_io_errors() {
 
 int main(int argc, char** argv) {
     const std::vector<std::pair<std::string, std::function<void()>>> tests{
-        {"fixture", fixture_parsing}, {"config-valid", config_valid_forms},
+        {"handoff", handoff_parsing}, {"config-valid", config_valid_forms},
         {"config-lexical", config_lexical_rejections}, {"config-semantic", config_semantic_rejections},
         {"encoding", encoding_and_line_endings},
         {"trace-valid", trace_valid_forms}, {"trace-header", trace_header_rejections},

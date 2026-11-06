@@ -1,4 +1,4 @@
-# Fits configs/oct19-handoff.yml. 16 weight lines stream through an 8-line
+# Fits configs/default.yml. 16 weight lines stream through an 8-line
 # cache every step; the KV cache grows from 4 to 8 one-line entries.
 pattern: llm_decode
 max_records: 10000

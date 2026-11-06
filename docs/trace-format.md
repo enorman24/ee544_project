@@ -1,11 +1,9 @@
 # Trace format v1
 
-Status: accepted on 2026-10-25; the C++ parser and rejection tests are implemented;
-replay is not implemented yet. HANDOFF
-maintenance semantics follow the software-mode protocol status (a no-op in
-hardware modes). All generators and
-backends use this contract. One C++ parser will serve standalone replay and the
-eventual simulator adapter; do not implement a second independent RTL parser.
+Status: accepted and implemented. HANDOFF does nothing in hardware modes;
+its software-mode behavior remains proposed in the protocol. Generators, the
+model, and RTL use this format. One C++ parser reads traces for both the
+standalone model and the simulator; do not add a second RTL parser.
 
 ## Encoding and fields
 
@@ -39,7 +37,7 @@ before execution. Runtime protocol/data errors report the failing seq.
 READ/WRITE sizes are 1, 2, 4, or 8 bytes, naturally aligned to size, wholly within
 one line and configured memory. Reject crossing accesses rather than silently
 expanding them. WRITE requires a value fitting size bytes. READ permits either
-an expected value with that bound or - to omit the extra fixture assertion.
+an expected value with that bound or - to omit that extra check.
 Both require peer -.
 
 Data is little-endian: writing 0x1122334455667788 stores 0x88 at address and 0x11
@@ -72,5 +70,5 @@ with omitted maintenance must be labeled separately from valid comparisons.
 
 Save SHA-256 of the exact input bytes, including comments/line endings, along
 with complete configuration and generation seed. See the
-[fixture](../workloads/fixtures/producer-consumer-v1.trace) and its
-[walkthrough](../workloads/fixtures/README.md).
+[test trace](../workloads/tests/producer-consumer-v1.trace) and its
+[walkthrough](../workloads/tests/README.md).

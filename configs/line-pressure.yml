@@ -1,18 +1,12 @@
-# Small-capacity line-mode configuration (configuration contract v1) for RTL
-# regression. The tiny workload presets are generated with oct19-handoff.yml;
+# Small-capacity line-mode configuration (configuration format v1) for RTL
+# regression. The tiny workload presets are generated with default.yml;
 # replaying them here, with 3 cache slots per agent and 5 directory entries,
 # exercises cache releases (PutS, PutM) and directory replacement as well.
-schema_version: 1
 mode: line
-agent_count: 2
-address_bits: 32
 memory_bytes: 65536
 line_bytes: 64
 region_lines: 4
 cache_lines_per_agent: 3
 directory_line_entries: 5
 directory_region_entries: 4
-scheduling: global_serial
-replacement: round_robin
-initial_memory: zero
 seed: 0

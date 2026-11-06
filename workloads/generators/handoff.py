@@ -9,7 +9,7 @@ footprint, not overlap. Values are random, not computed from the input.
 
 from dgtrace import ACCESS_SIZES, GenerationError
 
-VERSION = 2  # 2: independent PRNG streams, preset name no longer in the trace
+VERSION = 3  # 3: Python's random instead of an in-repo splitmix64
 DESCRIPTION = ("Synthetic CPU-to-accelerator data passing: CPU writes input, handoff, "
                "accelerator reads input and writes output, handoff, CPU reads output.")
 PARAMS = ("in_bytes", "out_bytes", "iterations", "buffers", "access_bytes")

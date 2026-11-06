@@ -1,22 +1,24 @@
 # Coherence protocol v1 specification
 
-Status (2026-10-25): **line mode accepted**; region, dual, and software rules
-remain proposed. Accepted: every rule that applies to line-granularity tracking
+Status: **line mode accepted and implemented in the C++ model and RTL**;
+region, dual, and software rules remain proposed.
+Accepted: every rule that applies to line-granularity tracking
 in Scope and ordering, States and data authority, Cache behavior, Logical
 interfaces and backpressure, Demand transitions, Capacity and replacement, and
 Reset, errors, and verification. Still proposed: sentences specific to coarse
 or region entries, SPLIT markers, Dual-grain split, and Software baseline and
 explicit handoff (HANDOFF is a no-op for line mode, which is accepted). See
 [0002](decisions/0002-line-mode-acceptance.md) for the acceptance and
-[0001](decisions/0001-initial-protocol.md) for the original rationale. These
-are project choices, not a claim to reproduce a paper's protocol. An atomic C++
-line-mode core now implements the accepted stable transitions; RTL channels,
-backpressure, and cycle-level verification remain future work.
+[0001](decisions/0001-initial-protocol.md) for the design rationale.
+These are project choices, not a reproduction of a paper's protocol.
+The RTL is checked against the model after every trace record
+(`make sim TEST=line_trace`).
 
-v1 is deliberately simplified: global serialization (no transient states),
-memory-mediated dirty transfers (no cache-to-cache forwarding), and full-line
-upgrade grants. Forwarding and then transient states/concurrency are planned
-later; see [Planned evolution](#planned-evolution).
+v1 runs one trace operation at a time. Dirty data goes through memory before
+another cache receives it, and every grant includes a full line, even when the
+requester already has a read-only copy. These are project simplifications.
+Cache-to-cache forwarding and concurrent operations are planned later; see
+[Planned evolution](#planned-evolution).
 
 ## Scope and ordering
 
@@ -38,6 +40,9 @@ proposed defaults. Memory starts at zero. Use the [trace order](trace-format.md)
 which is distinct from execution cycles.
 
 ## States and data authority
+
+Data authority means which copy has the latest bytes: memory or a dirty cache
+line. A dirty line contains writes that have not yet reached memory.
 
 Private hardware cache lines have I (invalid), S (readable/clean), and M
 (readable/writable) states plus a dirty bit. M is permission: only an actual
@@ -86,10 +91,12 @@ Transfer on a rising edge with both ready and valid. Hold valid and payload
 stable while stalled; valid must not depend on ready. Busy controllers must
 service response channels independently of new demand acceptance.
 
-This specifies message semantics and fields; packed SystemVerilog types and the
-VCS/model adapter belong to the later implementation milestone. Every directory
+This specifies message semantics and fields. Packed SystemVerilog types, the
+channel list, testbench memory, and the VCS/model adapter are decided in
+[0003](decisions/0003-line-rtl-interface.md). Every directory
 transaction has a 32-bit ID increasing within its requesting cache, distinct
-from trace seq; reject a run that would wrap. The transaction key is requester
+from trace seq. IDs wrap at 2^32, which no trace approaches, and only one
+transaction is active, so a wrap is harmless. The transaction key is requester
 plus ID; the directory retains the requester for its single active transaction.
 Dependent messages echo the ID. Probe responses include responder ID; they are
 matched to that active transaction, never to the responder's own ID counter.
@@ -264,7 +271,7 @@ Directed cases include private hits/misses, sharing, dirty transfers, clean/dirt
 cache and directory eviction, same-region/different-line accesses, boundaries,
 split inheritance and dirty data, L < R fallback, split-driven replacement,
 marker eviction/reaccess, stalls, cold reset/abort, and valid/invalid software
-handoffs. Start with the [worked fixture](../workloads/fixtures/README.md).
+handoffs. Start with the [worked test trace](../workloads/tests/README.md).
 
 ## Planned evolution
 

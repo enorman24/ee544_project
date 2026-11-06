@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import random
 import shutil
 import subprocess
 import sys
@@ -24,11 +25,11 @@ sys.path.insert(0, str(HERE))
 import yaml  # noqa: E402
 
 import generate  # noqa: E402
-from dgtrace import GenerationError, Layout, Rng, TraceBuilder  # noqa: E402
+from dgtrace import GenerationError, Layout, TraceBuilder, rng_stream  # noqa: E402
 
 ROOT = HERE.parents[1]
 RUNNER = ROOT / os.environ.get("DGC_MODEL_RUNNER", "build/model/model_runner")
-TINY_CONFIG = ROOT / "configs/oct19-handoff.yml"
+TINY_CONFIG = ROOT / "configs/default.yml"
 SMALL_CONFIG = ROOT / "configs/workloads-small.yml"
 PRESETS = HERE / "presets"
 LINE = 64
@@ -38,11 +39,11 @@ TINY = [f"{p}-tiny" for p in PATTERNS]
 SMALL = [f"{p}-small" for p in PATTERNS]
 
 # Update together with the pattern's VERSION when output intentionally changes.
-GOLDEN_SHA256 = {
-    "handoff-tiny": "cd383b020bf7248e2e9b00acf2b0e0336f11cb4b54363276b4624ef99dc2237e",
-    "bulk_shared-tiny": "b2fa29a6156dde2e895fe45b8ca0a7a34f3acea41787868929250003318d79ba",
-    "gemm-tiny": "cedc30d59d70cad4ad6b9811db9228419777827df4df7a414a52f2af4c95b1dd",
-    "llm_decode-tiny": "1aa489eb5a0b64adb11b844587e18474554b23088cc4d6db6c837953aadf3998",
+EXPECTED_TRACE_HASHES = {
+    "handoff-tiny": "2b443dfdefe91a6f21bc58fccbcc4257eaede3498419e0cb0c87fc8dabf791d0",
+    "bulk_shared-tiny": "f14b8db795db539d001553653c369484b55a3bd683375ce2c575b9bdc4b82e8c",
+    "gemm-tiny": "9e5f83dfd36805b62b447ad38d6ac3dd6dc6957afb19b9bec974035286e70df6",
+    "llm_decode-tiny": "c1191f137f8a44071070a64c1352e8de105cfe986ef3547d5496b369b6784ac7",
 }
 
 
@@ -74,7 +75,7 @@ def ops(data):
 
 
 def builder(max_records=1000, seed=0):
-    return TraceBuilder(LINE, MEMORY, 2, max_records, Rng(seed))
+    return TraceBuilder(LINE, MEMORY, max_records, random.Random(seed))
 
 
 def replay(test, cfg, data):
@@ -93,28 +94,13 @@ class TempDir(unittest.TestCase):
 
 
 class RngTest(unittest.TestCase):
-    def test_splitmix64_reference(self):
-        # First splitmix64 output for seed 0 (published reference value).
-        self.assertEqual(Rng(0).next64(), 0xE220A8397B1DCDAF)
-
-    def test_streams_are_not_shifted_copies(self):
-        # Seeds 0, 2, 8, 10 made stream 1 the value stream shifted by one draw
-        # under the old seed ^ index * GOLDEN start state.
+    def test_streams_are_reproducible_and_distinct(self):
         for seed in (0, 2, 8, 10, 5, (1 << 32) - 1):
             with self.subTest(seed=seed):
-                a, b = Rng.stream(seed, 0), Rng.stream(seed, 1)
-                self.assertFalse({a.next64() for _ in range(256)} &
-                                 {b.next64() for _ in range(256)})
-        for bad in ((-1, 0), (1 << 32, 0), (0, 1 << 32)):
-            with self.assertRaises(ValueError):
-                Rng.stream(*bad)
-
-    def test_below_bounds(self):
-        r = Rng(1)
-        values = {r.below(3) for _ in range(200)}
-        self.assertEqual(values, {0, 1, 2})
-        with self.assertRaises(ValueError):
-            r.below(0)
+                a, again, b = rng_stream(seed, 0), rng_stream(seed, 0), rng_stream(seed, 1)
+                draws = [a.getrandbits(64) for _ in range(256)]
+                self.assertEqual(draws, [again.getrandbits(64) for _ in range(256)])
+                self.assertFalse(set(draws) & {b.getrandbits(64) for _ in range(256)})
 
 
 class LayoutTest(unittest.TestCase):
@@ -198,16 +184,6 @@ class CheckerTest(unittest.TestCase):
         with self.assertRaises(GenerationError):
             b.read(1, 0, 8)
 
-    def test_rule1_handoff_must_come_from_last_writer(self):
-        # With two agents rule 2 already blocks this, so use three.
-        b = TraceBuilder(LINE, MEMORY, 3, 100, Rng(0))
-        b.write(0, 0, 8)
-        b.handoff(2, 1, 0, 64)  # legal, but 2 is not the last writer: no sync
-        with self.assertRaises(GenerationError):
-            b.read(1, 0, 8)
-        b.handoff(0, 1, 0, 64)
-        b.read(1, 0, 8)
-
     def test_rule2_blocks_handoff_to_unpublished_writer(self):
         b = builder()
         b.write(0, 0, 8)
@@ -241,7 +217,7 @@ class PresetTest(unittest.TestCase):
         for p in bad:
             with self.subTest(p=p), self.assertRaises(GenerationError):
                 generate.build(p, cfg, 0, "x")
-        for c in [cfg | {"agent_count": 3}, cfg | {"line_bytes": 48},
+        for c in [cfg | {"line_bytes": 48}, cfg | {"memory_bytes": 1 << 32},
                   {k: v for k, v in cfg.items() if k != "memory_bytes"}]:
             with self.subTest(c=c), self.assertRaises(GenerationError):
                 generate.build(good, c, 0, "x")
@@ -290,8 +266,8 @@ class PatternTest(TempDir):
                 else:
                     self.assertEqual(addrs(a), addrs(b))
 
-    def test_golden_tiny_traces(self):
-        for name, digest in GOLDEN_SHA256.items():
+    def test_expected_tiny_traces(self):
+        for name, digest in EXPECTED_TRACE_HASHES.items():
             with self.subTest(name=name):
                 data, fields = build(name)
                 self.assertEqual(fields["generator_version"],
@@ -516,7 +492,7 @@ class CliTest(TempDir):
         self.assertEqual(m["config"]["sha256"],
                          hashlib.sha256(TINY_CONFIG.read_bytes()).hexdigest())
         self.assertEqual((m["pattern"], m["seed"], m["synthetic"], m["generator_version"]),
-                         ("handoff", 7, True, 2))
+                         ("handoff", 7, True, 3))
         self.assertEqual(m["preset"]["sha256"], hashlib.sha256(
             (PRESETS / "handoff-tiny.yml").read_bytes()).hexdigest())
         self.assertEqual((m["python"], m["pyyaml"]),

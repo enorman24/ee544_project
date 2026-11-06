@@ -10,7 +10,7 @@ or attention math, and the KV cache stays private to the accelerator.
 
 from dgtrace import ACCESS_SIZES, GenerationError
 
-VERSION = 1
+VERSION = 2  # 2: Python's random instead of an in-repo splitmix64
 DESCRIPTION = ("Synthetic LLM decode memory pattern: per step the accelerator streams "
                "all weights, reads the KV cache and appends one entry, with a small "
                "CPU input/output handoff. No layers or attention math.")

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Line-RTL regression (line-RTL plan stage 4): run every RTL test through
-`make sim`, keep each case's logs, and report PASS or FAIL per case.
+"""Line-RTL regression: run every RTL test through `make sim`, keep each case's
+logs, and report PASS or FAIL per case.
 
 Cases:
 - the flow and package checks: smoke, pkg_check on three configs, dpi_check;
-- the hand-written line fixtures (producer/consumer, eviction, boundaries),
+- the hand-written line test traces (producer/consumer, eviction, boundaries),
   each with its config and several memory-timing seeds;
 - the four tiny synthetic workload presets, generated here with
-  oct19-handoff.yml and seed 0, replayed on that config and on the
+  default.yml and seed 0, replayed on that config and on the
   small-capacity line-pressure.yml, with several memory-timing seeds.
 
 Each case's make output, sim.log and result.json go to runs/rtl-test/<case>/,
@@ -16,7 +16,7 @@ model-linked runs, the recorded simulation seed, F and watchdog. A failing
 case doesn't stop the others; the exit status is 1 if any failed. A failure
 at a named seq also saves repro.trace (the trace through that record) and
 prints the command that replays it. Every
-number is from a synthetic workload or a hand-written fixture, on the RTL
+number is from a synthetic workload or a hand-written test trace, on the RTL
 backend checked against the model.
 
 Run through Make: `make rtl-test` (or `make rtl-test RTL_TEST_FILTER=evict`).
@@ -40,12 +40,12 @@ TRACE_ROOT = ROOT / "build" / "rtl-test" / "traces"
 # VCS runs +ntb_random_seed=0 as seed 1, so the seeds start at 1.
 SEEDS = (1, 2, 3)
 PRESETS = ("handoff-tiny", "bulk_shared-tiny", "gemm-tiny", "llm_decode-tiny")
-PRESET_CONFIGS = ("configs/oct19-handoff.yml", "configs/line-pressure.yml")
-GENERATION_CONFIG = "configs/oct19-handoff.yml"
-FIXTURES = (
-    ("producer-consumer-v1", "configs/oct19-handoff.yml"),
+PRESET_CONFIGS = ("configs/default.yml", "configs/line-pressure.yml")
+GENERATION_CONFIG = "configs/default.yml"
+TEST_TRACES = (
+    ("producer-consumer-v1", "configs/default.yml"),
     ("line-evict-v1", "configs/line-evict.yml"),
-    ("line-boundary-v1", "configs/oct19-handoff.yml"),
+    ("line-boundary-v1", "configs/default.yml"),
 )
 
 
@@ -53,7 +53,7 @@ FIXTURES = (
 class Case:
     name: str
     test: str
-    kind: str  # "flow", "fixture" (hand-written) or "synthetic" (generated preset)
+    kind: str  # "flow", "directed" (hand-written) or "synthetic" (generated preset)
     seed: int = 1
     config: str | None = None
     trace: str | None = None
@@ -78,19 +78,19 @@ def generate_presets() -> dict[str, Path]:
 
 def cases(preset_dirs: dict[str, Path]) -> list[Case]:
     result = [Case("smoke", "smoke", "flow")]
-    for config in ("configs/oct19-handoff.yml", "configs/workloads-small.yml",
+    for config in ("configs/default.yml", "configs/workloads-small.yml",
                    "tb/sim/pkg_check/wide.yml"):
         result.append(Case(f"pkg_check/{Path(config).stem}", "pkg_check", "flow", config=config))
     result.append(Case("dpi_check", "dpi_check", "flow"))
-    for trace, config in FIXTURES:
+    for trace, config in TEST_TRACES:
         for seed in SEEDS:
-            result.append(Case(f"fixture/{trace}/seed{seed}", "line_fixture", "fixture", seed, config,
-                               f"workloads/fixtures/{trace}.trace"))
+            result.append(Case(f"directed/{trace}/seed{seed}", "line_trace", "directed", seed, config,
+                               f"workloads/tests/{trace}.trace"))
     for preset in PRESETS:
         directory = preset_dirs[preset]
         for config in PRESET_CONFIGS:
             for seed in SEEDS:
-                result.append(Case(f"preset/{preset}/{Path(config).stem}/seed{seed}", "line_fixture",
+                result.append(Case(f"preset/{preset}/{Path(config).stem}/seed{seed}", "line_trace",
                                    "synthetic", seed, config, str(directory / "trace"),
                                    str(directory / "manifest.json")))
     return result
@@ -137,7 +137,7 @@ def write_repro(case: Case, out: Path) -> None:
 
     Records run one at a time and the memory timing comes from the seed, so
     the prefix with the same seed and config replays the same cycles up to
-    the failure. It is a prefix, not a delta-debugged minimum.
+    the failure. This keeps all earlier records; it does not minimize the trace.
     """
     match = re.search(r"\bseq (\d+)\b", case.result.get("_error", ""))
     if not case.trace or not match:
@@ -183,7 +183,7 @@ def main() -> int:
     summary = {
         "schema_version": 1,
         "backend": "rtl",
-        "note": "fixture cases are hand-written traces; synthetic cases are generated workload presets",
+        "note": "directed cases are hand-written traces; synthetic cases are generated workload presets",
         "cases": [{
             "name": c.name, "test": c.test, "kind": c.kind, "status": c.result["_status"],
             "seed_argument": c.seed, "config": c.config, "trace": c.trace, "trace_manifest": c.manifest,

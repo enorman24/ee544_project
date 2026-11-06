@@ -38,8 +38,8 @@ MODEL_REPLAY_TEST_FILTER ?=
 MODEL_POISON_TEST_FILTER ?=
 MODEL_CFG_SV_TEST_FILTER ?=
 MODEL_DPI_TEST_FILTER ?=
-MODEL_CONFIG ?= configs/oct19-handoff.yml
-MODEL_TRACE ?= workloads/fixtures/producer-consumer-v1.trace
+MODEL_CONFIG ?= configs/default.yml
+MODEL_TRACE ?= workloads/tests/producer-consumer-v1.trace
 MODEL_RUN_ROOT ?= runs/model
 MODEL_TRACE_MANIFEST ?=
 
@@ -78,7 +78,7 @@ model-build: $(MODEL_TEST) $(MODEL_CORE_TEST) $(MODEL_REPLAY_TEST) $(MODEL_POISO
 MODEL_DPI_TEST_RUN = rm -rf $(MODEL_DPI_TEST_DIR) && mkdir -p $(MODEL_DPI_TEST_DIR)/traces && \
   traces= && for p in $(MODEL_DPI_PRESETS); do \
     d=$$($(PYTHON) workloads/generators/generate.py --preset workloads/generators/presets/$$p.yml \
-      --config configs/oct19-handoff.yml --seed 0 --out-root $(MODEL_DPI_TEST_DIR)/traces) || exit 1; \
+      --config configs/default.yml --seed 0 --out-root $(MODEL_DPI_TEST_DIR)/traces) || exit 1; \
     traces="$$traces $$d/trace"; done && \
   DGC_DPI_TEST_TRACES="$$traces" DGC_DPI_TEST_DIR=$(MODEL_DPI_TEST_DIR) $(MODEL_DPI_TEST) $(MODEL_DPI_TEST_FILTER)
 
@@ -91,6 +91,14 @@ model-test: model-build
 	$(MODEL_DPI_TEST_RUN)
 	$(PYTHON) scripts/test_model_runner.py
 	$(WORKLOAD_TEST)
+
+# The model must build and run without a simulator license. This hides the VCS
+# and Verdi paths, and uses its own build directory so that nothing compiled with
+# them is reused.
+.PHONY: model-only-test
+model-only-test:
+	$(MAKE) --no-print-directory model-test MODEL_BUILD_DIR=build/model-only \
+	  VCS_HOME=/nonexistent VERDI_HOME=/nonexistent
 
 # The suite asserts that a repeated model-build is a no-op, so build it all first.
 model-runner-test: model-build

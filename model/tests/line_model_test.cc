@@ -1,10 +1,8 @@
 #include "dgc/line_model.hpp"
-#include "../src/transaction_id.hpp"
 
 #include <algorithm>
 #include <functional>
 #include <iostream>
-#include <limits>
 #include <string>
 
 namespace {
@@ -17,8 +15,7 @@ void check(bool condition, const std::string& text) {
 #define CHECK(condition) check((condition), #condition)
 
 Config geometry(std::uint64_t cache = 2, std::uint64_t directory = 4) {
-    return {1, Mode::Line, 2, 32, 65536, 64, 4, cache, directory, 4,
-            "global_serial", "round_robin", "zero", 0};
+    return {Mode::Line, 65536, 64, 4, cache, directory, 4, 0};
 }
 TraceRecord read(std::uint32_t seq, std::uint32_t agent, std::uint64_t address = 0x1000,
                  std::uint64_t size = 8) {
@@ -229,19 +226,8 @@ void invariant_rejections() {
     broken([](auto& s) { s.directory_next_slot = 4; });
     broken([](auto& s) { s.caches[0].slots[0].state = CacheState::M; });
     broken([](auto& s) { s.memory[0x1000] = Bytes(63, 0); });
-    broken([](auto& s) { s.next_transaction_id[0] = 0x100000001ULL; });
     // Snapshot is a copy: corrupting it must not alter the live model.
     CHECK(model.apply(read(1, 0)).read_bytes == Bytes(8, 0));
-}
-
-void id_exhaustion() {
-    std::uint64_t next = 0;
-    CHECK(model_detail::allocate_transaction_id(next) == 0 && next == 1);
-    next = std::numeric_limits<std::uint32_t>::max();
-    CHECK(model_detail::allocate_transaction_id(next) == 0xffffffffU);
-    CHECK(next == 0x100000000ULL);
-    rejects<ModelError>([&] { model_detail::allocate_transaction_id(next); }, "exhausted");
-    CHECK(next == 0x100000000ULL);
 }
 
 } // namespace
@@ -251,7 +237,7 @@ int main(int argc, char** argv) {
         {"cold", cold_and_validation}, {"private", private_hits_and_upgrade},
         {"sharing", dirty_sharing_and_handoff}, {"writers", shared_read_and_dirty_writer},
         {"releases", cache_releases}, {"directory", inclusive_directory_replacement},
-        {"invariants", invariant_rejections}, {"ids", id_exhaustion}};
+        {"invariants", invariant_rejections}};
     unsigned ran = 0;
     for (const auto& test : tests) {
         if (argc == 2 && test.first != argv[1]) continue;

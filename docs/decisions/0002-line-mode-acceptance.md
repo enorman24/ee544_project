@@ -6,7 +6,7 @@ details from [0001](0001-initial-protocol.md) remain proposed.
 ## Decision
 
 Elliot accepted the line-granularity rules of [the protocol](../protocol.md) as
-the v1 design. These are deliberate simplifications for bring-up, chosen so
+the v1 design. These are deliberate simplifications for initial testing, chosen so
 that later versions can relax them:
 
 1. **Global serialization.** One trace operation is active at a time, including
@@ -24,7 +24,7 @@ than a production protocol's.
 
 ## Planned evolution
 
-These are expected later work, not v1 scope. Track them in TASKS.md.
+These are expected later work, not v1 scope. Track them in docs/tasks.md.
 
 | Feature | Planned approach | Order |
 | --- | --- | --- |
@@ -50,7 +50,8 @@ that need transient states.
   phase) so it can later become a per-line table with busy bits. Use state
   enums that can gain values.
 - **Metrics:** count data messages by source (memory or peer cache) so
-  forwarding shows up as a measurable difference.
+  forwarding shows up as a measurable difference. Deferred until forwarding
+  is built (Elliot, 2026-11-01; see 0003 resolved question 8).
 - **Interfaces:** keep the separate channels, transaction IDs, and completion
   messages (ProbeDone, Commit/CommitAck) even where serialization makes them
   look redundant; concurrency depends on them.

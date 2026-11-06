@@ -7,12 +7,12 @@
 namespace dgc {
 
 void validate_record(const TraceRecord& r, const Config& c) {
-    if (r.agent >= c.agent_count) throw InputError("agent: outside configured agents");
+    if (r.agent >= agent_count) throw InputError("agent: outside the two agents");
     // Subtraction avoids endpoint overflow, including full-memory HANDOFF.
     if (r.size == 0 || r.address >= c.memory_bytes || r.size > c.memory_bytes - r.address)
         throw InputError("address/size: nonempty range must fit memory_bytes");
     if (r.op == Op::Handoff) {
-        if (!r.peer || *r.peer >= c.agent_count || *r.peer == r.agent)
+        if (!r.peer || *r.peer >= agent_count || *r.peer == r.agent)
             throw InputError("peer: HANDOFF requires the other agent");
         if (r.value) throw InputError("value: HANDOFF requires -");
         if (r.address % c.line_bytes != 0 || r.size % c.line_bytes != 0)
@@ -32,7 +32,6 @@ void validate_record(const TraceRecord& r, const Config& c) {
 
 std::vector<TraceRecord> parse_trace(std::istream& input, const Config& config) {
     using namespace input_detail;
-    validate_config(config);
     std::vector<TraceRecord> records;
     bool header = false;
     std::uint64_t expected_seq = 0;

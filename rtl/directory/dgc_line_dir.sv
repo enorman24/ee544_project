@@ -1,9 +1,8 @@
 // Line-mode directory (protocol "Demand transitions", "Capacity and
-// replacement" and "Logical interfaces and backpressure"; decision 0003;
-// line-RTL plan stage 3).
+// replacement" and "Logical interfaces and backpressure").
 //
-// L = directory_line_entries slots, each {valid, line, state, mask}, plus a
-// next-slot pointer. One transaction is active at a time (global
+// NumEntries = directory_line_entries slots, each {valid, line, state, mask},
+// plus a next-slot pointer. One transaction is active at a time (global
 // serialization). The table must equal the C++ model's snapshot after every
 // trace record, so allocation and probe order follow model/src/line_model.cc:
 // - GetS/GetM: look the line up. On a miss take the first invalid slot,
@@ -26,64 +25,63 @@
 module dgc_line_dir
   import dgc_pkg::*;
 (
-  input  logic                clk,
-  input  logic                rst,
-  input  logic [AGENTS-1:0]   req_valid,
-  output logic [AGENTS-1:0]   req_ready,
-  input  req_t                req[AGENTS],
-  output logic [AGENTS-1:0]   grant_valid,
-  input  logic [AGENTS-1:0]   grant_ready,
-  output grant_t              grant[AGENTS],
-  output logic [AGENTS-1:0]   probe_valid,
-  input  logic [AGENTS-1:0]   probe_ready,
-  output probe_t              probe[AGENTS],
-  input  logic [AGENTS-1:0]   presp_valid,
-  output logic [AGENTS-1:0]   presp_ready,
-  input  presp_t              presp[AGENTS],
-  input  logic [AGENTS-1:0]   commit_valid,
-  output logic [AGENTS-1:0]   commit_ready,
-  input  commit_t             commit[AGENTS],
-  output logic [AGENTS-1:0]   cack_valid,
-  input  logic [AGENTS-1:0]   cack_ready,
-  output commit_ack_t         cack[AGENTS],
-  output logic                mem_req_valid,
-  input  logic                mem_req_ready,
-  output mem_req_t            mem_req,
-  input  logic                mem_resp_valid,
-  output logic                mem_resp_ready,
-  input  mem_resp_t           mem_resp,
+  input  logic                     clk_i,
+  input  logic                     rst_ni,
+  input  logic        [AGENTS-1:0] req_valid_i,
+  output logic        [AGENTS-1:0] req_ready_o,
+  input  req_t                     req_i           [AGENTS],
+  output logic        [AGENTS-1:0] grant_valid_o,
+  input  logic        [AGENTS-1:0] grant_ready_i,
+  output grant_t                   grant_o         [AGENTS],
+  output logic        [AGENTS-1:0] probe_valid_o,
+  input  logic        [AGENTS-1:0] probe_ready_i,
+  output probe_t                   probe_o         [AGENTS],
+  input  logic        [AGENTS-1:0] presp_valid_i,
+  output logic        [AGENTS-1:0] presp_ready_o,
+  input  presp_t                   presp_i         [AGENTS],
+  input  logic        [AGENTS-1:0] commit_valid_i,
+  output logic        [AGENTS-1:0] commit_ready_o,
+  input  commit_t                  commit_i        [AGENTS],
+  output logic        [AGENTS-1:0] cack_valid_o,
+  input  logic        [AGENTS-1:0] cack_ready_i,
+  output commit_ack_t              cack_o          [AGENTS],
+  output logic                     mem_req_valid_o,
+  input  logic                     mem_req_ready_i,
+  output mem_req_t                 mem_req_o,
+  input  logic                     mem_resp_valid_i,
+  output logic                     mem_resp_ready_o,
+  input  mem_resp_t                mem_resp_i,
   // Measurement (dgc_line_counters)
-  output dir_ev_t             ev
+  output dir_ev_t                  ev_o
 );
-  localparam int L = int'(dgc_cfg_pkg::CFG_DIRECTORY_LINE_ENTRIES);
-  localparam int SLOT_W = (L > 1) ? $clog2(L) : 1;
-  typedef logic [SLOT_W-1:0] slot_t;
+  localparam int NumEntries = int'(dgc_cfg_pkg::CFG_DIRECTORY_LINE_ENTRIES);
+  localparam int SlotWidth = (NumEntries > 1) ? $clog2(NumEntries) : 1;
+  typedef logic [SlotWidth-1:0] slot_t;
   typedef logic [AGENTS-1:0] mask_t;
 
   // ---- Stable state (the testbench reads it by hierarchical reference) ----
-  logic dvalid[L];
-  addr_t dtag[L];
-  dir_state_e dst[L];
-  mask_t dmask[L];
-  slot_t next_ptr;
+  logic dir_valid_d[NumEntries], dir_valid_q[NumEntries];
+  addr_t dir_tag_d[NumEntries], dir_tag_q[NumEntries];
+  dir_state_e dir_state_d[NumEntries], dir_state_q[NumEntries];
+  mask_t dir_mask_d[NumEntries], dir_mask_q[NumEntries];
+  slot_t next_slot_d, next_slot_q;
 
   // ---- The active transaction ----
   typedef enum logic [3:0] {
-    PH_IDLE,     // no active transaction; req is ready
-    PH_PROBE,    // send the next probe, or move on when none is left
-    PH_PRESP,    // wait for ProbeData or ProbeDone from probe_agent
-    PH_MEMWR,    // send MemWrite of wb_line/buf_data
-    PH_MEMACK,   // wait for MemAck
-    PH_MEMRD,    // send MemRead of the target
-    PH_MEMDATA,  // wait for MemData
-    PH_GRANT,    // send GrantS/GrantM
-    PH_COMMIT,   // wait for Commit, then publish the proposed entry
-    PH_CACK,     // send CommitAck
-    PH_RACK      // send ReleaseAck
+    StIdle,
+    StProbe,
+    StProbeResp,
+    StMemWrite,
+    StMemAck,
+    StMemRead,
+    StMemData,
+    StGrant,
+    StCommit,
+    StCommitAck,
+    StReleaseAck
   } phase_e;
 
-  // 0002 asks for a struct so this can later become a per-line table with
-  // busy bits. The proposed entry is held here until Commit.
+  // Hold the entry's next state until the requester confirms installation with Commit.
   typedef struct packed {
     logic valid;
     agent_t requester;
@@ -92,29 +90,37 @@ module dgc_line_dir
     req_op_e op;
     phase_e phase;
     slot_t slot;          // directory slot of line
-    logic repl;           // probing slot's old entry before reuse
+    logic replacement;   // probing slot's old entry before reuse
     addr_t probe_line;    // base of the probes being sent
-    logic probe_inv;      // ProbeI, else ProbeS
+    logic probe_invalidate;  // ProbeI, else ProbeS
     mask_t probe_todo;    // holders still to probe
     agent_t probe_agent;  // holder whose responses are awaited
-    logic grant_m;        // GrantM, else GrantS
+    logic grant_modified;  // GrantM, else GrantS
     dir_state_e new_state;
     mask_t new_mask;
   } tx_t;
-  tx_t tx;
-  addr_t wb_line;         // line of the dirty payload awaiting MemWrite
-  line_data_t buf_data;   // that payload, or MemData awaiting the grant
+  tx_t tx_d, tx_q;
+  addr_t wb_line_d, wb_line_q;  // line of the dirty payload awaiting MemWrite
+  line_data_t buf_data_d, buf_data_q;  // that payload, or MemData awaiting the grant
 
   // ---- Helpers ----
   function automatic slot_t following(slot_t s);
-    return (int'(s) == L - 1) ? slot_t'(0) : slot_t'(int'(s) + 1);
+    return (int'(s) == NumEntries - 1) ? slot_t'(0) : slot_t'(int'(s) + 1);
+  endfunction
+
+  // The slot k places after s, wrapping at the end of the table.
+  function automatic slot_t cyclic_slot(slot_t s, int k);
+    return slot_t'((int'(s) + k) % NumEntries);
   endfunction
 
   function automatic agent_t lowest(mask_t m);
     agent_t a;
     a = '0;
-    for (int i = AGENTS - 1; i >= 0; i--)
-      if (m[i]) a = agent_t'(i);
+    for (int i = AGENTS - 1; i >= 0; i--) begin
+      if (m[i]) begin
+        a = agent_t'(i);
+      end
+    end
     return a;
   endfunction
 
@@ -122,7 +128,7 @@ module dgc_line_dir
   typedef struct packed {
     mask_t todo;  // holders to probe
     logic inv;
-    logic grant_m;
+    logic grant_modified;
     dir_state_e state;  // proposed entry, published at Commit
     mask_t mask;
   } decide_t;
@@ -135,13 +141,13 @@ module dgc_line_dir
     if (op == GET_M) begin  // ProbeI the others; M, {r}
       d.todo = mask & ~me;
       d.inv = 1'b1;
-      d.grant_m = 1'b1;
+      d.grant_modified = 1'b1;
       d.state = DIR_M;
       d.mask = me;
     end else if (state == DIR_M && mask == me) begin
       // GetS from the registered owner, which lacks the line: memory is the
       // authority, the grant is M and the entry is unchanged.
-      d.grant_m = 1'b1;
+      d.grant_modified = 1'b1;
       d.state = DIR_M;
       d.mask = me;
     end else begin  // ProbeS an M owner; S, mask + {r}
@@ -153,255 +159,313 @@ module dgc_line_dir
   endfunction
 
   // ---- Combinational lookups and handshakes ----
-  agent_t req_sel, pa_next;
-  req_t rq;
-  presp_t ps;
-  logic acc, lk_found, inv_found, presp_hs, grant_hs, commit_hs, cack_hs, memreq_hs, memresp_hs;
-  slot_t lk_slot, inv_slot;
-  decide_t dec_acc, dec_fresh;
-  mask_t rel_mask;
-  int scan;
+  agent_t req_selected, probe_agent_next;
+  req_t selected_req;
+  presp_t probe_resp;
+  logic req_accepted, lookup_found, invalid_found;
+  logic presp_hs, grant_hs, commit_hs, cack_hs, mem_req_hs, mem_resp_hs;
+  slot_t lookup_slot, invalid_slot;
+  decide_t decide_accepted, decide_fresh;
+  mask_t release_mask;
   always_comb begin
-    req_sel = lowest(req_valid);
-    rq = req[req_sel];
-    acc = |(req_valid & req_ready);
-    lk_found = 1'b0;
-    lk_slot = '0;
-    for (int s = 0; s < L; s++)
-      if (!lk_found && dvalid[s] && dtag[s] == rq.line) begin
-        lk_found = 1'b1;
-        lk_slot = slot_t'(s);
+    req_selected = lowest(req_valid_i);
+    selected_req = req_i[req_selected];
+    req_accepted = |(req_valid_i & req_ready_o);
+    lookup_found = 1'b0;
+    lookup_slot = '0;
+    for (int s = 0; s < NumEntries; s++) begin
+      if (!lookup_found && dir_valid_q[s] && dir_tag_q[s] == selected_req.line) begin
+        lookup_found = 1'b1;
+        lookup_slot = slot_t'(s);
       end
-    inv_found = 1'b0;
-    inv_slot = next_ptr;
-    for (int k = 0; k < L; k++) begin
-      scan = (int'(next_ptr) + k) % L;
-      if (!inv_found && !dvalid[scan]) begin
-        inv_found = 1'b1;
-        inv_slot = slot_t'(scan);
+    end
+    invalid_found = 1'b0;
+    invalid_slot = next_slot_q;
+    for (int k = 0; k < NumEntries; k++) begin
+      if (!invalid_found && !dir_valid_q[cyclic_slot(next_slot_q, k)]) begin
+        invalid_found = 1'b1;
+        invalid_slot = cyclic_slot(next_slot_q, k);
       end
     end
     // For an accepted demand: the found entry, else a fresh {U, {}} one.
-    dec_acc = lk_found ? decide(rq.op, req_sel, dst[lk_slot], dmask[lk_slot])
-                       : decide(rq.op, req_sel, DIR_U, '0);
+    decide_accepted = lookup_found ? decide(selected_req.op, req_selected,
+                                            dir_state_q[lookup_slot], dir_mask_q[lookup_slot])
+                                   : decide(selected_req.op, req_selected, DIR_U, '0);
     // After a replaced entry's probes finish.
-    dec_fresh = decide(tx.op, tx.requester, DIR_U, '0);
+    decide_fresh = decide(tx_q.op, tx_q.requester, DIR_U, '0);
     // A release: the slot found at acceptance, or the held slot after MemAck.
-    rel_mask = (tx.phase == PH_IDLE ? dmask[lk_slot] : dmask[tx.slot]) &
-               ~(mask_t'(1) << (tx.phase == PH_IDLE ? req_sel : tx.requester));
-    pa_next = lowest(tx.probe_todo);
-    ps = presp[tx.probe_agent];
-    presp_hs = |(presp_valid & presp_ready);
-    grant_hs = |(grant_valid & grant_ready);
-    commit_hs = |(commit_valid & commit_ready);
-    cack_hs = |(cack_valid & cack_ready);
-    memreq_hs = mem_req_valid && mem_req_ready;
-    memresp_hs = mem_resp_valid && mem_resp_ready;
+    release_mask = (tx_q.phase == StIdle ? dir_mask_q[lookup_slot] : dir_mask_q[tx_q.slot]) &
+                   ~(mask_t'(1) << (tx_q.phase == StIdle ? req_selected : tx_q.requester));
+    probe_agent_next = lowest(tx_q.probe_todo);
+    probe_resp = presp_i[tx_q.probe_agent];
+    presp_hs = |(presp_valid_i & presp_ready_o);
+    grant_hs = |(grant_valid_o & grant_ready_i);
+    commit_hs = |(commit_valid_i & commit_ready_o);
+    cack_hs = |(cack_valid_o & cack_ready_i);
+    mem_req_hs = mem_req_valid_o && mem_req_ready_i;
+    mem_resp_hs = mem_resp_valid_i && mem_resp_ready_o;
   end
 
   // ---- Outputs ----
   always_comb begin
     // Only the selected requester sees ready. A second simultaneous request
     // (asserted never to happen) then waits instead of being dropped.
-    for (int a = 0; a < AGENTS; a++) req_ready[a] = tx.phase == PH_IDLE && req_sel == agent_t'(a);
-    probe_valid = '0;
-    presp_ready = '0;
-    grant_valid = '0;
-    commit_ready = '0;
-    cack_valid = '0;
     for (int a = 0; a < AGENTS; a++) begin
-      probe[a] = '0;
-      grant[a] = '0;
-      cack[a] = '0;
+      req_ready_o[a] = tx_q.phase == StIdle && req_selected == agent_t'(a);
+    end
+    probe_valid_o = '0;
+    presp_ready_o = '0;
+    grant_valid_o = '0;
+    commit_ready_o = '0;
+    cack_valid_o = '0;
+    for (int a = 0; a < AGENTS; a++) begin
+      probe_o[a] = '0;
+      grant_o[a] = '0;
+      cack_o[a] = '0;
     end
 
-    if (tx.phase == PH_PROBE && tx.probe_todo != '0) begin
-      probe_valid[pa_next] = 1'b1;
-      probe[pa_next].op = tx.probe_inv ? PROBE_I : PROBE_S;
-      probe[pa_next].requester = tx.requester;
-      probe[pa_next].id = tx.id;
-      probe[pa_next].scope = SCOPE_LINE;
-      probe[pa_next].base = tx.probe_line;
+    if (tx_q.phase == StProbe && tx_q.probe_todo != '0) begin
+      probe_valid_o[probe_agent_next] = 1'b1;
+      probe_o[probe_agent_next].op = tx_q.probe_invalidate ? PROBE_I : PROBE_S;
+      probe_o[probe_agent_next].requester = tx_q.requester;
+      probe_o[probe_agent_next].id = tx_q.id;
+      probe_o[probe_agent_next].scope = SCOPE_LINE;
+      probe_o[probe_agent_next].base = tx_q.probe_line;
     end
-    if (tx.phase == PH_PRESP) presp_ready[tx.probe_agent] = 1'b1;
-
-    if (tx.phase == PH_GRANT || tx.phase == PH_RACK) begin
-      grant_valid[tx.requester] = 1'b1;
-      grant[tx.requester].op = (tx.phase == PH_RACK) ? RELEASE_ACK : (tx.grant_m ? GRANT_M : GRANT_S);
-      grant[tx.requester].requester = tx.requester;
-      grant[tx.requester].id = tx.id;
-      grant[tx.requester].scope = SCOPE_LINE;
-      grant[tx.requester].line = tx.line;
-      if (tx.phase == PH_GRANT) grant[tx.requester].data = buf_data;
-    end
-    if (tx.phase == PH_COMMIT) commit_ready[tx.requester] = 1'b1;
-    if (tx.phase == PH_CACK) begin
-      cack_valid[tx.requester] = 1'b1;
-      cack[tx.requester].requester = tx.requester;
-      cack[tx.requester].id = tx.id;
-      cack[tx.requester].line = tx.line;
+    if (tx_q.phase == StProbeResp) begin
+      presp_ready_o[tx_q.probe_agent] = 1'b1;
     end
 
-    mem_req_valid = tx.phase == PH_MEMWR || tx.phase == PH_MEMRD;
-    mem_req = '0;
-    if (mem_req_valid) begin
-      mem_req.requester = tx.requester;
-      mem_req.id = tx.id;
-      if (tx.phase == PH_MEMWR) begin
-        mem_req.op = MEM_WRITE;
-        mem_req.line = wb_line;
-        mem_req.data = buf_data;
-      end else begin
-        mem_req.op = MEM_READ;
-        mem_req.line = tx.line;
+    if (tx_q.phase == StGrant || tx_q.phase == StReleaseAck) begin
+      grant_valid_o[tx_q.requester] = 1'b1;
+      grant_o[tx_q.requester].op = (tx_q.phase == StReleaseAck) ? RELEASE_ACK :
+                                   (tx_q.grant_modified ? GRANT_M : GRANT_S);
+      grant_o[tx_q.requester].requester = tx_q.requester;
+      grant_o[tx_q.requester].id = tx_q.id;
+      grant_o[tx_q.requester].scope = SCOPE_LINE;
+      grant_o[tx_q.requester].line = tx_q.line;
+      if (tx_q.phase == StGrant) begin
+        grant_o[tx_q.requester].data = buf_data_q;
       end
     end
-    mem_resp_ready = tx.phase == PH_MEMACK || tx.phase == PH_MEMDATA;
+    if (tx_q.phase == StCommit) begin
+      commit_ready_o[tx_q.requester] = 1'b1;
+    end
+    if (tx_q.phase == StCommitAck) begin
+      cack_valid_o[tx_q.requester] = 1'b1;
+      cack_o[tx_q.requester].requester = tx_q.requester;
+      cack_o[tx_q.requester].id = tx_q.id;
+      cack_o[tx_q.requester].line = tx_q.line;
+    end
 
-    ev = '0;
-    ev.demand_lookup = acc && (rq.op == GET_S || rq.op == GET_M);
-    ev.release_lookup = acc && (rq.op == PUT_S || rq.op == PUT_M);
-    ev.wb_put = acc && rq.op == PUT_M;
-    ev.mem_read = memreq_hs && mem_req.op == MEM_READ;
-    ev.mem_write = memreq_hs && mem_req.op == MEM_WRITE;
-    ev.wb_probe = presp_hs && ps.op == PROBE_DATA;
-    ev.repl = tx.repl;
+    mem_req_valid_o = tx_q.phase == StMemWrite || tx_q.phase == StMemRead;
+    mem_req_o = '0;
+    if (mem_req_valid_o) begin
+      mem_req_o.requester = tx_q.requester;
+      mem_req_o.id = tx_q.id;
+      if (tx_q.phase == StMemWrite) begin
+        mem_req_o.op = MEM_WRITE;
+        mem_req_o.line = wb_line_q;
+        mem_req_o.data = buf_data_q;
+      end else begin
+        mem_req_o.op = MEM_READ;
+        mem_req_o.line = tx_q.line;
+      end
+    end
+    mem_resp_ready_o = tx_q.phase == StMemAck || tx_q.phase == StMemData;
+
+    ev_o = '0;
+    ev_o.demand_lookup = req_accepted && (selected_req.op == GET_S || selected_req.op == GET_M);
+    ev_o.release_lookup = req_accepted && (selected_req.op == PUT_S || selected_req.op == PUT_M);
+    ev_o.wb_put = req_accepted && selected_req.op == PUT_M;
+    ev_o.mem_read = mem_req_hs && mem_req_o.op == MEM_READ;
+    ev_o.mem_write = mem_req_hs && mem_req_o.op == MEM_WRITE;
+    ev_o.wb_probe = presp_hs && probe_resp.op == PROBE_DATA;
+    ev_o.replacement = tx_q.replacement;
   end
 
-  // ---- State ----
-  always_ff @(posedge clk) begin
-    if (rst) begin
-      for (int s = 0; s < L; s++) begin
-        dvalid[s] <= 1'b0;
-        dtag[s] <= '0;
-        dst[s] <= DIR_U;
-        dmask[s] <= '0;
-      end
-      next_ptr <= '0;
-      tx <= '0;
-      wb_line <= '0;
-      buf_data <= '0;
-    end else begin
-      unique case (tx.phase)
-        PH_IDLE: if (acc) begin
-          tx.valid <= 1'b1;
-          tx.requester <= req_sel;
-          tx.id <= rq.id;
-          tx.line <= rq.line;
-          tx.op <= rq.op;
-          tx.repl <= 1'b0;
-          if (rq.op == PUT_S || rq.op == PUT_M) begin
-            tx.slot <= lk_slot;
-            if (rq.op == PUT_M) begin
-              wb_line <= rq.line;
-              buf_data <= rq.data;
-              tx.phase <= PH_MEMWR;
+  // ---- Next state ----
+  always_comb begin
+    dir_valid_d = dir_valid_q;
+    dir_tag_d = dir_tag_q;
+    dir_state_d = dir_state_q;
+    dir_mask_d = dir_mask_q;
+    next_slot_d = next_slot_q;
+    tx_d = tx_q;
+    wb_line_d = wb_line_q;
+    buf_data_d = buf_data_q;
+
+    unique case (tx_q.phase)
+      // StIdle: no active transaction; req is ready
+      StIdle: begin
+        if (req_accepted) begin
+          tx_d.valid = 1'b1;
+          tx_d.requester = req_selected;
+          tx_d.id = selected_req.id;
+          tx_d.line = selected_req.line;
+          tx_d.op = selected_req.op;
+          tx_d.replacement = 1'b0;
+          if (selected_req.op == PUT_S || selected_req.op == PUT_M) begin
+            tx_d.slot = lookup_slot;
+            if (selected_req.op == PUT_M) begin
+              wb_line_d = selected_req.line;
+              buf_data_d = selected_req.data;
+              tx_d.phase = StMemWrite;
             end else begin
-              if (rel_mask == '0) begin
-                dvalid[lk_slot] <= 1'b0;
-                dtag[lk_slot] <= '0;
-                dst[lk_slot] <= DIR_U;
+              if (release_mask == '0) begin
+                dir_valid_d[lookup_slot] = 1'b0;
+                dir_tag_d[lookup_slot] = '0;
+                dir_state_d[lookup_slot] = DIR_U;
               end
-              dmask[lk_slot] <= rel_mask;
-              tx.phase <= PH_RACK;
+              dir_mask_d[lookup_slot] = release_mask;
+              tx_d.phase = StReleaseAck;
             end
-          end else if (lk_found || inv_found) begin
-            if (!lk_found) begin  // allocate an invalid slot
-              dvalid[inv_slot] <= 1'b1;
-              dtag[inv_slot] <= rq.line;
-              dst[inv_slot] <= DIR_U;
-              dmask[inv_slot] <= '0;
-              next_ptr <= following(inv_slot);
+          end else if (lookup_found || invalid_found) begin
+            if (!lookup_found) begin  // allocate an invalid slot
+              dir_valid_d[invalid_slot] = 1'b1;
+              dir_tag_d[invalid_slot] = selected_req.line;
+              dir_state_d[invalid_slot] = DIR_U;
+              dir_mask_d[invalid_slot] = '0;
+              next_slot_d = following(invalid_slot);
             end
-            tx.slot <= lk_found ? lk_slot : inv_slot;
-            tx.probe_line <= rq.line;
-            tx.probe_inv <= dec_acc.inv;
-            tx.probe_todo <= dec_acc.todo;
-            tx.grant_m <= dec_acc.grant_m;
-            tx.new_state <= dec_acc.state;
-            tx.new_mask <= dec_acc.mask;
-            tx.phase <= PH_PROBE;
+            tx_d.slot = lookup_found ? lookup_slot : invalid_slot;
+            tx_d.probe_line = selected_req.line;
+            tx_d.probe_invalidate = decide_accepted.inv;
+            tx_d.probe_todo = decide_accepted.todo;
+            tx_d.grant_modified = decide_accepted.grant_modified;
+            tx_d.new_state = decide_accepted.state;
+            tx_d.new_mask = decide_accepted.mask;
+            tx_d.phase = StProbe;
           end else begin
             // Inclusive replacement: ProbeI every holder of the pointed-to
             // entry before reusing its slot.
-            tx.slot <= next_ptr;
-            tx.repl <= 1'b1;
-            tx.probe_line <= dtag[next_ptr];
-            tx.probe_inv <= 1'b1;
-            tx.probe_todo <= dmask[next_ptr];
-            tx.phase <= PH_PROBE;
+            tx_d.slot = next_slot_q;
+            tx_d.replacement = 1'b1;
+            tx_d.probe_line = dir_tag_q[next_slot_q];
+            tx_d.probe_invalidate = 1'b1;
+            tx_d.probe_todo = dir_mask_q[next_slot_q];
+            tx_d.phase = StProbe;
           end
         end
-        PH_PROBE: if (tx.probe_todo == '0) begin
-          if (tx.repl) begin  // the old entry is gone: allocate, then the demand
-            dvalid[tx.slot] <= 1'b1;
-            dtag[tx.slot] <= tx.line;
-            dst[tx.slot] <= DIR_U;
-            dmask[tx.slot] <= '0;
-            next_ptr <= following(tx.slot);
-            tx.repl <= 1'b0;
-            tx.probe_line <= tx.line;
-            tx.probe_inv <= dec_fresh.inv;
-            tx.probe_todo <= dec_fresh.todo;
-            tx.grant_m <= dec_fresh.grant_m;
-            tx.new_state <= dec_fresh.state;
-            tx.new_mask <= dec_fresh.mask;
+      end
+      // StProbe: send the next probe, or move on when none is left
+      StProbe: begin
+        if (tx_q.probe_todo == '0) begin
+          if (tx_q.replacement) begin  // the old entry is gone: allocate, then the demand
+            dir_valid_d[tx_q.slot] = 1'b1;
+            dir_tag_d[tx_q.slot] = tx_q.line;
+            dir_state_d[tx_q.slot] = DIR_U;
+            dir_mask_d[tx_q.slot] = '0;
+            next_slot_d = following(tx_q.slot);
+            tx_d.replacement = 1'b0;
+            tx_d.probe_line = tx_q.line;
+            tx_d.probe_invalidate = decide_fresh.inv;
+            tx_d.probe_todo = decide_fresh.todo;
+            tx_d.grant_modified = decide_fresh.grant_modified;
+            tx_d.new_state = decide_fresh.state;
+            tx_d.new_mask = decide_fresh.mask;
           end else begin
-            tx.phase <= PH_MEMRD;  // all probes and writebacks are done
+            tx_d.phase = StMemRead;  // all probes and writebacks are done
           end
-        end else if (probe_valid[pa_next] && probe_ready[pa_next]) begin
-          tx.probe_agent <= pa_next;
-          tx.probe_todo[pa_next] <= 1'b0;
-          tx.phase <= PH_PRESP;
+        end else if (probe_valid_o[probe_agent_next] && probe_ready_i[probe_agent_next]) begin
+          tx_d.probe_agent = probe_agent_next;
+          tx_d.probe_todo[probe_agent_next] = 1'b0;
+          tx_d.phase = StProbeResp;
         end
-        PH_PRESP: if (presp_hs) begin
-          if (ps.op == PROBE_DATA) begin
-            wb_line <= ps.addr;
-            buf_data <= ps.data;
-            tx.phase <= PH_MEMWR;
+      end
+      // StProbeResp: wait for ProbeData or ProbeDone from probe_agent
+      StProbeResp: begin
+        if (presp_hs) begin
+          if (probe_resp.op == PROBE_DATA) begin
+            wb_line_d = probe_resp.addr;
+            buf_data_d = probe_resp.data;
+            tx_d.phase = StMemWrite;
           end else begin
-            tx.phase <= PH_PROBE;  // ProbeDone: next holder, or move on
+            tx_d.phase = StProbe;  // ProbeDone: next holder, or move on
           end
         end
-        PH_MEMWR: if (memreq_hs) tx.phase <= PH_MEMACK;
-        PH_MEMACK: if (memresp_hs) begin
-          if (tx.op == PUT_M) begin  // the release, after its writeback
-            if (rel_mask == '0) begin
-              dvalid[tx.slot] <= 1'b0;
-              dtag[tx.slot] <= '0;
-              dst[tx.slot] <= DIR_U;
+      end
+      // StMemWrite: send MemWrite of wb_line_q and buf_data_q
+      StMemWrite: if (mem_req_hs) tx_d.phase = StMemAck;
+      // StMemAck: wait for MemAck
+      StMemAck: begin
+        if (mem_resp_hs) begin
+          if (tx_q.op == PUT_M) begin  // the release, after its writeback
+            if (release_mask == '0) begin
+              dir_valid_d[tx_q.slot] = 1'b0;
+              dir_tag_d[tx_q.slot] = '0;
+              dir_state_d[tx_q.slot] = DIR_U;
             end
-            dmask[tx.slot] <= rel_mask;
-            tx.phase <= PH_RACK;
+            dir_mask_d[tx_q.slot] = release_mask;
+            tx_d.phase = StReleaseAck;
           end else begin
-            tx.phase <= PH_PRESP;  // the holder's ProbeDone follows its ProbeData
+            tx_d.phase = StProbeResp;  // the holder's ProbeDone follows its ProbeData
           end
         end
-        PH_MEMRD: if (memreq_hs) tx.phase <= PH_MEMDATA;
-        PH_MEMDATA: if (memresp_hs) begin
-          buf_data <= mem_resp.data;
-          tx.phase <= PH_GRANT;
+      end
+      // StMemRead: send MemRead of the target
+      StMemRead: if (mem_req_hs) tx_d.phase = StMemData;
+      // StMemData: wait for MemData
+      StMemData: begin
+        if (mem_resp_hs) begin
+          buf_data_d = mem_resp_i.data;
+          tx_d.phase = StGrant;
         end
-        PH_GRANT: if (grant_hs) tx.phase <= PH_COMMIT;
-        PH_COMMIT: if (commit_hs) begin  // publish the proposed entry
-          dst[tx.slot] <= tx.new_state;
-          dmask[tx.slot] <= tx.new_mask;
-          tx.phase <= PH_CACK;
+      end
+      // StGrant: send GrantS or GrantM
+      StGrant: if (grant_hs) tx_d.phase = StCommit;
+      // StCommit: wait for Commit, then publish the proposed entry
+      StCommit: begin
+        if (commit_hs) begin
+          dir_state_d[tx_q.slot] = tx_q.new_state;
+          dir_mask_d[tx_q.slot] = tx_q.new_mask;
+          tx_d.phase = StCommitAck;
         end
-        PH_CACK: if (cack_hs) tx <= '0;
-        PH_RACK: if (grant_hs) tx <= '0;
-        default: tx <= '0;
-      endcase
+      end
+      // StCommitAck: send CommitAck
+      StCommitAck: if (cack_hs) tx_d = '0;
+      // StReleaseAck: send ReleaseAck
+      StReleaseAck: if (grant_hs) tx_d = '0;
+      default: tx_d = '0;
+    endcase
+  end
+
+  // ---- State ----
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      for (int s = 0; s < NumEntries; s++) begin
+        dir_valid_q[s] <= 1'b0;
+        dir_tag_q[s] <= '0;
+        dir_state_q[s] <= DIR_U;
+        dir_mask_q[s] <= '0;
+      end
+      next_slot_q <= '0;
+      tx_q <= '0;
+      wb_line_q <= '0;
+      buf_data_q <= '0;
+    end else begin
+      dir_valid_q <= dir_valid_d;
+      dir_tag_q <= dir_tag_d;
+      dir_state_q <= dir_state_d;
+      dir_mask_q <= dir_mask_d;
+      next_slot_q <= next_slot_d;
+      tx_q <= tx_d;
+      wb_line_q <= wb_line_d;
+      buf_data_q <= buf_data_d;
     end
   end
 
 `ifndef SYNTHESIS
+  // verilog_format: off (the formatter breaks multi-line assertions badly)
   // A release must name a line this directory tracks, with the releaser
   // registered (the model's "release has no directory coverage" and
   // "releasing agent is not registered"). An unexpected message ends the run.
-  a_release_covered: assert property (@(posedge clk) disable iff (rst)
-      acc && (rq.op == PUT_S || rq.op == PUT_M) |-> lk_found && dmask[lk_slot][req_sel])
-    else $fatal(1, "release of 0x%h by cache %0d: no directory coverage", $sampled(rq.line), $sampled(req_sel));
+  ReleaseCovered_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+      req_accepted && (selected_req.op == PUT_S || selected_req.op == PUT_M) |->
+          lookup_found && dir_mask_q[lookup_slot][req_selected])
+    else $fatal(1, "release of 0x%h by cache %0d: no directory coverage",
+                $sampled(selected_req.line), $sampled(req_selected));
+  // verilog_format: on
 `endif
 
 endmodule

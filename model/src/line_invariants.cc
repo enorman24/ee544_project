@@ -16,12 +16,9 @@ void check_line(const Config& c, std::uint64_t line) {
 } // namespace
 
 void validate_snapshot(const Config& c, const ModelSnapshot& s) {
-    validate_config(c);
-    require(c.mode == Mode::Line, "snapshot requires line mode");
     require(s.directory.size() == c.directory_line_entries, "directory capacity mismatch");
     require(s.directory_next_slot < s.directory.size(), "directory pointer out of bounds");
-    require(s.next_seq <= (std::uint64_t{1} << 32), "sequence counter wrapped");
-    const auto valid_mask = (std::uint32_t{1} << c.agent_count) - 1;
+    const auto valid_mask = (std::uint32_t{1} << agent_count) - 1;
     std::map<std::uint64_t, const DirectoryEntry*> directory;
     for (const auto& entry : s.directory) {
         if (!entry.valid) {
@@ -47,11 +44,10 @@ void validate_snapshot(const Config& c, const ModelSnapshot& s) {
     std::map<std::uint64_t, std::uint32_t> residents;
     std::set<std::uint64_t> exclusive;
     std::set<std::uint64_t> dirty;
-    for (std::uint32_t agent = 0; agent < c.agent_count; ++agent) {
+    for (std::uint32_t agent = 0; agent < agent_count; ++agent) {
         const auto& cache = s.caches[agent];
         require(cache.slots.size() == c.cache_lines_per_agent, "cache capacity mismatch");
         require(cache.next_slot < cache.slots.size(), "cache pointer out of bounds");
-        require(s.next_transaction_id[agent] <= (std::uint64_t{1} << 32), "transaction counter wrapped");
         for (const auto& line : cache.slots) {
             if (line.state == CacheState::I) {
                 require(!line.dirty, "invalid cache line is dirty");

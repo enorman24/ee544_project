@@ -11,10 +11,9 @@ namespace {
 
 bool power_of_two(std::uint64_t n) { return n != 0 && (n & (n - 1)) == 0; }
 
-const std::array<std::string, 14> fields{
-    "schema_version", "mode", "agent_count", "address_bits", "memory_bytes",
-    "line_bytes", "region_lines", "cache_lines_per_agent", "directory_line_entries",
-    "directory_region_entries", "scheduling", "replacement", "initial_memory", "seed"};
+const std::array<std::string, 8> fields{
+    "mode", "memory_bytes", "line_bytes", "region_lines", "cache_lines_per_agent",
+    "directory_line_entries", "directory_region_entries", "seed"};
 
 struct Field {
     std::string value;
@@ -24,15 +23,13 @@ struct Field {
 } // namespace
 
 void validate_config(const Config& c) {
-    if (c.schema_version != 1) throw InputError("schema_version: expected 1");
     switch (c.mode) {
     case Mode::Line: case Mode::Region: case Mode::Dual: case Mode::Software: break;
     default: throw InputError("mode: unsupported value");
     }
-    if (c.agent_count != 2) throw InputError("agent_count: expected 2");
-    if (c.address_bits != 32) throw InputError("address_bits: expected 32");
-    if (!power_of_two(c.memory_bytes) || c.memory_bytes > (std::uint64_t{1} << 32))
-        throw InputError("memory_bytes: expected power of two at most 2^32");
+    // At most 2^31, so addresses and HANDOFF byte counts both fit 32 bits.
+    if (!power_of_two(c.memory_bytes) || c.memory_bytes > (std::uint64_t{1} << 31))
+        throw InputError("memory_bytes: expected power of two at most 2^31");
     if (!power_of_two(c.line_bytes) || c.line_bytes < 8 || c.line_bytes > c.memory_bytes)
         throw InputError("line_bytes: expected power of two in [8, memory_bytes]");
     // Division before multiplication prevents overflow for enormous region_lines.
@@ -41,9 +38,6 @@ void validate_config(const Config& c) {
     if (c.cache_lines_per_agent == 0) throw InputError("cache_lines_per_agent: must be positive");
     if (c.directory_line_entries == 0) throw InputError("directory_line_entries: must be positive");
     if (c.directory_region_entries == 0) throw InputError("directory_region_entries: must be positive");
-    if (c.scheduling != "global_serial") throw InputError("scheduling: expected global_serial");
-    if (c.replacement != "round_robin") throw InputError("replacement: expected round_robin");
-    if (c.initial_memory != "zero") throw InputError("initial_memory: expected zero");
 }
 
 Config parse_config(std::istream& input) {
@@ -99,23 +93,14 @@ Config parse_config(std::istream& input) {
             throw InputError("configuration line " + std::to_string(f.line) + ": " + e.what());
         }
     };
-    const auto u32 = [&](const std::string& key) {
-        return static_cast<std::uint32_t>(integer(key, std::numeric_limits<std::uint32_t>::max()));
-    };
     Config c;
-    c.schema_version = u32("schema_version");
-    c.agent_count = u32("agent_count");
-    c.address_bits = u32("address_bits");
     c.memory_bytes = integer("memory_bytes");
     c.line_bytes = integer("line_bytes");
     c.region_lines = integer("region_lines");
     c.cache_lines_per_agent = integer("cache_lines_per_agent");
     c.directory_line_entries = integer("directory_line_entries");
     c.directory_region_entries = integer("directory_region_entries");
-    c.seed = u32("seed");
-    c.scheduling = values.at("scheduling").value;
-    c.replacement = values.at("replacement").value;
-    c.initial_memory = values.at("initial_memory").value;
+    c.seed = static_cast<std::uint32_t>(integer("seed", std::numeric_limits<std::uint32_t>::max()));
     try {
         const auto& mode = values.at("mode").value;
         if (mode == "line") c.mode = Mode::Line;

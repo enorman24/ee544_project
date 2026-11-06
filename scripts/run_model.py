@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the standalone model once and save a result with provenance.
+"""Run the standalone model once and save its result, inputs, and build details.
 
 Each run gets a new private directory under the output root holding captured
 copies of the configuration, trace, runner binary and its build manifest, plus
@@ -23,11 +23,9 @@ import tempfile
 PROVENANCE_VERSION = 1
 CAUSES = ["coherence", "cache_replacement", "directory_replacement"]
 CONFIG_FIELDS = {
-    "schema_version": int, "mode": str, "agent_count": int, "address_bits": int,
-    "memory_bytes": int, "line_bytes": int, "region_lines": int,
+    "mode": str, "memory_bytes": int, "line_bytes": int, "region_lines": int,
     "cache_lines_per_agent": int, "directory_line_entries": int,
-    "directory_region_entries": int, "scheduling": str, "replacement": str,
-    "initial_memory": str, "seed": int,
+    "directory_region_entries": int, "seed": int,
 }
 COUNTERS = [
     "read_ops", "write_ops", "handoff_ops", "cache_read_hits", "cache_write_hits",
@@ -35,7 +33,7 @@ COUNTERS = [
     "directory_release_lookups", "memory_line_reads", "memory_line_writes",
     "downgraded_lines", "invalidated_lines", "dirty_writeback_lines",
 ]
-ENVELOPE = {
+RESULT_FIELDS = {
     "schema_version": 1, "status": "success", "backend": "model", "mode": "line",
     "measurement_scope": "line_diagnostics_v1",
 }
@@ -72,11 +70,11 @@ def count(value):
 
 
 def check_result(result):
-    """Accept only the exact raw envelope the C++ writer emits."""
-    expected_keys = set(ENVELOPE) | {"completed_records", "configuration", "counters"}
+    """Check that the JSON fields match the C++ result format."""
+    expected_keys = set(RESULT_FIELDS) | {"completed_records", "configuration", "counters"}
     if not isinstance(result, dict) or set(result) != expected_keys:
         raise RunFailure("result", "unexpected result fields")
-    for key, value in ENVELOPE.items():
+    for key, value in RESULT_FIELDS.items():
         if result[key] != value or type(result[key]) is not type(value):
             raise RunFailure("result", f"{key}: expected {value!r}")
     if not count(result["completed_records"]):
@@ -153,14 +151,13 @@ def execute(run_dir, args, provenance):
     provenance["config_seed"] = result["configuration"]["seed"]
     if generator is not None:
         # The handoff rules were checked at the generator's line size, so the
-        # run must use the same line size and agent count. Mode and capacity
-        # may differ: one trace replays in every mode. (This script never
-        # parses the config, so the check waits for the runner's result.)
-        for key in ("line_bytes", "agent_count"):
-            if generator["geometry"][key] != result["configuration"][key]:
-                raise RunFailure("trace_manifest", f"trace was generated for {key} "
-                                 f"{generator['geometry'][key]}, run uses "
-                                 f"{result['configuration'][key]}")
+        # run must use the same line size. Mode and capacity may differ: one
+        # trace replays in every mode. (This script never parses the config, so
+        # the check waits for the runner's result.)
+        if generator["geometry"]["line_bytes"] != result["configuration"]["line_bytes"]:
+            raise RunFailure("trace_manifest", "trace was generated for line_bytes "
+                             f"{generator['geometry']['line_bytes']}, run uses "
+                             f"{result['configuration']['line_bytes']}")
         counted = {op: result["counters"][f"{op.lower()}_ops"] for op in ("READ", "WRITE", "HANDOFF")}
         if counted != generator["record_counts"]:
             raise RunFailure("trace_manifest", "manifest record_counts differ from the replay",
@@ -184,7 +181,7 @@ MANIFEST_FIELDS = {
     "seed": lambda v: is_int(v) and 0 <= v < 1 << 32,
     "parameters": lambda v: isinstance(v, dict),
     "geometry": lambda v: isinstance(v, dict) and all(
-        is_int(v.get(k)) and v[k] > 0 for k in ("line_bytes", "memory_bytes", "agent_count")),
+        is_int(v.get(k)) and v[k] > 0 for k in ("line_bytes", "memory_bytes")),
     "record_counts": lambda v: isinstance(v, dict) and sorted(v) == ["HANDOFF", "READ", "WRITE"]
         and all(count(n) for n in v.values()),
     "trace": lambda v: isinstance(v, dict) and isinstance(v.get("sha256"), str),

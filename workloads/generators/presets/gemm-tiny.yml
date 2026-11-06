@@ -1,4 +1,4 @@
-# Fits configs/oct19-handoff.yml. 8x8x8 doubles: each matrix is 8 lines. A 4x4
+# Fits configs/default.yml. 8x8x8 doubles: each matrix is 8 lines. A 4x4
 # tile row is half a line, so one A+B tile pair touches 8 lines: the whole
 # 8-line cache. (A non-square case is in test_gemm_nonsquare_full_sequence.)
 pattern: gemm

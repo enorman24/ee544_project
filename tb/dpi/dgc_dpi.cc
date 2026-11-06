@@ -122,9 +122,8 @@ struct Run {
         : config(c), records(std::move(r)), model(config), board(config) { clear_reports(); }
 
     void clear_reports() {
-        slots.assign(config.agent_count,
-                     std::vector<std::optional<SlotReport>>(config.cache_lines_per_agent));
-        cache_next.assign(config.agent_count, std::nullopt);
+        slots.assign(agent_count, std::vector<std::optional<SlotReport>>(config.cache_lines_per_agent));
+        cache_next.assign(agent_count, std::nullopt);
         entries.assign(config.directory_line_entries, std::nullopt);
         dir_next.reset();
         mem_writes.clear();
@@ -200,7 +199,7 @@ void compare(Run& r, const TraceRecord& record, const StepResult& step, const Mo
             throw Failure(at + "probe " + std::to_string(k) + ": rtl " + describe(r.probes, k) + " model " +
                           describe(model_probes, k));
 
-    for (std::uint32_t a = 0; a < c.agent_count; ++a) {
+    for (std::uint32_t a = 0; a < agent_count; ++a) {
         const auto& cache = snap.caches[a];
         for (std::size_t s = 0; s < cache.slots.size(); ++s) {
             const auto& m = cache.slots[s];
@@ -278,7 +277,6 @@ int dgc_open(const char* config_path, const char* trace_path, unsigned int* reco
     return guarded("dgc_open", [&] {
         if (!config_path || !trace_path || !record_count) throw Failure("null argument");
         const auto config = parse_file(config_path, [](std::istream& in) { return parse_config(in); });
-        if (config.mode != Mode::Line) throw InputError("mode: RTL comparison supports only line mode");
         auto records = parse_file(trace_path, [&](std::istream& in) { return parse_trace(in, config); });
         if (records.size() > std::numeric_limits<unsigned int>::max()) throw InputError("trace too long");
         const auto count = static_cast<unsigned int>(records.size());
@@ -295,8 +293,7 @@ int dgc_config_field(const char* name, unsigned long long* value) {
         if (!name || !value) throw Failure("null argument");
         const auto& c = run->config;
         const std::map<std::string, std::uint64_t> fields{
-            {"schema_version", c.schema_version}, {"mode", static_cast<std::uint64_t>(c.mode)},
-            {"agent_count", c.agent_count}, {"address_bits", c.address_bits},
+            {"mode", static_cast<std::uint64_t>(c.mode)},
             {"memory_bytes", c.memory_bytes}, {"line_bytes", c.line_bytes},
             {"region_lines", c.region_lines}, {"cache_lines_per_agent", c.cache_lines_per_agent},
             {"directory_line_entries", c.directory_line_entries},
@@ -343,7 +340,7 @@ int dgc_probe(unsigned int agent, unsigned long long line, unsigned int invalida
     return guarded("dgc_probe", [&] {
         auto& r = current();
         r.require_pending();
-        if (agent >= r.config.agent_count) throw Failure("probe to agent " + std::to_string(agent) + " out of range");
+        if (agent >= agent_count) throw Failure("probe to agent " + std::to_string(agent) + " out of range");
         if (line % r.config.line_bytes != 0 || line >= r.config.memory_bytes)
             throw Failure("probe line " + hex(line) + " is not an aligned line address in memory");
         if (invalidate > 1) throw Failure("probe invalidate " + std::to_string(invalidate) + " is not 0 or 1");
@@ -357,7 +354,7 @@ int dgc_cache_slot(unsigned int agent, unsigned int slot, unsigned int state, un
         auto& r = current();
         r.require_pending();
         const auto where = "cache " + std::to_string(agent) + " slot " + std::to_string(slot);
-        if (agent >= r.config.agent_count || slot >= r.config.cache_lines_per_agent)
+        if (agent >= agent_count || slot >= r.config.cache_lines_per_agent)
             throw Failure(where + " out of range");
         if (state > static_cast<unsigned>(CacheState::M) || dirty > 1)
             throw Failure(where + ": invalid state " + std::to_string(state) + " or dirty " +
@@ -372,7 +369,7 @@ int dgc_cache_pointer(unsigned int agent, unsigned int next) {
     return guarded("dgc_cache_pointer", [&] {
         auto& r = current();
         r.require_pending();
-        if (agent >= r.config.agent_count) throw Failure("agent " + std::to_string(agent) + " out of range");
+        if (agent >= agent_count) throw Failure("agent " + std::to_string(agent) + " out of range");
         if (r.cache_next[agent])
             throw Failure("cache " + std::to_string(agent) + " pointer reported twice for seq " +
                           std::to_string(r.next));
@@ -388,7 +385,7 @@ int dgc_dir_entry(unsigned int slot, unsigned int valid, unsigned long long line
         const auto where = "directory slot " + std::to_string(slot);
         if (slot >= r.config.directory_line_entries) throw Failure(where + " out of range");
         if (valid > 1 || state > static_cast<unsigned>(DirectoryState::M) ||
-            mask >= (1u << r.config.agent_count))
+            mask >= (1u << agent_count))
             throw Failure(where + ": invalid valid " + std::to_string(valid) + ", state " +
                           std::to_string(state) + " or mask " + hex(mask));
         if (r.entries[slot]) throw Failure(where + " reported twice for seq " + std::to_string(r.next));
@@ -412,7 +409,7 @@ int dgc_complete(unsigned int seq, unsigned long long rdata) {
         if (seq != r.next)
             throw Failure("expected seq " + std::to_string(r.next) + ", got " + std::to_string(seq));
         const std::string at = "seq " + std::to_string(seq) + " ";
-        for (std::uint32_t a = 0; a < r.config.agent_count; ++a) {
+        for (std::uint32_t a = 0; a < agent_count; ++a) {
             for (std::size_t s = 0; s < r.slots[a].size(); ++s)
                 if (!r.slots[a][s])
                     throw Failure(at + "cache " + std::to_string(a) + " slot " + std::to_string(s) +

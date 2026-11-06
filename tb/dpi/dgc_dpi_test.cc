@@ -34,10 +34,10 @@ void check(bool condition, const std::string& what) {
 }
 #define CHECK(condition) check((condition), #condition)
 
-const std::string fixture_config = "configs/oct19-handoff.yml";
-const std::string fixture_trace = "workloads/fixtures/producer-consumer-v1.trace";
+const std::string handoff_config = "configs/default.yml";
+const std::string handoff_trace = "workloads/tests/producer-consumer-v1.trace";
 const std::string evict_config = "configs/line-evict.yml";
-const std::string evict_trace = "workloads/fixtures/line-evict-v1.trace";
+const std::string evict_trace = "workloads/tests/line-evict-v1.trace";
 
 std::string err() { return dgc_last_error(); }
 
@@ -99,7 +99,7 @@ std::uint64_t counter(const Counters& c, const std::string& name);
 extern const std::vector<std::string> counter_names;
 
 int report(const Fake& f, const Config& c) {
-    for (std::uint32_t a = 0; a < c.agent_count; ++a) {
+    for (std::uint32_t a = 0; a < agent_count; ++a) {
         const auto& cache = f.snap.caches[a];
         for (std::size_t s = 0; s < cache.slots.size(); ++s) {
             const auto& slot = cache.slots[s];
@@ -201,7 +201,7 @@ struct Session {
 // Runs records before seq unchanged, changes record seq, and requires the
 // mismatch "seq <seq> <what>".
 void expect_mismatch(std::uint32_t seq, const std::function<void(Fake&)>& mutate, const std::string& what,
-                     const std::string& config = fixture_config, const std::string& trace = fixture_trace) {
+                     const std::string& config = handoff_config, const std::string& trace = handoff_trace) {
     Session s(config, trace);
     while (s.i < seq) CHECK(s.submit(s.next()) == 0);
     auto f = s.next();
@@ -210,7 +210,7 @@ void expect_mismatch(std::uint32_t seq, const std::function<void(Fake&)>& mutate
 }
 
 void expect_pass(std::uint32_t seq, const std::function<void(Fake&)>& mutate) {
-    Session s(fixture_config, fixture_trace);
+    Session s(handoff_config, handoff_trace);
     while (s.i < seq) CHECK(s.submit(s.next()) == 0);
     auto f = s.next();
     mutate(f);
@@ -219,8 +219,8 @@ void expect_pass(std::uint32_t seq, const std::function<void(Fake&)>& mutate) {
 
 // ---- Groups ----
 
-void fixture() {
-    Session s(fixture_config, fixture_trace);
+void handoff() {
+    Session s(handoff_config, handoff_trace);
     unsigned seq, agent, op, has_value, peer;
     unsigned long long addr, size, value;
     CHECK(dgc_record(2, &seq, &agent, &op, &addr, &size, &value, &has_value, &peer) == 0);
@@ -231,8 +231,7 @@ void fixture() {
     CHECK(size == 8 && peer == 0 && addr == 0x1000);
     const auto& c = s.cfg;
     const std::vector<std::pair<std::string, std::uint64_t>> fields{
-        {"schema_version", c.schema_version}, {"mode", static_cast<std::uint64_t>(c.mode)},
-        {"agent_count", c.agent_count}, {"address_bits", c.address_bits},
+        {"mode", static_cast<std::uint64_t>(c.mode)},
         {"memory_bytes", c.memory_bytes}, {"line_bytes", c.line_bytes},
         {"region_lines", c.region_lines}, {"cache_lines_per_agent", c.cache_lines_per_agent},
         {"directory_line_entries", c.directory_line_entries},
@@ -243,10 +242,10 @@ void fixture() {
     }
 
     s.run_all();
-    const auto path = env("DGC_DPI_TEST_DIR") + "/fixture-result.json";
+    const auto path = env("DGC_DPI_TEST_DIR") + "/handoff-result.json";
     check(dgc_finish(7, 900, 42, path.c_str()) == 0, err());
 
-    // The RTL result is the model envelope with backend rtl plus an rtl object.
+    // The RTL result is the model result JSON with backend rtl plus an rtl object.
     std::ostringstream model_json;
     write_result_json(model_json, s.cfg, {s.metrics.counters(), s.recs.size(), s.model.snapshot()});
     auto expected = model_json.str();
@@ -266,14 +265,14 @@ void presets() {
     std::istringstream list(env("DGC_DPI_TEST_TRACES"));
     unsigned count = 0;
     for (std::string trace; list >> trace; ++count) {
-        Session s(fixture_config, trace);
+        Session s(handoff_config, trace);
         CHECK(s.recs.size() > 100);
         s.run_all();
         const auto path = env("DGC_DPI_TEST_DIR") + "/preset-result.json";
         check(dgc_finish(1, 1, 0, path.c_str()) == 0, trace + ": " + err());
     }
     CHECK(count == 4);
-    // The eviction fixture end to end (releases, directory replacement, and
+    // The eviction trace end to end (releases, directory replacement, and
     // a two-target victim probe).
     Session s(evict_config, evict_trace);
     s.run_all();
@@ -282,7 +281,7 @@ void presets() {
 }
 
 void mutations() {
-    // Fixture: seq 0 cache 0 slot 0 becomes M dirty 0x1000; seq 1 READ hit;
+    // Test trace: seq 0 cache 0 slot 0 becomes M dirty 0x1000; seq 1 READ hit;
     // seq 3 ProbeS writes 0x1000 back; seq 4 makes the directory M for agent 1.
     expect_mismatch(0, [](Fake& f) { f.snap.caches[0].slots[0].state = CacheState::S; },
                     "cache 0 slot 0 state: rtl S model M");
@@ -334,7 +333,7 @@ void mutations() {
                     "probe 0: rtl ProbeS cache 0 line 0x1000 model ProbeI cache 0 line 0x1000");
     expect_mismatch(3, [](Fake& f) { std::get<1>(f.probes.at(0)) = 0x1040; },
                     "probe 0: rtl ProbeS cache 0 line 0x1040 model ProbeS cache 0 line 0x1000");
-    // Eviction fixture seq 3: the victim A is held by both caches, so ProbeI
+    // Eviction trace seq 3: the victim A is held by both caches, so ProbeI
     // goes to cache 0 and then cache 1 (the requester). Order is compared.
     expect_mismatch(3, [](Fake& f) {
         CHECK(f.probes.size() == 2);
@@ -347,11 +346,11 @@ void mutations() {
     // Narrow accesses: bytes above size, and any rdata on a WRITE, must be 0.
     const auto trace = write_file("narrow.trace", "DGTRACE 1\n0 0 WRITE 0x40 2 0xbeef -\n"
                                                   "1 0 READ 0x40 2 0xbeef -\n");
-    expect_mismatch(0, [](Fake& f) { f.rdata = 0x100; }, "read data byte 1", fixture_config, trace);
+    expect_mismatch(0, [](Fake& f) { f.rdata = 0x100; }, "read data byte 1", handoff_config, trace);
     expect_mismatch(1, [](Fake& f) { f.rdata |= 1ULL << 16; }, "read data byte 2: rtl 0x1 model 0x0",
-                    fixture_config, trace);
+                    handoff_config, trace);
     {
-        Session s(fixture_config, trace);
+        Session s(handoff_config, trace);
         unsigned seq, agent, op, has_value, peer;
         unsigned long long addr, size, value;
         CHECK(dgc_record(1, &seq, &agent, &op, &addr, &size, &value, &has_value, &peer) == 0);
@@ -389,7 +388,7 @@ void completeness() {
         {"counter dirty_writeback_lines.directory_replacement not reported",
          [](Fake& f) { f.skip_counter = "dirty_writeback_lines.directory_replacement"; }}};
     for (const auto& d : drops) {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         auto f = s.next();
         d.second(f);
         for (unsigned a = 0; a < 2; ++a) {
@@ -418,28 +417,28 @@ void completeness() {
     // Duplicates fail at the second report.
     const auto w = words(Bytes(64));
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         CHECK(dgc_cache_slot(0, 0, 0, 0, 0, w.data(), 64) == 0);
         expect_fail(dgc_cache_slot(0, 0, 0, 0, 0, w.data(), 64), "cache 0 slot 0 reported twice for seq 0");
     }
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         CHECK(dgc_cache_pointer(1, 0) == 0);
         expect_fail(dgc_cache_pointer(1, 0), "cache 1 pointer reported twice");
     }
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         CHECK(dgc_dir_entry(3, 0, 0, 0, 0) == 0);
         expect_fail(dgc_dir_entry(3, 0, 0, 0, 0), "directory slot 3 reported twice");
     }
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         CHECK(dgc_dir_pointer(0) == 0);
         expect_fail(dgc_dir_pointer(0), "directory pointer reported twice");
     }
     // Reports are per record: after seq 0 completes, seq 1 needs its own.
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         CHECK(s.submit(s.next()) == 0);
         expect_fail(dgc_complete(1, 0x1122334455667788ULL), "seq 1 cache 0 slot 0 not reported");
     }
@@ -451,127 +450,127 @@ void errors() {
     const auto w = words(Bytes(64));
 
     // Opening.
-    expect_fail(dgc_open("configs/none.yml", fixture_trace.c_str(), &n), "configs/none.yml: cannot open");
+    expect_fail(dgc_open("configs/none.yml", handoff_trace.c_str(), &n), "configs/none.yml: cannot open");
     expect_fail(dgc_record(0, &n, &n, &n, &v, &v, &v, &n, &n), "configs/none.yml: cannot open"); // sticky
-    expect_fail(dgc_open(fixture_trace.c_str(), fixture_trace.c_str(), &n), "configuration line");
-    expect_fail(dgc_open(fixture_config.c_str(), fixture_config.c_str(), &n), fixture_config + ": ");
-    auto text = read_file(fixture_config);
+    expect_fail(dgc_open(handoff_trace.c_str(), handoff_trace.c_str(), &n), "configuration line");
+    expect_fail(dgc_open(handoff_config.c_str(), handoff_config.c_str(), &n), handoff_config + ": ");
+    auto text = read_file(handoff_config);
     text.replace(text.find("mode: line"), 10, "mode: region");
     const auto region = write_file("region.yml", text);
-    expect_fail(dgc_open(region.c_str(), fixture_trace.c_str(), &n), "only line mode");
-    expect_fail(dgc_open(nullptr, fixture_trace.c_str(), &n), "null argument");
+    expect_fail(dgc_open(region.c_str(), handoff_trace.c_str(), &n), "only line mode");
+    expect_fail(dgc_open(nullptr, handoff_trace.c_str(), &n), "null argument");
     // A failed open leaves no run, and later calls repeat its error.
     expect_fail(dgc_open("", "", &n), "cannot open");
     expect_fail(dgc_complete(0, 0), "cannot open");
 
     // Out of order and out of range.
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         expect_fail(dgc_complete(1, 0), "expected seq 0, got 1");
         expect_fail(dgc_complete(0, 0), "expected seq 0, got 1"); // still the first error
     }
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         expect_fail(dgc_record(7, &n, &n, &n, &v, &v, &v, &n, &n), "index 7 out of range; trace has 7");
     }
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         expect_fail(dgc_finish(0, 0, 0, "x.json"), "0 of 7 records complete");
     }
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         expect_fail(dgc_config_field("scheduling", &v), "unknown config field scheduling");
     }
     // Invalid reports.
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         expect_fail(dgc_cache_slot(0, 0, 0, 0, 0, w.data(), 32), "nbytes 32 is not line_bytes 64");
     }
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         expect_fail(dgc_cache_slot(2, 0, 0, 0, 0, w.data(), 64), "cache 2 slot 0 out of range");
     }
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         expect_fail(dgc_cache_slot(0, 8, 0, 0, 0, w.data(), 64), "cache 0 slot 8 out of range");
     }
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         expect_fail(dgc_cache_slot(0, 0, 3, 0, 0, w.data(), 64), "invalid state 3");
     }
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         expect_fail(dgc_cache_slot(0, 0, 0, 2, 0, w.data(), 64), "or dirty 2");
     }
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         expect_fail(dgc_dir_entry(16, 0, 0, 0, 0), "directory slot 16 out of range");
     }
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         expect_fail(dgc_dir_entry(0, 1, 0x1000, 2, 4), "mask 0x4");
     }
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         expect_fail(dgc_mem_write(0x1001, w.data(), 64), "0x1001 is not an aligned line address");
     }
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         expect_fail(dgc_mem_write(0x10000, w.data(), 64), "0x10000 is not an aligned line address");
     }
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         expect_fail(dgc_probe(2, 0x1000, 0), "probe to agent 2 out of range");
     }
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         expect_fail(dgc_probe(0, 0x1004, 0), "probe line 0x1004 is not an aligned line address");
     }
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         expect_fail(dgc_probe(0, 0x1000, 2), "probe invalidate 2 is not 0 or 1");
     }
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         s.run_all();
         expect_fail(dgc_probe(0, 0x1000, 0), "all records are already complete");
     }
     // Counters and finishing.
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         expect_fail(dgc_counter("read_hits", 0), "unknown counter read_hits");
     }
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         CHECK(dgc_counter("read_ops", 3) == 0);
         expect_fail(dgc_counter("read_ops", 3), "counter read_ops reported twice");
     }
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         s.run_all();
         expect_fail(dgc_cache_pointer(0, 0), "all records are already complete");
     }
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         s.run_all();
         expect_fail(dgc_counter("read_ops", 3), "all records are already complete");
     }
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         s.run_all();
         expect_fail(dgc_mem_write(0x1000, w.data(), 64), "all records are already complete");
     }
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         expect_fail(dgc_cache_pointer(2, 0), "agent 2 out of range");
     }
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         const auto wide = words(Bytes(128));
         expect_fail(dgc_cache_slot(0, 0, 0, 0, 0, wide.data(), 128), "nbytes 128 is not line_bytes 64");
     }
     {
-        Session s(fixture_config, fixture_trace);
+        Session s(handoff_config, handoff_trace);
         s.run_all();
         const auto bad = env("DGC_DPI_TEST_DIR") + "/no-such-dir/result.json";
         expect_fail(dgc_finish(0, 0, 0, bad.c_str()), "cannot write the result");
@@ -579,14 +578,14 @@ void errors() {
     // A model failure comes back as a return code, labeled as the model's.
     {
         const auto trace = write_file("bad-read.trace", "DGTRACE 1\n0 0 READ 0x0 1 0x5 -\n");
-        Session s(fixture_config, trace);
+        Session s(handoff_config, trace);
         Fake f;
         f.rec = s.recs[0];
         f.snap = s.model.snapshot(); // cold state; the model fails before comparing
         expect_fail(s.submit(f), "seq 0 model failure (not an RTL mismatch): scoreboard: seq 0 read expectation");
     }
     // dgc_open recovers from any failure.
-    Session s(fixture_config, fixture_trace);
+    Session s(handoff_config, handoff_trace);
     s.run_all();
 }
 
@@ -594,7 +593,7 @@ void errors() {
 
 int main(int argc, char** argv) {
     const std::vector<std::pair<std::string, std::function<void()>>> tests{
-        {"fixture", fixture}, {"presets", presets}, {"mutations", mutations},
+        {"handoff", handoff}, {"presets", presets}, {"mutations", mutations},
         {"dont-care", dont_care}, {"completeness", completeness}, {"errors", errors}};
     unsigned ran = 0;
     for (const auto& test : tests) {

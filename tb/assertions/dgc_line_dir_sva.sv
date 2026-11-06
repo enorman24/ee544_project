@@ -1,16 +1,20 @@
 // Directory-side protocol assertions, bound into dgc_line_dir
 // (dgc_line_binds.sv). The DPI comparison checks stable state at each record's
-// completion; these check what happens between completions (decision 0003
-// section 5, plan stage 3). Every failure is $fatal. Messages print $sampled
-// values: an action block runs after the clock edge.
+// completion; these check what happens between completions. Every failure is
+// $fatal. Messages print $sampled values: an action block runs after the clock
+// edge.
+//
+// Every port is an input. Ports keep the name of the RTL signal they observe,
+// _o included, because the bind connects them with .* (DV guide "Bind
+// Statements"), so a renamed RTL port fails at compile time.
 //
 // - ready/valid stability on every directory channel (dgc_chan_sva);
-// - at most one cache drives req.valid (global serialization, 0003 section 4);
+// - at most one cache drives req.valid (global serialization);
 // - one active transaction: a request is accepted only when none is active;
 // - every dependent message echoes the active key {requester, id}; probe
 //   responses come from the probed cache and name it as responder;
 // - scope is LINE on grants, probes and probe responses; addresses aligned;
-// - fields a message doesn't use are zero (0003 section 1);
+// - fields a message doesn't use are zero;
 // - one probe at a time per target, no unsolicited probe response, and one
 //   ProbeDone per probe before a grant;
 // - one memory operation outstanding, answered with the matching opcode and
@@ -24,203 +28,289 @@
 module dgc_line_dir_sva
   import dgc_pkg::*;
 (
-  input logic              clk,
-  input logic              rst,
-  input logic [AGENTS-1:0] req_valid,
-  input logic [AGENTS-1:0] req_ready,
-  input req_t              req[AGENTS],
-  input logic [AGENTS-1:0] grant_valid,
-  input logic [AGENTS-1:0] grant_ready,
-  input grant_t            grant[AGENTS],
-  input logic [AGENTS-1:0] probe_valid,
-  input logic [AGENTS-1:0] probe_ready,
-  input probe_t            probe[AGENTS],
-  input logic [AGENTS-1:0] presp_valid,
-  input logic [AGENTS-1:0] presp_ready,
-  input presp_t            presp[AGENTS],
-  input logic [AGENTS-1:0] commit_valid,
-  input logic [AGENTS-1:0] commit_ready,
-  input commit_t           commit[AGENTS],
-  input logic [AGENTS-1:0] cack_valid,
-  input logic [AGENTS-1:0] cack_ready,
-  input commit_ack_t       cack[AGENTS],
-  input logic              mem_req_valid,
-  input logic              mem_req_ready,
-  input mem_req_t          mem_req,
-  input logic              mem_resp_valid,
-  input logic              mem_resp_ready,
-  input mem_resp_t         mem_resp,
-  // The active transaction and its directory entry (bound from tx and the
+  // verilog_lint: waive-start port-name-suffix (inputs named after RTL outputs; see above)
+  input logic              clk_i,
+  input logic              rst_ni,
+  input logic [AGENTS-1:0] req_valid_i,
+  input logic [AGENTS-1:0] req_ready_o,
+  input req_t              req_i[AGENTS],
+  input logic [AGENTS-1:0] grant_valid_o,
+  input logic [AGENTS-1:0] grant_ready_i,
+  input grant_t            grant_o[AGENTS],
+  input logic [AGENTS-1:0] probe_valid_o,
+  input logic [AGENTS-1:0] probe_ready_i,
+  input probe_t            probe_o[AGENTS],
+  input logic [AGENTS-1:0] presp_valid_i,
+  input logic [AGENTS-1:0] presp_ready_o,
+  input presp_t            presp_i[AGENTS],
+  input logic [AGENTS-1:0] commit_valid_i,
+  input logic [AGENTS-1:0] commit_ready_o,
+  input commit_t           commit_i[AGENTS],
+  input logic [AGENTS-1:0] cack_valid_o,
+  input logic [AGENTS-1:0] cack_ready_i,
+  input commit_ack_t       cack_o[AGENTS],
+  input logic              mem_req_valid_o,
+  input logic              mem_req_ready_i,
+  input mem_req_t          mem_req_o,
+  input logic              mem_resp_valid_i,
+  input logic              mem_resp_ready_o,
+  input mem_resp_t         mem_resp_i,
+  // The active transaction and its directory entry (bound from tx_q and the
   // arrays).
-  input logic              tx_valid,
-  input agent_t            tx_requester,
-  input id_t               tx_id,
-  input addr_t             tx_line,
-  input dir_state_e        tx_new_state,
-  input logic [AGENTS-1:0] tx_new_mask,
-  input dir_state_e        entry_state,
-  input logic [AGENTS-1:0] entry_mask
+  input logic              tx_valid_i,
+  input agent_t            tx_requester_i,
+  input id_t               tx_id_i,
+  input addr_t             tx_line_i,
+  input dir_state_e        tx_new_state_i,
+  input logic [AGENTS-1:0] tx_new_mask_i,
+  input dir_state_e        entry_state_i,
+  input logic [AGENTS-1:0] entry_mask_i
+  // verilog_lint: waive-stop port-name-suffix
 );
   function automatic logic aligned(addr_t a);
     return (a & addr_t'(LINE_BYTES - 1)) == '0;
   endfunction
 
   // ---- Tracking ----
-  logic [AGENTS-1:0] probe_pend;  // probe accepted, its ProbeDone not yet
-  logic mem_pend;                 // memory request accepted, response not yet
-  mem_op_e mem_op;                // that request's opcode and line
-  addr_t mem_line;
-  logic wb_pend;                  // dirty payload accepted, MemWrite not yet
-  addr_t wb_line;
-  line_data_t wb_data;
-  logic await_commit;             // MemRead accepted, Commit not yet
+  logic [AGENTS-1:0] probe_pend_q;  // probe accepted, its ProbeDone not yet
+  logic mem_pend_q;                 // memory request accepted, response not yet
+  mem_op_e mem_op_q;                // that request's opcode and line
+  addr_t mem_line_q;
+  logic wb_pend_q;                  // dirty payload accepted, MemWrite not yet
+  addr_t wb_line_q;
+  line_data_t wb_data_q;
+  logic await_commit_q;             // MemRead accepted, Commit not yet
 
-  always_ff @(posedge clk) begin
-    if (rst) begin
-      probe_pend <= '0;
-      mem_pend <= 1'b0;
-      mem_op <= MEM_READ;
-      mem_line <= '0;
-      wb_pend <= 1'b0;
-      wb_line <= '0;
-      wb_data <= '0;
-      await_commit <= 1'b0;
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      probe_pend_q <= '0;
+      mem_pend_q <= 1'b0;
+      mem_op_q <= MEM_READ;
+      mem_line_q <= '0;
+      wb_pend_q <= 1'b0;
+      wb_line_q <= '0;
+      wb_data_q <= '0;
+      await_commit_q <= 1'b0;
     end else begin
       for (int a = 0; a < AGENTS; a++) begin
-        if (probe_valid[a] && probe_ready[a]) probe_pend[a] <= 1'b1;
-        if (presp_valid[a] && presp_ready[a] && presp[a].op == PROBE_DONE) probe_pend[a] <= 1'b0;
-        if (presp_valid[a] && presp_ready[a] && presp[a].op == PROBE_DATA) begin
-          wb_pend <= 1'b1;
-          wb_line <= presp[a].addr;
-          wb_data <= presp[a].data;
+        if (probe_valid_o[a] && probe_ready_i[a]) begin
+          probe_pend_q[a] <= 1'b1;
         end
-        if (req_valid[a] && req_ready[a] && req[a].op == PUT_M) begin
-          wb_pend <= 1'b1;
-          wb_line <= req[a].line;
-          wb_data <= req[a].data;
+        if (presp_valid_i[a] && presp_ready_o[a] && presp_i[a].op == PROBE_DONE) begin
+          probe_pend_q[a] <= 1'b0;
+        end
+        if (presp_valid_i[a] && presp_ready_o[a] && presp_i[a].op == PROBE_DATA) begin
+          wb_pend_q <= 1'b1;
+          wb_line_q <= presp_i[a].addr;
+          wb_data_q <= presp_i[a].data;
+        end
+        if (req_valid_i[a] && req_ready_o[a] && req_i[a].op == PUT_M) begin
+          wb_pend_q <= 1'b1;
+          wb_line_q <= req_i[a].line;
+          wb_data_q <= req_i[a].data;
         end
       end
-      if (mem_req_valid && mem_req_ready) begin
-        mem_pend <= 1'b1;
-        mem_op <= mem_req.op;
-        mem_line <= mem_req.line;
-        if (mem_req.op == MEM_WRITE) wb_pend <= 1'b0;
-        if (mem_req.op == MEM_READ) await_commit <= 1'b1;
+      if (mem_req_valid_o && mem_req_ready_i) begin
+        mem_pend_q <= 1'b1;
+        mem_op_q <= mem_req_o.op;
+        mem_line_q <= mem_req_o.line;
+        if (mem_req_o.op == MEM_WRITE) begin
+          wb_pend_q <= 1'b0;
+        end
+        if (mem_req_o.op == MEM_READ) begin
+          await_commit_q <= 1'b1;
+        end
       end
-      if (mem_resp_valid && mem_resp_ready) mem_pend <= 1'b0;
-      if (|(commit_valid & commit_ready)) await_commit <= 1'b0;
+      if (mem_resp_valid_i && mem_resp_ready_o) begin
+        mem_pend_q <= 1'b0;
+      end
+      if (|(commit_valid_i & commit_ready_o)) begin
+        await_commit_q <= 1'b0;
+      end
     end
   end
 
-  default clocking @(posedge clk); endclocking
-  default disable iff (rst);
+  default clocking @(posedge clk_i); endclocking
+  default disable iff (!rst_ni);
 
   // ---- Channels ----
   for (genvar a = 0; a < AGENTS; a++) begin : g_agent
-    dgc_chan_sva #(.W($bits(req_t)), .NAME("req")) u_req (
-      .clk, .rst, .valid(req_valid[a]), .ready(req_ready[a]), .payload(req[a]));
-    dgc_chan_sva #(.W($bits(grant_t)), .NAME("grant")) u_grant (
-      .clk, .rst, .valid(grant_valid[a]), .ready(grant_ready[a]), .payload(grant[a]));
-    dgc_chan_sva #(.W($bits(probe_t)), .NAME("probe")) u_probe (
-      .clk, .rst, .valid(probe_valid[a]), .ready(probe_ready[a]), .payload(probe[a]));
-    dgc_chan_sva #(.W($bits(presp_t)), .NAME("probe_resp")) u_presp (
-      .clk, .rst, .valid(presp_valid[a]), .ready(presp_ready[a]), .payload(presp[a]));
-    dgc_chan_sva #(.W($bits(commit_t)), .NAME("commit")) u_commit (
-      .clk, .rst, .valid(commit_valid[a]), .ready(commit_ready[a]), .payload(commit[a]));
-    dgc_chan_sva #(.W($bits(commit_ack_t)), .NAME("commit_ack")) u_cack (
-      .clk, .rst, .valid(cack_valid[a]), .ready(cack_ready[a]), .payload(cack[a]));
+    dgc_chan_sva #(
+      .Width($bits(req_t)),
+      .Name ("req")
+    ) u_req (
+      .clk_i,
+      .rst_ni,
+      .valid_i  (req_valid_i[a]),
+      .ready_i  (req_ready_o[a]),
+      .payload_i(req_i[a])
+    );
+    dgc_chan_sva #(
+      .Width($bits(grant_t)),
+      .Name ("grant")
+    ) u_grant (
+      .clk_i,
+      .rst_ni,
+      .valid_i  (grant_valid_o[a]),
+      .ready_i  (grant_ready_i[a]),
+      .payload_i(grant_o[a])
+    );
+    dgc_chan_sva #(
+      .Width($bits(probe_t)),
+      .Name ("probe")
+    ) u_probe (
+      .clk_i,
+      .rst_ni,
+      .valid_i  (probe_valid_o[a]),
+      .ready_i  (probe_ready_i[a]),
+      .payload_i(probe_o[a])
+    );
+    dgc_chan_sva #(
+      .Width($bits(presp_t)),
+      .Name ("probe_resp")
+    ) u_presp (
+      .clk_i,
+      .rst_ni,
+      .valid_i  (presp_valid_i[a]),
+      .ready_i  (presp_ready_o[a]),
+      .payload_i(presp_i[a])
+    );
+    dgc_chan_sva #(
+      .Width($bits(commit_t)),
+      .Name ("commit")
+    ) u_commit (
+      .clk_i,
+      .rst_ni,
+      .valid_i  (commit_valid_i[a]),
+      .ready_i  (commit_ready_o[a]),
+      .payload_i(commit_i[a])
+    );
+    dgc_chan_sva #(
+      .Width($bits(commit_ack_t)),
+      .Name ("commit_ack")
+    ) u_cack (
+      .clk_i,
+      .rst_ni,
+      .valid_i  (cack_valid_o[a]),
+      .ready_i  (cack_ready_i[a]),
+      .payload_i(cack_o[a])
+    );
 
-    a_req_fields: assert property (req_valid[a] |->
-        req[a].requester == agent_t'(a) && aligned(req[a].line) && (req[a].op == PUT_M || req[a].data == '0))
-      else $fatal(1, "req from cache %0d: op %0d requester %0d line 0x%h, data must be 0 unless PutM", a,
-                  $sampled(req[a].op), $sampled(req[a].requester), $sampled(req[a].line));
-    a_probe_key: assert property (probe_valid[a] |->
-        tx_valid && probe[a].requester == tx_requester && probe[a].id == tx_id &&
-        probe[a].scope == SCOPE_LINE && aligned(probe[a].base))
+    ReqFields_A: assert property (req_valid_i[a] |->
+        req_i[a].requester == agent_t'(a) && aligned(req_i[a].line) &&
+        (req_i[a].op == PUT_M || req_i[a].data == '0))
+      else $fatal(1, "req from cache %0d: op %0d requester %0d line 0x%h, nonzero data needs PutM",
+                  a, $sampled(req_i[a].op), $sampled(req_i[a].requester), $sampled(req_i[a].line));
+    ProbeKey_A: assert property (probe_valid_o[a] |->
+        tx_valid_i && probe_o[a].requester == tx_requester_i && probe_o[a].id == tx_id_i &&
+        probe_o[a].scope == SCOPE_LINE && aligned(probe_o[a].base))
       else $fatal(1, "probe to cache %0d: key %0d:%0d, active %0d:%0d, base 0x%h", a,
-                  $sampled(probe[a].requester), $sampled(probe[a].id), $sampled(tx_requester),
-                  $sampled(tx_id), $sampled(probe[a].base));
-    a_probe_once: assert property (probe_valid[a] |-> !probe_pend[a])
+                  $sampled(probe_o[a].requester), $sampled(probe_o[a].id),
+                  $sampled(tx_requester_i), $sampled(tx_id_i), $sampled(probe_o[a].base));
+    ProbeOnce_A: assert property (probe_valid_o[a] |-> !probe_pend_q[a])
       else $fatal(1, "second probe to cache %0d before its ProbeDone", a);
-    a_presp_solicited: assert property (presp_valid[a] |-> probe_pend[a])
+    PrespSolicited_A: assert property (presp_valid_i[a] |-> probe_pend_q[a])
       else $fatal(1, "probe response from cache %0d without a probe", a);
-    a_presp_key: assert property (presp_valid[a] && presp_ready[a] |->
-        presp[a].requester == tx_requester && presp[a].id == tx_id && presp[a].responder == agent_t'(a) &&
-        presp[a].scope == SCOPE_LINE && aligned(presp[a].addr) &&
-        (presp[a].op == PROBE_DATA || presp[a].data == '0))
-      else $fatal(1, "probe response from cache %0d: op %0d key %0d:%0d responder %0d, active %0d:%0d", a,
-                  $sampled(presp[a].op), $sampled(presp[a].requester), $sampled(presp[a].id),
-                  $sampled(presp[a].responder), $sampled(tx_requester), $sampled(tx_id));
-    a_presp_one_payload: assert property (presp_valid[a] && presp_ready[a] |-> !wb_pend && !mem_pend)
+    PrespKey_A: assert property (presp_valid_i[a] && presp_ready_o[a] |->
+        presp_i[a].requester == tx_requester_i && presp_i[a].id == tx_id_i &&
+        presp_i[a].responder == agent_t'(a) && presp_i[a].scope == SCOPE_LINE &&
+        aligned(presp_i[a].addr) && (presp_i[a].op == PROBE_DATA || presp_i[a].data == '0))
+      else $fatal(1, "probe resp from cache %0d: op %0d key %0d:%0d responder %0d, active %0d:%0d",
+                  a, $sampled(presp_i[a].op), $sampled(presp_i[a].requester),
+                  $sampled(presp_i[a].id), $sampled(presp_i[a].responder),
+                  $sampled(tx_requester_i), $sampled(tx_id_i));
+    PrespOnePayload_A: assert property (presp_valid_i[a] && presp_ready_o[a] |->
+        !wb_pend_q && !mem_pend_q)
       else $fatal(1, "probe response accepted from cache %0d while a memory write is pending", a);
-    a_grant_key: assert property (grant_valid[a] |->
-        tx_valid && agent_t'(a) == tx_requester && grant[a].requester == tx_requester &&
-        grant[a].id == tx_id && grant[a].line == tx_line && grant[a].scope == SCOPE_LINE &&
-        (grant[a].op != RELEASE_ACK || grant[a].data == '0))
-      else $fatal(1, "grant to cache %0d: op %0d key %0d:%0d line 0x%h, active %0d:%0d line 0x%h", a,
-                  $sampled(grant[a].op), $sampled(grant[a].requester), $sampled(grant[a].id),
-                  $sampled(grant[a].line), $sampled(tx_requester), $sampled(tx_id), $sampled(tx_line));
-    a_commit_key: assert property (commit_valid[a] && commit_ready[a] |->
-        agent_t'(a) == tx_requester && commit[a].requester == tx_requester && commit[a].id == tx_id &&
-        commit[a].line == tx_line)
+    GrantKey_A: assert property (grant_valid_o[a] |->
+        tx_valid_i && agent_t'(a) == tx_requester_i && grant_o[a].requester == tx_requester_i &&
+        grant_o[a].id == tx_id_i && grant_o[a].line == tx_line_i &&
+        grant_o[a].scope == SCOPE_LINE && (grant_o[a].op != RELEASE_ACK || grant_o[a].data == '0))
+      else $fatal(1, "grant to cache %0d: op %0d key %0d:%0d line 0x%h, active %0d:%0d line 0x%h",
+                  a, $sampled(grant_o[a].op), $sampled(grant_o[a].requester),
+                  $sampled(grant_o[a].id), $sampled(grant_o[a].line),
+                  $sampled(tx_requester_i), $sampled(tx_id_i), $sampled(tx_line_i));
+    CommitKey_A: assert property (commit_valid_i[a] && commit_ready_o[a] |->
+        agent_t'(a) == tx_requester_i && commit_i[a].requester == tx_requester_i &&
+        commit_i[a].id == tx_id_i && commit_i[a].line == tx_line_i)
       else $fatal(1, "Commit from cache %0d: key %0d:%0d line 0x%h, active %0d:%0d line 0x%h", a,
-                  $sampled(commit[a].requester), $sampled(commit[a].id), $sampled(commit[a].line),
-                  $sampled(tx_requester), $sampled(tx_id), $sampled(tx_line));
-    a_cack_key: assert property (cack_valid[a] |->
-        agent_t'(a) == tx_requester && cack[a].requester == tx_requester && cack[a].id == tx_id &&
-        cack[a].line == tx_line)
+                  $sampled(commit_i[a].requester), $sampled(commit_i[a].id),
+                  $sampled(commit_i[a].line), $sampled(tx_requester_i), $sampled(tx_id_i),
+                  $sampled(tx_line_i));
+    CackKey_A: assert property (cack_valid_o[a] |->
+        agent_t'(a) == tx_requester_i && cack_o[a].requester == tx_requester_i &&
+        cack_o[a].id == tx_id_i && cack_o[a].line == tx_line_i)
       else $fatal(1, "CommitAck to cache %0d: key %0d:%0d line 0x%h, active %0d:%0d line 0x%h", a,
-                  $sampled(cack[a].requester), $sampled(cack[a].id), $sampled(cack[a].line),
-                  $sampled(tx_requester), $sampled(tx_id), $sampled(tx_line));
+                  $sampled(cack_o[a].requester), $sampled(cack_o[a].id), $sampled(cack_o[a].line),
+                  $sampled(tx_requester_i), $sampled(tx_id_i), $sampled(tx_line_i));
   end
 
-  dgc_chan_sva #(.W($bits(mem_req_t)), .NAME("mem_req")) u_mem_req (
-    .clk, .rst, .valid(mem_req_valid), .ready(mem_req_ready), .payload(mem_req));
-  dgc_chan_sva #(.W($bits(mem_resp_t)), .NAME("mem_resp")) u_mem_resp (
-    .clk, .rst, .valid(mem_resp_valid), .ready(mem_resp_ready), .payload(mem_resp));
+  dgc_chan_sva #(
+    .Width($bits(mem_req_t)),
+    .Name ("mem_req")
+  ) u_mem_req (
+    .clk_i,
+    .rst_ni,
+    .valid_i  (mem_req_valid_o),
+    .ready_i  (mem_req_ready_i),
+    .payload_i(mem_req_o)
+  );
+  dgc_chan_sva #(
+    .Width($bits(mem_resp_t)),
+    .Name ("mem_resp")
+  ) u_mem_resp (
+    .clk_i,
+    .rst_ni,
+    .valid_i  (mem_resp_valid_i),
+    .ready_i  (mem_resp_ready_o),
+    .payload_i(mem_resp_i)
+  );
 
   // ---- Transactions ----
-  a_one_requester: assert property ($onehot0(req_valid))
-    else $fatal(1, "two caches drive req.valid at once: %b", $sampled(req_valid));
-  a_one_transaction: assert property (|(req_valid & req_ready) |-> !tx_valid)
-    else $fatal(1, "request accepted while transaction %0d:%0d is active", $sampled(tx_requester),
-                $sampled(tx_id));
-  a_grant_after_probes: assert property (|grant_valid |-> probe_pend == '0 && !mem_pend && !wb_pend)
+  OneRequester_A: assert property ($onehot0(req_valid_i))
+    else $fatal(1, "two caches drive req.valid at once: %b", $sampled(req_valid_i));
+  OneTransaction_A: assert property (|(req_valid_i & req_ready_o) |-> !tx_valid_i)
+    else $fatal(1, "request accepted while transaction %0d:%0d is active",
+                $sampled(tx_requester_i), $sampled(tx_id_i));
+  GrantAfterProbes_A: assert property (|grant_valid_o |->
+      probe_pend_q == '0 && !mem_pend_q && !wb_pend_q)
     else $fatal(1, "grant/ReleaseAck with probes %b, memory %0d or a writeback %0d pending",
-                $sampled(probe_pend), $sampled(mem_pend), $sampled(wb_pend));
+                $sampled(probe_pend_q), $sampled(mem_pend_q), $sampled(wb_pend_q));
   // Protocol: "On Commit acceptance the directory publishes the new stable
   // state". The entry is final once MemRead is accepted (probes, writebacks
   // and allocation are done), so it must not change until Commit, and must
   // equal the proposal right after.
-  a_publish_not_early: assert property (await_commit && !(|(commit_valid & commit_ready)) |=>
-      $stable(entry_state) && $stable(entry_mask))
-    else $fatal(1, "directory entry for 0x%h changed before Commit", $sampled(tx_line));
-  a_publish_at_commit: assert property (|(commit_valid & commit_ready) |=>
-      entry_state == $past(tx_new_state) && entry_mask == $past(tx_new_mask))
-    else $fatal(1, "directory entry for 0x%h not published at Commit: state %0d mask %b", $sampled(tx_line),
-                $sampled(entry_state), $sampled(entry_mask));
+  PublishNotEarly_A: assert property (await_commit_q && !(|(commit_valid_i & commit_ready_o)) |=>
+      $stable(entry_state_i) && $stable(entry_mask_i))
+    else $fatal(1, "directory entry for 0x%h changed before Commit", $sampled(tx_line_i));
+  PublishAtCommit_A: assert property (|(commit_valid_i & commit_ready_o) |=>
+      entry_state_i == $past(tx_new_state_i) && entry_mask_i == $past(tx_new_mask_i))
+    else $fatal(1, "directory entry for 0x%h not published at Commit: state %0d mask %b",
+                $sampled(tx_line_i), $sampled(entry_state_i), $sampled(entry_mask_i));
 
   // ---- Memory ----
-  a_one_mem_op: assert property (mem_req_valid |-> !mem_pend)
+  OneMemOp_A: assert property (mem_req_valid_o |-> !mem_pend_q)
     else $fatal(1, "second memory request while one is outstanding");
-  a_mem_key: assert property (mem_req_valid |->
-      tx_valid && mem_req.requester == tx_requester && mem_req.id == tx_id && aligned(mem_req.line) &&
-      (mem_req.op == MEM_WRITE || mem_req.data == '0))
-    else $fatal(1, "memory request op %0d key %0d:%0d line 0x%h, active %0d:%0d", $sampled(mem_req.op),
-                $sampled(mem_req.requester), $sampled(mem_req.id), $sampled(mem_req.line),
-                $sampled(tx_requester), $sampled(tx_id));
-  a_mem_write_payload: assert property (mem_req_valid && mem_req.op == MEM_WRITE |->
-      wb_pend && mem_req.line == wb_line && mem_req.data == wb_data)
+  MemKey_A: assert property (mem_req_valid_o |->
+      tx_valid_i && mem_req_o.requester == tx_requester_i && mem_req_o.id == tx_id_i &&
+      aligned(mem_req_o.line) && (mem_req_o.op == MEM_WRITE || mem_req_o.data == '0))
+    else $fatal(1, "memory request op %0d key %0d:%0d line 0x%h, active %0d:%0d",
+                $sampled(mem_req_o.op), $sampled(mem_req_o.requester), $sampled(mem_req_o.id),
+                $sampled(mem_req_o.line), $sampled(tx_requester_i), $sampled(tx_id_i));
+  MemWritePayload_A: assert property (mem_req_valid_o && mem_req_o.op == MEM_WRITE |->
+      wb_pend_q && mem_req_o.line == wb_line_q && mem_req_o.data == wb_data_q)
     else $fatal(1, "MemWrite 0x%h does not carry the accepted dirty payload (line 0x%h)",
-                $sampled(mem_req.line), $sampled(wb_line));
-  a_mem_read_line: assert property (mem_req_valid && mem_req.op == MEM_READ |-> mem_req.line == tx_line && !wb_pend)
-    else $fatal(1, "MemRead 0x%h, active line 0x%h, writeback pending %0d", $sampled(mem_req.line),
-                $sampled(tx_line), $sampled(wb_pend));
-  a_mem_resp_match: assert property (mem_resp_valid |->
-      mem_pend && mem_resp.requester == tx_requester && mem_resp.id == tx_id && mem_resp.line == mem_line &&
-      mem_resp.op == (mem_op == MEM_WRITE ? MEM_ACK : MEM_DATA) &&
-      (mem_resp.op == MEM_DATA || mem_resp.data == '0))
+                $sampled(mem_req_o.line), $sampled(wb_line_q));
+  MemReadLine_A: assert property (mem_req_valid_o && mem_req_o.op == MEM_READ |->
+      mem_req_o.line == tx_line_i && !wb_pend_q)
+    else $fatal(1, "MemRead 0x%h, active line 0x%h, writeback pending %0d",
+                $sampled(mem_req_o.line), $sampled(tx_line_i), $sampled(wb_pend_q));
+  MemRespMatch_A: assert property (mem_resp_valid_i |->
+      mem_pend_q && mem_resp_i.requester == tx_requester_i && mem_resp_i.id == tx_id_i &&
+      mem_resp_i.line == mem_line_q &&
+      mem_resp_i.op == (mem_op_q == MEM_WRITE ? MEM_ACK : MEM_DATA) &&
+      (mem_resp_i.op == MEM_DATA || mem_resp_i.data == '0))
     else $fatal(1, "memory response op %0d key %0d:%0d line 0x%h does not answer op %0d line 0x%h",
-                $sampled(mem_resp.op), $sampled(mem_resp.requester), $sampled(mem_resp.id),
-                $sampled(mem_resp.line), $sampled(mem_op), $sampled(mem_line));
+                $sampled(mem_resp_i.op), $sampled(mem_resp_i.requester), $sampled(mem_resp_i.id),
+                $sampled(mem_resp_i.line), $sampled(mem_op_q), $sampled(mem_line_q));
 endmodule

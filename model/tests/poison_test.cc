@@ -50,8 +50,7 @@ void arm(unsigned long n) { countdown = n; }
 void disarm() { countdown = 0; }
 
 Config geometry(std::uint64_t cache, std::uint64_t directory) {
-    return {1, Mode::Line, 2, 32, 65536, 64, 4, cache, directory, 4,
-            "global_serial", "round_robin", "zero", 0};
+    return {Mode::Line, 65536, 64, 4, cache, directory, 4, 0};
 }
 TraceRecord read(std::uint32_t seq, std::uint32_t agent, std::uint64_t address = 0x1000,
                  std::uint64_t size = 8) {

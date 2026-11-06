@@ -1,6 +1,6 @@
-// Shared widths, enums and per-channel message structs for the line-mode RTL
-// (decision 0003). Widths come from the generated dgc_cfg_pkg, which must be
-// compiled first. Fields a message doesn't use are driven to zero.
+// Shared widths, enums and per-channel message structs for the line-mode RTL.
+// Line size comes from the generated dgc_cfg_pkg, which must be compiled first.
+// Fields a message doesn't use are driven to zero.
 //
 // Conventions:
 // - Addresses are full aligned byte addresses (ADDR_W bits).
@@ -8,22 +8,27 @@
 // - requester plus id is the transaction key; every dependent message echoes
 //   the directory's active transaction key.
 // - Opcode and state enums are 3 bits so later messages and transient states
-//   fit without resizing ports (0002). scope is 1 bit (0003).
+//   fit without resizing ports. scope is 1 bit.
+// - Protocol enum values stay ALL_CAPS, which the lowRISC guide allows for fixed
+//   encodings; FSM states in the controllers are UpperCamelCase.
+//
+// Exception to the lowRISC guide: generated dgc_cfg_pkg uses localparam and a
+// 2-state cfg_mode_e. It holds only elaboration constants, and its text is pinned
+// by the dgc_cfg_sv expected-output test.
 package dgc_pkg;
 
   // ---- Widths ----
-  localparam int ADDR_W = int'(dgc_cfg_pkg::CFG_ADDRESS_BITS);
-  localparam int LINE_BYTES = int'(dgc_cfg_pkg::CFG_LINE_BYTES);
-  localparam int DATA_W = 8 * LINE_BYTES;
-  localparam int OFFSET_W = $clog2(LINE_BYTES);  // low address bits that must be zero
-  localparam int AGENTS = int'(dgc_cfg_pkg::CFG_AGENT_COUNT);
-  localparam int AGENT_W = (AGENTS > 1) ? $clog2(AGENTS) : 1;
-  localparam int ID_W = 32;    // protocol: 32-bit per-requester transaction IDs
-  localparam int SEQ_W = 32;   // trace seq (uint32 in the model)
-  localparam int WORD_W = 64;  // op channel data: up to 8 bytes
-  // A HANDOFF size is a byte count up to memory_bytes, which may be 2^32
-  // (trace format), so it needs one more bit than an address.
-  localparam int SIZE_W = ADDR_W + 1;
+  parameter int ADDR_W = 32;  // protocol: 32-bit byte addresses
+  parameter int LINE_BYTES = int'(dgc_cfg_pkg::CFG_LINE_BYTES);
+  parameter int DATA_W = 8 * LINE_BYTES;
+  parameter int OFFSET_W = $clog2(LINE_BYTES);  // low address bits that must be zero
+  parameter int AGENTS = 2;   // protocol: CPU 0 and accelerator 1
+  parameter int AGENT_W = $clog2(AGENTS);
+  parameter int ID_W = 32;    // protocol: 32-bit per-requester transaction IDs
+  parameter int SEQ_W = 32;   // trace seq (uint32 in the model)
+  parameter int WORD_W = 64;  // op channel data: up to 8 bytes
+  // A HANDOFF size is a byte count up to memory_bytes, at most 2^31, so it fits.
+  parameter int SIZE_W = ADDR_W;
 
   typedef logic [AGENT_W-1:0] agent_t;
   typedef logic [ID_W-1:0] id_t;
@@ -34,18 +39,54 @@ package dgc_pkg;
   // op_e, cache_state_e and dir_state_e use the C++ model's enum values
   // (dgc::Op, dgc::CacheState, dgc::DirectoryState), so DPI can pass them as
   // plain integers.
-  typedef enum logic [2:0] {GET_S = 3'd0, GET_M = 3'd1, PUT_S = 3'd2, PUT_M = 3'd3} req_op_e;
-  typedef enum logic [2:0] {GRANT_S = 3'd0, GRANT_M = 3'd1, RELEASE_ACK = 3'd2} grant_op_e;
-  typedef enum logic [2:0] {PROBE_S = 3'd0, PROBE_I = 3'd1} probe_op_e;
-  typedef enum logic [2:0] {PROBE_DATA = 3'd0, PROBE_DONE = 3'd1} presp_op_e;
-  typedef enum logic [2:0] {MEM_READ = 3'd0, MEM_WRITE = 3'd1} mem_op_e;
-  typedef enum logic [2:0] {MEM_DATA = 3'd0, MEM_ACK = 3'd1} mem_resp_op_e;
-  typedef enum logic [2:0] {OP_READ = 3'd0, OP_WRITE = 3'd1, OP_HANDOFF = 3'd2} op_e;
-  typedef enum logic {SCOPE_LINE = 1'b0, SCOPE_REGION = 1'b1} scope_e;
-  typedef enum logic [2:0] {CACHE_I = 3'd0, CACHE_S = 3'd1, CACHE_M = 3'd2} cache_state_e;
-  typedef enum logic [2:0] {DIR_U = 3'd0, DIR_S = 3'd1, DIR_M = 3'd2} dir_state_e;
+  typedef enum logic [2:0] {
+    GET_S = 3'd0,
+    GET_M = 3'd1,
+    PUT_S = 3'd2,
+    PUT_M = 3'd3
+  } req_op_e;
+  typedef enum logic [2:0] {
+    GRANT_S = 3'd0,
+    GRANT_M = 3'd1,
+    RELEASE_ACK = 3'd2
+  } grant_op_e;
+  typedef enum logic [2:0] {
+    PROBE_S = 3'd0,
+    PROBE_I = 3'd1
+  } probe_op_e;
+  typedef enum logic [2:0] {
+    PROBE_DATA = 3'd0,
+    PROBE_DONE = 3'd1
+  } presp_op_e;
+  typedef enum logic [2:0] {
+    MEM_READ = 3'd0,
+    MEM_WRITE = 3'd1
+  } mem_op_e;
+  typedef enum logic [2:0] {
+    MEM_DATA = 3'd0,
+    MEM_ACK = 3'd1
+  } mem_resp_op_e;
+  typedef enum logic [2:0] {
+    OP_READ = 3'd0,
+    OP_WRITE = 3'd1,
+    OP_HANDOFF = 3'd2
+  } op_e;
+  typedef enum logic {
+    SCOPE_LINE = 1'b0,
+    SCOPE_REGION = 1'b1
+  } scope_e;
+  typedef enum logic [2:0] {
+    CACHE_I = 3'd0,
+    CACHE_S = 3'd1,
+    CACHE_M = 3'd2
+  } cache_state_e;
+  typedef enum logic [2:0] {
+    DIR_U = 3'd0,
+    DIR_S = 3'd1,
+    DIR_M = 3'd2
+  } dir_state_e;
 
-  // ---- Protocol channels (0003 section 1) ----
+  // ---- Protocol channels ----
   // Commit and CommitAck each have one message type, so their structs carry
   // no opcode.
 
@@ -62,7 +103,7 @@ package dgc_pkg;
   // whether the permission covers the target's region (a coarse unit in dual
   // mode, where the requester then promotes its other S lines in that region)
   // or only the line; line RTL always drives LINE. line is the target line in
-  // both cases (0003, amended 2026-11-01).
+  // both cases.
   typedef struct packed {
     grant_op_e op;
     agent_t requester;
@@ -141,11 +182,11 @@ package dgc_pkg;
     logic [WORD_W-1:0] rdata;
   } op_done_t;
 
-  // ---- Measurement events (not protocol messages; plan stage 3) ----
+  // ---- Measurement events (not protocol messages) ----
   // One-cycle pulses, true in the cycle of the accepted handshake or state
   // change they count. dgc_line_counters turns them into the metrics.md line
   // diagnostic counters. A probe carries no cause, so a cache's probe
-  // invalidation takes its cause from dir_ev_t.repl in the same cycle.
+  // invalidation takes its cause from dir_ev_t.replacement in the same cycle.
 
   typedef struct packed {
     logic op_read, op_write, op_handoff;           // op_done accepted
@@ -160,11 +201,10 @@ package dgc_pkg;
     logic release_lookup;  // PutS or PutM accepted
     logic mem_read;        // MemRead accepted
     logic mem_write;       // MemWrite accepted
-    logic wb_probe;        // ProbeData accepted; cause from repl
+    logic wb_probe;        // ProbeData accepted; cause from replacement
     logic wb_put;          // PutM accepted (cause cache_replacement)
-    logic repl;            // level: the probes in flight remove a replaced
-                           // directory entry (cause directory_replacement);
-                           // otherwise they serve the demand (coherence)
+    // Probes remove a replaced directory entry; otherwise they serve the demand.
+    logic replacement;
   } dir_ev_t;
 
 endpackage

@@ -21,8 +21,7 @@ void check(bool condition, const std::string& text) {
 #define CHECK(condition) check((condition), #condition)
 
 Config geometry(std::uint64_t cache = 2, std::uint64_t directory = 4) {
-    return {1, Mode::Line, 2, 32, 65536, 64, 4, cache, directory, 4,
-            "global_serial", "round_robin", "zero", 0};
+    return {Mode::Line, 65536, 64, 4, cache, directory, 4, 0};
 }
 TraceRecord read(std::uint32_t seq, std::uint32_t agent, std::uint64_t address = 0x1000,
                  std::uint64_t size = 8, std::optional<std::uint64_t> value = std::nullopt) {
@@ -192,10 +191,6 @@ void scoreboard_reset() {
     const auto cold = run.step(read(0, 1, 0x1000, 1, 0));
     run.board.observe(cold.record, cold.result, cold.snapshot);
     CHECK(cold.result.read_bytes == Bytes{0});
-    // A different configuration's mode is rejected up front.
-    auto region = geometry();
-    region.mode = Mode::Region;
-    rejects<InputError>([&] { ByteScoreboard unused(region); }, "line");
 }
 
 
@@ -227,9 +222,9 @@ void metrics_mapping() {
     CHECK(fields(metrics.counters()) == std::vector<std::uint64_t>(18, 0));
 }
 
-void replay_fixture() {
-    std::ifstream config_file("configs/oct19-handoff.yml");
-    std::ifstream trace_file("workloads/fixtures/producer-consumer-v1.trace");
+void replay_handoff() {
+    std::ifstream config_file("configs/default.yml");
+    std::ifstream trace_file("workloads/tests/producer-consumer-v1.trace");
     CHECK(config_file.is_open() && trace_file.is_open());
     const auto config = parse_config(config_file);
     const auto records = parse_trace(trace_file, config);
@@ -308,8 +303,8 @@ void replay_rejections() {
 }
 
 void result_json() {
-    std::ifstream config_file("configs/oct19-handoff.yml");
-    std::ifstream trace_file("workloads/fixtures/producer-consumer-v1.trace");
+    std::ifstream config_file("configs/default.yml");
+    std::ifstream trace_file("workloads/tests/producer-consumer-v1.trace");
     const auto config = parse_config(config_file);
     std::ostringstream out;
     write_result_json(out, config, replay(config, parse_trace(trace_file, config)));
@@ -322,19 +317,13 @@ void result_json() {
         "  \"measurement_scope\": \"line_diagnostics_v1\",\n"
         "  \"completed_records\": 7,\n"
         "  \"configuration\": {\n"
-        "    \"schema_version\": 1,\n"
         "    \"mode\": \"line\",\n"
-        "    \"agent_count\": 2,\n"
-        "    \"address_bits\": 32,\n"
         "    \"memory_bytes\": 65536,\n"
         "    \"line_bytes\": 64,\n"
         "    \"region_lines\": 4,\n"
         "    \"cache_lines_per_agent\": 8,\n"
         "    \"directory_line_entries\": 16,\n"
         "    \"directory_region_entries\": 4,\n"
-        "    \"scheduling\": \"global_serial\",\n"
-        "    \"replacement\": \"round_robin\",\n"
-        "    \"initial_memory\": \"zero\",\n"
         "    \"seed\": 0\n"
         "  },\n"
         "  \"counters\": {\n"
@@ -371,12 +360,9 @@ void result_json() {
     write_result_json(wide, seeded, big);
     CHECK(wide.str().find("\"read_ops\": 18446744073709551615,") != std::string::npos);
     CHECK(wide.str().find("\"seed\": 4294967295\n") != std::string::npos);
-    auto region = geometry();
-    region.mode = Mode::Region;
-    rejects<InputError>([&] { std::ostringstream unused; write_result_json(unused, region, big); }, "line");
 }
 
-// ---- Stage 4: directed regression -------------------------------------------
+// ---- Directed regression ----------------------------------------------------
 
 bool same(const std::optional<TransactionKey>& a, const std::optional<TransactionKey>& b) {
     return a.has_value() == b.has_value() &&
@@ -512,7 +498,7 @@ Checked checked(const Config& config, std::vector<TraceRecord> records) {
     ByteScoreboard board(config);
     Metrics metrics;
     Checked run;
-    std::array<std::uint64_t, 2> ids{};
+    std::array<std::uint32_t, agent_count> ids{};
     for (const auto& record : records) {
         const auto before = run.states.empty() ? model.snapshot() : run.states.back();
         auto result = model.apply(record);
@@ -569,14 +555,14 @@ void directed_widths() {
         write(0, 0, 0x5a, 0xffff, 1),
         read(0, 1, 0xfff8, 8, 0x5a23456789abcdefULL), read(0, 1, 0, 8, 0xdeadbeefcafef00dULL),
         read(0, 1, 0xffff, 1, 0x5a), handoff(1, 0, 65536), read(0, 0, 0x1000, 8, 0)});
-    // The largest configurable memory: the last line ends exactly at 2^32.
+    // The largest configurable memory: the last line ends exactly at 2^31.
     auto big = geometry(8, 16);
-    big.memory_bytes = std::uint64_t{1} << 32;
+    big.memory_bytes = std::uint64_t{1} << 31;
     const auto run = checked(big, {
-        write(0, 0, 0x1122334455667788ULL, 0xfffffff8, 8), write(0, 0, 0, 0xffffffff, 1),
-        read(0, 1, 0xfffffff8, 8, 0x0022334455667788ULL), read(0, 1, 0xffffffff, 1, 0),
+        write(0, 0, 0x1122334455667788ULL, 0x7ffffff8, 8), write(0, 0, 0, 0x7fffffff, 1),
+        read(0, 1, 0x7ffffff8, 8, 0x0022334455667788ULL), read(0, 1, 0x7fffffff, 1, 0),
         write(0, 1, 0xffffffff, 0, 4), read(0, 0, 0, 8, 0xffffffff),
-        handoff(0, 0, std::uint64_t{1} << 32)});
+        handoff(0, 0, std::uint64_t{1} << 31)});
     CHECK(run.states.back().memory.size() == 2); // Sparse: only written lines.
 }
 
@@ -718,9 +704,9 @@ void directed_eof() {
                                           {0, 0, Op::Handoff, L(0), 64, std::nullopt, 1}});
     CHECK(run.states.back().memory.empty() && run.counters.memory_line_writes == 0);
     CHECK(cached(run.states.back(), 0, L(0)).dirty && cached(run.states.back(), 1, L(1)).dirty);
-    // Replaying the fixture through the ordering checker as well.
-    std::ifstream config_file("configs/oct19-handoff.yml");
-    std::ifstream trace_file("workloads/fixtures/producer-consumer-v1.trace");
+    // Replaying the test trace through the ordering checker as well.
+    std::ifstream config_file("configs/default.yml");
+    std::ifstream trace_file("workloads/tests/producer-consumer-v1.trace");
     const auto config = parse_config(config_file);
     CHECK(checked(config, parse_trace(trace_file, config)).counters.memory_line_reads == 4);
 }
@@ -734,7 +720,7 @@ int main(int argc, char** argv) {
         {"scoreboard-reads", scoreboard_reads},
         {"scoreboard-metadata", scoreboard_metadata},
         {"scoreboard-reset", scoreboard_reset},
-        {"metrics", metrics_mapping}, {"fixture", replay_fixture},
+        {"metrics", metrics_mapping}, {"handoff", replay_handoff},
         {"replacements", replay_replacements}, {"boundaries", replay_boundaries},
         {"rejections", replay_rejections}, {"json", result_json},
         {"widths", directed_widths}, {"transitions", directed_transitions},

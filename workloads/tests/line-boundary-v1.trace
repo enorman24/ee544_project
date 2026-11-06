@@ -1,7 +1,7 @@
-# Line-mode boundary and access-size fixture. Use configs/oct19-handoff.yml
+# Line-mode boundary and access-size test trace. Use configs/default.yml
 # (64 KiB memory, 64-byte lines): line 0x0 and the top line 0xffc0, every
 # READ/WRITE size (1, 2, 4, 8) at several offsets, and HANDOFF ranges that end
-# at the top of memory. The walkthrough is in workloads/fixtures/README.md.
+# at the top of memory. The walkthrough is in workloads/tests/README.md.
 DGTRACE 1
 # seq agent op address size value peer
 0 0 WRITE 0x0 1 0xa1 -

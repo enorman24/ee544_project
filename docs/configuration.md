@@ -1,11 +1,9 @@
-# Configuration contract v1
+# Configuration format v1
 
-Status: accepted for line mode on 2026-10-25, with YAML encoding; fields used
-only by region, dual, or software modes are accepted as schema but their
-semantics follow those modes' protocol status. The C++ configuration loader and
-rejection tests are implemented; the atomic line model consumes this schema.
-The replay/result runner is not implemented yet.
-The [example configuration](../configs/oct19-handoff.yml)
+Status: accepted and implemented for line mode. The parser also accepts fields
+for region, dual, and software modes, but their behavior remains proposed in
+the protocol. The model and RTL use the same configuration format.
+The [example configuration](../configs/default.yml)
 accompanies the [protocol](protocol.md) and [trace format](trace-format.md).
 
 ## Encoding: flat YAML subset
@@ -40,20 +38,24 @@ in this subset, which is what the model and RTL consume.
 
 | Field | Meaning and allowed value |
 | --- | --- |
-| schema_version | Integer 1 |
 | mode | `line`, `region`, `dual`, or `software` |
-| agent_count | Integer 2 in v1; RTL interfaces should use a parameter |
-| address_bits | Integer 32 in v1 |
-| memory_bytes | Power of two, at most 2^32, divisible by region size |
+| memory_bytes | Power of two, at most 2^31, divisible by region size |
 | line_bytes | Power of two, at least 8 and no larger than memory |
 | region_lines | Positive power of two; region bytes must fit memory |
 | cache_lines_per_agent | Positive integer, identical for both agents |
 | directory_line_entries | Positive integer L; inactive in region/software modes |
 | directory_region_entries | Positive integer E; inactive in line/software modes |
-| scheduling | String `global_serial` |
-| replacement | String `round_robin` |
-| initial_memory | String `zero` |
 | seed | Integer 0 through 2^32 - 1 for reproducible randomized stimuli |
+
+The 2^31 cap keeps addresses and HANDOFF byte counts in 32 bits.
+
+## Fixed values
+
+These hold in every run, so they are constants in the code rather than fields
+(`dgc::agent_count` and `dgc_pkg`, and the protocol for the rest): two agents,
+32-bit byte addresses, globally serial scheduling, round-robin replacement, and
+memory that starts at zero. Making one configurable, as concurrent scheduling
+would, adds it back as a field in the same change.
 
 Inactive capacity fields remain in the configuration but contribute zero storage
 in that mode. Do not instantiate inactive tables in area comparisons. L smaller
@@ -62,11 +64,12 @@ access endpoint must fit memory_bytes. Save the complete effective
 configuration with each run; never silently substitute for an invalid one.
 
 The example uses 64-byte lines, four lines per region, eight cache lines per
-agent, 16 line slots, four region slots, and 64 KiB of memory. These are bring-up
-sizes, not an equal-storage comparison. Replay the fixture in each mode by
-changing only mode. No backend is implemented yet.
+agent, 16 line slots, four region slots, and 64 KiB of memory. These sizes are
+for initial testing, not an equal-storage comparison. To use the test trace in
+another mode, change only `mode`; currently only line mode can run.
 
-Backend, source fingerprint, trace hash, tool versions, and invocation belong
-in the result manifest. Any timing estimate must supply its own cost model;
-there is no implicit cycle or software-instruction cost here. When the RTL
-harness exists, record its stall seed, fairness bound, and watchdog as well.
+Record whether the run used the model or RTL, hashes of the source and trace,
+tool versions, and the command with the result (see [metrics](metrics.md#measurement-interval-and-run-details)).
+Any timing estimate must supply its own cost model;
+there is no implicit cycle or software-instruction cost here. RTL results also
+record the simulation seed, fairness bound, and watchdog.

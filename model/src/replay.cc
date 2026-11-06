@@ -4,8 +4,7 @@
 namespace dgc {
 
 ReplayResult replay(const Config& config, const std::vector<TraceRecord>& records) {
-    validate_config(config);
-    if (config.mode != Mode::Line) throw InputError("mode: model replay supports only line mode");
+    LineModel model(config); // Validates the configuration and mode.
     // Typed callers get the same all-or-nothing guarantee as the trace parser.
     for (std::size_t i = 0; i < records.size(); ++i) {
         try {
@@ -17,7 +16,6 @@ ReplayResult replay(const Config& config, const std::vector<TraceRecord>& record
         }
     }
 
-    LineModel model(config);
     ByteScoreboard board(config);
     Metrics metrics;
     for (const auto& record : records) {

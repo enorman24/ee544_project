@@ -23,10 +23,7 @@ std::string hex(std::uint64_t value) {
 
 } // namespace
 
-ByteScoreboard::ByteScoreboard(const Config& config) : config_(config) {
-    validate_config(config_);
-    if (config_.mode != Mode::Line) throw InputError("ByteScoreboard supports only line mode");
-}
+ByteScoreboard::ByteScoreboard(const Config& config) : config_(config) {}
 
 void ByteScoreboard::reset() {
     next_seq_ = 0;
@@ -88,7 +85,7 @@ void ByteScoreboard::compare_memory(const TraceRecord& r, const ModelSnapshot& s
     std::map<std::uint64_t, const Bytes*> dirty;
     std::set<std::uint64_t> lines;
     for (const auto& item : snapshot.memory) lines.insert(item.first);
-    for (std::uint32_t agent = 0; agent < config_.agent_count; ++agent)
+    for (std::uint32_t agent = 0; agent < agent_count; ++agent)
         for (const auto& slot : snapshot.caches[agent].slots)
             if (slot.state != CacheState::I) {
                 lines.insert(slot.line);

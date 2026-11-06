@@ -1,4 +1,4 @@
-# Fits configs/oct19-handoff.yml. 8 private lines per agent interleaved one
+# Fits configs/default.yml. 8 private lines per agent interleaved one
 # line at a time, so any region of 2+ lines holds both agents' private data.
 pattern: bulk_shared
 max_records: 10000

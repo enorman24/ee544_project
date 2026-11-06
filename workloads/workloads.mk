@@ -2,7 +2,7 @@
 # after model/model.mk; `make model-test` also runs workload-test.
 
 WORKLOAD_PRESET ?= handoff-tiny
-WORKLOAD_CONFIG ?= configs/oct19-handoff.yml
+WORKLOAD_CONFIG ?= configs/default.yml
 WORKLOAD_SEED ?= 0
 WORKLOAD_ROOT ?= runs/workloads
 WORKLOAD_SLOW ?= 0

@@ -1,16 +1,16 @@
-# Metrics v1 — proposed counting contract
+# Metrics v1
 
-Status (2026-10-25): the line diagnostic subset and versioned JSON result
-envelope in the [approved model plan](superpowers/plans/2026-10-25-line-model.md)
-are accepted for implementation: operation totals, cache hits/data and permission
-misses, demand/release lookups, memory line reads/writes, invalidations and dirty
-writebacks by active cause, and downgrades. The line-mode C++ model implements
-that subset (2026-10-26, format below); remaining counters and reporting rules
-are review draft, and no RTL measurement backend exists yet.
-The [fixture walkthrough](../workloads/fixtures/README.md)
-contains hand-derived expectations, not measurements.
+Status: the following counters and the JSON result format are accepted and
+implemented in line mode: operation totals, cache hits, data and permission
+misses, demand and release lookups, memory line reads and writes, invalidations
+and dirty writebacks by cause, and downgrades. The RTL counters are compared
+with the model after every record (`make sim TEST=line_trace`).
+Remaining counters and reporting rules are proposed; see the
+[approved model plan](plans/2026-10-25-line-model.md) for the acceptance scope.
+The [trace walkthrough](../workloads/tests/README.md) gives expected values
+calculated by hand, not measurements.
 
-## Measurement interval and provenance
+## Measurement interval and run details
 
 Start after cold reset, immediately before issuing the first trace record. Stop
 at the final record's completion. Include internal replacements, split work,
@@ -18,23 +18,30 @@ and explicit maintenance; exclude setup, input parsing, and any diagnostic drain
 Only completed, error-free runs can enter comparison plots. Preserve failure
 logs and seeds separately.
 
-Record mode, backend (`model` or `rtl`), exact trace SHA-256, generator/seed,
-complete effective configuration, invocation, tool versions, source revision,
-and local modifications or a source fingerprint. Many docs and notes are kept
-untracked, so a commit hash alone does not identify the inputs; record a
-source fingerprint as well. Keep raw integer counters separate from derived
-ratios and figures.
-Result provenance requirements also live in [results](../results/README.md).
+Record the mode, whether the run used the model or RTL (`backend`), the exact
+trace SHA-256 hash, generator and seed, full configuration, command, tool
+versions, source revision, and local changes. Also save a hash of the source
+files: the Git commit alone misses uncommitted and untracked inputs.
+These run details are stored under `provenance` in model results.
+Keep raw integer counters separate from calculated ratios and figures;
+see [results](../results/README.md) for what to keep for the report.
 
 ## Model result format v1
 
-Implemented 2026-10-26 for the line model (`make model-run`). `model_runner`
-prints a raw object: `schema_version` 1, `status` `success`, `backend` `model`,
+`model_runner` prints a JSON object: `schema_version` 1, `status` `success`, `backend` `model`,
 `mode` `line`, `measurement_scope` `line_diagnostics_v1`, `completed_records`,
-`configuration` (all 14 effective fields), and `counters`: the integer line
-diagnostic subset listed in the status note above, with `invalidated_lines` and
+`configuration` (all 8 effective fields), and `counters`: the integer line
+mode counters listed above, with `invalidated_lines` and
 `dirty_writeback_lines` nested by `coherence`, `cache_replacement`, and
 `directory_replacement`. No cycle or latency fields and no memory dump.
+
+RTL results (decision 0003, the DPI adapter's `dgc_finish`) use
+the same object with `backend` `rtl`. After `counters` they add an `rtl` object:
+`fairness_bound_cycles` (the protocol's F), `watchdog_cycles` and
+`simulation_seed`. The counters must equal the model's for the same run. No
+latency fields yet: the latency rules below are still review draft. RTL
+results do not yet save the inputs and build details that `make model-run` saves;
+`make rtl-run` is not implemented.
 
 `scripts/run_model.py` saves that object as `result.json`, adding `provenance`
 (schema_version 1): run_id, UTC run time, invocation and runner argv, Python
@@ -43,19 +50,19 @@ binary and build manifest; the full build manifest (per-file and aggregate input
 hashes, compiler command/version, compile/link flags, Git commit and worktree
 flag); `config_seed` (from the result); and `trace_generator`.
 `trace_generator` is `unspecified` for traces supplied directly. With
-`--trace-manifest` (added 2026-11-01; `make workload-run`, or `make model-run
+`--trace-manifest` (`make workload-run`, or `make model-run
 MODEL_TRACE_MANIFEST=...`), it is the generator's `manifest.json`, captured
 like the other inputs. The run fails at stage `trace_manifest` unless:
 - the manifest has every required field with the right type, with integer
   schema_version 1 and `synthetic: true`;
 - its trace SHA-256 matches the trace;
-- its `line_bytes` and `agent_count` match the run configuration; and
+- its `line_bytes` matches the run configuration; and
 - its READ/WRITE/HANDOFF `record_counts` equal the replayed operation
   counters.
 
 Mode and capacities may differ, since one trace replays in every mode. The
 parameters and source hashes are recorded as given, not re-derived. Failed
-runs write `failure.json` with stage, message, and the same provenance instead;
+runs write `failure.json` with stage, message, and the same run details instead;
 it is never a plot input.
 
 ## Operations and lookups
@@ -91,10 +98,10 @@ MemWrite are two transfers but one dirty cache line written back.
 
 For comparable logical byte counts, use this explicit reference encoding:
 5-bit opcode, 32-bit transaction ID, source and destination each
-ceil(log2(A + 2)) bits, address_bits address, and 1-bit scope. Agent IDs are
+ceil(log2(A + 2)) bits, 32-bit address, and 1-bit scope. Agent IDs are
 0..A-1; directory is A and memory is A+1. Round this common header up to whole
 bytes for every message; unused fields are zero. Add B payload bytes for each
-data-bearing message. At A=2 and address_bits=32 the header is 10 bytes.
+data-bearing message. At A=2 the header is 10 bytes.
 This is an assumed logical encoding, not a claim about bus wiring or RTL flits.
 Future physical-link measurements must be reported separately.
 
@@ -146,7 +153,7 @@ attribution; the functional model reports work counts only.
 
 ## Configured metadata storage
 
-Report capacity bits independently of live/peak occupancy. Let W be address_bits,
+Report capacity bits independently of live/peak occupancy. Let W be 32 (address bits),
 T_L = W - log2(B), T_R = W - log2(B * R), and p(n) = ceil(log2(n)), with p(1)=0.
 For fully associative tables storing full unit-address tags:
 
@@ -180,7 +187,7 @@ Cache data storage is A * cache_lines_per_agent * B * 8 bits; capacity compariso
 hold cache geometry fixed. Occupancy is not provisioned storage.
 
 For the example configuration, tracking_bits are 500 (line), 118 (region), and
-645 (dual). These unequal budgets are bring-up examples, not evidence of savings.
+645 (dual). These unequal budgets are initial test examples, not evidence of savings.
 Equal-entry comparisons must show their resulting bit budgets; equal-budget
 sweeps must state an integer-capacity selection rule and actual achieved budgets.
 

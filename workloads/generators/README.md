@@ -1,15 +1,15 @@
 # Trace generators
 
-Seeded Python generators for synthetic trace v1 workloads. The plan is
-[2026-10-31-workload-generators.md](../../docs/superpowers/plans/2026-10-31-workload-generators.md).
-These are synthetic access patterns, not application executions.
+Python scripts generate synthetic memory accesses in [trace v1 format](../../docs/trace-format.md).
+A seed makes each trace repeatable. These patterns approximate how applications
+access memory; they do not execute the applications.
 
 | File | Role |
 | --- | --- |
-| `dgtrace.py` | splitmix64 PRNG, buffer layout, and `TraceBuilder` (emit-time guard, expected READ values, handoff-validity checker) |
-| `generate.py` | CLI: preset + run config + seed → `trace` and `manifest.json` in a new `runs/` directory |
+| `dgtrace.py` | Places buffers in memory, chooses repeatable random values, and checks each operation before adding it to the trace |
+| `generate.py` | Reads a preset, run configuration, and seed; writes `trace` and `manifest.json` (generation details) in a new `runs/` directory |
 | `handoff.py`, `bulk_shared.py`, `gemm.py`, `llm_decode.py` | The four patterns; each module docstring states its simplifications |
-| `presets/<pattern>-<size>.yml` | Full-YAML parameter sets; every parameter required |
+| `presets/<pattern>-<size>.yml` | Workload settings, such as buffer sizes and loop counts; every parameter is required |
 | `test_generators.py` | Tests, run by `make workload-test` and `make model-test` |
 
 ```sh
@@ -18,28 +18,29 @@ make workload-run WORKLOAD_PRESET=gemm-small \
   WORKLOAD_CONFIG=configs/workloads-small.yml WORKLOAD_SEED=3
 ```
 
-`workload-run` generates, then replays through `scripts/run_model.py
---trace-manifest`, so the result's `provenance.trace_generator` is the
-manifest. The runner checks the manifest's required fields, `synthetic: true`,
-trace hash, line size, agent count, and record counts. It records the
-parameters and source hashes as given (see `docs/metrics.md`).
+`workload-run` generates a trace, runs it through the model, and saves the
+generation details in `result.json` under `provenance.trace_generator`. The
+runner checks that those details match the trace, line size, and operation
+counts, and that the trace is labeled synthetic. See [metrics](../../docs/metrics.md#model-result-format-v1)
+for the exact fields and checks.
 
 Simplifications:
+
 - `gemm` values are random, not products. Each A and B tile is loaded once
   per k-tile and each C element is written once (register accumulation).
 - `llm_decode` has no layers or attention math; prefill writes the KV cache
   without reading weights, and the KV cache stays private to the
   accelerator.
-- Every pattern is globally serialized, like all v1 traces.
+- Operations run one at a time, like all v1 traces.
 
-`tiny` presets fit [oct19-handoff.yml](../../configs/oct19-handoff.yml);
+`tiny` presets fit [default.yml](../../configs/default.yml);
 `small` presets are meant for [workloads-small.yml](../../configs/workloads-small.yml)
-(bring-up sizes, not an equal-budget comparison). From the run config the
-generator reads only `line_bytes`, `memory_bytes`, and `agent_count`, so one
-trace replays unchanged in every mode.
+(sizes for initial testing, not an equal-storage comparison). From the run config the
+generator reads only `line_bytes` and `memory_bytes`, so one trace replays
+unchanged in every mode.
 
 The seed picks write values in every pattern. In `bulk_shared` it also picks
-which shared line each shared access targets; it uses a separate PRNG stream
+which shared line each shared access targets; it uses a separate random sequence
 from the values. Each write value differs from the bytes it replaces, so a copy
 stale by one write never matches. An older value can recur, with probability
 1/2^(8·size) per write. READs carry their expected values, which the model's
@@ -62,5 +63,5 @@ both agents' lines even though no line is shared.
 By default the tests replay only the tiny presets through `model_runner`. The
 model compares all touched memory after every record, so the small presets
 take minutes (`handoff-small` about 92 s, `bulk_shared-small` about 234 s;
-see TASKS.md for all four).
+see the [task log](../../docs/task-log/2026-10-to-2026-11-05.md) for all four).
 `make workload-test WORKLOAD_SLOW=1` replays them too.

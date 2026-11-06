@@ -1,18 +1,6 @@
 #include "dgc/line_model.hpp"
-#include "transaction_id.hpp"
-
-#include <limits>
 
 namespace dgc {
-namespace model_detail {
-
-std::uint32_t allocate_transaction_id(std::uint64_t& next) {
-    if (next > std::numeric_limits<std::uint32_t>::max())
-        throw ModelError("transaction IDs exhausted; cold reset required");
-    return static_cast<std::uint32_t>(next++);
-}
-
-} // namespace model_detail
 namespace {
 
 template<class Slot, class Invalid>
@@ -87,7 +75,7 @@ void LineModel::emit(StepResult& result, EventKind kind, std::uint32_t agent,
 
 LineModel::Transaction LineModel::request(std::uint32_t agent, std::uint64_t line,
                                          EventKind kind, Cause cause, StepResult& result) {
-    Transaction tx{{agent, model_detail::allocate_transaction_id(state_.next_transaction_id[agent])}, line, cause};
+    Transaction tx{{agent, state_.next_transaction_id[agent]++}, line, cause};
     emit(result, kind, agent, line, tx, kind == EventKind::PutM ? DataSource::Cache : DataSource::None);
     return tx;
 }
@@ -168,7 +156,7 @@ std::size_t LineModel::allocate_directory(const Transaction& tx, StepResult& res
     auto& entry = state_.directory[index];
     if (entry.valid) {
         const Transaction victim_tx{tx.key, entry.line, Cause::DirectoryReplacement};
-        for (std::uint32_t agent = 0; agent < config_.agent_count; ++agent)
+        for (std::uint32_t agent = 0; agent < agent_count; ++agent)
             if (entry.mask & bit(agent)) probe(agent, entry.line, true, victim_tx, result);
     }
     entry = {true, tx.line, DirectoryState::U, 0};
@@ -220,7 +208,7 @@ StepResult LineModel::apply(const TraceRecord& r) {
                 auto proposed = entry; // Publish the new permissions only at Commit.
                 CacheState grant = CacheState::S;
                 if (writing) {
-                    for (std::uint32_t other = 0; other < config_.agent_count; ++other)
+                    for (std::uint32_t other = 0; other < agent_count; ++other)
                         if (other != r.agent && (entry.mask & bit(other))) probe(other, line, true, tx, result);
                     proposed.state = DirectoryState::M;
                     proposed.mask = bit(r.agent);
@@ -231,7 +219,7 @@ StepResult LineModel::apply(const TraceRecord& r) {
                     grant = CacheState::M;
                 } else {
                     if (entry.state == DirectoryState::M)
-                        for (std::uint32_t other = 0; other < config_.agent_count; ++other)
+                        for (std::uint32_t other = 0; other < agent_count; ++other)
                             if (entry.mask & bit(other)) probe(other, line, false, tx, result);
                     proposed.state = DirectoryState::S;
                     proposed.mask |= bit(r.agent);

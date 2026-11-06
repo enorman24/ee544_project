@@ -1,4 +1,4 @@
-# v1 fixture. Use configs/oct19-handoff.yml.
+# v1 test trace. Use configs/default.yml.
 DGTRACE 1
 # seq agent op address size value peer
 0 0 WRITE 0x1000 8 0x1122334455667788 -
