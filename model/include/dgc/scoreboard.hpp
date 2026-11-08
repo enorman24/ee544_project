@@ -20,7 +20,9 @@ public:
 private:
     Config config_;
     std::uint64_t next_seq_{};
-    std::map<std::uint64_t, std::uint8_t> expected_; // Absent bytes are zero.
+    // Keyed by line address, so compare_memory can check a line in one
+    // comparison. Absent lines are zero.
+    std::map<std::uint64_t, Bytes> expected_;
 
     std::uint8_t expected(std::uint64_t address) const;
     void compare_memory(const TraceRecord&, const ModelSnapshot&) const;

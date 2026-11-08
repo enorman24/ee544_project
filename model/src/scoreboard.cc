@@ -31,8 +31,9 @@ void ByteScoreboard::reset() {
 }
 
 std::uint8_t ByteScoreboard::expected(std::uint64_t address) const {
-    const auto found = expected_.find(address);
-    return found == expected_.end() ? 0 : found->second;
+    const auto offset = address % config_.line_bytes;
+    const auto found = expected_.find(address - offset);
+    return found == expected_.end() ? 0 : found->second[static_cast<std::size_t>(offset)];
 }
 
 void ByteScoreboard::observe(const TraceRecord& r, const StepResult& result,
@@ -67,10 +68,14 @@ void ByteScoreboard::observe(const TraceRecord& r, const StepResult& result,
                 if (actual != literal) byte_mismatch(r, "read expectation", r.address + i, literal, actual);
             }
     } else if (r.op == Op::Write) {
+        // A line stays in expected_ even if its bytes return to zero; checking
+        // it against zero is still correct.
         for (std::uint64_t i = 0; i < r.size; ++i) {
-            const auto byte = static_cast<std::uint8_t>(*r.value >> (8 * i));
-            if (byte == 0) expected_.erase(r.address + i);
-            else expected_[r.address + i] = byte;
+            const auto address = r.address + i;
+            auto& line = expected_[address - address % config_.line_bytes];
+            if (line.empty()) line.assign(config_.line_bytes, 0);
+            line[static_cast<std::size_t>(address % config_.line_bytes)] =
+                static_cast<std::uint8_t>(*r.value >> (8 * i));
         }
     }
     compare_memory(r, snapshot);
@@ -91,17 +96,21 @@ void ByteScoreboard::compare_memory(const TraceRecord& r, const ModelSnapshot& s
                 lines.insert(slot.line);
                 if (slot.dirty) dirty[slot.line] = &slot.data;
             }
-    for (const auto& item : expected_) lines.insert(item.first - item.first % config_.line_bytes);
+    for (const auto& item : expected_) lines.insert(item.first);
 
     for (const auto line : lines) {
         const auto cached = dirty.find(line);
         const auto memory = snapshot.memory.find(line);
         const Bytes* data = cached != dirty.end() ? cached->second
                           : memory != snapshot.memory.end() ? &memory->second : nullptr;
-        for (std::uint64_t i = 0; i < config_.line_bytes; ++i) {
-            const auto actual = data ? (*data)[static_cast<std::size_t>(i)] : std::uint8_t{0};
-            if (actual != expected(line + i))
-                byte_mismatch(r, "architectural memory", line + i, expected(line + i), actual);
+        const auto found = expected_.find(line);
+        const Bytes* wanted = found != expected_.end() ? &found->second : nullptr;
+        if (data && wanted && *data == *wanted) continue;
+        // Find the lowest differing byte, treating a missing line as zeros.
+        for (std::size_t i = 0; i < config_.line_bytes; ++i) {
+            const auto actual = data ? (*data)[i] : std::uint8_t{0};
+            const auto want = wanted ? (*wanted)[i] : std::uint8_t{0};
+            if (actual != want) byte_mismatch(r, "architectural memory", line + i, want, actual);
         }
     }
 }
