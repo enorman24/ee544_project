@@ -1,0 +1,10 @@
+# Needs configs/workloads-small.yml (1 MiB). Input (256 lines) is four times
+# one cache (64 lines), so it streams; output (64 lines) about fits.
+pattern: handoff
+max_records: 1000000
+buffer_align: 4096
+in_bytes: 16384
+out_bytes: 4096
+iterations: 8
+buffers: 2
+access_bytes: 8

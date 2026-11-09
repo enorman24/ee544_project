@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""Integration tests for model_runner, run_model.py and model_build_info.py.
+
+Run through `make model-test` or `make model-runner-test`, which build
+everything first and export DGC_MODEL_RUNNER / DGC_MODEL_BUILD_INFO. Tests use
+temporary inputs and output roots; real sources and runs/ are never modified.
+The Make-level tests re-run `make` in the repository: model-build must then be
+a no-op, and model-run (with a temporary output root) only reuses that build.
+"""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+RUNNER = Path(os.environ.get("DGC_MODEL_RUNNER", ROOT / "build/model/model_runner"))
+BUILD_INFO = Path(os.environ.get("DGC_MODEL_BUILD_INFO", str(RUNNER) + ".build.json"))
+CONFIG = ROOT / "configs/default.yml"
+TRACE = ROOT / "workloads/tests/producer-consumer-v1.trace"
+HANDOFF_COUNTERS = {
+    "read_ops": 3, "write_ops": 2, "handoff_ops": 2, "cache_read_hits": 1,
+    "cache_write_hits": 0, "cache_data_misses": 3, "cache_permission_misses": 1,
+    "directory_demand_lookups": 4, "directory_release_lookups": 0,
+    "memory_line_reads": 4, "memory_line_writes": 2, "downgraded_lines": 2,
+    "invalidated_lines": {"coherence": 1, "cache_replacement": 0, "directory_replacement": 0},
+    "dirty_writeback_lines": {"coherence": 2, "cache_replacement": 0, "directory_replacement": 0},
+    "false_invalidated_lines": 0, "collateral_downgraded_lines": 0,
+    "directory_evictions": 0, "peak_entries_live": 1,
+}
+
+
+def sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def python(script, *args, **kwargs):
+    env = dict(os.environ, PYTHONPATH="")
+    return subprocess.run([sys.executable, str(ROOT / "scripts" / script), *map(str, args)],
+                          capture_output=True, text=True, env=env, **kwargs)
+
+
+class RunnerTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = Path(tempfile.mkdtemp(prefix="dgc runner 'test' ")).resolve()
+        self.addCleanup(shutil.rmtree, self.temp)
+        self.out = self.temp / "out root"
+
+    def write(self, name, data):
+        path = self.temp / name
+        path.write_bytes(data if isinstance(data, bytes) else data.encode())
+        return path
+
+    def run_model(self, config=CONFIG, trace=TRACE, binary=RUNNER, build_info=BUILD_INFO,
+                  manifest=None):
+        extra = () if manifest is None else ("--trace-manifest", manifest)
+        return python("run_model.py", "--binary", binary, "--build-info", build_info,
+                      "--config", config, "--trace", trace, "--output-root", self.out, *extra)
+
+    def generated(self):
+        """A generated handoff-tiny trace and manifest in the temp directory."""
+        env = dict(os.environ, PYTHONPATH="")
+        process = subprocess.run(
+            [sys.executable, str(ROOT / "workloads/generators/generate.py"), "--preset",
+             str(ROOT / "workloads/generators/presets/handoff-tiny.yml"), "--config", str(CONFIG),
+             "--seed", "4", "--out-root", str(self.temp / "gen")],
+            capture_output=True, text=True, env=env)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        run = Path(process.stdout.strip())
+        return run / "trace", run / "manifest.json"
+
+    def test_trace_manifest_recorded(self):
+        trace, manifest = self.generated()
+        path, result = self.succeed(trace=trace, manifest=manifest)
+        provenance = result["provenance"]
+        self.assertEqual(provenance["trace_generator"], json.loads(manifest.read_text()))
+        self.assertEqual(provenance["trace_generator"]["seed"], 4)
+        captured = provenance["inputs"]["trace_manifest"]
+        self.assertEqual(captured["sha256"], sha256(manifest))
+        self.assertEqual(sha256(path.parent / captured["captured_path"]), sha256(manifest))
+        self.assertEqual(result["completed_records"], provenance["trace_generator"]["records"])
+
+    def test_rejected_trace_manifest(self):
+        trace, manifest = self.generated()
+        _, failure = self.reject("does not match its manifest", manifest=manifest)
+        self.assertEqual(failure["stage"], "trace_manifest")
+        self.reject("unreadable trace manifest", trace=trace,
+                    manifest=self.write("broken manifest.json", "{"))
+        data = json.loads(manifest.read_text())
+        changed = json.loads(json.dumps(data))
+        changed["geometry"]["line_bytes"] = 128
+        _, failure = self.reject("generated for line_bytes", trace=trace,
+                                 manifest=self.write("line_bytes.json", json.dumps(changed)))
+        self.assertEqual(failure["stage"], "trace_manifest")
+        # Forged, incomplete or mistyped manifests never reach result.json.
+        forged = [("schema_version", v) for v in (2, True, 1.0)]
+        forged += [("synthetic", False), ("synthetic", 1), ("pattern", ""), ("seed", -1),
+                   ("generator_version", "1"), ("parameters", []), ("config", {}),
+                   ("record_counts", {"READ": 1}), ("generator_source", {})]
+        for key, value in forged:
+            with self.subTest(key=key, value=value):
+                _, failure = self.reject(f"missing or invalid {key}", trace=trace, manifest=self.write(
+                    "forged.json", json.dumps(dict(data, **{key: value}))))
+                self.assertEqual(failure["stage"], "trace_manifest")
+        for key in ("pattern", "description", "trace"):
+            missing = {k: v for k, v in data.items() if k != key}
+            self.reject(f"missing or invalid {key}", trace=trace,
+                        manifest=self.write("missing key.json", json.dumps(missing)))
+        self.reject("expected a JSON object", trace=trace, manifest=self.write("list.json", "[]"))
+        counts = dict(data, record_counts=dict(data["record_counts"], READ=0))
+        run, failure = self.reject("record_counts differ", trace=trace,
+                                   manifest=self.write("counts.json", json.dumps(counts)))
+        self.assertEqual(failure["provenance"]["trace_generator"]["record_counts"]["READ"], 0)
+        self.assertTrue((run / "model_runner").exists())  # every input still captured
+        self.reject("capture", trace=trace, manifest=self.temp / "missing.json")
+
+    def succeed(self, **kwargs):
+        process = self.run_model(**kwargs)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        path = Path(process.stdout.strip())
+        self.assertEqual(path.name, "result.json")
+        self.assertEqual(path.parent.parent, self.out)
+        return path, json.loads(path.read_text())
+
+    def reject(self, context, **kwargs):
+        before = sorted(self.out.glob("*")) if self.out.exists() else []
+        process = self.run_model(**kwargs)
+        self.assertNotEqual(process.returncode, 0)
+        self.assertEqual(process.stdout, "")
+        self.assertIn(context, process.stderr)
+        runs = [run for run in sorted(self.out.glob("*")) if run not in before]
+        self.assertEqual(len(runs), 1)
+        self.assertFalse((runs[0] / "result.json").exists())
+        failure = json.loads((runs[0] / "failure.json").read_text())
+        self.assertEqual(failure["status"], "failure")
+        return runs[0], failure
+
+    def test_raw_cli_handoff(self):
+        process = subprocess.run([str(RUNNER), "--config", str(CONFIG), "--trace", str(TRACE)],
+                                 capture_output=True, text=True)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        result = json.loads(process.stdout)
+        self.assertEqual(result["counters"], HANDOFF_COUNTERS)
+        self.assertNotIn("provenance", result)
+        for args in ([], ["--config", str(CONFIG)], ["--config", "a", "--config", "b", "--trace", "c"],
+                     ["--config", str(CONFIG), "--trace", str(TRACE), "--extra"], ["--trace"]):
+            process = subprocess.run([str(RUNNER), *args], capture_output=True, text=True)
+            self.assertEqual(process.returncode, 2, args)
+            self.assertEqual(process.stdout, "")
+
+    def test_handoff_result_and_provenance(self):
+        path, result = self.succeed()
+        self.assertEqual(result["schema_version"], 1)
+        self.assertEqual((result["status"], result["backend"], result["mode"]), ("success", "model", "line"))
+        self.assertEqual(result["measurement_scope"], "diagnostics_v2")
+        self.assertEqual(result["completed_records"], 7)
+        self.assertEqual(result["counters"], HANDOFF_COUNTERS)
+        self.assertEqual(len(result["configuration"]), 8)
+        self.assertEqual(result["configuration"]["cache_lines_per_agent"], 8)
+        text = path.read_text()
+        for word in ("latency", "cycle"):
+            self.assertNotIn(word, text)
+        provenance = result["provenance"]
+        inputs = provenance["inputs"]
+        run = path.parent
+        self.assertEqual(inputs["config"]["sha256"], sha256(CONFIG))
+        self.assertEqual(inputs["trace"]["sha256"], sha256(TRACE))
+        self.assertEqual(inputs["trace"]["sha256"], sha256(run / inputs["trace"]["captured_path"]))
+        self.assertEqual(inputs["config"]["original_path"], str(CONFIG))
+        self.assertEqual(inputs["binary"]["sha256"], sha256(RUNNER))
+        self.assertEqual(provenance["build"]["binary"]["sha256"], sha256(RUNNER))
+        self.assertEqual(len(provenance["build"]["build_inputs"]["aggregate_sha256"]), 64)
+        compiler = provenance["build"]["build_inputs"]["compiler"]
+        self.assertIn("8.5", compiler["version"])
+        self.assertTrue(Path(compiler["path"]).is_absolute())
+        self.assertEqual(provenance["config_seed"], 0)
+        self.assertEqual(provenance["trace_generator"], "unspecified")
+        self.assertEqual(provenance["invocation"]["runner_argv"][0], str(run / "model_runner"))
+        self.assertTrue((run / "stdout.log").exists() and (run / "stderr.log").exists())
+        self.assertEqual(run.stat().st_mode & 0o777, 0o700)
+
+    def test_trace_bytes_identify_runs(self):
+        lf = TRACE.read_bytes()
+        crlf = self.write("crlf.trace", lf.replace(b"\n", b"\r\n"))
+        comment = self.write("comment.trace", lf + b"# trailing comment\n")
+        hashes = {sha256(TRACE)}
+        for trace in (crlf, comment):
+            _, result = self.succeed(trace=trace)
+            self.assertEqual(result["counters"], HANDOFF_COUNTERS)
+            hashes.add(result["provenance"]["inputs"]["trace"]["sha256"])
+        self.assertEqual(len(hashes), 3)
+
+    def test_paths_with_spaces_and_quotes(self):
+        folder = self.temp / "inputs with spaces 'single' \"double\" $HOME;"
+        folder.mkdir()
+        config = folder / "a b.yml"
+        trace = folder / "c 'd'.trace"
+        shutil.copy(CONFIG, config)
+        shutil.copy(TRACE, trace)
+        _, result = self.succeed(config=config, trace=trace)
+        self.assertEqual(result["provenance"]["inputs"]["trace"]["original_path"], str(trace))
+
+    def test_region_result(self):
+        region = self.write("region.yml", CONFIG.read_text().replace("mode: line", "mode: region"))
+        _, result = self.succeed(config=region)
+        self.assertEqual(result["mode"], "region")
+        self.assertEqual(result["configuration"]["mode"], "region")
+        self.assertEqual(result["measurement_scope"], "diagnostics_v2")
+        self.assertEqual(result["counters"], HANDOFF_COUNTERS)
+
+    def test_rejected_runs_leave_no_result(self):
+        rows = TRACE.read_text().splitlines()
+        late = self.write("late.trace", "\n".join(rows[:-1] + ["6 0 READ 0x1001 8 - -"]) + "\n")
+        self.reject("seq 6", trace=late)
+        wrong = self.write("wrong.trace", "\n".join(rows[:-1] + ["6 0 READ 0x1000 8 0x1 -"]) + "\n")
+        run, failure = self.reject("read expectation", trace=wrong)
+        self.assertEqual(failure["stage"], "execute")
+        self.assertIn("read expectation", (run / "stderr.log").read_text())
+        self.assertEqual((run / "input.trace").read_bytes(), wrong.read_bytes())
+        unsupported = self.write("dual.yml", CONFIG.read_text().replace("mode: line", "mode: dual"))
+        self.reject("line and region modes", config=unsupported)
+        run, failure = self.reject("capture", config=self.temp / "missing.yml")
+        self.assertEqual(failure["stage"], "capture")
+        self.reject("capture", trace=self.temp / "missing.trace")
+
+    def test_rejected_build_identity(self):
+        tampered = self.write("model_runner", RUNNER.read_bytes() + b"\0")
+        tampered.chmod(0o700)
+        _, failure = self.reject("does not match", binary=tampered)
+        self.assertEqual(failure["stage"], "build_info")
+        manifest = json.loads(BUILD_INFO.read_text())
+        manifest["binary"]["sha256"] = "0" * 64
+        self.reject("does not match", build_info=self.write("bad.json", json.dumps(manifest)))
+        self.reject("unreadable", build_info=self.write("broken.json", "{"))
+
+    def fake_runner(self, script):
+        binary = self.write("fake runner", "#!/bin/sh\n" + script)
+        binary.chmod(0o700)
+        manifest = json.loads(BUILD_INFO.read_text())
+        manifest["binary"]["sha256"] = sha256(binary)
+        return binary, self.write("fake.build.json", json.dumps(manifest))
+
+    def test_rejected_runner_output(self):
+        binary, info = self.fake_runner("echo partial; exit 3\n")
+        _, failure = self.reject("status 3", binary=binary, build_info=info)
+        self.assertEqual(failure["context"]["returncode"], 3)
+        binary, info = self.fake_runner("echo '{\"status\": \"success\"'\n")
+        self.reject("not JSON", binary=binary, build_info=info)
+        good = subprocess.run([str(RUNNER), "--config", str(CONFIG), "--trace", str(TRACE)],
+                              capture_output=True, text=True, check=True).stdout
+        result = json.loads(good)
+        result["counters"]["cache_read_hits_latency"] = 0
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("counters", binary=binary, build_info=info)
+        result = json.loads(good)
+        result["counters"]["read_ops"] = True
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("read_ops", binary=binary, build_info=info)
+        result = json.loads(good)
+        result["configuration"]["mode"] = "region"
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("configuration.mode", binary=binary, build_info=info)
+        result = json.loads(good)
+        result["mode"] = result["configuration"]["mode"] = "dual"
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("mode", binary=binary, build_info=info)
+
+    def test_runs_never_overwrite(self):
+        first, _ = self.succeed()
+        saved = first.read_bytes()
+        second, _ = self.succeed()
+        self.assertNotEqual(first.parent, second.parent)
+        self.reject("capture", trace=self.temp / "missing.trace")
+        self.assertEqual(first.read_bytes(), saved)
+        self.assertEqual(len(list(self.out.glob("*/result.json"))), 2)
+
+
+class BuildInfoTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="dgc build ")).resolve()
+        self.addCleanup(shutil.rmtree, self.root)
+        (self.root / "src").mkdir()
+        (self.root / "src/a.cc").write_text("int a;\n")
+        (self.root / "src/b.hpp").write_text("#pragma once\n")
+        self.stamp = self.root / "build/build-inputs.json"
+
+    def inputs(self, flags="-O2"):
+        process = python("model_build_info.py", "inputs", "--root", self.root, "--output", self.stamp,
+                         "--cxx", "g++", f"--compile-flags={flags}", "--link-flags=", "src/b.hpp", "src/a.cc")
+        self.assertEqual(process.returncode, 0, process.stderr)
+        return json.loads(self.stamp.read_text())["aggregate_sha256"]
+
+    def test_fingerprint_tracks_inputs(self):
+        first = self.inputs()
+        state = self.stamp.stat()
+        self.assertEqual(self.inputs(), first)
+        # Unchanged inputs leave the stamp untouched, so Make rebuilds nothing.
+        self.assertEqual(self.stamp.stat().st_mtime_ns, state.st_mtime_ns)
+        self.assertEqual(self.stamp.stat().st_ino, state.st_ino)
+        self.assertNotEqual(self.inputs("-O0"), first)
+        self.assertEqual(self.inputs(), first)
+        (self.root / "src/b.hpp").write_text("#pragma once\n// edited untracked header\n")
+        self.assertNotEqual(self.inputs(), first)
+        manifest = json.loads(self.stamp.read_text())
+        self.assertEqual([f["path"] for f in manifest["files"]], ["src/a.cc", "src/b.hpp"])
+        self.assertEqual(manifest["flags"]["compile"], ["-O2"])
+
+    def test_finalize_rejects_inputs_changed_during_build(self):
+        self.inputs()
+        binary = self.root / "build/runner"
+        binary.write_bytes(b"binary")
+        info = self.root / "build/runner.build.json"
+        args = ["finalize", "--root", self.root, "--inputs", self.stamp, "--binary", binary, "--output", info]
+        process = python("model_build_info.py", *args)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertEqual(json.loads(info.read_text())["binary"]["sha256"], sha256(binary))
+        (self.root / "src/a.cc").write_text("int a = 1;\n")
+        process = python("model_build_info.py", *args)
+        self.assertNotEqual(process.returncode, 0)
+        self.assertIn("src/a.cc", process.stderr)
+        self.assertFalse(info.exists())
+
+    def test_real_build_is_current(self):
+        # The make that ran these tests just built everything; a second build
+        # must not compile or link anything.
+        process = subprocess.run(["make", "--no-print-directory", "model-build"], cwd=ROOT,
+                                 capture_output=True, text=True)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertNotIn(" -o ", process.stdout)
+        self.assertNotIn("changed", process.stderr)
+
+    def test_make_run_quotes_paths(self):
+        # Spaces and both quote kinds pass through Make to the wrapper intact.
+        folder = self.root / "make 'single' \"double\" (dir)"
+        folder.mkdir()
+        trace = folder / "c 'd'.trace"
+        shutil.copy(TRACE, trace)
+        out = folder / "out; touch injected"
+        process = subprocess.run(["make", "--no-print-directory", "model-run", f"MODEL_TRACE={trace}",
+                                  f"MODEL_RUN_ROOT={out}"], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertNotIn(" -o ", process.stdout)
+        result = json.loads(Path(process.stdout.strip().splitlines()[-1]).read_text())
+        self.assertEqual(result["provenance"]["inputs"]["trace"]["original_path"], str(trace))
+        self.assertEqual(result["counters"], HANDOFF_COUNTERS)
+        self.assertFalse((ROOT / "injected").exists() or (folder / "injected").exists())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

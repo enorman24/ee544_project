@@ -1,0 +1,13 @@
+# Region-mode one-line regions under eviction (configuration format v1). Replay
+# workloads/tests/line-evict-v1.trace: R=1 with E=2 above L=1, so the region
+# table, not the line table, sets capacity. Two cache slots force releases and
+# region table replacement. Differs from region-default.yml in region_lines,
+# cache_lines_per_agent, directory_line_entries and directory_region_entries.
+mode: region
+memory_bytes: 65536
+line_bytes: 64
+region_lines: 1
+cache_lines_per_agent: 2
+directory_line_entries: 1
+directory_region_entries: 2
+seed: 0

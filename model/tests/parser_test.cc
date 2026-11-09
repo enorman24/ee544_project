@@ -1,0 +1,268 @@
+#include "dgc/config.hpp"
+#include "dgc/trace.hpp"
+
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <limits>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+unsigned checks = 0;
+
+void check(bool condition, const std::string& what) {
+    ++checks;
+    if (!condition) throw std::runtime_error(what);
+}
+#define CHECK(condition) check((condition), #condition)
+
+const std::string config_text =
+    "mode: line\nmemory_bytes: 65536\nline_bytes: 64\nregion_lines: 4\n"
+    "cache_lines_per_agent: 8\ndirectory_line_entries: 16\n"
+    "directory_region_entries: 4\nseed: 0\n";
+
+std::string changed(const std::string& key, const std::string& value) {
+    auto text = config_text;
+    const auto begin = text.find(key + ": ");
+    if (begin == std::string::npos) throw std::runtime_error("bad test key");
+    text.replace(begin, text.find('\n', begin) - begin, key + ": " + value);
+    return text;
+}
+
+dgc::Config config(const std::string& text = config_text) {
+    std::istringstream input(text);
+    return dgc::parse_config(input);
+}
+
+std::vector<dgc::TraceRecord> trace(const std::string& text,
+                                  const dgc::Config& cfg = config()) {
+    std::istringstream input(text);
+    return dgc::parse_trace(input, cfg);
+}
+
+void rejects(const std::function<void()>& action, const std::string& context) {
+    try { action(); }
+    catch (const dgc::InputError& error) {
+        check(std::string(error.what()).find(context) != std::string::npos,
+              "missing diagnostic context '" + context + "': " + error.what());
+        return;
+    }
+    throw std::runtime_error("accepted invalid input: " + context);
+}
+
+void handoff_parsing() {
+    std::ifstream cfg_input("configs/default.yml");
+    CHECK(cfg_input.is_open());
+    const auto cfg = dgc::parse_config(cfg_input);
+    CHECK(cfg.mode == dgc::Mode::Line);
+    CHECK(cfg.memory_bytes == 65536 && cfg.line_bytes == 64 && cfg.region_lines == 4);
+    CHECK(cfg.cache_lines_per_agent == 8 && cfg.directory_line_entries == 16);
+    CHECK(cfg.directory_region_entries == 4 && cfg.seed == 0);
+    std::ifstream input("workloads/tests/producer-consumer-v1.trace");
+    CHECK(input.is_open());
+    const auto rows = dgc::parse_trace(input, cfg);
+    CHECK(rows.size() == 7);
+    CHECK(rows[0].op == dgc::Op::Write && rows[0].agent == 0);
+    CHECK(rows[0].address == 0x1000 && rows[0].size == 8);
+    CHECK(rows[0].value == 0x1122334455667788ULL && !rows[0].peer);
+    CHECK(rows[2].op == dgc::Op::Handoff && rows[2].peer == 1);
+    CHECK(rows[2].size == 64 && !rows[2].value);
+    CHECK(rows[6].seq == 6 && rows[6].op == dgc::Op::Read);
+    CHECK(rows[6].value == 0x8877665544332211ULL);
+}
+
+void config_valid_forms() {
+    std::string crlf = " \t# comment\r\n\t \r\n";
+    for (const char c : config_text) crlf += c == '\n' ? "\r\n" : std::string(1, c);
+    CHECK(config(crlf).memory_bytes == 65536);
+    auto no_newline = config_text;
+    no_newline.pop_back();
+    CHECK(config(no_newline).seed == 0);
+    CHECK(config(changed("seed", "   4294967295")).seed == 4294967295U);
+    for (const auto& pair : std::vector<std::pair<std::string, dgc::Mode>>{
+             {"line", dgc::Mode::Line}, {"region", dgc::Mode::Region},
+             {"dual", dgc::Mode::Dual}, {"software", dgc::Mode::Software}})
+        CHECK(config(changed("mode", pair.first)).mode == pair.second);
+    CHECK(config(changed("memory_bytes", "2147483648")).memory_bytes == 2147483648ULL);
+    CHECK(config(changed("directory_line_entries", "1")).directory_line_entries == 1);
+    CHECK(config(changed("cache_lines_per_agent", "3")).cache_lines_per_agent == 3);
+    CHECK(config(changed("cache_lines_per_agent", "18446744073709551615"))
+              .cache_lines_per_agent == std::numeric_limits<std::uint64_t>::max());
+}
+
+void config_lexical_rejections() {
+    for (const auto& value : {"00", "01", "+1", "-1", "0x1", "1_000", "1e2",
+                              "1.0", "'1'", "\"1\"", "[1]", "{a: 1}", "&x 1",
+                              "*x", "!!int 1", "1 # inline", "1 ", "", "1\t",
+                              "yes", "no", "on", "off", "true", "false", "null", "y", "n",
+                              "18446744073709551616"})
+        rejects([&] { config(changed("seed", value)); }, "seed");
+    for (const auto& prefix : {"---\n", " seed: 0\n", "seed:\t0\n", "seed:0\n",
+                               "Seed: 0\n", "- seed: 0\n", "seed : 0\n"})
+        rejects([&] { config(std::string(prefix) + config_text); }, "line 1");
+    rejects([] { config(config_text + "unknown: 1\n"); }, "unknown");
+    rejects([] { config(config_text + "seed: 0\n"); }, "duplicate");
+    rejects([] { config(config_text.substr(0, config_text.find("seed:"))); }, "seed");
+    rejects([] { config(""); }, "missing");
+    rejects([] { config(changed("mode", "1")); }, "mode");
+    rejects([] { config(changed("line_bytes", "line")); }, "line_bytes");
+    rejects([] { config(changed("seed", std::string("0\0", 2))); }, "seed");
+    rejects([] { config(changed("seed", "0\r0")); }, "seed");
+}
+
+void config_semantic_rejections() {
+    const std::vector<std::pair<std::string, std::string>> cases{
+        {"mode", "other"}, {"seed", "4294967296"},
+        {"memory_bytes", "0"}, {"memory_bytes", "65535"}, {"memory_bytes", "4294967296"},
+        {"memory_bytes", "128"}, {"line_bytes", "0"}, {"line_bytes", "4"},
+        {"line_bytes", "24"}, {"line_bytes", "131072"}, {"region_lines", "0"},
+        {"region_lines", "3"}, {"region_lines", "2048"},
+        {"region_lines", "9223372036854775808"}, {"cache_lines_per_agent", "0"},
+        {"directory_line_entries", "0"}, {"directory_region_entries", "0"}};
+    for (const auto& item : cases)
+        rejects([&] { config(changed(item.first, item.second)); }, item.first);
+    auto cfg = config();
+    cfg.mode = static_cast<dgc::Mode>(99);
+    rejects([&] { dgc::validate_config(cfg); }, "mode");
+}
+
+void encoding_and_line_endings() {
+    CHECK(config(u8"# UTF-8: café € 🙂\n" + config_text).seed == 0);
+    for (const auto& prefix : {"# \xc0\x80\n", "# \xed\xa0\x80\n", "# \xf4\x90\x80\x80\n",
+                               "# \x80\n", "# \xc2\n", "# \xe2\x82\n", "# \xf0\x90\x80\n",
+                               "# \xff\n", "# \rbroken\n"})
+        rejects([&] { config(std::string(prefix) + config_text); }, "line 1");
+    // YAML treats NEL/LS/PS as newlines, which could hide keys from this parser.
+    // Other C1 controls and U+FFFE/U+FFFF are forbidden by YAML's character set.
+    for (const auto& prefix : {u8"# comment\u0085seed: 123\n", u8"# comment\u2028seed: 123\n",
+                               u8"# comment\u2029seed: 123\n", u8"# \u0080\n",
+                               u8"# \u009f\n", u8"# \ufffe\n", u8"# \uffff\n"})
+        rejects([&] { config(std::string(prefix) + config_text); }, "line 1");
+    auto lone_cr = config_text;
+    lone_cr.back() = '\r';
+    rejects([&] { config(lone_cr); }, "line 8");
+    rejects([] { trace("DGTRACE 1\r"); }, "line 1");
+    rejects([] { trace(u8"# café\nDGTRACE 1\n"); }, "line 1");
+}
+
+void trace_valid_forms() {
+    CHECK(trace("# comment\r\n \t\r\nDGTRACE 1\r\n").empty());
+    const auto rows = trace("DGTRACE 1\r\n"
+        " 000 00 READ 0x00 01 - -\r\n"
+        "01\t1\tWRITE\t0x02\t02\t0xAbCd\t-\r\n"
+        "2 0 READ 0x04 4 0xFFFFFFFF -\n"
+        "3 1 WRITE 0x08 8 0xffffffffffffffff -\n"
+        "4 0 HANDOFF 0x0 256 - 01");
+    CHECK(rows.size() == 5);
+    CHECK(rows[0].seq == 0 && rows[0].size == 1 && !rows[0].value);
+    CHECK(rows[1].value == 0xabcd && rows[1].size == 2);
+    CHECK(rows[2].value == 0xffffffffULL);
+    CHECK(rows[3].value == std::numeric_limits<std::uint64_t>::max());
+    CHECK(rows[4].size == 256 && rows[4].peer == 1);
+    CHECK(trace("DGTRACE 1\n0 0 READ 0xfff8 8 - -\n").size() == 1);
+    auto cfg = config(changed("memory_bytes", "2147483648"));
+    const auto edge = trace("DGTRACE 1\n0 0 READ 0x7ffffff8 8 - -\n"
+                            "1 0 HANDOFF 0x0 2147483648 - 1\n", cfg);
+    CHECK(edge[1].size == 2147483648ULL);
+    cfg.line_bytes = 2147483648ULL;
+    cfg.region_lines = 1;
+    CHECK(trace("DGTRACE 1\n0 0 HANDOFF 0x0 2147483648 - 1\n", cfg).size() == 1);
+}
+
+void trace_header_rejections() {
+    for (const auto& header : {"", "# only comments\n", "DGTRACE 2\n", "DGTRACE 01\n",
+                               " DGTRACE 1\n", "DGTRACE\t1\n", "DGTRACE 1 \n",
+                               "DGTRACE 1 # inline\n", "dgtrace 1\n"})
+        rejects([&] { trace(header); }, "header");
+    rejects([] { trace("DGTRACE 1\nDGTRACE 1\n"); }, "line 2");
+}
+
+void trace_record_rejections() {
+    const std::vector<std::string> cases{
+        "0 0 READ 0x0 1 -", "0 0 READ 0x0 1 - - extra", "0 0 READ 0x0 1 - - # x",
+        "0 0 read 0x0 1 - -", "0 0 FETCH 0x0 1 - -", "1 0 READ 0x0 1 - -",
+        "4294967296 0 READ 0x0 1 - -", "+0 0 READ 0x0 1 - -", "0_0 0 READ 0x0 1 - -",
+        "0 -1 READ 0x0 1 - -", "0 2 READ 0x0 1 - -", "0 4294967296 READ 0x0 1 - -",
+        "0 0 READ 0X0 1 - -", "0 0 READ 0x 1 - -", "0 0 READ 0xG 1 - -",
+        "0 0 READ 0 1 - -", "0 0 READ -0x1 1 - -", "0 0 READ 0x10000000000000000 1 - -",
+        "0 0 READ 0x10000 1 - -", "0 0 READ 0xffffffffffffffff 8 - -",
+        "0 0 READ 0x0 0 - -", "0 0 READ 0x0 3 - -", "0 0 READ 0x0 16 - -",
+        "0 0 READ 0x0 +1 - -", "0 0 READ 0x0 0x1 - -",
+        "0 0 READ 0x0 18446744073709551616 - -", "0 0 READ 0x1 2 - -",
+        "0 0 READ 0x3f 2 - -", "0 0 READ 0x0 1 0x100 -",
+        "0 0 WRITE 0x0 2 0x10000 -", "0 0 WRITE 0x0 4 0x100000000 -",
+        "0 0 WRITE 0x0 8 0x10000000000000000 -", "0 0 WRITE 0x0 1 - -",
+        "0 0 WRITE 0x0 1 255 -", "0 0 READ 0x0 1 - 1",
+        "0 0 HANDOFF 0x0 64 - -", "0 0 HANDOFF 0x0 64 - 0",
+        "0 0 HANDOFF 0x0 64 - 2", "0 0 HANDOFF 0x0 64 - 4294967296",
+        "0 0 HANDOFF 0x0 64 0x0 1", "0 0 HANDOFF 0x1 64 - 1",
+        "0 0 HANDOFF 0x0 63 - 1", "0 0 HANDOFF 0x0 0 - 1",
+        "0 0 HANDOFF 0xffc0 128 - 1", "0 0 HANDOFF 0x40 18446744073709551552 - 1",
+        "0 0 READ 0x0 1 - -\rjunk", "0 0 READ\v0x0 1 - -"};
+    for (const auto& row : cases)
+        rejects([&] { trace("DGTRACE 1\n" + row + "\n"); }, "line 2");
+    rejects([] { trace(std::string("DGTRACE 1\n0 0 READ 0x0 1 - -") + '\0'); }, "line 2");
+    rejects([] { trace("DGTRACE 1\n0 0 READ 0x0 1 - -\n0 0 READ 0x0 1 - -\n"); }, "line 3");
+    rejects([] { trace("DGTRACE 1\n0 0 READ 0x0 1 - -\n2 0 READ 0x0 1 - -\n"); }, "line 3");
+}
+
+void complete_input_and_io_errors() {
+    std::vector<dgc::TraceRecord> returned;
+    rejects([&] { returned = trace("DGTRACE 1\n0 0 WRITE 0x0 8 0x1 -\n"
+                                   "1 0 READ 0x0 8 - -\n2 0 BAD 0x0 8 - -\n"); }, "line 4");
+    CHECK(returned.empty());
+    std::istringstream bad_config(config_text);
+    bad_config.setstate(std::ios::badbit);
+    rejects([&] { dgc::parse_config(bad_config); }, "I/O");
+    std::istringstream bad_trace("DGTRACE 1\n");
+    bad_trace.setstate(std::ios::badbit);
+    rejects([&] { dgc::parse_trace(bad_trace, config()); }, "I/O");
+    // A real stream fault after otherwise valid input must not look like EOF.
+    class FailingBuffer : public std::streambuf {
+    public:
+        explicit FailingBuffer(std::string bytes) : bytes_(std::move(bytes)) {
+            setg(bytes_.data(), bytes_.data(), bytes_.data() + bytes_.size());
+        }
+    private:
+        int_type underflow() override { throw std::runtime_error("injected read fault"); }
+        std::string bytes_;
+    };
+    FailingBuffer cfg_buffer(config_text);
+    std::istream cfg_fault(&cfg_buffer);
+    rejects([&] { dgc::parse_config(cfg_fault); }, "I/O");
+    FailingBuffer trace_buffer("DGTRACE 1\n0 0 READ 0x0 1 - -\n");
+    std::istream trace_fault(&trace_buffer);
+    rejects([&] { dgc::parse_trace(trace_fault, config()); }, "I/O");
+    auto cfg = config();
+    auto row = trace("DGTRACE 1\n0 0 READ 0x0 1 - -\n")[0];
+    row.op = static_cast<dgc::Op>(99);
+    rejects([&] { dgc::validate_record(row, cfg); }, "op");
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const std::vector<std::pair<std::string, std::function<void()>>> tests{
+        {"handoff", handoff_parsing}, {"config-valid", config_valid_forms},
+        {"config-lexical", config_lexical_rejections}, {"config-semantic", config_semantic_rejections},
+        {"encoding", encoding_and_line_endings},
+        {"trace-valid", trace_valid_forms}, {"trace-header", trace_header_rejections},
+        {"trace-records", trace_record_rejections}, {"complete-input", complete_input_and_io_errors}};
+    unsigned ran = 0;
+    for (const auto& test : tests) {
+        if (argc == 2 && test.first != argv[1]) continue;
+        try { test.second(); }
+        catch (const std::exception& error) {
+            std::cerr << test.first << ": FAIL: " << error.what() << '\n';
+            return 1;
+        }
+        ++ran;
+        std::cout << test.first << ": PASS\n";
+    }
+    if (argc > 2 || ran == 0) { std::cerr << "invalid test selection\n"; return 1; }
+    std::cout << "parser tests: PASS (" << ran << " groups, " << checks << " checks)\n";
+}

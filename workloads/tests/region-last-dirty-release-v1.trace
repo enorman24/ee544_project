@@ -1,0 +1,10 @@
+# Region-mode last dirty line release test trace. Use configs/region-one-slot.yml.
+# Lines 0x1000 and 0x1040 are both in region 0x1000.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1122334455667788 -
+1 0 READ 0x1040 8 0x0 -
+2 1 READ 0x1000 8 0x1122334455667788 -
+3 0 WRITE 0x1040 8 0x8877665544332211 -
+4 1 READ 0x1040 8 0x8877665544332211 -

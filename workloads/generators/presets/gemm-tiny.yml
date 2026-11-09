@@ -1,0 +1,14 @@
+# Fits configs/default.yml. 8x8x8 doubles: each matrix is 8 lines. A 4x4
+# tile row is half a line, so one A+B tile pair touches 8 lines: the whole
+# 8-line cache. (A non-square case is in test_gemm_nonsquare_full_sequence.)
+pattern: gemm
+max_records: 10000
+buffer_align: 4096
+m: 8
+n: 8
+k: 8
+elem_bytes: 8
+tile_m: 4
+tile_n: 4
+tile_k: 4
+iterations: 2

@@ -1,0 +1,9 @@
+# Region-mode region boundary test trace. Use configs/region-default.yml.
+# Line 0x10c0 is the last line of region 0x1000; line 0x1100 is the first line
+# of region 0x1100. The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x10f8 8 0x1122334455667788 -
+1 0 WRITE 0x1100 8 0x99aabbccddeeff00 -
+2 1 READ 0x10f8 8 0x1122334455667788 -
+3 1 READ 0x1100 8 0x99aabbccddeeff00 -

@@ -9,6 +9,9 @@ SNPSLMD_LICENSE_FILE ?= 27008@synopsysls.s.uw.edu
 VCS ?= $(VCS_HOME)/bin/vcs
 VERDI ?= $(VERDI_HOME)/bin/verdi
 CXX ?= g++
+# Not on the lab machines by default; see the README for how to install it.
+VERIBLE_FORMAT ?= verible-verilog-format
+VERIBLE_LINT ?= verible-verilog-lint
 
 # VCS runs its own helper tools, so recipes need its bin directory on PATH.
 export VCS_HOME VERDI_HOME SNPSLMD_LICENSE_FILE

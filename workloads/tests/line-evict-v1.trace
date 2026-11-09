@@ -1,0 +1,20 @@
+# Line-mode eviction test trace. Use configs/line-evict.yml (2 cache slots per
+# agent, 2 directory entries). Lines A 0x1000, B 0x1040, C 0x1080, D 0x10c0.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x0123456789abcdef -
+1 0 WRITE 0x1078 8 0x1122334455667788 -
+2 1 READ 0x1000 8 0x0123456789abcdef -
+3 1 READ 0x1080 8 0x0 -
+4 1 READ 0x1078 8 0x1122334455667788 -
+5 1 WRITE 0x10c2 2 0xbeef -
+6 1 WRITE 0x1044 4 0xcafef00d -
+7 1 READ 0x1000 8 0x0123456789abcdef -
+8 0 READ 0x1080 8 0x0 -
+9 0 READ 0x10c2 2 0xbeef -
+10 1 READ 0x1040 8 0xcafef00d00000000 -
+11 1 READ 0x1078 8 0x1122334455667788 -
+12 0 READ 0x1000 8 0x0123456789abcdef -
+13 0 READ 0x1078 8 0x1122334455667788 -
+14 0 READ 0x1080 8 0x0 -

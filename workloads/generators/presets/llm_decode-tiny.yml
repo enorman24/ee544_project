@@ -1,0 +1,11 @@
+# Fits configs/default.yml. 16 weight lines stream through an 8-line
+# cache every step; the KV cache grows from 4 to 8 one-line entries.
+pattern: llm_decode
+max_records: 10000
+buffer_align: 4096
+weight_bytes: 1024
+kv_bytes_per_token: 64
+prompt_tokens: 4
+decode_steps: 4
+io_bytes: 64
+access_bytes: 8

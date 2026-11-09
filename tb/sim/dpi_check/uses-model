@@ -1,0 +1,3 @@
+This file marks a model-linked test. tb/sim/vcs.mk then compiles the generated
+dgc_cfg_pkg.sv for SIM_CONFIG first, links the model library and the DPI
+adapter as DPI-C sources, and passes +config= and +trace= to simv.

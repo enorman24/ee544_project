@@ -1,0 +1,2 @@
+# Python tooling dependencies, installed into .venv by `make venv`.
+PyYAML==6.0.2

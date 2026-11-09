@@ -1,0 +1,12 @@
+# Fits configs/default.yml. 8 private lines per agent interleaved one
+# line at a time, so any region of 2+ lines holds both agents' private data.
+pattern: bulk_shared
+max_records: 10000
+buffer_align: 4096
+private_bytes: 512
+interleave_lines: 1
+shared_lines: 4
+shared_every: 8
+chunk_ops: 16
+passes: 2
+access_bytes: 8

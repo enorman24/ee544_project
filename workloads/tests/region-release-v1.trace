@@ -1,0 +1,13 @@
+# Region-mode release test trace. Use configs/region-evict.yml (2 cache slots
+# per agent, 2 region entries). Region A 0x1000 has lines A0 0x1000, A1 0x1040,
+# A2 0x1080, A3 0x10c0; region B 0x1100 has line B0 0x1100.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1100 8 0x0 -
+2 0 READ 0x1040 8 0x0 -
+3 0 READ 0x1080 8 0x0 -
+4 0 READ 0x10c0 8 0x0 -
+5 1 WRITE 0x1100 8 0x1122334455667788 -
+6 1 WRITE 0x1000 8 0x8877665544332211 -

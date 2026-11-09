@@ -1,0 +1,14 @@
+# pkg_check configuration (configuration format v1). Not for protocol
+# simulation. Every numeric field has a distinct value, so a swapped field is
+# caught; directory_region_entries needs more than 32 bits and seed needs the
+# top bit, so a truncated literal is caught. memory_bytes is the largest
+# allowed. Neither is allocated by the line model (memory is sparse), so
+# dgc_open can still build it. 64-byte lines keep the hand-computed struct widths.
+mode: line
+memory_bytes: 2147483648
+line_bytes: 64
+region_lines: 33554432
+cache_lines_per_agent: 5
+directory_line_entries: 6
+directory_region_entries: 4294967297
+seed: 4294967295

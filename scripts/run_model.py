@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""Run the standalone model once and save its result, inputs, and build details.
+
+Each run gets a new private directory under the output root holding captured
+copies of the configuration, trace, runner binary and its build manifest, plus
+stdout/stderr logs. The captured binary is run on the captured inputs. Only a
+fully checked success writes result.json; any failure writes failure.json and
+exits nonzero. This script does not parse configuration or trace contents: the
+seed and effective configuration come from the runner's own result.
+"""
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import subprocess
+import sys
+import tempfile
+
+PROVENANCE_VERSION = 1
+CAUSES = ["coherence", "cache_replacement", "directory_replacement"]
+CONFIG_FIELDS = {
+    "mode": str, "memory_bytes": int, "line_bytes": int, "region_lines": int,
+    "cache_lines_per_agent": int, "directory_line_entries": int,
+    "directory_region_entries": int, "seed": int,
+}
+COUNTERS = [
+    "read_ops", "write_ops", "handoff_ops", "cache_read_hits", "cache_write_hits",
+    "cache_data_misses", "cache_permission_misses", "directory_demand_lookups",
+    "directory_release_lookups", "memory_line_reads", "memory_line_writes",
+    "downgraded_lines", "invalidated_lines", "dirty_writeback_lines",
+    "false_invalidated_lines", "collateral_downgraded_lines", "directory_evictions", "peak_entries_live",
+]
+RESULT_FIELDS = {
+    "schema_version": 1, "status": "success", "backend": "model",
+    "measurement_scope": "diagnostics_v2",
+}
+
+
+class RunFailure(Exception):
+    def __init__(self, stage, message, **context):
+        super().__init__(message)
+        self.stage = stage
+        self.context = context
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def utc_now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def write_atomic(path, text):
+    handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as output:
+            output.write(text)
+        os.replace(temporary, path)
+    except BaseException:
+        os.unlink(temporary)
+        raise
+
+
+def count(value):
+    return type(value) is int and value >= 0
+
+
+def check_result(result):
+    """Check that the JSON fields match the C++ result format."""
+    expected_keys = set(RESULT_FIELDS) | {"mode", "completed_records", "configuration", "counters"}
+    if not isinstance(result, dict) or set(result) != expected_keys:
+        raise RunFailure("result", "unexpected result fields")
+    for key, value in RESULT_FIELDS.items():
+        if result[key] != value or type(result[key]) is not type(value):
+            raise RunFailure("result", f"{key}: expected {value!r}")
+    if not count(result["completed_records"]):
+        raise RunFailure("result", "completed_records: expected a nonnegative integer")
+    config = result["configuration"]
+    if not isinstance(config, dict) or set(config) != set(CONFIG_FIELDS):
+        raise RunFailure("result", "configuration: unexpected fields")
+    for key, kind in CONFIG_FIELDS.items():
+        if (kind is int and not count(config[key])) or (kind is str and type(config[key]) is not str):
+            raise RunFailure("result", f"configuration.{key}: wrong type")
+    if result["mode"] not in ("line", "region"):
+        raise RunFailure("result", "mode: expected line or region")
+    if config["mode"] != result["mode"]:
+        raise RunFailure("result", "configuration.mode differs from result mode")
+    counters = result["counters"]
+    if not isinstance(counters, dict) or list(counters) != COUNTERS:
+        raise RunFailure("result", "counters: unexpected fields")
+    for key, value in counters.items():
+        if key in ("invalidated_lines", "dirty_writeback_lines"):
+            if not isinstance(value, dict) or list(value) != CAUSES or not all(map(count, value.values())):
+                raise RunFailure("result", f"counters.{key}: expected integer counts by cause")
+        elif not count(value):
+            raise RunFailure("result", f"counters.{key}: expected a nonnegative integer")
+
+
+def capture(run_dir, name, source):
+    try:
+        data = Path(source).read_bytes()
+    except OSError as error:
+        raise RunFailure("capture", f"{source}: {error.strerror or error}") from error
+    target = run_dir / name
+    target.write_bytes(data)
+    return data, {"original_path": str(Path(source).resolve()), "captured_path": name,
+                  "sha256": sha256(data), "bytes": len(data)}
+
+
+def execute(run_dir, args, provenance):
+    inputs = provenance["inputs"]
+    _, inputs["config"] = capture(run_dir, "config.yml", args.config)
+    trace, inputs["trace"] = capture(run_dir, "input.trace", args.trace)
+    if args.trace_manifest is not None:
+        manifest_data, inputs["trace_manifest"] = capture(run_dir, "trace.manifest.json",
+                                                          args.trace_manifest)
+    binary, inputs["binary"] = capture(run_dir, "model_runner", args.binary)
+    manifest_bytes, inputs["build_info"] = capture(run_dir, "model_runner.build.json", args.build_info)
+    generator = None
+    if args.trace_manifest is not None:
+        # Checked after every input is captured, so a failure keeps them all.
+        generator = check_trace_manifest(manifest_data, trace)
+        provenance["trace_generator"] = generator
+    try:
+        build = json.loads(manifest_bytes.decode("utf-8"))
+        recorded = build["binary"]["sha256"]
+        provenance["build"] = build
+    except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError) as error:
+        raise RunFailure("build_info", f"unreadable build manifest: {error}") from error
+    if recorded != sha256(binary):
+        raise RunFailure("build_info", "runner binary does not match its build manifest",
+                         recorded_sha256=recorded, binary_sha256=sha256(binary))
+    runner = run_dir / "model_runner"
+    runner.chmod(0o700)
+    argv = [str(runner), "--config", str(run_dir / "config.yml"), "--trace", str(run_dir / "input.trace")]
+    provenance["invocation"]["runner_argv"] = argv
+    try:
+        process = subprocess.run(argv, capture_output=True, cwd=run_dir)
+    except OSError as error:
+        raise RunFailure("execute", f"cannot start runner: {error}") from error
+    (run_dir / "stdout.log").write_bytes(process.stdout)
+    (run_dir / "stderr.log").write_bytes(process.stderr)
+    if process.returncode != 0:
+        raise RunFailure("execute", f"runner exited with status {process.returncode}",
+                         returncode=process.returncode)
+    try:
+        result = json.loads(process.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise RunFailure("result", f"runner output is not JSON: {error}") from error
+    check_result(result)
+    provenance["config_seed"] = result["configuration"]["seed"]
+    if generator is not None:
+        # The handoff rules were checked at the generator's line size, so the
+        # run must use the same line size. Mode and capacity may differ: one
+        # trace replays in every mode. (This script never parses the config, so
+        # the check waits for the runner's result.)
+        if generator["geometry"]["line_bytes"] != result["configuration"]["line_bytes"]:
+            raise RunFailure("trace_manifest", "trace was generated for line_bytes "
+                             f"{generator['geometry']['line_bytes']}, run uses "
+                             f"{result['configuration']['line_bytes']}")
+        counted = {op: result["counters"][f"{op.lower()}_ops"] for op in ("READ", "WRITE", "HANDOFF")}
+        if counted != generator["record_counts"]:
+            raise RunFailure("trace_manifest", "manifest record_counts differ from the replay",
+                             manifest=generator["record_counts"], replay=counted)
+    return result
+
+
+def is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+# Required manifest fields and their checks. Everything here reaches result
+# provenance, so a manifest missing any of them, or not labeled synthetic, is
+# rejected rather than recorded.
+MANIFEST_FIELDS = {
+    "schema_version": lambda v: is_int(v) and v == 1,
+    "synthetic": lambda v: v is True,
+    "pattern": lambda v: isinstance(v, str) and v != "",
+    "description": lambda v: isinstance(v, str) and v != "",
+    "generator_version": lambda v: is_int(v) and v >= 1,
+    "seed": lambda v: is_int(v) and 0 <= v < 1 << 32,
+    "parameters": lambda v: isinstance(v, dict),
+    "geometry": lambda v: isinstance(v, dict) and all(
+        is_int(v.get(k)) and v[k] > 0 for k in ("line_bytes", "memory_bytes")),
+    "record_counts": lambda v: isinstance(v, dict) and sorted(v) == ["HANDOFF", "READ", "WRITE"]
+        and all(count(n) for n in v.values()),
+    "trace": lambda v: isinstance(v, dict) and isinstance(v.get("sha256"), str),
+    "config": lambda v: isinstance(v, dict) and isinstance(v.get("sha256"), str),
+    "generator_source": lambda v: isinstance(v, dict) and isinstance(v.get("aggregate_sha256"), str),
+}
+
+
+def check_trace_manifest(data, trace):
+    """Return a complete synthetic-generator manifest for the captured trace.
+
+    It checks the manifest's form and trace hash; after the replay, execute()
+    checks geometry and record counts. The remaining fields (parameters,
+    source hashes) are recorded as given, not re-derived.
+    """
+    try:
+        manifest = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise RunFailure("trace_manifest", f"unreadable trace manifest: {error}") from error
+    if not isinstance(manifest, dict):
+        raise RunFailure("trace_manifest", "unreadable trace manifest: expected a JSON object")
+    bad = sorted(k for k, ok in MANIFEST_FIELDS.items() if k not in manifest or not ok(manifest[k]))
+    if bad:
+        raise RunFailure("trace_manifest", f"trace manifest: missing or invalid {', '.join(bad)}")
+    if manifest["trace"]["sha256"] != sha256(trace):
+        raise RunFailure("trace_manifest", "trace does not match its manifest",
+                         recorded_sha256=manifest["trace"]["sha256"], trace_sha256=sha256(trace))
+    return manifest
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--binary", required=True)
+    parser.add_argument("--build-info", required=True)
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--trace", required=True)
+    parser.add_argument("--output-root", required=True)
+    parser.add_argument("--trace-manifest", help="generator manifest.json for --trace")
+    args = parser.parse_args(argv)
+
+    started = utc_now()
+    try:
+        root = Path(args.output_root)
+        root.mkdir(parents=True, exist_ok=True)
+        # mkdtemp creates a new mode-0700 directory; earlier runs are never reused.
+        # Absolute, so the captured runner path stays valid under cwd=run_dir.
+        run_dir = Path(tempfile.mkdtemp(prefix=started.strftime("%Y%m%dT%H%M%SZ-"), dir=root)).resolve()
+    except OSError as error:
+        print(f"run_model: cannot create run directory under {args.output_root}: {error}", file=sys.stderr)
+        return 1
+
+    provenance = {
+        "schema_version": PROVENANCE_VERSION,
+        "run_id": run_dir.name,
+        "run_utc": started.isoformat(timespec="seconds"),
+        "invocation": {"argv": [sys.executable] + sys.argv, "cwd": os.getcwd()},
+        "python": {"version": platform.python_version(), "executable": sys.executable},
+        "inputs": {},
+        # Without --trace-manifest a trace has no recorded generator. The
+        # configuration seed alone does not prove how the trace was produced.
+        # With it, this becomes the checked generator manifest.
+        "trace_generator": "unspecified",
+    }
+    try:
+        result = execute(run_dir, args, provenance)
+        result["provenance"] = provenance
+        write_atomic(run_dir / "result.json", json.dumps(result, indent=2) + "\n")
+    except (RunFailure, OSError) as error:
+        stage = getattr(error, "stage", "io")
+        failure = {"schema_version": PROVENANCE_VERSION, "status": "failure", "stage": stage,
+                   "message": str(error), "context": getattr(error, "context", {}),
+                   "provenance": provenance}
+        try:
+            write_atomic(run_dir / "failure.json", json.dumps(failure, indent=2) + "\n")
+        except OSError:
+            pass
+        print(f"run_model: {stage} failed: {error} (logs and captured inputs in {run_dir})", file=sys.stderr)
+        stderr_log = run_dir / "stderr.log"
+        if stderr_log.exists():
+            sys.stderr.write(stderr_log.read_text(encoding="utf-8", errors="replace"))
+        return 1
+    print(run_dir / "result.json")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

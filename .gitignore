@@ -36,3 +36,6 @@ verdiLog/
 
 # Per-user tool path overrides
 /mk/local.mk
+
+# Per-user Claude Code settings
+/.claude/
