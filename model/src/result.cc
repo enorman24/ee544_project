@@ -31,9 +31,12 @@ std::string causes(const CauseCounts& c) {
 
 void write_result_json(std::ostream& out, const Config& config, const ReplayResult& result,
                        const RtlRun* rtl) {
+    if (config.mode != Mode::Line && config.mode != Mode::Region)
+        throw InputError("result JSON supports only line and region modes");
+    const auto mode = config.mode == Mode::Line ? "line" : "region";
     const auto& c = result.counters;
     const auto configuration = object({
-        {"mode", word("line")},
+        {"mode", word(mode)},
         {"memory_bytes", std::to_string(config.memory_bytes)},
         {"line_bytes", std::to_string(config.line_bytes)},
         {"region_lines", std::to_string(config.region_lines)},
@@ -41,26 +44,16 @@ void write_result_json(std::ostream& out, const Config& config, const ReplayResu
         {"directory_line_entries", std::to_string(config.directory_line_entries)},
         {"directory_region_entries", std::to_string(config.directory_region_entries)},
         {"seed", std::to_string(config.seed)}}, "  ");
-    const auto counters = object({
-        {"read_ops", std::to_string(c.read_ops)},
-        {"write_ops", std::to_string(c.write_ops)},
-        {"handoff_ops", std::to_string(c.handoff_ops)},
-        {"cache_read_hits", std::to_string(c.cache_read_hits)},
-        {"cache_write_hits", std::to_string(c.cache_write_hits)},
-        {"cache_data_misses", std::to_string(c.cache_data_misses)},
-        {"cache_permission_misses", std::to_string(c.cache_permission_misses)},
-        {"directory_demand_lookups", std::to_string(c.directory_demand_lookups)},
-        {"directory_release_lookups", std::to_string(c.directory_release_lookups)},
-        {"memory_line_reads", std::to_string(c.memory_line_reads)},
-        {"memory_line_writes", std::to_string(c.memory_line_writes)},
-        {"downgraded_lines", std::to_string(c.downgraded_lines)},
-        {"invalidated_lines", causes(c.invalidated_lines)},
-        {"dirty_writeback_lines", causes(c.dirty_writeback_lines)}}, "  ");
+#define DGC_SCALAR_JSON(name) {#name, std::to_string(c.name)},
+#define DGC_CAUSED_JSON(name) {#name, causes(c.name)},
+    const auto counters = object({DGC_COUNTER_FIELDS(DGC_SCALAR_JSON, DGC_CAUSED_JSON)}, "  ");
+#undef DGC_SCALAR_JSON
+#undef DGC_CAUSED_JSON
     Members fields{{"schema_version", "1"},
                      {"status", word("success")},
                      {"backend", word(rtl ? "rtl" : "model")},
-                     {"mode", word("line")},
-                     {"measurement_scope", word("line_diagnostics_v1")},
+                     {"mode", word(mode)},
+                     {"measurement_scope", word("diagnostics_v2")},
                      {"completed_records", std::to_string(result.completed_records)},
                      {"configuration", configuration},
                      {"counters", counters}};

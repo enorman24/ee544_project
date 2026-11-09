@@ -1,10 +1,10 @@
-// Line-mode private cache controller (protocol "Cache behavior" and "Logical
+// Line/region private cache controller (protocol "Cache behavior" and "Logical
 // interfaces and backpressure").
 //
 // Fully associative, write-back, write-allocate, NumSlots =
 // cache_lines_per_agent slots with a next-slot pointer. The state below must
 // equal the C++ model's snapshot after every trace record, so the allocation
-// and pointer rules follow model/src/line_model.cc exactly:
+// and pointer rules follow model/src/coherence_model.cc exactly:
 // - a miss on an absent line takes the first invalid slot scanning cyclically
 //   from the pointer, or the pointed-to slot if none is invalid, and the
 //   pointer moves past the chosen slot. An upgrade (WRITE on S) keeps its slot
@@ -14,13 +14,14 @@
 //   transaction ID n and the demand n+1;
 // - the chosen slot stays I until the grant installs the full line, clean;
 //   then the access runs (a WRITE sets dirty), then Commit, CommitAck, op_done;
-// - HANDOFF completes at once (a no-op in line mode).
+// - HANDOFF completes at once (a no-op in hardware modes).
 //
 // Two independent FSMs share the arrays: the demand side (op_req to op_done)
 // and the probe side. Probes are serviced at any time, including while this
 // cache waits for its own grant: a directory replacement can ProbeI this
-// cache for a different line. A dirty match goes out as ProbeData, then the
-// downgrade or invalidation is applied, then one ProbeDone (also for no match).
+// cache for a different unit. Matching lines are processed in address order;
+// dirty matches send ProbeData before their local change. One ProbeDone follows
+// all matches (also for an empty scope).
 module dgc_line_cache
   import dgc_pkg::*;
 #(
@@ -91,12 +92,15 @@ module dgc_line_cache
   // ---- Probe side ----
   typedef enum logic [1:0] {
     StPrbIdle,
+    StPrbScan,
     StPrbData,
     StPrbDone
   } probe_state_e;
   probe_state_e probe_state_d, probe_state_q;
   probe_t probe_d, probe_q;
   slot_t probe_slot_d, probe_slot_q;
+  logic probe_cursor_valid_d, probe_cursor_valid_q;
+  addr_t probe_cursor_d, probe_cursor_q;
 
   // ---- Helpers ----
   function automatic addr_t line_of(addr_t a);
@@ -163,13 +167,17 @@ module dgc_line_cache
         invalid_slot = cyclic_slot(next_slot_q, k);
       end
     end
-    // The probe's line (a line probe matches at most one slot).
+    // Minimum-address unprocessed match. The cursor is needed for ProbeS,
+    // whose processed lines remain valid; its valid bit admits address zero.
     probe_found = 1'b0;
     probe_slot = '0;
     for (int s = 0; s < NumSlots; s++) begin
-      if (!probe_found && state_q[s] != CACHE_I && tag_q[s] == probe_i.base) begin
-        probe_found = 1'b1;
-        probe_slot = slot_t'(s);
+      if (state_q[s] != CACHE_I && in_scope(tag_q[s], probe_q.base, probe_q.scope)) begin
+        if ((!probe_cursor_valid_q || tag_q[s] > probe_cursor_q) &&
+            (!probe_found || tag_q[s] < tag_q[probe_slot])) begin
+          probe_found = 1'b1;
+          probe_slot = slot_t'(s);
+        end
       end
     end
   end
@@ -189,12 +197,11 @@ module dgc_line_cache
     cack_hs = cack_valid_i && cack_ready_o;
     probe_accepted = probe_valid_i && probe_ready_o;
     presp_hs = presp_valid_o && presp_ready_i;
-    // A clean or absent match changes at acceptance; a dirty one only after
-    // its ProbeData is accepted (hold dirty data until the transfer).
-    if (probe_state_q == StPrbIdle) begin
-      apply = probe_accepted && probe_found && !dirty_q[probe_slot];
+    // Process clean lines in Scan; hold dirty data until its transfer.
+    if (probe_state_q == StPrbScan) begin
+      apply = probe_found && !dirty_q[probe_slot];
       apply_slot = probe_slot;
-      apply_invalidate = probe_i.op == PROBE_I;
+      apply_invalidate = probe_q.op == PROBE_I;
     end else begin
       apply = probe_state_q == StPrbData && presp_hs;
       apply_slot = probe_slot_q;
@@ -220,6 +227,14 @@ module dgc_line_cache
       req_o.requester = Me;
       req_o.id = next_id_q;
       req_o.line = tag_q[slot_q];
+      req_o.last_line = 1'b1;
+      for (int s = 0; s < NumSlots; s++) begin
+        if (slot_t'(s) != slot_q && state_q[s] != CACHE_I) begin
+          if (unit_of(tag_q[s]) == unit_of(tag_q[slot_q])) begin
+            req_o.last_line = 1'b0;
+          end
+        end
+      end
       if (dirty_q[slot_q]) begin
         req_o.data = data_q[slot_q];
       end
@@ -243,13 +258,13 @@ module dgc_line_cache
     cack_ready_o = demand_state_q == StDemCommitAck;
 
     probe_ready_o = probe_state_q == StPrbIdle;
-    presp_valid_o = probe_state_q != StPrbIdle;
+    presp_valid_o = probe_state_q == StPrbData || probe_state_q == StPrbDone;
     presp_o = '0;
-    if (probe_state_q != StPrbIdle) begin
+    if (presp_valid_o) begin
       presp_o.requester = probe_q.requester;  // echo the directory's active key
       presp_o.id = probe_q.id;
       presp_o.responder = Me;
-      presp_o.scope = SCOPE_LINE;
+      presp_o.scope = probe_q.scope;
       if (probe_state_q == StPrbData) begin
         presp_o.op = PROBE_DATA;
         presp_o.addr = tag_q[probe_slot_q];
@@ -268,6 +283,7 @@ module dgc_line_cache
     ev_o.op_read = done_hs && op_q.op == OP_READ;
     ev_o.op_write = done_hs && op_q.op == OP_WRITE;
     ev_o.op_handoff = done_hs && op_q.op == OP_HANDOFF;
+    ev_o.affected_line = tag_q[apply_slot];
     ev_o.inval_probe = apply && apply_invalidate;
     ev_o.downgrade = apply && !apply_invalidate && state_q[apply_slot] == CACHE_M;
     ev_o.inval_release = grant_hs && demand_state_q == StDemReleaseAck;
@@ -290,6 +306,8 @@ module dgc_line_cache
     probe_state_d = probe_state_q;
     probe_d = probe_q;
     probe_slot_d = probe_slot_q;
+    probe_cursor_d = probe_cursor_q;
+    probe_cursor_valid_d = probe_cursor_valid_q;
 
     if (req_hs) begin
       next_id_d = next_id_q + 1'b1;
@@ -347,6 +365,15 @@ module dgc_line_cache
       // StDemGrant: wait for the grant, install the full line, then do the access
       StDemGrant: begin
         if (grant_hs) begin
+          // A coarse GrantM covers resident S siblings even if the target
+          // was absent. Promote before the target store so its dirty bit survives.
+          if (grant_i.scope == SCOPE_REGION && grant_i.op == GRANT_M) begin
+            for (int s = 0; s < NumSlots; s++) begin
+              if (state_q[s] == CACHE_S && unit_of(tag_q[s]) == unit_of(line_q)) begin
+                state_d[s] = CACHE_M;
+              end
+            end
+          end
           state_d[slot_q] = (grant_i.op == GRANT_M) ? CACHE_M : CACHE_S;
           tag_d[slot_q] = line_q;
           if (op_q.op == OP_READ) begin
@@ -374,12 +401,20 @@ module dgc_line_cache
       StPrbIdle: begin
         if (probe_accepted) begin
           probe_d = probe_i;
-          probe_slot_d = probe_slot;
-          probe_state_d = (probe_found && dirty_q[probe_slot]) ? StPrbData : StPrbDone;
+          probe_cursor_valid_d = 1'b0;
+          probe_state_d = StPrbScan;
         end
       end
-      // StPrbData: send ProbeData for the dirty match
-      StPrbData: if (presp_hs) probe_state_d = StPrbDone;
+      StPrbScan: begin
+        if (!probe_found) begin
+          probe_state_d = StPrbDone;
+        end else if (dirty_q[probe_slot]) begin
+          probe_slot_d = probe_slot;
+          probe_state_d = StPrbData;
+        end
+      end
+      // StPrbData: send one dirty line, then continue the address-ordered scan.
+      StPrbData: if (presp_hs) probe_state_d = StPrbScan;
       // StPrbDone: send ProbeDone
       StPrbDone: if (presp_hs) probe_state_d = StPrbIdle;
       default: probe_state_d = StPrbIdle;
@@ -389,6 +424,8 @@ module dgc_line_cache
     // demand side, which never touches the same slot in the same cycle
     // (ProbeVsInstall_A and ProbeVsHit_A below).
     if (apply) begin
+      probe_cursor_d = tag_q[apply_slot];
+      probe_cursor_valid_d = 1'b1;
       state_d[apply_slot] = apply_invalidate ? CACHE_I : CACHE_S;
       dirty_d[apply_slot] = 1'b0;
     end
@@ -414,6 +451,8 @@ module dgc_line_cache
       probe_state_q <= StPrbIdle;
       probe_q <= '0;
       probe_slot_q <= '0;
+      probe_cursor_q <= '0;
+      probe_cursor_valid_q <= 1'b0;
     end else begin
       state_q <= state_d;
       dirty_q <= dirty_d;
@@ -430,10 +469,19 @@ module dgc_line_cache
       probe_state_q <= probe_state_d;
       probe_q <= probe_d;
       probe_slot_q <= probe_slot_d;
+      probe_cursor_q <= probe_cursor_d;
+      probe_cursor_valid_q <= probe_cursor_valid_d;
     end
   end
 
 `ifndef SYNTHESIS
+  // Valid lines in the released line's tracked unit, the victim included.
+  logic [NumSlots-1:0] release_unit_lines;
+  always_comb begin
+    for (int s = 0; s < NumSlots; s++) begin
+      release_unit_lines[s] = state_q[s] != CACHE_I && unit_of(tag_q[s]) == unit_of(req_o.line);
+    end
+  end
   // verilog_format: off (the formatter breaks multi-line assertions badly)
   // v1 has no transient states. Under global serialization the directory
   // never probes a line while this cache has a request outstanding for it.
@@ -441,11 +489,13 @@ module dgc_line_cache
   // chapter 8 tables) go when concurrent requests are added.
   NoProbeOnOutstanding_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
       probe_valid_i && (demand_state_q == StDemGrant || demand_state_q == StDemCommit ||
-                        demand_state_q == StDemCommitAck) |-> probe_i.base != line_q)
+                        demand_state_q == StDemCommitAck) |->
+          !in_scope(line_q, probe_i.base, probe_i.scope))
     else $fatal(1, "cache %0d: probe for 0x%h while its own request for that line is outstanding",
                 AgentId, $sampled(probe_i.base));
   NoProbeOnRelease_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
-      probe_valid_i && demand_state_q == StDemReleaseAck |-> probe_i.base != tag_q[slot_q])
+      probe_valid_i && demand_state_q == StDemReleaseAck |->
+          !in_scope(tag_q[slot_q], probe_i.base, probe_i.scope))
     else $fatal(1, "cache %0d: probe for 0x%h while releasing it", AgentId, $sampled(probe_i.base));
   StoreHasM_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
       grant_hs && demand_state_q == StDemGrant && op_q.op == OP_WRITE |-> grant_i.op == GRANT_M)
@@ -453,13 +503,46 @@ module dgc_line_cache
   // The demand side writes a slot on a grant, a ReleaseAck or a write hit.
   ProbeVsInstall_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
       apply && grant_hs && (demand_state_q == StDemGrant || demand_state_q == StDemReleaseAck) |->
-          apply_slot != slot_q)
+          apply_slot != slot_q &&
+          !(demand_state_q == StDemGrant && grant_i.op == GRANT_M &&
+            grant_i.scope == SCOPE_REGION && unit_of(tag_q[apply_slot]) == unit_of(line_q)))
     else $fatal(1, "cache %0d: probe and grant update slot %0d in one cycle", AgentId,
                 $sampled(slot_q));
   ProbeVsHit_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
       apply && op_accepted && hit |-> apply_slot != hit_slot)
     else $fatal(1, "cache %0d: probe and a hit update slot %0d in one cycle", AgentId,
                 $sampled(hit_slot));
+  ReleaseLastLine_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+      req_valid_o && (req_o.op == PUT_S || req_o.op == PUT_M) |->
+          req_o.last_line == ($countones(release_unit_lines) == 1))
+    else $fatal(1, "cache %0d: incorrect last_line on release", AgentId);
+  ScanOrder_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+      apply |-> !probe_cursor_valid_q || tag_q[apply_slot] > probe_cursor_q)
+    else $fatal(1, "cache %0d: probe local effects are not in address order", AgentId);
+  for (genvar s = 0; s < NumSlots; s++) begin : g_slot_check
+    ProbeDoneState_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+        presp_valid_o && presp_o.op == PROBE_DONE &&
+        in_scope(tag_q[s], probe_q.base, probe_q.scope) |->
+            !dirty_q[s] && (probe_q.op == PROBE_I ? state_q[s] == CACHE_I :
+                          (state_q[s] == CACHE_I || state_q[s] == CACHE_S)))
+      else $fatal(1, "cache %0d: ProbeDone before slot %0d was processed", AgentId, s);
+    DirtyTransfer_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+        dirty_q[s] && !dirty_d[s] |->
+            (apply && apply_slot == slot_t'(s) && presp_hs && presp_o.op == PROBE_DATA) ||
+            (grant_hs && demand_state_q == StDemReleaseAck && slot_q == slot_t'(s)))
+      else $fatal(1, "cache %0d: dirty slot %0d cleared before data transfer", AgentId, s);
+    PromoteSibling_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+        grant_hs && demand_state_q == StDemGrant && grant_i.op == GRANT_M &&
+        grant_i.scope == SCOPE_REGION && state_q[s] == CACHE_S &&
+        unit_of(tag_q[s]) == unit_of(line_q) |-> state_d[s] == CACHE_M)
+      else $fatal(1, "cache %0d: GrantM did not promote sibling slot %0d", AgentId, s);
+    NoSilentPromotion_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+        state_q[s] == CACHE_S && state_d[s] == CACHE_M |->
+            grant_hs && demand_state_q == StDemGrant && grant_i.op == GRANT_M &&
+            (slot_q == slot_t'(s) ||
+             (grant_i.scope == SCOPE_REGION && unit_of(tag_q[s]) == unit_of(line_q))))
+      else $fatal(1, "cache %0d: slot %0d promoted without matching GrantM", AgentId, s);
+  end
   // verilog_format: on
 `endif
 

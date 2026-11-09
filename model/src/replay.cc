@@ -4,7 +4,7 @@
 namespace dgc {
 
 ReplayResult replay(const Config& config, const std::vector<TraceRecord>& records) {
-    LineModel model(config); // Validates the configuration and mode.
+    CoherenceModel model(config); // Validates the configuration and mode.
     // Typed callers get the same all-or-nothing guarantee as the trace parser.
     for (std::size_t i = 0; i < records.size(); ++i) {
         try {

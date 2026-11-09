@@ -15,10 +15,10 @@ struct RtlRun {
 };
 
 // Writes the success JSON (schema_version 1, measurement scope
-// line_diagnostics_v1): effective configuration and integer counters only.
+// diagnostics_v2): effective configuration and integer counters only.
 // No paths or memory contents; scripts/run_model.py adds input and build details
 // under "provenance". RTL runs include the progress bounds and random seed.
-// Takes a replay result, so the configuration is already validated and in line mode.
+// Takes a replay result, so the configuration is validated for line or region mode.
 // With rtl, backend is "rtl" and an "rtl" object follows the counters.
 void write_result_json(std::ostream&, const Config&, const ReplayResult&,
                        const RtlRun* rtl = nullptr);

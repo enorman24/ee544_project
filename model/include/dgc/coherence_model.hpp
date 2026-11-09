@@ -25,7 +25,8 @@ enum class EventKind {
     ReadHit, WriteHit, DataMiss, PermissionMiss,
     GetS, GetM, PutS, PutM, ProbeS, ProbeI, ProbeData, ProbeDone,
     MemRead, MemData, MemWrite, MemAck, GrantS, GrantM,
-    ReleaseAck, Commit, CommitAck, Invalidate, Downgrade, DirtyWriteback
+    ReleaseAck, Commit, CommitAck, Invalidate, Downgrade, DirtyWriteback,
+    DirectoryAllocate, DirectoryFree, DirectoryEvict
 };
 
 struct TransactionKey {
@@ -40,6 +41,7 @@ struct Event {
     std::uint64_t line{}; // Aligned byte address, including replacement victims.
     std::optional<TransactionKey> transaction; // Absent for local cache outcomes.
     DataSource data_source{DataSource::None}; // Origin of data, where applicable.
+    std::uint64_t target_line{}; // Triggering target, distinct from a probed/victim line.
 };
 
 struct StepResult {
@@ -64,7 +66,7 @@ struct CacheSnapshot {
 
 struct DirectoryEntry {
     bool valid{}; // Invalid and valid U are distinct.
-    std::uint64_t line{};
+    std::uint64_t base{}; // Base address of the tracked unit, which is one line in line mode.
     DirectoryState state{DirectoryState::U};
     std::uint32_t mask{};
 };
@@ -83,9 +85,9 @@ struct ModelSnapshot {
 // The runner separately checks data against the trace writes with ByteScoreboard.
 void validate_snapshot(const Config&, const ModelSnapshot&);
 
-class LineModel {
+class CoherenceModel {
 public:
-    explicit LineModel(const Config&);
+    explicit CoherenceModel(const Config&);
     // Cold reset discards dirty data; a runner must reset its scoreboard/counters too.
     void reset();
     // InputError before mutation for malformed/out-of-order records. ModelError
@@ -97,6 +99,7 @@ public:
 private:
     struct Transaction {
         TransactionKey key;
+        std::uint64_t unit;
         std::uint64_t line;
         Cause cause;
     };
@@ -106,14 +109,15 @@ private:
     bool failed_{true};
 
     std::size_t find_cache(std::uint32_t agent, std::uint64_t line) const;
-    std::size_t find_directory(std::uint64_t line) const;
+    std::uint64_t unit_base(std::uint64_t line) const;
+    std::size_t find_directory(std::uint64_t unit) const;
     Transaction request(std::uint32_t agent, std::uint64_t line, EventKind kind,
                         Cause cause, StepResult& result);
     void emit(StepResult&, EventKind, std::uint32_t agent, std::uint64_t line,
               const Transaction&, DataSource source = DataSource::None) const;
     Bytes memory_read(const Transaction&, StepResult&);
     void writeback(const CacheLine&, std::uint32_t agent, const Transaction&, StepResult&);
-    void probe(std::uint32_t agent, std::uint64_t line, bool invalidate,
+    void probe(std::uint32_t agent, std::uint64_t unit, bool invalidate,
                const Transaction&, StepResult&);
     void release(std::uint32_t agent, std::size_t slot, StepResult&);
     std::size_t allocate_cache(std::uint32_t agent, StepResult&);

@@ -1,0 +1,13 @@
+# Region-mode one-line regions with one slot (configuration format v1). Replay
+# workloads/tests/line-boundary-v1.trace: R=1 still uses the region table, sized
+# by E=1 rather than by L=16, and every release has the last-line bit set. One
+# cache slot forces releases. Differs from region-default.yml in region_lines,
+# cache_lines_per_agent and directory_region_entries.
+mode: region
+memory_bytes: 65536
+line_bytes: 64
+region_lines: 1
+cache_lines_per_agent: 1
+directory_line_entries: 16
+directory_region_entries: 1
+seed: 0

@@ -1,6 +1,6 @@
 // Test-local DPI-C function for pkg_check: the C++ enum values the SV enums
 // must equal. Config fields come from the adapter (tb/dpi/dgc_dpi.cc).
-#include "dgc/line_model.hpp"
+#include "dgc/coherence_model.hpp"
 #include "dgc/trace.hpp"
 
 #include <cstdint>

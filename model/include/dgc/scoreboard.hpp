@@ -1,6 +1,6 @@
 #pragma once
 
-#include "dgc/line_model.hpp"
+#include "dgc/coherence_model.hpp"
 
 #include <map>
 

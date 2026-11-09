@@ -1,0 +1,11 @@
+# Region-mode region table replacement test trace. Use configs/region-evict.yml
+# (2 cache slots per agent, 2 region entries). Regions A 0x1000 (lines A0 0x1000,
+# A1 0x1040), B 0x1100 (line B0 0x1100) and C 0x1200 (line C0 0x1200).
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x0123456789abcdef -
+1 0 READ 0x1040 8 0x0 -
+2 1 READ 0x1100 8 0x0 -
+3 1 READ 0x1200 8 0x0 -
+4 0 READ 0x1000 8 0x0123456789abcdef -

@@ -1,8 +1,8 @@
 #pragma once
 
-// DPI-C adapter between the line-mode RTL testbench and the C++ model. It holds
+// DPI-C adapter for line/region testbench reports against the C++ model. It holds
 // one global run. Parsing uses only the model's config and trace parsers;
-// protocol behavior comes only from LineModel, ByteScoreboard and Metrics.
+// protocol behavior comes only from CoherenceModel, ByteScoreboard and Metrics.
 //
 // Lifecycle:
 //   dgc_open -> per record i: report RTL state (dgc_cache_slot, dgc_cache_pointer,
@@ -20,18 +20,20 @@
 // - read data: the low size bytes of rdata for READ; every other byte, and
 //   all of rdata for WRITE and HANDOFF, must be zero;
 // - probes: the accepted probes, in order, must equal the model's ProbeS and
-//   ProbeI events (target cache, line, kind). The protocol fixes the order:
+//   ProbeI events (target cache, base, kind, scope). The protocol fixes the order:
 //   a replaced directory entry's holders, then the demand's targets, each in
 //   agent-ID order. A probe to a cache without the line changes no state,
 //   so comparing cache contents alone would miss it;
 // - every cache slot: state and dirty always; line and data only when the
 //   model slot is valid (stale tags and data in an invalid slot are allowed);
-// - every directory entry: valid always; line, state and mask only when valid;
+// - every active directory entry (L line slots or E region slots): valid
+//   always; tracked-unit base, state and mask only when valid;
 // - both cache pointers and the directory pointer;
 // - memory: the lines written must be exactly the model's MemWrite lines for
-//   this record (as a multiset), and each write's data must equal model
-//   memory. Testbench memory starts at zero like the model's, so by induction
-//   it then equals model memory everywhere. The testbench must log exactly
+//   this record, in order, and each write's data must equal model memory.
+//   The serialized protocol writes each line at most once per record.
+//   Testbench memory starts at zero like the model's, so by induction it then
+//   equals model memory everywhere. The testbench must log exactly
 //   what its memory stores, from the same accepted handshake;
 // - every counter, cumulative through this record, so a miscount names its seq.
 // Every slot, entry, pointer and counter must be reported exactly once per
@@ -65,14 +67,16 @@ int dgc_record(unsigned int index, unsigned int* seq, unsigned int* agent, unsig
 
 // nbytes must equal line_bytes.
 int dgc_mem_write(unsigned long long line, const dgc_word_t* data, unsigned int nbytes);
-// One accepted probe: target cache, line (the probe base), invalidate 1 for
-// ProbeI and 0 for ProbeS. Report in acceptance order.
-int dgc_probe(unsigned int agent, unsigned long long line, unsigned int invalidate);
+// One accepted probe: target cache, aligned base, invalidate 1 for ProbeI
+// and 0 for ProbeS, scope 0 for line and 1 for region. Report in acceptance
+// order. Region scope requires alignment to line_bytes * region_lines.
+int dgc_probe(unsigned int agent, unsigned long long line, unsigned int invalidate, unsigned int scope);
 // state is the dgc::CacheState value; dirty is 0 or 1.
 int dgc_cache_slot(unsigned int agent, unsigned int slot, unsigned int state, unsigned int dirty,
                    unsigned long long line, const dgc_word_t* data, unsigned int nbytes);
 int dgc_cache_pointer(unsigned int agent, unsigned int next);
 // state is the dgc::DirectoryState value; valid is 0 or 1; mask bit a is agent a.
+// line is the tracked-unit base; slot ranges over L in line mode or E in region.
 int dgc_dir_entry(unsigned int slot, unsigned int valid, unsigned long long line,
                   unsigned int state, unsigned int mask);
 int dgc_dir_pointer(unsigned int next);

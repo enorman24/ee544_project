@@ -1,8 +1,10 @@
 # Configuration format v1
 
-Status: accepted and implemented for line mode. The parser also accepts fields
-for region, dual, and software modes, but their behavior remains proposed in
-the protocol. The model and RTL use the same configuration format.
+Status: accepted and implemented for line and region modes in the model and
+RTL. The parser also accepts dual and software fields,
+but those modes' behavior remains proposed. See
+[0004](decisions/0004-region-mode-acceptance.md). The model and RTL use the same
+configuration format.
 The [example configuration](../configs/default.yml)
 accompanies the [protocol](protocol.md) and [trace format](trace-format.md).
 
@@ -66,7 +68,7 @@ configuration with each run; never silently substitute for an invalid one.
 The example uses 64-byte lines, four lines per region, eight cache lines per
 agent, 16 line slots, four region slots, and 64 KiB of memory. These sizes are
 for initial testing, not an equal-storage comparison. To use the test trace in
-another mode, change only `mode`; currently only line mode can run.
+another supported model mode, change only `mode`; line and region modes can run.
 
 Record whether the run used the model or RTL, hashes of the source and trace,
 tool versions, and the command with the result (see [metrics](metrics.md#measurement-interval-and-run-details)).

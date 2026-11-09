@@ -107,7 +107,7 @@ unsigned long failures_injected = 0;
 void poison_sweep(const Scenario& scenario) {
     unsigned long first_clean = 0, failed_runs = 0;
     for (unsigned long n = 1; n <= sweep_bound; ++n) {
-        LineModel model(scenario.config);
+        CoherenceModel model(scenario.config);
         for (const auto& record : scenario.warmup) model.apply(record);
         const auto cause = injected;
         bool completed = false;

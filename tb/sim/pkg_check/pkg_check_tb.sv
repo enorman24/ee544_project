@@ -106,8 +106,8 @@ module pkg_check_tb;
     expect_enum("DirectoryState::M", DIR_M);
 
     // 4. Struct widths, by hand: op 3, agent 1, id 32, address 32, scope 1,
-    //    line data 512, seq 32, size 32, word 64.
-    expect_eq("$bits(req_t)", $bits(req_t), 3 + 1 + 32 + 32 + 512);  // 580
+    //    last_line 1, line data 512, seq 32, size 32, word 64.
+    expect_eq("$bits(req_t)", $bits(req_t), 3 + 1 + 32 + 32 + 512 + 1);  // 581
     expect_eq("$bits(grant_t)", $bits(grant_t), 3 + 1 + 32 + 1 + 32 + 512);  // 581
     expect_eq("$bits(probe_t)", $bits(probe_t), 3 + 1 + 32 + 1 + 32);  // 69
     expect_eq("$bits(presp_t)", $bits(presp_t), 3 + 1 + 32 + 1 + 1 + 32 + 512);  // 582

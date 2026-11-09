@@ -1,23 +1,23 @@
-// Line-mode directory (protocol "Demand transitions", "Capacity and
+// Line/region directory (protocol "Demand transitions", "Capacity and
 // replacement" and "Logical interfaces and backpressure").
 //
-// NumEntries = directory_line_entries slots, each {valid, line, state, mask},
+// NumEntries = configured L/E slots, each {valid, unit base, state, mask},
 // plus a next-slot pointer. One transaction is active at a time (global
 // serialization). The table must equal the C++ model's snapshot after every
-// trace record, so allocation and probe order follow model/src/line_model.cc:
+// trace record, so allocation and probe order follow model/src/coherence_model.cc:
 // - GetS/GetM: look the line up. On a miss take the first invalid slot,
 //   scanning cyclically from the pointer, or else replace the pointed-to slot:
 //   ProbeI every holder of the victim (cause directory_replacement, carrying
 //   the demand's key), write back any ProbeData, then reuse the slot. The new
-//   entry is {valid, line, U, {}} and the pointer moves past it. A lookup hit
-//   or a permission change doesn't move the pointer;
+//   entry is {valid, unit_of(line), U, {}} and the pointer moves past it. A
+//   lookup hit or a permission change doesn't move the pointer;
 // - demand probes (ProbeI for GetM, ProbeS for GetS of an M line) go to
 //   holders other than the requester, one at a time in agent-ID order;
 // - each ProbeData becomes a MemWrite, and the next probe response is
 //   accepted only after its MemAck: one memory operation at a time;
 // - then MemRead of the target, the grant (full line), Commit, publishing
 //   the proposed entry, CommitAck;
-// - PutS/PutM: a MemWrite for PutM, then remove the releaser from the mask
+// - PutS/PutM: a MemWrite for PutM, then on last_line remove the releaser from the mask
 //   (freeing the entry when the mask empties), then ReleaseAck. Releases
 //   never move the pointer.
 // v1 has no forwarding: every grant's data comes from memory, after dirty
@@ -54,7 +54,7 @@ module dgc_line_dir
   // Measurement (dgc_line_counters)
   output dir_ev_t                  ev_o
 );
-  localparam int NumEntries = int'(dgc_cfg_pkg::CFG_DIRECTORY_LINE_ENTRIES);
+  localparam int NumEntries = int'(DIRECTORY_ENTRIES);
   localparam int SlotWidth = (NumEntries > 1) ? $clog2(NumEntries) : 1;
   typedef logic [SlotWidth-1:0] slot_t;
   typedef logic [AGENTS-1:0] mask_t;
@@ -88,6 +88,7 @@ module dgc_line_dir
     id_t id;
     addr_t line;          // demand target, or the released line
     req_op_e op;
+    logic last_line;
     phase_e phase;
     slot_t slot;          // directory slot of line
     logic replacement;   // probing slot's old entry before reuse
@@ -174,7 +175,7 @@ module dgc_line_dir
     lookup_found = 1'b0;
     lookup_slot = '0;
     for (int s = 0; s < NumEntries; s++) begin
-      if (!lookup_found && dir_valid_q[s] && dir_tag_q[s] == selected_req.line) begin
+      if (!lookup_found && dir_valid_q[s] && dir_tag_q[s] == unit_of(selected_req.line)) begin
         lookup_found = 1'b1;
         lookup_slot = slot_t'(s);
       end
@@ -194,8 +195,10 @@ module dgc_line_dir
     // After a replaced entry's probes finish.
     decide_fresh = decide(tx_q.op, tx_q.requester, DIR_U, '0);
     // A release: the slot found at acceptance, or the held slot after MemAck.
-    release_mask = (tx_q.phase == StIdle ? dir_mask_q[lookup_slot] : dir_mask_q[tx_q.slot]) &
-                   ~(mask_t'(1) << (tx_q.phase == StIdle ? req_selected : tx_q.requester));
+    release_mask = tx_q.phase == StIdle ? dir_mask_q[lookup_slot] : dir_mask_q[tx_q.slot];
+    if (tx_q.phase == StIdle ? selected_req.last_line : tx_q.last_line) begin
+      release_mask &= ~(mask_t'(1) << (tx_q.phase == StIdle ? req_selected : tx_q.requester));
+    end
     probe_agent_next = lowest(tx_q.probe_todo);
     probe_resp = presp_i[tx_q.probe_agent];
     presp_hs = |(presp_valid_i & presp_ready_o);
@@ -229,7 +232,7 @@ module dgc_line_dir
       probe_o[probe_agent_next].op = tx_q.probe_invalidate ? PROBE_I : PROBE_S;
       probe_o[probe_agent_next].requester = tx_q.requester;
       probe_o[probe_agent_next].id = tx_q.id;
-      probe_o[probe_agent_next].scope = SCOPE_LINE;
+      probe_o[probe_agent_next].scope = TRACKING_SCOPE;
       probe_o[probe_agent_next].base = tx_q.probe_line;
     end
     if (tx_q.phase == StProbeResp) begin
@@ -242,7 +245,7 @@ module dgc_line_dir
                                    (tx_q.grant_modified ? GRANT_M : GRANT_S);
       grant_o[tx_q.requester].requester = tx_q.requester;
       grant_o[tx_q.requester].id = tx_q.id;
-      grant_o[tx_q.requester].scope = SCOPE_LINE;
+      grant_o[tx_q.requester].scope = TRACKING_SCOPE;
       grant_o[tx_q.requester].line = tx_q.line;
       if (tx_q.phase == StGrant) begin
         grant_o[tx_q.requester].data = buf_data_q;
@@ -281,7 +284,14 @@ module dgc_line_dir
     ev_o.mem_read = mem_req_hs && mem_req_o.op == MEM_READ;
     ev_o.mem_write = mem_req_hs && mem_req_o.op == MEM_WRITE;
     ev_o.wb_probe = presp_hs && probe_resp.op == PROBE_DATA;
+    ev_o.entry_evicted = tx_q.phase == StProbe && tx_q.probe_todo == '0 && tx_q.replacement;
+    ev_o.entry_allocated = (ev_o.demand_lookup && !lookup_found && invalid_found) ||
+                          ev_o.entry_evicted;
+    ev_o.entry_freed = release_mask == '0 &&
+                      ((req_accepted && selected_req.op == PUT_S) ||
+                       (tx_q.phase == StMemAck && mem_resp_hs && tx_q.op == PUT_M));
     ev_o.replacement = tx_q.replacement;
+    ev_o.target_line = tx_q.line;
   end
 
   // ---- Next state ----
@@ -304,6 +314,7 @@ module dgc_line_dir
           tx_d.id = selected_req.id;
           tx_d.line = selected_req.line;
           tx_d.op = selected_req.op;
+          tx_d.last_line = selected_req.last_line;
           tx_d.replacement = 1'b0;
           if (selected_req.op == PUT_S || selected_req.op == PUT_M) begin
             tx_d.slot = lookup_slot;
@@ -323,13 +334,13 @@ module dgc_line_dir
           end else if (lookup_found || invalid_found) begin
             if (!lookup_found) begin  // allocate an invalid slot
               dir_valid_d[invalid_slot] = 1'b1;
-              dir_tag_d[invalid_slot] = selected_req.line;
+              dir_tag_d[invalid_slot] = unit_of(selected_req.line);
               dir_state_d[invalid_slot] = DIR_U;
               dir_mask_d[invalid_slot] = '0;
               next_slot_d = following(invalid_slot);
             end
             tx_d.slot = lookup_found ? lookup_slot : invalid_slot;
-            tx_d.probe_line = selected_req.line;
+            tx_d.probe_line = unit_of(selected_req.line);
             tx_d.probe_invalidate = decide_accepted.inv;
             tx_d.probe_todo = decide_accepted.todo;
             tx_d.grant_modified = decide_accepted.grant_modified;
@@ -353,12 +364,12 @@ module dgc_line_dir
         if (tx_q.probe_todo == '0) begin
           if (tx_q.replacement) begin  // the old entry is gone: allocate, then the demand
             dir_valid_d[tx_q.slot] = 1'b1;
-            dir_tag_d[tx_q.slot] = tx_q.line;
+            dir_tag_d[tx_q.slot] = unit_of(tx_q.line);
             dir_state_d[tx_q.slot] = DIR_U;
             dir_mask_d[tx_q.slot] = '0;
             next_slot_d = following(tx_q.slot);
             tx_d.replacement = 1'b0;
-            tx_d.probe_line = tx_q.line;
+            tx_d.probe_line = unit_of(tx_q.line);
             tx_d.probe_invalidate = decide_fresh.inv;
             tx_d.probe_todo = decide_fresh.todo;
             tx_d.grant_modified = decide_fresh.grant_modified;
@@ -399,7 +410,7 @@ module dgc_line_dir
             dir_mask_d[tx_q.slot] = release_mask;
             tx_d.phase = StReleaseAck;
           end else begin
-            tx_d.phase = StProbeResp;  // the holder's ProbeDone follows its ProbeData
+            tx_d.phase = StProbeResp;  // accept the next dirty line or final ProbeDone
           end
         end
       end
@@ -456,6 +467,24 @@ module dgc_line_dir
   end
 
 `ifndef SYNTHESIS
+  // The release that updates its entry this cycle: a PutS at acceptance, or a
+  // PutM at its writeback's MemAck.
+  logic release_update, release_last_line;
+  agent_t releaser;
+  slot_t release_slot;
+  always_comb begin
+    if (tx_q.phase == StIdle) begin
+      release_update = req_accepted && selected_req.op == PUT_S;
+      release_last_line = selected_req.last_line;
+      releaser = req_selected;
+      release_slot = lookup_slot;
+    end else begin
+      release_update = tx_q.phase == StMemAck && mem_resp_hs && tx_q.op == PUT_M;
+      release_last_line = tx_q.last_line;
+      releaser = tx_q.requester;
+      release_slot = tx_q.slot;
+    end
+  end
   // verilog_format: off (the formatter breaks multi-line assertions badly)
   // A release must name a line this directory tracks, with the releaser
   // registered (the model's "release has no directory coverage" and
@@ -465,6 +494,23 @@ module dgc_line_dir
           lookup_found && dir_mask_q[lookup_slot][req_selected])
     else $fatal(1, "release of 0x%h by cache %0d: no directory coverage",
                 $sampled(selected_req.line), $sampled(req_selected));
+  // Replacement reuses a slot without clearing its valid bit, so only a
+  // release frees an entry: a set bit from the entry's only holder.
+  for (genvar s = 0; s < NumEntries; s++) begin : g_entry_check
+    FreeOnLastRelease_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+        dir_valid_q[s] && !dir_valid_d[s] |->
+            release_update && release_last_line && release_slot == slot_t'(s) &&
+            dir_mask_q[s] == (mask_t'(1) << releaser) && dir_mask_d[s] == '0)
+      else $fatal(1, "directory slot %0d freed without a last-line release by its only holder", s);
+    FreeKeepsPointer_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+        dir_valid_q[s] && !dir_valid_d[s] |-> next_slot_d == next_slot_q)
+      else $fatal(1, "freeing directory slot %0d moved the replacement pointer", s);
+    ClearBitKeepsEntry_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+        release_update && !release_last_line && release_slot == slot_t'(s) |->
+            dir_valid_d[s] == dir_valid_q[s] && dir_tag_d[s] == dir_tag_q[s] &&
+            dir_state_d[s] == dir_state_q[s] && dir_mask_d[s] == dir_mask_q[s])
+      else $fatal(1, "release with last_line clear changed directory slot %0d", s);
+  end
   // verilog_format: on
 `endif
 

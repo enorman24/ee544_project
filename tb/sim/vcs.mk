@@ -143,8 +143,8 @@ line-rtl-test:
 	    SIM_CONFIG=$${c%%:*} SIM_TRACE=$${c#*:}; \
 	done
 
-# Full RTL regression: flow checks, the line test traces and the
-# tiny presets on two configs, several seeds each; see scripts/rtl_test.py.
+# Full RTL regression: flow checks, the line and region test traces and the
+# tiny presets on four configs, several seeds each; see scripts/rtl_test.py.
 # Logs and summary.json go to runs/rtl-test/.
 RTL_TEST_FILTER ?=
 .PHONY: rtl-test

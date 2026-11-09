@@ -1,14 +1,15 @@
 # Coherence protocol v1 specification
 
-Status: **line mode accepted and implemented in the C++ model and RTL**;
-region, dual, and software rules remain proposed.
-Accepted: every rule that applies to line-granularity tracking
+Status: **line mode and region-only mode accepted and implemented in the C++
+model and RTL**. Dual and software rules remain proposed.
+Accepted: every rule that applies to line- or region-granularity tracking
 in Scope and ordering, States and data authority, Cache behavior, Logical
 interfaces and backpressure, Demand transitions, Capacity and replacement, and
-Reset, errors, and verification. Still proposed: sentences specific to coarse
-or region entries, SPLIT markers, Dual-grain split, and Software baseline and
-explicit handoff (HANDOFF is a no-op for line mode, which is accepted). See
-[0002](decisions/0002-line-mode-acceptance.md) for the acceptance and
+Reset, errors, and verification. Still proposed: sentences specific to dual
+mode (COARSE/SPLIT records and markers), Dual-grain split, and Software
+baseline and explicit handoff (HANDOFF is a no-op in hardware modes, which is
+accepted). See [0002](decisions/0002-line-mode-acceptance.md) and
+[0004](decisions/0004-region-mode-acceptance.md) for the acceptances and
 [0001](decisions/0001-initial-protocol.md) for the design rationale.
 These are project choices, not a reproduction of a paper's protocol.
 The RTL is checked against the model after every trace record
@@ -72,16 +73,23 @@ No active coarse and line permissions may overlap for the same region.
 | Write | I | Obtain slot, GetM, install grant, update bytes |
 
 Partial writes preserve other bytes. All demand grants contain a full line,
-including upgrades. No silent S-to-M promotion is allowed. An upgrade preserves
+including upgrades. No silent S-to-M promotion is allowed; the one exception is
+upgrade promotion when a coarse GrantM is installed (see
+[Demand transitions](#demand-transitions)). An upgrade preserves
 its S data until the grant. A clean M line can be evicted with PutS.
 
 Caches are fully associative. Allocation scans cyclically from a next-slot
 pointer for an invalid slot; if full, choose the pointed-to slot. Advance past
 the chosen slot on new allocation, never on a hit, upgrade, or probe. Before
 replacement, send PutM with full data if dirty, otherwise PutS. Keep the victim
-until ReleaseAck. Coarse releases retain conservative region permissions after
-writing any dirty data; line releases remove the agent from the mask and free
-an entry when its mask becomes empty. An empty cache still acknowledges probes.
+until ReleaseAck. Line releases remove the agent from the mask and free an
+entry when its mask becomes empty. A region-mode release carries a "last line
+in region" bit, set when the releasing cache holds no valid line of that region
+other than the victim. On a set bit the directory removes the agent from the
+mask and frees the entry when its mask becomes empty; on a clear bit the entry
+is unchanged. Line mode is the R = 1 case, where the bit is always set. Dual
+coarse releases are still proposed: they retain conservative region
+permissions after writing any dirty data. An empty cache still acknowledges probes.
 
 ## Logical interfaces and backpressure
 
@@ -106,7 +114,7 @@ or REGION. Data payloads are exactly B bytes; no partial writebacks.
 | Message | Direction and content |
 | --- | --- |
 | GetS / GetM | Cache to directory: requester, ID, target line address |
-| PutS / PutM | Cache to directory: requester, ID, victim line; PutM includes data |
+| PutS / PutM | Cache to directory: requester, ID, victim line, last-line-in-region bit (region mode); PutM includes data |
 | GrantS / GrantM | Directory to requester: ID, target line, full data |
 | ReleaseAck | Directory to releaser: ID, victim line, after required memory acknowledgment |
 | ProbeS / ProbeI | Directory to holder: ID, scope and base; downgrade or invalidate |
@@ -151,10 +159,13 @@ An M owner requests its own unit only when the target line is absent; present
 M lines hit locally. Its prior dirty eviction must have completed before a new
 request. Coarse probes affect every cached line in the region. ProbeS writes
 all dirty matching lines and makes them S. ProbeI writes dirty matching lines
-and invalidates all matching copies. When upgrading a coarse S unit, the
-requester also promotes its other resident S lines in that region to M at grant
-installation, preserving dirty bits. Region permission does not fetch the whole
+and invalidates all matching copies. When upgrading a coarse S unit (a GetM from
+an agent in its mask, whether the target line is S or absent), the
+requester also promotes its other resident S lines in that region to M, clean,
+at grant installation. Region permission does not fetch the whole
 region; every subsequent missing line still requires a directory request.
+In region mode a valid entry always has a nonempty mask, so "U / absent"
+means absent.
 
 This version does not bypass directory requests using a private region-permission
 table. Coarse tracking changes metadata capacity and interference; a reduction
@@ -167,7 +178,8 @@ one region slot per tracked region, including every SPLIT marker. Line slots
 are used only for split regions. Software uses neither table.
 
 Each directory table follows the cache allocation policy with its own pointer.
-Permission changes and changing COARSE to SPLIT do not move the pointer. Before
+Permission changes, freeing an entry, and changing COARSE to SPLIT do not move
+the pointer. Before
 reusing a directory slot, ProbeI every registered holder and finish all dirty
 writebacks and probe completions. Valid U entries require no probes. This is
 inclusive replacement: no cached permission survives removal of its tracking.
@@ -250,6 +262,8 @@ Safety checks must cover:
 
 - Per line, M excludes any other valid copy; S data equals memory.
 - All cached copies are covered by directory permissions in hardware modes.
+- In line and region modes, every agent in a valid entry's mask holds at least
+  one line of that tracked unit.
 - At most one dirty holder exists; no accepted dirty payload is discarded.
 - Exactly one completion per accepted request and one completion per required
   probe target precede each dependent grant.
@@ -285,5 +299,5 @@ Not v1 scope; recorded so that v1 implementations do not close these off. See
    dependencies. Splits stay directory-frozen under concurrency.
 3. Optionally, permission-only upgrade grants.
 
-Until then, v1 RTL asserts that no probe targets a line with the cache's own
-request outstanding; that assertion marks where transient states will go.
+Until then, v1 RTL asserts that no probe's scope covers the line of the cache's
+own outstanding request; that assertion marks where transient states will go.

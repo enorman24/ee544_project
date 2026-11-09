@@ -7,8 +7,8 @@ MODEL_SOURCES := $(filter-out model/src/main.cc,$(wildcard model/src/*.cc))
 MODEL_OBJECTS := $(patsubst model/%.cc,$(MODEL_BUILD_DIR)/%.o,$(MODEL_SOURCES))
 MODEL_TEST_OBJECT := $(MODEL_BUILD_DIR)/tests/parser_test.o
 MODEL_TEST := $(MODEL_BUILD_DIR)/parser_test
-MODEL_CORE_TEST_OBJECT := $(MODEL_BUILD_DIR)/tests/line_model_test.o
-MODEL_CORE_TEST := $(MODEL_BUILD_DIR)/line_model_test
+MODEL_CORE_TEST_OBJECT := $(MODEL_BUILD_DIR)/tests/coherence_model_test.o
+MODEL_CORE_TEST := $(MODEL_BUILD_DIR)/coherence_model_test
 MODEL_REPLAY_TEST_OBJECT := $(MODEL_BUILD_DIR)/tests/replay_test.o
 MODEL_REPLAY_TEST := $(MODEL_BUILD_DIR)/replay_test
 # Replaces global operator new to inject one allocation failure; kept in its own

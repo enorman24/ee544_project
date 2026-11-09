@@ -455,7 +455,8 @@ class PatternTest(TempDir):
         # probes the CPU's M copy (writeback = mem write 1, downgrade 1, then
         # mem read 2) then 7 hits; acc write miss on `out` (mem read 3) then
         # 7 hits; CPU read miss probes acc (mem write 2, downgrade 2, mem
-        # read 4) then 7 hits. HANDOFF is a no-op in line mode.
+        # read 4) then 7 hits. Both entries remain live, with no replacements;
+        # HANDOFF is a no-op in line mode.
         data, _ = build("handoff-tiny", iterations=1, buffers=1, in_bytes=64, out_bytes=64)
         c = replay(self, TINY_CONFIG, data)
         self.assertEqual(c, {
@@ -467,6 +468,8 @@ class PatternTest(TempDir):
                                   "directory_replacement": 0},
             "dirty_writeback_lines": {"coherence": 2, "cache_replacement": 0,
                                       "directory_replacement": 0},
+            "false_invalidated_lines": 0, "collateral_downgraded_lines": 0,
+            "directory_evictions": 0, "peak_entries_live": 2,
         })
 
 

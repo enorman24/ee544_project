@@ -1,5 +1,5 @@
 // Tests for the DPI-C adapter, without VCS (make model-dpi-test, also part of
-// make model-test). A second LineModel in the test plays the RTL: its state
+// make model-test). A second CoherenceModel in the test plays the RTL: its state
 // after each record is reported through the real extern "C" functions. That
 // proves the adapter, not any RTL, so most groups then change one reported
 // field and require a mismatch naming the right seq and field.
@@ -90,7 +90,7 @@ struct Fake {
     ModelSnapshot snap;
     unsigned long long rdata{};
     std::vector<std::pair<std::uint64_t, Bytes>> writes;
-    std::vector<std::tuple<unsigned, std::uint64_t, unsigned>> probes; // agent, line, invalidate
+    std::vector<std::tuple<unsigned, std::uint64_t, unsigned, unsigned>> probes; // agent, base, invalidate, scope
     Counters counters;        // cumulative through rec
     std::string skip_counter; // not reported, for completeness tests
 };
@@ -114,7 +114,7 @@ int report(const Fake& f, const Config& c) {
     }
     for (std::size_t s = 0; s < f.snap.directory.size(); ++s) {
         const auto& e = f.snap.directory[s];
-        if (const int rc = dgc_dir_entry(static_cast<unsigned>(s), e.valid, e.line,
+        if (const int rc = dgc_dir_entry(static_cast<unsigned>(s), e.valid, e.base,
                                          static_cast<unsigned>(e.state), e.mask))
             return rc;
     }
@@ -128,28 +128,19 @@ int report(const Fake& f, const Config& c) {
             return rc;
     }
     for (const auto& p : f.probes)
-        if (const int rc = dgc_probe(std::get<0>(p), std::get<1>(p), std::get<2>(p))) return rc;
+        if (const int rc = dgc_probe(std::get<0>(p), std::get<1>(p), std::get<2>(p), std::get<3>(p))) return rc;
     return 0;
 }
 
-const std::vector<std::string> counter_names{
-    "read_ops", "write_ops", "handoff_ops", "cache_read_hits", "cache_write_hits",
-    "cache_data_misses", "cache_permission_misses", "directory_demand_lookups",
-    "directory_release_lookups", "memory_line_reads", "memory_line_writes", "downgraded_lines",
-    "invalidated_lines.coherence", "invalidated_lines.cache_replacement",
-    "invalidated_lines.directory_replacement", "dirty_writeback_lines.coherence",
-    "dirty_writeback_lines.cache_replacement", "dirty_writeback_lines.directory_replacement"};
+const std::vector<std::string> counter_names = [] {
+    std::vector<std::string> names;
+    for (const auto& item : counter_values(Counters{})) names.push_back(item.first);
+    return names;
+}();
 
 std::uint64_t counter(const Counters& c, const std::string& name) {
-    const std::vector<std::uint64_t> values{
-        c.read_ops, c.write_ops, c.handoff_ops, c.cache_read_hits, c.cache_write_hits,
-        c.cache_data_misses, c.cache_permission_misses, c.directory_demand_lookups,
-        c.directory_release_lookups, c.memory_line_reads, c.memory_line_writes, c.downgraded_lines,
-        c.invalidated_lines.coherence, c.invalidated_lines.cache_replacement,
-        c.invalidated_lines.directory_replacement, c.dirty_writeback_lines.coherence,
-        c.dirty_writeback_lines.cache_replacement, c.dirty_writeback_lines.directory_replacement};
-    for (std::size_t i = 0; i < counter_names.size(); ++i)
-        if (counter_names[i] == name) return values[i];
+    for (const auto& item : counter_values(c))
+        if (item.first == name) return item.second;
     throw std::runtime_error("bad counter name " + name);
 }
 
@@ -157,14 +148,15 @@ std::uint64_t counter(const Counters& c, const std::string& name) {
 struct Session {
     Config cfg;
     std::vector<TraceRecord> recs;
-    LineModel model;
+    CoherenceModel model;
     Metrics metrics;
     std::size_t i{};
 
     Session(const std::string& config_path, const std::string& trace_path)
         : cfg(load_config(config_path)), recs(load_trace(trace_path, cfg)), model(cfg) {
         unsigned n = 0;
-        check(dgc_open(config_path.c_str(), trace_path.c_str(), &n) == 0, "dgc_open: " + err());
+        const auto rc = dgc_open(config_path.c_str(), trace_path.c_str(), &n);
+        check(rc == 0, "dgc_open: " + err());
         CHECK(n == recs.size());
     }
 
@@ -180,7 +172,8 @@ struct Session {
         for (const auto& e : f.step.events) {
             if (e.kind == EventKind::MemWrite) f.writes.emplace_back(e.line, f.snap.memory.at(e.line));
             if (e.kind == EventKind::ProbeS || e.kind == EventKind::ProbeI)
-                f.probes.emplace_back(e.agent, e.line, e.kind == EventKind::ProbeI ? 1u : 0u);
+                f.probes.emplace_back(e.agent, e.line, e.kind == EventKind::ProbeI ? 1u : 0u,
+                                      cfg.mode == Mode::Region ? 1u : 0u);
         }
         return f;
     }
@@ -280,6 +273,115 @@ void presets() {
     check(dgc_finish(1, 1, 0, path.c_str()) == 0, "line-evict: " + err());
 }
 
+void region() {
+    const std::vector<std::pair<std::string, std::string>> cases{
+        {"configs/region-default.yml", handoff_trace},
+        {"configs/region-default.yml", "workloads/tests/region-read-sharing-v1.trace"},
+        {"configs/region-default.yml", "workloads/tests/region-collateral-downgrade-v1.trace"},
+        {"configs/region-default.yml", "workloads/tests/region-false-invalidation-v1.trace"},
+        {"configs/region-default.yml", "workloads/tests/region-upgrade-promotion-v1.trace"},
+        {"configs/region-default.yml", "workloads/tests/region-owner-miss-v1.trace"},
+        {"configs/region-default.yml", "workloads/tests/region-boundary-v1.trace"},
+        {"configs/region-evict.yml", "workloads/tests/region-release-v1.trace"},
+        {"configs/region-evict.yml", "workloads/tests/region-table-evict-v1.trace"},
+        {"configs/region-evict.yml", evict_trace}};
+    for (const auto& item : cases) {
+        Session s(item.first, item.second);
+        CHECK(s.cfg.directory_line_entries != s.cfg.directory_region_entries);
+        s.run_all();
+        const auto path = env("DGC_DPI_TEST_DIR") + "/region-result.json";
+        check(dgc_finish(1, 1, 0, path.c_str()) == 0, item.second + ": " + err());
+        CHECK(read_file(path).find("\"mode\": \"region\"") != std::string::npos);
+    }
+
+    // Dirty lines occupy slots in reverse address order. Both ProbeS and
+    // inclusive replacement must return their bytes in ascending address order.
+    const auto trace = write_file("region-multi-dirty.trace",
+        "DGTRACE 1\n0 0 WRITE 0x1080 8 0x33 -\n1 0 WRITE 0x1000 8 0x11 -\n"
+        "2 0 WRITE 0x1040 8 0x22 -\n3 1 READ 0x10c0 8 0x0 -\n"
+        "4 1 READ 0x1000 8 0x11 -\n5 1 READ 0x1040 8 0x22 -\n"
+        "6 1 READ 0x1080 8 0x33 -\n");
+    {
+        Session s("configs/region-default.yml", trace);
+        while (s.i < 3) CHECK(s.submit(s.next()) == 0);
+        const auto f = s.next();
+        CHECK(f.writes.size() == 3);
+        CHECK(f.writes[0].first == 0x1000 && f.writes[0].second[0] == 0x11);
+        CHECK(f.writes[1].first == 0x1040 && f.writes[1].second[0] == 0x22);
+        CHECK(f.writes[2].first == 0x1080 && f.writes[2].second[0] == 0x33);
+        CHECK(s.submit(f) == 0);
+        s.run_all();
+    }
+    expect_mismatch(3, [](Fake& f) { std::swap(f.writes.at(0), f.writes.at(1)); },
+                    "memory write 0: rtl line 0x1040 model line 0x1000",
+                    "configs/region-default.yml", trace);
+    expect_mismatch(3, [](Fake& f) { f.writes.at(2).second[63] ^= 1; },
+                    "memory line 0x1080 data byte 63", "configs/region-default.yml", trace);
+    expect_mismatch(0, [](Fake& f) { f.snap.directory.at(3).valid = true; },
+                    "directory slot 3 valid: rtl 1 model 0", "configs/region-default.yml", trace);
+    expect_mismatch(0, [](Fake& f) { f.snap.directory.pop_back(); },
+                    "directory slot 3 not reported", "configs/region-default.yml", trace);
+    expect_mismatch(0, [](Fake& f) { f.snap.directory_next_slot = 3; },
+                    "directory pointer: rtl 3 model 1", "configs/region-default.yml", trace);
+    {
+        Session s("configs/region-default.yml", trace);
+        expect_fail(dgc_dir_entry(4, 0, 0, 0, 0), "directory slot 4 out of range");
+    }
+
+    // E greater than L catches accidental bounds on L as well as arrays sized
+    // from L. Every region entry must be reported, even if it is invalid.
+    auto text = read_file("configs/region-default.yml");
+    const auto key = std::string("directory_line_entries: 16");
+    text.replace(text.find(key), key.size(), "directory_line_entries: 1");
+    const auto more_regions = write_file("region-more-than-lines.yml", text);
+    {
+        Session s(more_regions, trace);
+        s.run_all();
+    }
+    expect_mismatch(0, [](Fake& f) { f.snap.directory.at(3).valid = true; },
+                    "directory slot 3 valid: rtl 1 model 0", more_regions, trace);
+
+    // A one-entry region table forces an inclusive ProbeI with three dirty
+    // returns. This is distinct from the demand's ProbeS exercised above.
+    text = read_file("configs/region-default.yml");
+    const auto region_key = std::string("directory_region_entries: 4");
+    text.replace(text.find(region_key), region_key.size(), "directory_region_entries: 1");
+    const auto one_region = write_file("region-one-entry.yml", text);
+    auto replacement_text = read_file(trace);
+    replacement_text.replace(replacement_text.find("3 1 READ 0x10c0"), 15, "3 1 READ 0x1100");
+    const auto replacement = write_file("region-multi-dirty-replacement.trace", replacement_text);
+    {
+        Session s(one_region, replacement);
+        while (s.i < 3) CHECK(s.submit(s.next()) == 0);
+        const auto f = s.next();
+        CHECK(f.probes.size() == 1 && std::get<2>(f.probes[0]) == 1);
+        CHECK(f.writes.size() == 3);
+        CHECK(f.writes[0].first == 0x1000 && f.writes[0].second[0] == 0x11);
+        CHECK(f.writes[1].first == 0x1040 && f.writes[1].second[0] == 0x22);
+        CHECK(f.writes[2].first == 0x1080 && f.writes[2].second[0] == 0x33);
+        CHECK(s.submit(f) == 0);
+        s.run_all();
+    }
+    expect_mismatch(3, [](Fake& f) { std::swap(f.writes.at(1), f.writes.at(2)); },
+                    "memory write 1: rtl line 0x1080 model line 0x1040", one_region, replacement);
+}
+
+void probe_scope() {
+    expect_mismatch(3, [](Fake& f) { std::get<3>(f.probes.at(0)) = 1; },
+                    "probe 0 scope: rtl region model line");
+    expect_mismatch(2, [](Fake& f) { std::get<3>(f.probes.at(0)) = 0; },
+                    "probe 0 scope: rtl line model region", "configs/region-default.yml",
+                    "workloads/tests/region-collateral-downgrade-v1.trace");
+    {
+        Session s(handoff_config, handoff_trace);
+        expect_fail(dgc_probe(0, 0x1000, 0, 2), "probe scope 2 is not 0 or 1");
+    }
+    {
+        Session s("configs/region-default.yml", handoff_trace);
+        expect_fail(dgc_probe(0, 0x1040, 0, 1), "probe base 0x1040 is not an aligned region address");
+    }
+}
+
 void mutations() {
     // Test trace: seq 0 cache 0 slot 0 becomes M dirty 0x1000; seq 1 READ hit;
     // seq 3 ProbeS writes 0x1000 back; seq 4 makes the directory M for agent 1.
@@ -311,23 +413,23 @@ void mutations() {
     expect_mismatch(0, [](Fake& f) { f.snap.caches[0].next_slot = 2; }, "cache 0 pointer: rtl 2 model 1");
     expect_mismatch(3, [](Fake& f) { f.snap.caches[1].next_slot = 0; }, "cache 1 pointer: rtl 0 model 1");
     expect_mismatch(0, [](Fake& f) { f.snap.directory[0].valid = false; }, "directory slot 0 valid");
-    expect_mismatch(0, [](Fake& f) { f.snap.directory[0].line = 0x2000; }, "directory slot 0 line");
+    expect_mismatch(0, [](Fake& f) { f.snap.directory[0].base = 0x2000; }, "directory slot 0 line");
     expect_mismatch(4, [](Fake& f) { f.snap.directory[0].state = DirectoryState::S; },
                     "directory slot 0 state: rtl S model M");
     expect_mismatch(3, [](Fake& f) { f.snap.directory[0].mask = 1; }, "directory slot 0 mask: rtl 0x1 model 0x3");
     expect_mismatch(0, [](Fake& f) { f.snap.directory_next_slot = 0; }, "directory pointer: rtl 0 model 1");
     expect_mismatch(3, [](Fake& f) { f.writes.at(0).second[5] ^= 1; }, "memory line 0x1000 data byte 5");
     expect_mismatch(3, [](Fake& f) { f.writes.at(0).second[63] ^= 1; }, "memory line 0x1000 data byte 63");
-    expect_mismatch(3, [](Fake& f) { f.writes.clear(); }, "memory line 0x1000 writes: rtl 0 model 1");
-    expect_mismatch(3, [](Fake& f) { f.writes.push_back(f.writes.at(0)); }, "memory line 0x1000 writes: rtl 2 model 1");
-    expect_mismatch(3, [](Fake& f) { f.writes.at(0).first = 0x1040; }, "memory line 0x1000 writes: rtl 0 model 1");
+    expect_mismatch(3, [](Fake& f) { f.writes.clear(); }, "memory write 0: rtl none model line 0x1000");
+    expect_mismatch(3, [](Fake& f) { f.writes.push_back(f.writes.at(0)); }, "memory write 1: rtl line 0x1000 model none");
+    expect_mismatch(3, [](Fake& f) { f.writes.at(0).first = 0x1040; }, "memory write 0: rtl line 0x1040 model line 0x1000");
     expect_mismatch(0, [](Fake& f) { f.writes.emplace_back(0x2000, Bytes(64)); },
-                    "memory line 0x2000 writes: rtl 1 model 0");
+                    "memory write 0: rtl line 0x2000 model none");
     // Probes, in order: seq 3 ProbeS cache 0, seq 4 ProbeI cache 0.
     expect_mismatch(3, [](Fake& f) { f.probes.clear(); }, "probe 0: rtl none model ProbeS cache 0 line 0x1000");
-    expect_mismatch(3, [](Fake& f) { f.probes.emplace_back(1, 0x1000, 0); },
+    expect_mismatch(3, [](Fake& f) { f.probes.emplace_back(1, 0x1000, 0, 0); },
                     "probe 1: rtl ProbeS cache 1 line 0x1000 model none");
-    expect_mismatch(0, [](Fake& f) { f.probes.emplace_back(1, 0x1000, 1); },
+    expect_mismatch(0, [](Fake& f) { f.probes.emplace_back(1, 0x1000, 1, 0); },
                     "probe 0: rtl ProbeI cache 1 line 0x1000 model none");
     expect_mismatch(4, [](Fake& f) { std::get<2>(f.probes.at(0)) = 0; },
                     "probe 0: rtl ProbeS cache 0 line 0x1000 model ProbeI cache 0 line 0x1000");
@@ -371,15 +473,25 @@ void dont_care() {
     expect_pass(0, [](Fake& f) {
         auto& e = f.snap.directory[5];
         CHECK(!e.valid);
-        e.line = 0x3000;
+        e.base = 0x3000;
         e.state = DirectoryState::M;
         e.mask = 1;
     });
 }
 
+void shared_counter_mismatches() {
+    const std::vector<std::pair<std::string, std::uint64_t Counters::*>> fields{
+        {"false_invalidated_lines", &Counters::false_invalidated_lines},
+        {"collateral_downgraded_lines", &Counters::collateral_downgraded_lines},
+        {"directory_evictions", &Counters::directory_evictions},
+        {"peak_entries_live", &Counters::peak_entries_live}};
+    for (const auto& field : fields)
+        expect_mismatch(0, [&](Fake& f) { ++(f.counters.*field.second); }, "counter " + field.first);
+}
+
 void completeness() {
     // Report everything except one item, marked with 99 (line 99 for a slot).
-    const std::vector<std::pair<std::string, std::function<void(Fake&)>>> drops{
+    std::vector<std::pair<std::string, std::function<void(Fake&)>>> drops{
         {"cache 0 slot 0 not reported", [](Fake& f) { f.snap.caches[0].slots[0].line = 99; }},
         {"cache 1 slot 7 not reported", [](Fake& f) { f.snap.caches[1].slots[7].line = 99; }},
         {"cache 1 pointer not reported", [](Fake& f) { f.snap.caches[1].next_slot = 99; }},
@@ -387,6 +499,8 @@ void completeness() {
         {"directory pointer not reported", [](Fake& f) { f.snap.directory_next_slot = 99; }},
         {"counter dirty_writeback_lines.directory_replacement not reported",
          [](Fake& f) { f.skip_counter = "dirty_writeback_lines.directory_replacement"; }}};
+    for (const auto& name : counter_names)
+        drops.push_back({"counter " + name + " not reported", [name](Fake& f) { f.skip_counter = name; }});
     for (const auto& d : drops) {
         Session s(handoff_config, handoff_trace);
         auto f = s.next();
@@ -405,7 +519,7 @@ void completeness() {
         for (unsigned e = 0; e < 16; ++e) {
             const auto& entry = f.snap.directory[e];
             if (entry.mask != 99)
-                CHECK(dgc_dir_entry(e, entry.valid, entry.line, static_cast<unsigned>(entry.state),
+                CHECK(dgc_dir_entry(e, entry.valid, entry.base, static_cast<unsigned>(entry.state),
                                     entry.mask) == 0);
         }
         if (f.snap.directory_next_slot != 99)
@@ -455,9 +569,12 @@ void errors() {
     expect_fail(dgc_open(handoff_trace.c_str(), handoff_trace.c_str(), &n), "configuration line");
     expect_fail(dgc_open(handoff_config.c_str(), handoff_config.c_str(), &n), handoff_config + ": ");
     auto text = read_file(handoff_config);
-    text.replace(text.find("mode: line"), 10, "mode: region");
-    const auto region = write_file("region.yml", text);
-    expect_fail(dgc_open(region.c_str(), handoff_trace.c_str(), &n), "only line mode");
+    for (const auto& mode : {"dual", "software"}) {
+        auto unsupported = text;
+        unsupported.replace(unsupported.find("mode: line"), 10, std::string("mode: ") + mode);
+        const auto path = write_file(std::string(mode) + ".yml", unsupported);
+        expect_fail(dgc_open(path.c_str(), handoff_trace.c_str(), &n), "only line and region modes");
+    }
     expect_fail(dgc_open(nullptr, handoff_trace.c_str(), &n), "null argument");
     // A failed open leaves no run, and later calls repeat its error.
     expect_fail(dgc_open("", "", &n), "cannot open");
@@ -520,20 +637,20 @@ void errors() {
     }
     {
         Session s(handoff_config, handoff_trace);
-        expect_fail(dgc_probe(2, 0x1000, 0), "probe to agent 2 out of range");
+        expect_fail(dgc_probe(2, 0x1000, 0, 0), "probe to agent 2 out of range");
     }
     {
         Session s(handoff_config, handoff_trace);
-        expect_fail(dgc_probe(0, 0x1004, 0), "probe line 0x1004 is not an aligned line address");
+        expect_fail(dgc_probe(0, 0x1004, 0, 0), "probe line 0x1004 is not an aligned line address");
     }
     {
         Session s(handoff_config, handoff_trace);
-        expect_fail(dgc_probe(0, 0x1000, 2), "probe invalidate 2 is not 0 or 1");
+        expect_fail(dgc_probe(0, 0x1000, 2, 0), "probe invalidate 2 is not 0 or 1");
     }
     {
         Session s(handoff_config, handoff_trace);
         s.run_all();
-        expect_fail(dgc_probe(0, 0x1000, 0), "all records are already complete");
+        expect_fail(dgc_probe(0, 0x1000, 0, 0), "all records are already complete");
     }
     // Counters and finishing.
     {
@@ -593,8 +710,9 @@ void errors() {
 
 int main(int argc, char** argv) {
     const std::vector<std::pair<std::string, std::function<void()>>> tests{
-        {"handoff", handoff}, {"presets", presets}, {"mutations", mutations},
-        {"dont-care", dont_care}, {"completeness", completeness}, {"errors", errors}};
+        {"handoff", handoff}, {"presets", presets}, {"region", region}, {"probe-scope", probe_scope},
+        {"mutations", mutations}, {"dont-care", dont_care}, {"shared-counters", shared_counter_mismatches},
+        {"completeness", completeness}, {"errors", errors}};
     unsigned ran = 0;
     for (const auto& test : tests) {
         if (argc == 2 && test.first != argv[1]) continue;

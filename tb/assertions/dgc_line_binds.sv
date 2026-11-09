@@ -1,4 +1,4 @@
-// Binds the line-mode SVA checkers into the RTL. The DUT has no debug ports;
+// Binds the line and region SVA checkers into the RTL. The DUT has no debug ports;
 // the checkers see its ports and, for the directory, its active transaction
 // and that transaction's entry.
 //

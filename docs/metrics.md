@@ -1,10 +1,16 @@
 # Metrics v1
 
-Status: the following counters and the JSON result format are accepted and
-implemented in line mode: operation totals, cache hits, data and permission
-misses, demand and release lookups, memory line reads and writes, invalidations
-and dirty writebacks by cause, and downgrades. The RTL counters are compared
-with the model after every record (`make sim TEST=line_trace`).
+Status: the shared diagnostic counters and JSON result format are accepted and
+implemented in the line/region C++ model and RTL: operation totals, cache
+hits, data and permission misses, demand and release lookups, memory line reads
+and writes, invalidations and dirty writebacks by cause, downgrades,
+false_invalidated_lines, collateral_downgraded_lines, directory_evictions, and
+peak occupancy of the active table. The RTL counters are compared with the
+model after every record (`make sim TEST=line_trace`). See
+[0004](decisions/0004-region-mode-acceptance.md) for the region acceptance.
+tracking_bits is an accepted analytical calculation from the configuration
+(see below); it is not emitted by the model. Analysis scripts for it are not
+implemented.
 Remaining counters and reporting rules are proposed; see the
 [approved model plan](plans/2026-10-25-line-model.md) for the acceptance scope.
 The [trace walkthrough](../workloads/tests/README.md) gives expected values
@@ -28,12 +34,14 @@ see [results](../results/README.md) for what to keep for the report.
 
 ## Model result format v1
 
-`model_runner` prints a JSON object: `schema_version` 1, `status` `success`, `backend` `model`,
-`mode` `line`, `measurement_scope` `line_diagnostics_v1`, `completed_records`,
-`configuration` (all 8 effective fields), and `counters`: the integer line
-mode counters listed above, with `invalidated_lines` and
-`dirty_writeback_lines` nested by `coherence`, `cache_replacement`, and
-`directory_replacement`. No cycle or latency fields and no memory dump.
+`model_runner` prints a JSON object: `schema_version` 1, `status` `success`,
+`backend` `model`, `mode` `line` or `region`, `measurement_scope` `diagnostics_v2`,
+`completed_records`, `configuration` (all 8 effective fields, including the same
+mode), and `counters`: the shared integer counters listed above.
+`invalidated_lines` and `dirty_writeback_lines` remain nested by `coherence`,
+`cache_replacement`, and `directory_replacement`. No cycle or latency fields
+and no memory dump. `false_invalidated_lines` and `collateral_downgraded_lines`
+are reported as 0 in line mode; eviction and peak counts apply in both modes.
 
 RTL results (decision 0003, the DPI adapter's `dgc_finish`) use
 the same object with `backend` `rtl`. After `counters` they add an `rtl` object:
@@ -121,7 +129,9 @@ Count invalidated_lines.<cause> for each actual valid cache line changed to I,
 not for empty probes or an already invalid line. Coherence ProbeI differs from
 ProbeS: a downgrade is not an invalidation. Expose downgraded_lines and
 collateral_downgraded_lines separately; a collateral downgrade affects a line
-other than the demand's target due to coarse scope.
+other than the demand's target due to coarse scope. Collateral downgrades are a
+subset of downgraded_lines, and false invalidations (below) are a subset of
+invalidated_lines.coherence.
 
 false_invalidated_lines is the number of actual valid cached lines invalidated
 by a demand-triggered coarse ProbeI whose line address differs from the demand's
@@ -145,6 +155,8 @@ invalidations. Preserve the trigger's address and reason to classify each event.
 | split_markers_live | Current SPLIT region records |
 
 Save peak occupancy for each table and the peak live-plus-reserved line count.
+Line and region modes have one active table, so they report one peak,
+`peak_entries_live`.
 A reservation that is published stops being reserved; do not double-count it as
 both reserved and live. Record coarse regions and SPLIT markers separately within
 region occupancy. A retained empty marker still costs a region slot. Expose

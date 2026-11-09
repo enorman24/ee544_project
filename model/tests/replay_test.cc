@@ -2,6 +2,7 @@
 #include "dgc/result.hpp"
 #include "dgc/scoreboard.hpp"
 
+#include <algorithm>
 #include <array>
 #include <fstream>
 #include <functional>
@@ -59,7 +60,7 @@ struct Step {
 // tests can corrupt copies of its result/snapshot. There are no model hooks.
 struct Run {
     Config config;
-    LineModel model;
+    CoherenceModel model;
     ByteScoreboard board;
     explicit Run(const Config& c) : config(c), model(c), board(c) {}
     Step step(const TraceRecord& record) {
@@ -173,7 +174,7 @@ void scoreboard_metadata() {
     const auto h = handoff.until_last({write(0, 0, 3), {1, 0, Op::Handoff, 0x1000, 64, std::nullopt, 1}});
     corrupt(handoff.board, h, [](Step& s) { s.result.read_bytes = {0}; }, "read length");
     // A skipped record is a sequence error, even if the step itself is consistent.
-    LineModel model(geometry());
+    CoherenceModel model(geometry());
     ByteScoreboard board(geometry());
     model.apply(read(0, 0));
     const auto r = read(1, 0);
@@ -195,13 +196,9 @@ void scoreboard_reset() {
 
 
 std::vector<std::uint64_t> fields(const Counters& c) {
-    return {c.read_ops, c.write_ops, c.handoff_ops, c.cache_read_hits, c.cache_write_hits,
-            c.cache_data_misses, c.cache_permission_misses, c.directory_demand_lookups,
-            c.directory_release_lookups, c.memory_line_reads, c.memory_line_writes,
-            c.downgraded_lines, c.invalidated_lines.coherence,
-            c.invalidated_lines.cache_replacement, c.invalidated_lines.directory_replacement,
-            c.dirty_writeback_lines.coherence, c.dirty_writeback_lines.cache_replacement,
-            c.dirty_writeback_lines.directory_replacement};
+    std::vector<std::uint64_t> result;
+    for (const auto& item : counter_values(c)) result.push_back(item.second);
+    return result;
 }
 
 void metrics_mapping() {
@@ -209,7 +206,7 @@ void metrics_mapping() {
     StepResult step{0, 0, Op::Write, {}, {}};
     for (int kind = 0; kind <= static_cast<int>(EventKind::DirtyWriteback); ++kind)
         step.events.push_back({static_cast<EventKind>(kind), Cause::Coherence, 0, 0x1000,
-                               std::nullopt, DataSource::None});
+                               std::nullopt, DataSource::None, 0x1000});
     step.events.push_back({EventKind::Invalidate, Cause::CacheReplacement, 0, 0, std::nullopt, DataSource::None});
     step.events.push_back({EventKind::DirtyWriteback, Cause::DirectoryReplacement, 0, 0, std::nullopt, DataSource::None});
     Metrics metrics;
@@ -217,9 +214,9 @@ void metrics_mapping() {
     // read/write/handoff, hits, misses, demand/release, memory r/w, downgrades,
     // invalidations by cause, dirty writebacks by cause.
     CHECK((fields(metrics.counters()) ==
-           std::vector<std::uint64_t>{0, 1, 0, 1, 1, 1, 1, 2, 2, 1, 1, 1, 1, 1, 0, 1, 0, 1}));
+           std::vector<std::uint64_t>{0, 1, 0, 1, 1, 1, 1, 2, 2, 1, 1, 1, 1, 1, 0, 1, 0, 1, 0, 0, 0, 0}));
     metrics.reset();
-    CHECK(fields(metrics.counters()) == std::vector<std::uint64_t>(18, 0));
+    CHECK(fields(metrics.counters()) == std::vector<std::uint64_t>(counter_count, 0));
 }
 
 void replay_handoff() {
@@ -247,6 +244,69 @@ void replay_handoff() {
            Bytes{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}));
 }
 
+void region_trace_replay() {
+    // Hand-derived counts from workloads/tests/README.md, independent of the
+    // implementation. Counter order is the shared diagnostics_v2 field order.
+    struct Case {
+        const char* trace;
+        const char* config;
+        Counters expected;
+    };
+    const std::vector<Case> cases{
+        {"region-read-sharing", "region-default",
+         {2, 0, 0, 0, 0, 2, 0, 2, 0, 2, 0, 0, {0, 0, 0}, {0, 0, 0}, 0, 0, 0, 1}},
+        {"region-collateral-downgrade", "region-default",
+         {3, 1, 0, 0, 0, 4, 0, 4, 0, 4, 1, 2, {0, 0, 0}, {1, 0, 0}, 0, 2, 0, 1}},
+        {"region-false-invalidation", "region-default",
+         {3, 1, 0, 0, 0, 3, 1, 4, 0, 4, 0, 0, {2, 0, 0}, {0, 0, 0}, 1, 0, 0, 1}},
+        {"region-upgrade-promotion", "region-default",
+         {2, 2, 0, 0, 1, 2, 1, 3, 0, 3, 0, 0, {0, 0, 0}, {0, 0, 0}, 0, 0, 0, 1}},
+        {"region-owner-miss", "region-default",
+         {1, 2, 0, 0, 1, 2, 0, 2, 0, 2, 0, 0, {0, 0, 0}, {0, 0, 0}, 0, 0, 0, 1}},
+        {"region-release", "region-evict",
+         {5, 2, 0, 0, 0, 7, 0, 7, 3, 7, 0, 0, {2, 3, 0}, {0, 0, 0}, 2, 0, 0, 2}},
+        {"region-table-evict", "region-evict",
+         {4, 1, 0, 0, 0, 5, 0, 5, 0, 5, 1, 0, {0, 0, 3}, {0, 0, 1}, 0, 0, 2, 2}},
+        {"region-boundary", "region-default",
+         {2, 2, 0, 0, 0, 4, 0, 4, 0, 4, 2, 2, {0, 0, 0}, {2, 0, 0}, 0, 0, 0, 2}},
+        {"producer-consumer", "region-default",
+         {3, 2, 2, 1, 0, 3, 1, 4, 0, 4, 2, 2, {1, 0, 0}, {2, 0, 0}, 0, 0, 0, 1}},
+        {"line-evict", "region-evict",
+         {11, 4, 0, 1, 1, 13, 0, 13, 7, 13, 4, 4, {2, 7, 0}, {3, 1, 0}, 2, 3, 0, 1}},
+        {"line-boundary", "region-default",
+         {9, 9, 2, 6, 6, 5, 1, 6, 0, 6, 3, 3, {1, 0, 0}, {3, 0, 0}, 0, 0, 0, 2}},
+        {"region-last-dirty-release", "region-one-slot",
+         {3, 2, 0, 0, 0, 4, 1, 5, 1, 5, 2, 1, {1, 1, 0}, {1, 1, 0}, 1, 0, 0, 1}},
+        {"region-write-miss-promotion", "region-default",
+         {3, 2, 0, 0, 1, 4, 0, 4, 0, 4, 2, 2, {1, 0, 0}, {2, 0, 0}, 1, 1, 0, 1}},
+        {"region-reverse-dirty", "region-default",
+         {4, 4, 0, 0, 0, 7, 1, 8, 0, 8, 4, 4, {3, 0, 0}, {4, 0, 0}, 3, 4, 0, 1}},
+        {"region-requester-victim", "region-one-entry",
+         {3, 2, 0, 0, 0, 5, 0, 5, 0, 5, 2, 0, {0, 0, 3}, {0, 0, 2}, 0, 0, 2, 1}},
+        {"line-boundary", "region-r1-one-slot",
+         {9, 9, 2, 5, 6, 6, 1, 7, 2, 7, 3, 3, {1, 2, 2}, {3, 0, 0}, 0, 0, 2, 1}},
+        {"line-evict", "region-r1-evict",
+         {11, 4, 0, 1, 0, 13, 1, 14, 3, 14, 4, 2, {1, 3, 6}, {2, 1, 1}, 0, 0, 5, 2}},
+    };
+    for (const auto& test : cases) {
+        std::ifstream config_file(std::string("configs/") + test.config + ".yml");
+        std::ifstream trace_file(std::string("workloads/tests/") + test.trace + "-v1.trace");
+        CHECK(config_file.is_open() && trace_file.is_open());
+        const auto config = parse_config(config_file);
+        const auto records = parse_trace(trace_file, config);
+        const auto result = replay(config, records); // Includes the byte scoreboard per record.
+        CHECK(result.completed_records == records.size());
+        const auto actual = counter_values(result.counters);
+        const auto expected = counter_values(test.expected);
+        CHECK(actual.size() == expected.size());
+        for (std::size_t i = 0; i < expected.size(); ++i)
+            check(actual[i] == expected[i], std::string(test.trace) + " on " + test.config + " " +
+                  expected[i].first +
+                  ": expected " + std::to_string(expected[i].second) +
+                  ", got " + std::to_string(actual[i].second));
+    }
+}
+
 void replay_replacements() {
     // Capacity-1 cache: a dirty PutM is one writeback, one memory write, one release.
     auto c = replay(geometry(1, 4), {write(0, 0, 0x1122334455667788ULL), read(1, 0, 0x1040),
@@ -270,7 +330,7 @@ void replay_replacements() {
 void replay_boundaries() {
     const auto empty = replay(geometry(), {});
     CHECK(empty.completed_records == 0 && empty.final_state.next_seq == 0);
-    CHECK(fields(empty.counters) == std::vector<std::uint64_t>(18, 0));
+    CHECK(fields(empty.counters) == std::vector<std::uint64_t>(counter_count, 0));
     CHECK(empty.final_state.memory.empty());
     // EOF does not drain: the store stays dirty and memory is never written.
     const std::vector<TraceRecord> store{write(0, 0, 0xabcd, 0x1000, 2)};
@@ -291,15 +351,65 @@ void replay_rejections() {
     // malformed seq 2 is reported first as an input error.
     rejects<InputError>([] { replay(geometry(), {write(0, 0, 1), read(1, 1, 0x1000, 1, 2),
                                                  read(2, 0, 0x1001, 8)}); }, "seq 2");
-    auto region = geometry();
-    region.mode = Mode::Region;
-    rejects<InputError>([&] { replay(region, {}); }, "line");
+    auto unsupported = geometry();
+    unsupported.mode = Mode::Dual;
+    rejects<InputError>([&] { replay(unsupported, {}); }, "line");
     auto invalid = geometry();
     invalid.line_bytes = 48;
     rejects<InputError>([&] { replay(invalid, {}); }, "line_bytes");
     // A wrong expected value aborts the run with seq and address.
     rejects<ModelError>([] { replay(geometry(), {write(0, 0, 1), read(1, 1, 0x1000, 1, 2)}); },
                         "seq 1 read expectation: byte 0x1000 expected 0x2 actual 0x1");
+}
+
+void region_result_json() {
+    auto config = geometry();
+    config.mode = Mode::Region;
+    std::ostringstream out;
+    write_result_json(out, config, replay(config, {read(0, 0)}));
+    CHECK(out.str().find("\"mode\": \"region\"") != std::string::npos);
+    CHECK(out.str().find("\"measurement_scope\": \"diagnostics_v2\"") != std::string::npos);
+}
+
+void shared_metrics() {
+    const auto json = [](const Config& config, const Counters& counters) {
+        std::ostringstream out;
+        ReplayResult result;
+        result.counters = counters;
+        write_result_json(out, config, result);
+        return out.str();
+    };
+    auto config = geometry(2, 1);
+    // Two holders evicted together still cost one directory entry.
+    auto c = replay(config, {read(0, 0), read(1, 1), read(2, 1, 0x1040)}).counters;
+    CHECK(json(config, c).find("\"directory_evictions\": 1") != std::string::npos);
+    CHECK(json(config, c).find("\"peak_entries_live\": 1") != std::string::npos);
+    // A release frees the old entry; allocating another is not an eviction.
+    c = replay(geometry(1, 2), {write(0, 0, 1), read(1, 0, 0x1040)}).counters;
+    CHECK(json(config, c).find("\"directory_evictions\": 0") != std::string::npos);
+    CHECK(json(config, c).find("\"peak_entries_live\": 1") != std::string::npos);
+    Metrics metrics;
+    CoherenceModel model(config);
+    metrics.observe(model.apply(read(0, 0)));
+    metrics.reset();
+    CHECK(json(config, metrics.counters()).find("\"peak_entries_live\": 0") != std::string::npos);
+    model.reset();
+    metrics.observe(model.apply(read(0, 0)));
+    CHECK(json(config, metrics.counters()).find("\"peak_entries_live\": 1") != std::string::npos);
+
+    config.mode = Mode::Region;
+    // Only one of the two downgraded lines is the target, even with a byte offset.
+    c = replay(config, {write(0, 0, 1), write(1, 0, 2, 0x1040),
+                        read(2, 1, 0x1002, 2), write(3, 1, 3, 0x1080)}).counters;
+    CHECK(c.downgraded_lines == 2 && c.invalidated_lines.coherence == 2);
+    CHECK(json(config, c).find("\"collateral_downgraded_lines\": 1") != std::string::npos);
+    CHECK(json(config, c).find("\"false_invalidated_lines\": 2") != std::string::npos);
+    // Directory replacement with non-target lines is excluded from both subsets.
+    config.directory_region_entries = 1;
+    c = replay(config, {write(0, 0, 1), write(1, 0, 2, 0x1040), read(2, 1, 0x1100)}).counters;
+    CHECK(c.invalidated_lines.directory_replacement == 2);
+    CHECK(json(config, c).find("\"false_invalidated_lines\": 0") != std::string::npos);
+    CHECK(json(config, c).find("\"collateral_downgraded_lines\": 0") != std::string::npos);
 }
 
 void result_json() {
@@ -314,7 +424,7 @@ void result_json() {
         "  \"status\": \"success\",\n"
         "  \"backend\": \"model\",\n"
         "  \"mode\": \"line\",\n"
-        "  \"measurement_scope\": \"line_diagnostics_v1\",\n"
+        "  \"measurement_scope\": \"diagnostics_v2\",\n"
         "  \"completed_records\": 7,\n"
         "  \"configuration\": {\n"
         "    \"mode\": \"line\",\n"
@@ -348,7 +458,11 @@ void result_json() {
         "      \"coherence\": 2,\n"
         "      \"cache_replacement\": 0,\n"
         "      \"directory_replacement\": 0\n"
-        "    }\n"
+        "    },\n"
+        "    \"false_invalidated_lines\": 0,\n"
+        "    \"collateral_downgraded_lines\": 0,\n"
+        "    \"directory_evictions\": 0,\n"
+        "    \"peak_entries_live\": 1\n"
         "  }\n"
         "}\n");
     // Full 64-bit counters and the seed are written as exact decimal integers.
@@ -419,6 +533,12 @@ void check_order(const TraceRecord& rec, const StepResult& r, std::uint64_t line
         const auto key = *e[i].transaction;
         next(kind, requester, victim, key, Cause::CacheReplacement);
         if (kind == EventKind::PutM) writeback(requester, victim, key, Cause::CacheReplacement);
+        if (at(EventKind::DirectoryFree)) {
+            const auto found = std::find_if(before.directory.begin(), before.directory.end(),
+                [&](const DirectoryEntry& entry) { return entry.valid && entry.base == victim; });
+            CHECK(found != before.directory.end() && found->mask == (1U << requester));
+            next(EventKind::DirectoryFree, requester, victim, key, Cause::CacheReplacement);
+        }
         next(EventKind::ReleaseAck, requester, victim, key, Cause::CacheReplacement);
         next(EventKind::Invalidate, requester, victim, key, Cause::CacheReplacement);
     }
@@ -450,7 +570,7 @@ void check_order(const TraceRecord& rec, const StepResult& r, std::uint64_t line
         return probed;
     };
     const auto prior = [&](std::uint64_t target) -> const DirectoryEntry* {
-        for (const auto& slot : before.directory) if (slot.valid && slot.line == target) return &slot;
+        for (const auto& slot : before.directory) if (slot.valid && slot.base == target) return &slot;
         return nullptr;
     };
     const auto self = 1U << requester;
@@ -463,6 +583,11 @@ void check_order(const TraceRecord& rec, const StepResult& r, std::uint64_t line
         const auto holders = old->mask & ~(released == victim ? self : 0U);
         check(probes(Cause::DirectoryReplacement, victim) == holders,
               "seq " + std::to_string(rec.seq) + ": wrong victim probe targets");
+        next(EventKind::DirectoryEvict, requester, victim, key, Cause::DirectoryReplacement);
+    }
+    if (at(EventKind::DirectoryAllocate)) {
+        CHECK(prior(line) == nullptr);
+        next(EventKind::DirectoryAllocate, requester, line, key, Cause::Coherence);
     }
     // Transition table: GetM probes every other holder; GetS probes only a
     // different M owner; U/absent and S-for-GetS probe nobody.
@@ -494,7 +619,7 @@ struct Checked {
 // PutS/PutM consume them (never hits, HANDOFF, or probe responses).
 Checked checked(const Config& config, std::vector<TraceRecord> records) {
     for (std::size_t i = 0; i < records.size(); ++i) records[i].seq = static_cast<std::uint32_t>(i);
-    LineModel model(config);
+    CoherenceModel model(config);
     ByteScoreboard board(config);
     Metrics metrics;
     Checked run;
@@ -530,7 +655,7 @@ const Event& first(const StepResult& r, EventKind kind) {
     throw std::runtime_error("missing event");
 }
 const DirectoryEntry* entry(const ModelSnapshot& s, std::uint64_t line) {
-    for (const auto& slot : s.directory) if (slot.valid && slot.line == line) return &slot;
+    for (const auto& slot : s.directory) if (slot.valid && slot.base == line) return &slot;
     return nullptr;
 }
 TraceRecord handoff(std::uint32_t agent, std::uint64_t address, std::uint64_t size) {
@@ -580,7 +705,7 @@ void directed_transitions() {
         write(0, 0, 0xbbbbbbbbbbbbbbbbULL, L(2)),
         read(0, 1, L(1), 8, 0xaaaaaaaaaaaaaaaaULL), read(0, 0, L(2), 8, 0xbbbbbbbbbbbbbbbbULL)});
     CHECK((fields(run.counters) ==
-           std::vector<std::uint64_t>{7, 7, 0, 3, 2, 7, 2, 9, 0, 9, 3, 2, 3, 0, 0, 3, 0, 0}));
+           std::vector<std::uint64_t>{7, 7, 0, 3, 2, 7, 2, 9, 0, 9, 3, 2, 3, 0, 0, 3, 0, 0, 0, 0, 0, 3}));
     CHECK(count(run.steps[3], EventKind::ProbeI) == 1 && count(run.steps[3], EventKind::ProbeData) == 0);
     CHECK(first(run.steps[5], EventKind::ProbeS).agent == 0 && count(run.steps[5], EventKind::Downgrade) == 1);
     CHECK(count(run.steps[7], EventKind::ProbeData) == 1 && count(run.steps[7], EventKind::Invalidate) == 1);
@@ -602,7 +727,7 @@ void directed_evictions() {
         read(0, 0, L(0), 8, 0x0123456789abcdefULL), // dirty PutM of L1
         read(0, 1, L(1), 8, 0x5555555555555555ULL)});
     CHECK((fields(run.counters) ==
-           std::vector<std::uint64_t>{5, 2, 0, 0, 0, 6, 1, 7, 4, 7, 2, 1, 0, 4, 0, 1, 1, 0}));
+           std::vector<std::uint64_t>{5, 2, 0, 0, 0, 6, 1, 7, 4, 7, 2, 1, 0, 4, 0, 1, 1, 0, 0, 0, 0, 2}));
     CHECK(entry(run.states[2], L(0))->mask == 2 && entry(run.states[2], L(0))->state == DirectoryState::S);
     CHECK(entry(run.states[3], L(0)) == nullptr);
     CHECK(count(run.steps[2], EventKind::PutS) == 1 && count(run.steps[2], EventKind::MemWrite) == 0);
@@ -619,7 +744,7 @@ void directed_directory() {
         read(0, 1, L(1), 8, 0x7777777777777777ULL),   // dirty data survived replacement
         read(0, 0, L(2), 8, 0x9999999999999999ULL)});
     CHECK((fields(run.counters) ==
-           std::vector<std::uint64_t>{4, 2, 0, 0, 0, 6, 0, 6, 0, 6, 2, 0, 0, 0, 5, 0, 0, 2}));
+           std::vector<std::uint64_t>{4, 2, 0, 0, 0, 6, 0, 6, 0, 6, 2, 0, 0, 0, 5, 0, 0, 2, 0, 0, 4, 1}));
     // Victim probes name the victim line and carry the triggering demand's key.
     std::vector<std::uint32_t> holders;
     for (const auto& e : run.steps[2].events)
@@ -683,18 +808,18 @@ void directed_pointers() {
         read(0, 0, L(0)), read(0, 0, L(1)), read(0, 0, L(2)), read(0, 0, L(1)),
         read(0, 1, L(1)), read(0, 0, L(3)), read(0, 0, L(1), 8, 0)});
     CHECK(run.states[1].directory_next_slot == 0);
-    CHECK(first(run.steps[2], EventKind::ProbeI).line == L(0) && run.states[2].directory[0].line == L(2));
+    CHECK(first(run.steps[2], EventKind::ProbeI).line == L(0) && run.states[2].directory[0].base == L(2));
     for (const auto step : {2, 3, 4}) CHECK(run.states[step].directory_next_slot == 1);
-    CHECK(count(run.steps[5], EventKind::ProbeI) == 2 && run.states[5].directory[1].line == L(3));
-    CHECK(run.states[5].directory_next_slot == 0 && run.states[6].directory[0].line == L(1));
+    CHECK(count(run.steps[5], EventKind::ProbeI) == 2 && run.states[5].directory[1].base == L(3));
+    CHECK(run.states[5].directory_next_slot == 0 && run.states[6].directory[0].base == L(1));
 
     // Directory holes from releases: the scan takes the first invalid slot.
     run = checked(geometry(1, 3), {
         read(0, 0, L(0)), read(0, 1, L(1)), read(0, 1, L(2)), read(0, 1, L(3)), read(0, 1, L(4))});
     const auto& d = run.states[3].directory;
-    CHECK(d[0].line == L(0) && d[1].valid && d[1].line == L(3) && !d[2].valid);
+    CHECK(d[0].base == L(0) && d[1].valid && d[1].base == L(3) && !d[2].valid);
     CHECK(run.states[3].directory_next_slot == 2);
-    CHECK(run.states[4].directory[2].line == L(4) && !run.states[4].directory[1].valid);
+    CHECK(run.states[4].directory[2].base == L(4) && !run.states[4].directory[1].valid);
     CHECK(run.states[4].directory_next_slot == 0);
 }
 
@@ -722,7 +847,8 @@ int main(int argc, char** argv) {
         {"scoreboard-reset", scoreboard_reset},
         {"metrics", metrics_mapping}, {"handoff", replay_handoff},
         {"replacements", replay_replacements}, {"boundaries", replay_boundaries},
-        {"rejections", replay_rejections}, {"json", result_json},
+        {"rejections", replay_rejections}, {"json", result_json}, {"region-json", region_result_json}, {"shared-metrics", shared_metrics},
+        {"region-traces", region_trace_replay},
         {"widths", directed_widths}, {"transitions", directed_transitions},
         {"evictions", directed_evictions}, {"directory", directed_directory},
         {"pointers", directed_pointers}, {"eof", directed_eof}};

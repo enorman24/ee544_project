@@ -34,7 +34,8 @@ package dgc_dpi_pkg;
   import "DPI-C" dgc_probe = function int c_dpi_dgc_probe(
     input int unsigned     agent,
     input longint unsigned line,
-    input int unsigned     invalidate);
+    input int unsigned     invalidate,
+    input int unsigned     scope);
   import "DPI-C" dgc_cache_slot = function int c_dpi_dgc_cache_slot(
     input int unsigned                           agent,
     input int unsigned                           slot,

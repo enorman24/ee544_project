@@ -1,4 +1,4 @@
-// Line-mode RTL end to end against the C++ model. The trace is any line-mode
+// Line/region RTL end to end against the C++ model. The trace is any hardware-mode
 // trace (default: the producer/consumer test trace); see tb/sim/README.md.
 //
 // - Time 0: dgc_open parses +config= and +trace= with the model's parsers, and
@@ -20,16 +20,22 @@ module line_trace_tb;
   import dgc_dpi_pkg::*;
 
   localparam int CacheSlots = int'(dgc_cfg_pkg::CFG_CACHE_LINES_PER_AGENT);
-  localparam int DirEntries = int'(dgc_cfg_pkg::CFG_DIRECTORY_LINE_ENTRIES);
+  localparam int DirEntries = int'(DIRECTORY_ENTRIES);
   // Fairness bound: memory ready stalls and op_done ready stalls last at most
   // FairnessBound-1 cycles, and memory responds within FairnessBound cycles of
   // acceptance.
   localparam int FairnessBound = 8;
-  // Per-record watchdog. A record does at most 2*AGENTS+2 memory operations
-  // (a dirty release, a dirty victim per holder, a dirty demand probe per
-  // other holder, the read), each within 2*FairnessBound+1 cycles, plus fewer
-  // than 64 cycles of messages and FSM steps. Recorded in the result.
-  localparam longint unsigned Watchdog = (2 * AGENTS + 2) * (2 * FairnessBound + 8) + 64;
+  // A probe processes at most K=min(cache slots, unit lines) matches. Budget
+  // P=2*AGENTS probes for replacement plus demand, M=2+P*K memory operations
+  // for dirty release, target read and every match dirty. Each memory service
+  // costs at most 2*F+8 cycles; 2*K+4 covers scan/data and setup/done per probe.
+  // The remaining 64 covers release/grant/commit and completion backpressure.
+  localparam longint unsigned ProbeLines = (64'(CacheSlots) < UNIT_LINES) ?
+      64'(CacheSlots) : UNIT_LINES;
+  localparam longint unsigned ProbeCount = 64'd2 * AGENTS;
+  localparam longint unsigned MemoryOps = 64'd2 + ProbeCount * ProbeLines;
+  localparam longint unsigned Watchdog = MemoryOps * (64'd2 * FairnessBound + 64'd8) +
+      ProbeCount * (64'd2 * ProbeLines + 64'd4) + 64'd64;
 
   logic clk = 1'b0;
   logic rst_n = 1'b0;
@@ -106,6 +112,12 @@ module line_trace_tb;
 
   for (genvar a = 0; a < AGENTS; a++) begin : g_report
     always @(posedge report_go) begin
+      if (dut.g_cache[a].u_cache.demand_state_q != dut.g_cache[a].u_cache.StDemIdle ||
+          dut.g_cache[a].u_cache.probe_state_q != dut.g_cache[a].u_cache.StPrbIdle ||
+          dut.g_cache[a].u_cache.u_sva.probe_active_q ||
+          dut.g_cache[a].u_cache.u_sva.out_req_q || dut.g_cache[a].u_cache.u_sva.op_active_q) begin
+        $fatal(1, "cache %0d: controller or checker still active at completion", a);
+      end
       for (int s = 0; s < CacheSlots; s++) begin
         if ($isunknown(
                 {
@@ -198,6 +210,10 @@ module line_trace_tb;
                    dut.u_cnt.cnt_q.dirty_writeback_cache_replacement);
     report_counter("dirty_writeback_lines.directory_replacement",
                    dut.u_cnt.cnt_q.dirty_writeback_directory_replacement);
+    report_counter("false_invalidated_lines", dut.u_cnt.cnt_q.false_invalidated_lines);
+    report_counter("collateral_downgraded_lines", dut.u_cnt.cnt_q.collateral_downgraded_lines);
+    report_counter("directory_evictions", dut.u_cnt.cnt_q.directory_evictions);
+    report_counter("peak_entries_live", dut.u_cnt.cnt_q.peak_entries_live);
   endtask
 
   // At a completion boundary nothing may be in flight.
@@ -214,8 +230,9 @@ module line_trace_tb;
     end
     // Also makes a missing bind a compile error: this signal is in the bound
     // checker, so without dgc_line_binds the testbench doesn't elaborate.
-    if (dut.u_dir.u_sva.mem_pend_q) begin
-      $fatal(1, "seq %0d: directory checker still tracks a memory operation", seq);
+    if (dut.u_dir.u_sva.mem_pend_q || dut.u_dir.u_sva.wb_pend_q ||
+        |dut.u_dir.u_sva.probe_pend_q || dut.u_dir.u_sva.await_commit_q) begin
+      $fatal(1, "seq %0d: directory checker still tracks pending work", seq);
     end
   endtask
 
@@ -230,7 +247,8 @@ module line_trace_tb;
           if ($isunknown(dut.probe[a])) begin
             $fatal(1, "probe to cache %0d is X/Z", a);
           end
-          must(c_dpi_dgc_probe(a, dut.probe[a].base, dut.probe[a].op == PROBE_I));
+          must(c_dpi_dgc_probe(
+               a, dut.probe[a].base, dut.probe[a].op == PROBE_I, int'(dut.probe[a].scope)));
         end
       end
     end

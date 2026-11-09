@@ -74,7 +74,7 @@ module dpi_check_tb;
 
   // Cumulative counters through seq.
   function automatic void report_counters(int unsigned seq);
-    string names[18] = '{"read_ops", "write_ops", "handoff_ops", "cache_read_hits",
+    string names[22] = '{"read_ops", "write_ops", "handoff_ops", "cache_read_hits",
                          "cache_write_hits", "cache_data_misses", "cache_permission_misses",
                          "directory_demand_lookups", "directory_release_lookups",
                          "memory_line_reads", "memory_line_writes", "downgraded_lines",
@@ -82,7 +82,9 @@ module dpi_check_tb;
                          "invalidated_lines.directory_replacement",
                          "dirty_writeback_lines.coherence",
                          "dirty_writeback_lines.cache_replacement",
-                         "dirty_writeback_lines.directory_replacement"};
+                         "dirty_writeback_lines.directory_replacement",
+                         "false_invalidated_lines", "collateral_downgraded_lines",
+                         "directory_evictions", "peak_entries_live"};
     longint unsigned value[string];
     foreach (names[i]) value[names[i]] = 0;
     // seq 0: a cold write miss, one GetM, one memory read.
@@ -90,6 +92,7 @@ module dpi_check_tb;
     value["cache_data_misses"] = 1;
     value["directory_demand_lookups"] = 1;
     value["memory_line_reads"] = 1;
+    value["peak_entries_live"] = 1;
     if (seq >= 1) begin  // a read hit
       value["read_ops"] = 1;
       value["cache_read_hits"] = 1;
@@ -129,7 +132,7 @@ module dpi_check_tb;
       must(c_dpi_dgc_cache_pointer(1, 1));
       must(c_dpi_dgc_dir_entry(0, 1, 'h1000, DIR_S, 'b11));
       must(c_dpi_dgc_mem_write('h1000, line_value(), LINE_BYTES));
-      must(c_dpi_dgc_probe(0, 'h1000, 0));  // seq 3: ProbeS to cache 0
+      must(c_dpi_dgc_probe(0, 'h1000, 0, SCOPE_LINE));  // seq 3: ProbeS to cache 0
     end
     for (int s = 1; s < CacheSlots; s++) begin
       must(c_dpi_dgc_cache_slot(0, s, CACHE_I, 0, 0, '0, LINE_BYTES));

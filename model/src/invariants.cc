@@ -1,4 +1,4 @@
-#include "dgc/line_model.hpp"
+#include "dgc/coherence_model.hpp"
 
 #include <set>
 
@@ -16,7 +16,10 @@ void check_line(const Config& c, std::uint64_t line) {
 } // namespace
 
 void validate_snapshot(const Config& c, const ModelSnapshot& s) {
-    require(s.directory.size() == c.directory_line_entries, "directory capacity mismatch");
+    const auto unit_bytes = c.line_bytes * (c.mode == Mode::Line ? 1 : c.region_lines);
+    const auto unit_base = [=](std::uint64_t line) { return line - line % unit_bytes; };
+    const auto capacity = c.mode == Mode::Line ? c.directory_line_entries : c.directory_region_entries;
+    require(s.directory.size() == capacity, "directory capacity mismatch");
     require(s.directory_next_slot < s.directory.size(), "directory pointer out of bounds");
     const auto valid_mask = (std::uint32_t{1} << agent_count) - 1;
     std::map<std::uint64_t, const DirectoryEntry*> directory;
@@ -25,9 +28,12 @@ void validate_snapshot(const Config& c, const ModelSnapshot& s) {
             require(entry.state == DirectoryState::U && entry.mask == 0, "invalid directory slot has permissions");
             continue;
         }
-        check_line(c, entry.line);
-        require(directory.emplace(entry.line, &entry).second, "duplicate directory tag");
+        check_line(c, entry.base);
+        require(entry.base % unit_bytes == 0, "invalid aligned unit address");
+        require(directory.emplace(entry.base, &entry).second, "duplicate directory tag");
         require((entry.mask & ~valid_mask) == 0, "directory mask names nonexistent agent");
+        if (c.mode == Mode::Region)
+            require(entry.mask != 0, "region entry has no registered agents");
         switch (entry.state) {
         case DirectoryState::U: require(entry.mask == 0, "U entry has permissions"); break;
         case DirectoryState::S: require(entry.mask != 0, "S entry has no sharers"); break;
@@ -42,6 +48,7 @@ void validate_snapshot(const Config& c, const ModelSnapshot& s) {
         require(item.second.size() == c.line_bytes, "memory payload is not one line");
     }
     std::map<std::uint64_t, std::uint32_t> residents;
+    std::map<std::uint64_t, std::uint32_t> unit_residents;
     std::set<std::uint64_t> exclusive;
     std::set<std::uint64_t> dirty;
     for (std::uint32_t agent = 0; agent < agent_count; ++agent) {
@@ -59,7 +66,8 @@ void validate_snapshot(const Config& c, const ModelSnapshot& s) {
             const auto bit = std::uint32_t{1} << agent;
             require((residents[line.line] & bit) == 0, "duplicate cache tag");
             residents[line.line] |= bit;
-            const auto found = directory.find(line.line);
+            unit_residents[unit_base(line.line)] |= bit;
+            const auto found = directory.find(unit_base(line.line));
             require(found != directory.end(), "cache line has no directory coverage");
             const auto& entry = *found->second;
             require((entry.mask & bit) != 0, "cached agent is not registered");
@@ -80,6 +88,8 @@ void validate_snapshot(const Config& c, const ModelSnapshot& s) {
     }
     for (const auto line : exclusive)
         require((residents.at(line) & (residents.at(line) - 1)) == 0, "M copy coexists with another valid copy");
+    for (const auto& item : directory)
+        require(item.second->mask == unit_residents[item.first], "registered agent has no cached line");
 }
 
 } // namespace dgc

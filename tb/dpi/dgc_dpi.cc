@@ -34,32 +34,6 @@ std::string hex(std::uint64_t value) {
 const char* cache_state(unsigned s) { return s == 0 ? "I" : s == 1 ? "S" : "M"; }
 const char* dir_state(unsigned s) { return s == 0 ? "U" : s == 1 ? "S" : "M"; }
 
-// Tripwire: a new Counters field must be added below (and to the test), or the
-// RTL result would carry a model value nobody compared.
-static_assert(sizeof(Counters) == 18 * sizeof(std::uint64_t), "update counter_values for new counters");
-
-// The counters an RTL run must report, under their result JSON names.
-std::vector<std::pair<std::string, std::uint64_t>> counter_values(const Counters& c) {
-    return {{"read_ops", c.read_ops},
-            {"write_ops", c.write_ops},
-            {"handoff_ops", c.handoff_ops},
-            {"cache_read_hits", c.cache_read_hits},
-            {"cache_write_hits", c.cache_write_hits},
-            {"cache_data_misses", c.cache_data_misses},
-            {"cache_permission_misses", c.cache_permission_misses},
-            {"directory_demand_lookups", c.directory_demand_lookups},
-            {"directory_release_lookups", c.directory_release_lookups},
-            {"memory_line_reads", c.memory_line_reads},
-            {"memory_line_writes", c.memory_line_writes},
-            {"downgraded_lines", c.downgraded_lines},
-            {"invalidated_lines.coherence", c.invalidated_lines.coherence},
-            {"invalidated_lines.cache_replacement", c.invalidated_lines.cache_replacement},
-            {"invalidated_lines.directory_replacement", c.invalidated_lines.directory_replacement},
-            {"dirty_writeback_lines.coherence", c.dirty_writeback_lines.coherence},
-            {"dirty_writeback_lines.cache_replacement", c.dirty_writeback_lines.cache_replacement},
-            {"dirty_writeback_lines.directory_replacement", c.dirty_writeback_lines.directory_replacement}};
-}
-
 template<class Parse> auto parse_file(const std::string& path, Parse parse) {
     std::ifstream input(path, std::ios::binary); // The parsers handle LF/CRLF themselves.
     if (!input.is_open()) throw InputError(path + ": cannot open");
@@ -88,6 +62,8 @@ struct ProbeReport {
     unsigned agent{};
     std::uint64_t line{};
     bool invalidate{};
+    unsigned scope{};
+    // Compare scope separately so its diagnostic names the wrong granularity.
     bool operator==(const ProbeReport& o) const {
         return agent == o.agent && line == o.line && invalidate == o.invalidate;
     }
@@ -103,7 +79,7 @@ std::string describe(const std::vector<ProbeReport>& probes, std::size_t k) {
 struct Run {
     Config config;
     std::vector<TraceRecord> records;
-    LineModel model;
+    CoherenceModel model;
     ByteScoreboard board;
     Metrics metrics;
     std::size_t next{}; // Index of the record dgc_complete expects.
@@ -124,7 +100,8 @@ struct Run {
     void clear_reports() {
         slots.assign(agent_count, std::vector<std::optional<SlotReport>>(config.cache_lines_per_agent));
         cache_next.assign(agent_count, std::nullopt);
-        entries.assign(config.directory_line_entries, std::nullopt);
+        entries.assign(config.mode == Mode::Line ? config.directory_line_entries :
+                       config.directory_region_entries, std::nullopt);
         dir_next.reset();
         mem_writes.clear();
         probes.clear();
@@ -193,11 +170,17 @@ void compare(Run& r, const TraceRecord& record, const StepResult& step, const Mo
     std::vector<ProbeReport> model_probes;
     for (const auto& e : step.events)
         if (e.kind == EventKind::ProbeS || e.kind == EventKind::ProbeI)
-            model_probes.push_back({e.agent, e.line, e.kind == EventKind::ProbeI});
-    for (std::size_t k = 0; k < std::max(r.probes.size(), model_probes.size()); ++k)
+            model_probes.push_back({e.agent, e.line, e.kind == EventKind::ProbeI,
+                                    c.mode == Mode::Region ? 1u : 0u});
+    for (std::size_t k = 0; k < std::max(r.probes.size(), model_probes.size()); ++k) {
         if (k >= r.probes.size() || k >= model_probes.size() || !(r.probes[k] == model_probes[k]))
             throw Failure(at + "probe " + std::to_string(k) + ": rtl " + describe(r.probes, k) + " model " +
                           describe(model_probes, k));
+        if (r.probes[k].scope != model_probes[k].scope)
+            throw Failure(at + "probe " + std::to_string(k) + " scope: rtl " +
+                          (r.probes[k].scope == 1 ? "region" : "line") + " model " +
+                          (model_probes[k].scope == 1 ? "region" : "line"));
+    }
 
     for (std::uint32_t a = 0; a < agent_count; ++a) {
         const auto& cache = snap.caches[a];
@@ -228,7 +211,7 @@ void compare(Run& r, const TraceRecord& record, const StepResult& step, const Mo
         if (x.valid != unsigned{m.valid})
             throw Failure(where + "valid: rtl " + std::to_string(x.valid) + " model " + std::to_string(m.valid));
         if (!m.valid) continue; // Stale line, state and mask are allowed.
-        if (x.line != m.line) throw Failure(where + "line: rtl " + hex(x.line) + " model " + hex(m.line));
+        if (x.line != m.base) throw Failure(where + "line: rtl " + hex(x.line) + " model " + hex(m.base));
         const auto state = static_cast<unsigned>(m.state);
         if (x.state != state)
             throw Failure(where + "state: rtl " + dir_state(x.state) + " model " + dir_state(state));
@@ -238,22 +221,23 @@ void compare(Run& r, const TraceRecord& record, const StepResult& step, const Mo
         throw Failure(at + "directory pointer: rtl " + std::to_string(*r.dir_next) + " model " +
                       std::to_string(snap.directory_next_slot));
 
-    // The written lines must match the model's MemWrite events as a multiset.
-    std::map<std::uint64_t, std::pair<unsigned, unsigned>> writes; // line -> (rtl, model)
-    for (const auto& w : r.mem_writes) ++writes[w.first].first;
+    // MemWrite order is observable: each probe's dirty lines are streamed in
+    // address order, after any cache replacement and before the demand grant.
+    std::vector<std::uint64_t> model_writes;
     for (const auto& e : step.events)
-        if (e.kind == EventKind::MemWrite) ++writes[e.line].second;
-    for (const auto& w : writes)
-        if (w.second.first != w.second.second)
-            throw Failure(at + "memory line " + hex(w.first) + " writes: rtl " +
-                          std::to_string(w.second.first) + " model " + std::to_string(w.second.second));
-    // In line mode the model writes a line at most once per record, so the
-    // count check above holds the RTL to that too; every write must carry the
-    // line's final data. Region mode, with several writes per probe, keeps this.
-    for (const auto& w : r.mem_writes) {
+        if (e.kind == EventKind::MemWrite) model_writes.push_back(e.line);
+    for (std::size_t k = 0; k < std::max(r.mem_writes.size(), model_writes.size()); ++k) {
+        const auto rtl = k < r.mem_writes.size() ? "line " + hex(r.mem_writes[k].first) : "none";
+        const auto model = k < model_writes.size() ? "line " + hex(model_writes[k]) : "none";
+        if (k >= r.mem_writes.size() || k >= model_writes.size() ||
+            r.mem_writes[k].first != model_writes[k])
+            throw Failure(at + "memory write " + std::to_string(k) + ": rtl " + rtl + " model " + model);
+        // A line is written at most once per record in the accepted serialized
+        // protocol, so the completion snapshot retains each event's data.
+        const auto& w = r.mem_writes[k];
         const auto found = snap.memory.find(w.first);
-        const auto model = found == snap.memory.end() ? Bytes(c.line_bytes) : found->second;
-        const auto diff = first_byte_difference(w.second, model);
+        const auto data = found == snap.memory.end() ? Bytes(c.line_bytes) : found->second;
+        const auto diff = first_byte_difference(w.second, data);
         if (!diff.empty()) throw Failure(at + "memory line " + hex(w.first) + " data " + diff);
     }
 
@@ -277,6 +261,8 @@ int dgc_open(const char* config_path, const char* trace_path, unsigned int* reco
     return guarded("dgc_open", [&] {
         if (!config_path || !trace_path || !record_count) throw Failure("null argument");
         const auto config = parse_file(config_path, [](std::istream& in) { return parse_config(in); });
+        if (config.mode != Mode::Line && config.mode != Mode::Region)
+            throw InputError("DPI adapter supports only line and region modes");
         auto records = parse_file(trace_path, [&](std::istream& in) { return parse_trace(in, config); });
         if (records.size() > std::numeric_limits<unsigned int>::max()) throw InputError("trace too long");
         const auto count = static_cast<unsigned int>(records.size());
@@ -336,7 +322,7 @@ int dgc_mem_write(unsigned long long line, const dgc_word_t* data, unsigned int 
     });
 }
 
-int dgc_probe(unsigned int agent, unsigned long long line, unsigned int invalidate) {
+int dgc_probe(unsigned int agent, unsigned long long line, unsigned int invalidate, unsigned int scope) {
     return guarded("dgc_probe", [&] {
         auto& r = current();
         r.require_pending();
@@ -344,7 +330,11 @@ int dgc_probe(unsigned int agent, unsigned long long line, unsigned int invalida
         if (line % r.config.line_bytes != 0 || line >= r.config.memory_bytes)
             throw Failure("probe line " + hex(line) + " is not an aligned line address in memory");
         if (invalidate > 1) throw Failure("probe invalidate " + std::to_string(invalidate) + " is not 0 or 1");
-        r.probes.push_back({agent, line, invalidate == 1});
+        if (scope > 1) throw Failure("probe scope " + std::to_string(scope) + " is not 0 or 1");
+        const auto unit_bytes = r.config.line_bytes * (scope == 1 ? r.config.region_lines : 1);
+        if (line % unit_bytes != 0)
+            throw Failure("probe base " + hex(line) + " is not an aligned region address");
+        r.probes.push_back({agent, line, invalidate == 1, scope});
     });
 }
 
@@ -383,7 +373,7 @@ int dgc_dir_entry(unsigned int slot, unsigned int valid, unsigned long long line
         auto& r = current();
         r.require_pending();
         const auto where = "directory slot " + std::to_string(slot);
-        if (slot >= r.config.directory_line_entries) throw Failure(where + " out of range");
+        if (slot >= r.entries.size()) throw Failure(where + " out of range");
         if (valid > 1 || state > static_cast<unsigned>(DirectoryState::M) ||
             mask >= (1u << agent_count))
             throw Failure(where + ": invalid valid " + std::to_string(valid) + ", state " +

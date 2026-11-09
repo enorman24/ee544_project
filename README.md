@@ -47,16 +47,19 @@ SystemVerilog assertions (SVA) check message handling between completed operatio
   in `make rtl-test`.
 - **Workload generators** cover all four patterns. Their traces are synthetic access
   patterns, not application executions.
-- **Region, dual, and software modes are not implemented,** and their protocol rules
-  are still proposed. There are no comparison results yet.
+- **Region mode works in the model and the RTL:** directed traces match
+  hand-calculated counters, with a byte scoreboard, and the RTL agrees with the
+  model in `make rtl-test`.
+- **Dual and software modes remain proposed and unimplemented.** There are no
+  cross-mode evaluation results yet.
 
 ## Where to start reading
 
 1. [The protocol](docs/protocol.md): states, messages, and transitions.
 2. [The trace walkthrough](workloads/tests/README.md): one small trace, step by
    step, with the expected result of each record.
-3. [`model/src/line_model.cc`](model/src/line_model.cc): the whole line protocol in
-   about 250 lines of C++, with no timing.
+3. [`model/src/coherence_model.cc`](model/src/coherence_model.cc): the shared line
+   and region protocol, with no timing.
 4. [`rtl/directory/dgc_line_dir.sv`](rtl/directory/dgc_line_dir.sv) and
    [`rtl/cache/dgc_line_cache.sv`](rtl/cache/dgc_line_cache.sv): the same protocol as
    hardware, with real channels and backpressure.
@@ -80,7 +83,7 @@ From the repository root, with GNU Make and Python 3. `make help` lists every ta
 | `make model-only-test` | Run `model-test` with the VCS and Verdi paths hidden, to confirm the model doesn't depend on them |
 | `make model-run` | Replay the default trace and config; saves `result.json` under `runs/model/` |
 | `make workload-run WORKLOAD_PRESET=gemm-tiny` | Generate a synthetic trace and replay it in the model |
-| `make sim TEST=line_trace` | Run the line RTL against the model on one trace |
+| `make sim TEST=line_trace` | Run the line/region RTL against the model on one trace |
 | `make rtl-test` | Run the full RTL regression; logs go to `runs/rtl-test/` |
 | `make view TEST=line_trace` | Open the waveform in Verdi |
 | `make sv-lint`, `make sv-format-check` | Check SystemVerilog style with Verible |

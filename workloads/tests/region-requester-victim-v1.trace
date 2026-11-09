@@ -1,0 +1,10 @@
+# Region-mode requester as replacement victim test trace.
+# Use configs/region-one-entry.yml. Lines 0x0 and 0xc0 are in region 0x0;
+# 0x100 is in region 0x100. The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0xc0 8 0x11 -
+1 0 WRITE 0x0 8 0x22 -
+2 0 READ 0x100 8 0x0 -
+3 0 READ 0xc0 8 0x11 -
+4 1 READ 0x0 8 0x22 -

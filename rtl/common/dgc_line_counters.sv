@@ -1,5 +1,5 @@
-// Line diagnostic counters (docs/metrics.md, measurement scope
-// line_diagnostics_v1), counted from the controllers' measurement events at
+// Shared diagnostic counters (docs/metrics.md, diagnostics_v2), counted from
+// the shared controllers' measurement events at
 // accepted handshakes. Names follow the result JSON; the testbench reports
 // them through DPI after every record and they must equal the model's.
 //
@@ -34,12 +34,27 @@ module dgc_line_counters
     logic [63:0] dirty_writeback_coherence;
     logic [63:0] dirty_writeback_cache_replacement;
     logic [63:0] dirty_writeback_directory_replacement;
+    logic [63:0] false_invalidated_lines;
+    logic [63:0] collateral_downgraded_lines;
+    logic [63:0] directory_evictions;
+    logic [63:0] peak_entries_live;
   } counters_t;
 
   counters_t cnt_d, cnt_q;
+  logic [63:0] entries_live_d, entries_live_q;
 
   always_comb begin
     cnt_d = cnt_q;
+    // A valid-slot reuse emits allocation and eviction together. Sample peak
+    // only after both, so replacement never appears to exceed table capacity.
+    entries_live_d = entries_live_q;
+    entries_live_d += dir_ev_i.entry_allocated;
+    entries_live_d -= dir_ev_i.entry_freed;
+    entries_live_d -= dir_ev_i.entry_evicted;
+    cnt_d.directory_evictions += dir_ev_i.entry_evicted;
+    if (entries_live_d > cnt_d.peak_entries_live) begin
+      cnt_d.peak_entries_live = entries_live_d;
+    end
     for (int a = 0; a < AGENTS; a++) begin
       cnt_d.read_ops += cache_ev_i[a].op_read;
       cnt_d.write_ops += cache_ev_i[a].op_write;
@@ -54,6 +69,10 @@ module dgc_line_counters
         cnt_d.invalidated_directory_replacement += cache_ev_i[a].inval_probe;
       end else begin
         cnt_d.invalidated_coherence += cache_ev_i[a].inval_probe;
+        if (REGION_MODE && cache_ev_i[a].affected_line != dir_ev_i.target_line) begin
+          cnt_d.false_invalidated_lines += cache_ev_i[a].inval_probe;
+          cnt_d.collateral_downgraded_lines += cache_ev_i[a].downgrade;
+        end
       end
     end
     cnt_d.directory_demand_lookups += dir_ev_i.demand_lookup;
@@ -71,8 +90,10 @@ module dgc_line_counters
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       cnt_q <= '0;
+      entries_live_q <= '0;
     end else begin
       cnt_q <= cnt_d;
+      entries_live_q <= entries_live_d;
     end
   end
 

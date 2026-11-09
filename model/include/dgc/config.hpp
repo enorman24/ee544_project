@@ -29,9 +29,9 @@ struct Config {
     std::uint32_t seed{};
 };
 
-// The parser accepts all four mode names; only line mode can run today.
+// The parser accepts all four mode names; the model runs line and region modes.
 // Throws InputError. Stream diagnostics include the physical source line.
-// parse_config validates what it returns. For a Config built in code, LineModel's
+// parse_config validates what it returns. For a Config built in code, CoherenceModel's
 // constructor validates it; nothing downstream checks it again.
 Config parse_config(std::istream& input);
 void validate_config(const Config& config);

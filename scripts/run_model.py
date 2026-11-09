@@ -32,10 +32,11 @@ COUNTERS = [
     "cache_data_misses", "cache_permission_misses", "directory_demand_lookups",
     "directory_release_lookups", "memory_line_reads", "memory_line_writes",
     "downgraded_lines", "invalidated_lines", "dirty_writeback_lines",
+    "false_invalidated_lines", "collateral_downgraded_lines", "directory_evictions", "peak_entries_live",
 ]
 RESULT_FIELDS = {
-    "schema_version": 1, "status": "success", "backend": "model", "mode": "line",
-    "measurement_scope": "line_diagnostics_v1",
+    "schema_version": 1, "status": "success", "backend": "model",
+    "measurement_scope": "diagnostics_v2",
 }
 
 
@@ -71,7 +72,7 @@ def count(value):
 
 def check_result(result):
     """Check that the JSON fields match the C++ result format."""
-    expected_keys = set(RESULT_FIELDS) | {"completed_records", "configuration", "counters"}
+    expected_keys = set(RESULT_FIELDS) | {"mode", "completed_records", "configuration", "counters"}
     if not isinstance(result, dict) or set(result) != expected_keys:
         raise RunFailure("result", "unexpected result fields")
     for key, value in RESULT_FIELDS.items():
@@ -85,6 +86,10 @@ def check_result(result):
     for key, kind in CONFIG_FIELDS.items():
         if (kind is int and not count(config[key])) or (kind is str and type(config[key]) is not str):
             raise RunFailure("result", f"configuration.{key}: wrong type")
+    if result["mode"] not in ("line", "region"):
+        raise RunFailure("result", "mode: expected line or region")
+    if config["mode"] != result["mode"]:
+        raise RunFailure("result", "configuration.mode differs from result mode")
     counters = result["counters"]
     if not isinstance(counters, dict) or list(counters) != COUNTERS:
         raise RunFailure("result", "counters: unexpected fields")

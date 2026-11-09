@@ -30,6 +30,8 @@ HANDOFF_COUNTERS = {
     "memory_line_reads": 4, "memory_line_writes": 2, "downgraded_lines": 2,
     "invalidated_lines": {"coherence": 1, "cache_replacement": 0, "directory_replacement": 0},
     "dirty_writeback_lines": {"coherence": 2, "cache_replacement": 0, "directory_replacement": 0},
+    "false_invalidated_lines": 0, "collateral_downgraded_lines": 0,
+    "directory_evictions": 0, "peak_entries_live": 1,
 }
 
 
@@ -155,7 +157,7 @@ class RunnerTest(unittest.TestCase):
         path, result = self.succeed()
         self.assertEqual(result["schema_version"], 1)
         self.assertEqual((result["status"], result["backend"], result["mode"]), ("success", "model", "line"))
-        self.assertEqual(result["measurement_scope"], "line_diagnostics_v1")
+        self.assertEqual(result["measurement_scope"], "diagnostics_v2")
         self.assertEqual(result["completed_records"], 7)
         self.assertEqual(result["counters"], HANDOFF_COUNTERS)
         self.assertEqual(len(result["configuration"]), 8)
@@ -203,6 +205,14 @@ class RunnerTest(unittest.TestCase):
         _, result = self.succeed(config=config, trace=trace)
         self.assertEqual(result["provenance"]["inputs"]["trace"]["original_path"], str(trace))
 
+    def test_region_result(self):
+        region = self.write("region.yml", CONFIG.read_text().replace("mode: line", "mode: region"))
+        _, result = self.succeed(config=region)
+        self.assertEqual(result["mode"], "region")
+        self.assertEqual(result["configuration"]["mode"], "region")
+        self.assertEqual(result["measurement_scope"], "diagnostics_v2")
+        self.assertEqual(result["counters"], HANDOFF_COUNTERS)
+
     def test_rejected_runs_leave_no_result(self):
         rows = TRACE.read_text().splitlines()
         late = self.write("late.trace", "\n".join(rows[:-1] + ["6 0 READ 0x1001 8 - -"]) + "\n")
@@ -212,8 +222,8 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(failure["stage"], "execute")
         self.assertIn("read expectation", (run / "stderr.log").read_text())
         self.assertEqual((run / "input.trace").read_bytes(), wrong.read_bytes())
-        region = self.write("region.yml", CONFIG.read_text().replace("mode: line", "mode: region"))
-        self.reject("line mode", config=region)
+        unsupported = self.write("dual.yml", CONFIG.read_text().replace("mode: line", "mode: dual"))
+        self.reject("line and region modes", config=unsupported)
         run, failure = self.reject("capture", config=self.temp / "missing.yml")
         self.assertEqual(failure["stage"], "capture")
         self.reject("capture", trace=self.temp / "missing.trace")
@@ -251,6 +261,14 @@ class RunnerTest(unittest.TestCase):
         result["counters"]["read_ops"] = True
         binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
         self.reject("read_ops", binary=binary, build_info=info)
+        result = json.loads(good)
+        result["configuration"]["mode"] = "region"
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("configuration.mode", binary=binary, build_info=info)
+        result = json.loads(good)
+        result["mode"] = result["configuration"]["mode"] = "dual"
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("mode", binary=binary, build_info=info)
 
     def test_runs_never_overwrite(self):
         first, _ = self.succeed()

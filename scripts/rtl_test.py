@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Line-RTL regression: run every RTL test through `make sim`, keep each case's
+"""RTL regression: run every RTL test through `make sim`, keep each case's
 logs, and report PASS or FAIL per case.
 
 Cases:
 - the flow and package checks: smoke, pkg_check on three configs, dpi_check;
 - the hand-written line test traces (producer/consumer, eviction, boundaries),
   each with its config and several memory-timing seeds;
+- the hand-written region test traces, and the line test traces replayed in
+  region mode, each with its config and the same seeds;
 - the four tiny synthetic workload presets, generated here with
-  default.yml and seed 0, replayed on that config and on the
-  small-capacity line-pressure.yml, with several memory-timing seeds.
+  default.yml and seed 0, replayed on that config, the small-capacity
+  line-pressure.yml, region-default.yml and region-evict.yml, with the
+  same seeds.
 
 Each case's make output, sim.log and result.json go to runs/rtl-test/<case>/,
 and runs/rtl-test/summary.json lists every case with its outcome and, for
@@ -40,12 +43,33 @@ TRACE_ROOT = ROOT / "build" / "rtl-test" / "traces"
 # VCS runs +ntb_random_seed=0 as seed 1, so the seeds start at 1.
 SEEDS = (1, 2, 3)
 PRESETS = ("handoff-tiny", "bulk_shared-tiny", "gemm-tiny", "llm_decode-tiny")
-PRESET_CONFIGS = ("configs/default.yml", "configs/line-pressure.yml")
+PRESET_CONFIGS = ("configs/default.yml", "configs/line-pressure.yml",
+                  "configs/region-default.yml", "configs/region-evict.yml")
 GENERATION_CONFIG = "configs/default.yml"
 TEST_TRACES = (
     ("producer-consumer-v1", "configs/default.yml"),
     ("line-evict-v1", "configs/line-evict.yml"),
     ("line-boundary-v1", "configs/default.yml"),
+)
+# Expected counters for these are in workloads/tests/README.md (Region mode).
+REGION_TEST_TRACES = (
+    ("region-read-sharing-v1", "configs/region-default.yml"),
+    ("region-collateral-downgrade-v1", "configs/region-default.yml"),
+    ("region-false-invalidation-v1", "configs/region-default.yml"),
+    ("region-upgrade-promotion-v1", "configs/region-default.yml"),
+    ("region-owner-miss-v1", "configs/region-default.yml"),
+    ("region-release-v1", "configs/region-evict.yml"),
+    ("region-table-evict-v1", "configs/region-evict.yml"),
+    ("region-boundary-v1", "configs/region-default.yml"),
+    ("region-last-dirty-release-v1", "configs/region-one-slot.yml"),
+    ("region-write-miss-promotion-v1", "configs/region-default.yml"),
+    ("region-reverse-dirty-v1", "configs/region-default.yml"),
+    ("region-requester-victim-v1", "configs/region-one-entry.yml"),
+    ("producer-consumer-v1", "configs/region-default.yml"),
+    ("line-evict-v1", "configs/region-evict.yml"),
+    ("line-boundary-v1", "configs/region-default.yml"),
+    ("line-boundary-v1", "configs/region-r1-one-slot.yml"),
+    ("line-evict-v1", "configs/region-r1-evict.yml"),
 )
 
 
@@ -86,6 +110,10 @@ def cases(preset_dirs: dict[str, Path]) -> list[Case]:
         for seed in SEEDS:
             result.append(Case(f"directed/{trace}/seed{seed}", "line_trace", "directed", seed, config,
                                f"workloads/tests/{trace}.trace"))
+    for trace, config in REGION_TEST_TRACES:
+        for seed in SEEDS:
+            result.append(Case(f"directed/{trace}/{Path(config).stem}/seed{seed}", "line_trace",
+                               "directed", seed, config, f"workloads/tests/{trace}.trace"))
     for preset in PRESETS:
         directory = preset_dirs[preset]
         for config in PRESET_CONFIGS:
@@ -185,7 +213,8 @@ def main() -> int:
         "backend": "rtl",
         "note": "directed cases are hand-written traces; synthetic cases are generated workload presets",
         "cases": [{
-            "name": c.name, "test": c.test, "kind": c.kind, "status": c.result["_status"],
+            "name": c.name, "test": c.test, "kind": c.kind, "mode": c.result.get("mode"),
+            "status": c.result["_status"],
             "seed_argument": c.seed, "config": c.config, "trace": c.trace, "trace_manifest": c.manifest,
             "simulation_seed": c.result.get("rtl", {}).get("simulation_seed"),
             "fairness_bound_cycles": c.result.get("rtl", {}).get("fairness_bound_cycles"),

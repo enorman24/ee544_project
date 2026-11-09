@@ -13,7 +13,7 @@
 // - one active transaction: a request is accepted only when none is active;
 // - every dependent message echoes the active key {requester, id}; probe
 //   responses come from the probed cache and name it as responder;
-// - scope is LINE on grants, probes and probe responses; addresses aligned;
+// - configured scope on grants, probes and responses; addresses aligned;
 // - fields a message doesn't use are zero;
 // - one probe at a time per target, no unsolicited probe response, and one
 //   ProbeDone per probe before a grant;
@@ -73,6 +73,9 @@ module dgc_line_dir_sva
 
   // ---- Tracking ----
   logic [AGENTS-1:0] probe_pend_q;  // probe accepted, its ProbeDone not yet
+  probe_t accepted_probe_q[AGENTS];
+  logic [AGENTS-1:0] data_seen_q;
+  addr_t last_data_q[AGENTS];
   logic mem_pend_q;                 // memory request accepted, response not yet
   mem_op_e mem_op_q;                // that request's opcode and line
   addr_t mem_line_q;
@@ -84,6 +87,11 @@ module dgc_line_dir_sva
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       probe_pend_q <= '0;
+      data_seen_q <= '0;
+      for (int a = 0; a < AGENTS; a++) begin
+        accepted_probe_q[a] <= '0;
+        last_data_q[a] <= '0;
+      end
       mem_pend_q <= 1'b0;
       mem_op_q <= MEM_READ;
       mem_line_q <= '0;
@@ -95,11 +103,15 @@ module dgc_line_dir_sva
       for (int a = 0; a < AGENTS; a++) begin
         if (probe_valid_o[a] && probe_ready_i[a]) begin
           probe_pend_q[a] <= 1'b1;
+          accepted_probe_q[a] <= probe_o[a];
+          data_seen_q[a] <= 1'b0;
         end
         if (presp_valid_i[a] && presp_ready_o[a] && presp_i[a].op == PROBE_DONE) begin
           probe_pend_q[a] <= 1'b0;
         end
         if (presp_valid_i[a] && presp_ready_o[a] && presp_i[a].op == PROBE_DATA) begin
+          data_seen_q[a] <= 1'b1;
+          last_data_q[a] <= presp_i[a].addr;
           wb_pend_q <= 1'b1;
           wb_line_q <= presp_i[a].addr;
           wb_data_q <= presp_i[a].data;
@@ -198,12 +210,14 @@ module dgc_line_dir_sva
 
     ReqFields_A: assert property (req_valid_i[a] |->
         req_i[a].requester == agent_t'(a) && aligned(req_i[a].line) &&
-        (req_i[a].op == PUT_M || req_i[a].data == '0))
+        (req_i[a].op == PUT_M || req_i[a].data == '0) &&
+        ((req_i[a].op == GET_S || req_i[a].op == GET_M) ? !req_i[a].last_line :
+         (REGION_MODE || req_i[a].last_line)))
       else $fatal(1, "req from cache %0d: op %0d requester %0d line 0x%h, nonzero data needs PutM",
                   a, $sampled(req_i[a].op), $sampled(req_i[a].requester), $sampled(req_i[a].line));
     ProbeKey_A: assert property (probe_valid_o[a] |->
         tx_valid_i && probe_o[a].requester == tx_requester_i && probe_o[a].id == tx_id_i &&
-        probe_o[a].scope == SCOPE_LINE && aligned(probe_o[a].base))
+        probe_o[a].scope == TRACKING_SCOPE && unit_of(probe_o[a].base) == probe_o[a].base)
       else $fatal(1, "probe to cache %0d: key %0d:%0d, active %0d:%0d, base 0x%h", a,
                   $sampled(probe_o[a].requester), $sampled(probe_o[a].id),
                   $sampled(tx_requester_i), $sampled(tx_id_i), $sampled(probe_o[a].base));
@@ -213,8 +227,13 @@ module dgc_line_dir_sva
       else $fatal(1, "probe response from cache %0d without a probe", a);
     PrespKey_A: assert property (presp_valid_i[a] && presp_ready_o[a] |->
         presp_i[a].requester == tx_requester_i && presp_i[a].id == tx_id_i &&
-        presp_i[a].responder == agent_t'(a) && presp_i[a].scope == SCOPE_LINE &&
-        aligned(presp_i[a].addr) && (presp_i[a].op == PROBE_DATA || presp_i[a].data == '0))
+        presp_i[a].responder == agent_t'(a) && presp_i[a].scope == accepted_probe_q[a].scope &&
+        aligned(presp_i[a].addr) &&
+        ((presp_i[a].op == PROBE_DATA) ?
+         (in_scope(presp_i[a].addr, accepted_probe_q[a].base, accepted_probe_q[a].scope) &&
+          (!data_seen_q[a] || presp_i[a].addr > last_data_q[a])) :
+         (presp_i[a].op == PROBE_DONE && presp_i[a].addr == accepted_probe_q[a].base &&
+          presp_i[a].data == '0)))
       else $fatal(1, "probe resp from cache %0d: op %0d key %0d:%0d responder %0d, active %0d:%0d",
                   a, $sampled(presp_i[a].op), $sampled(presp_i[a].requester),
                   $sampled(presp_i[a].id), $sampled(presp_i[a].responder),
@@ -225,7 +244,8 @@ module dgc_line_dir_sva
     GrantKey_A: assert property (grant_valid_o[a] |->
         tx_valid_i && agent_t'(a) == tx_requester_i && grant_o[a].requester == tx_requester_i &&
         grant_o[a].id == tx_id_i && grant_o[a].line == tx_line_i &&
-        grant_o[a].scope == SCOPE_LINE && (grant_o[a].op != RELEASE_ACK || grant_o[a].data == '0))
+        grant_o[a].scope == TRACKING_SCOPE &&
+        (grant_o[a].op != RELEASE_ACK || grant_o[a].data == '0))
       else $fatal(1, "grant to cache %0d: op %0d key %0d:%0d line 0x%h, active %0d:%0d line 0x%h",
                   a, $sampled(grant_o[a].op), $sampled(grant_o[a].requester),
                   $sampled(grant_o[a].id), $sampled(grant_o[a].line),

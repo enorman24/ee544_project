@@ -14,7 +14,7 @@
 // - grants, ReleaseAcks and CommitAcks echo the cache's own outstanding key
 //   and line; a GetM gets GrantM; Commit names the granted request;
 // - probe responses echo the accepted probe's key, name this cache, and use
-//   the probe's line;
+//   the accepted scope, with dirty lines returned in address order;
 // - op_done answers the accepted operation, one operation at a time, and
 //   only after any CommitAck.
 // Messages print $sampled values: an action block runs after the clock edge.
@@ -61,6 +61,8 @@ module dgc_line_cache_sva
   req_t last_req_q;
   logic probe_active_q;       // probe accepted, ProbeDone not yet
   probe_t probe_q;
+  logic data_seen_q;
+  addr_t last_data_q;
   logic op_active_q;
   op_req_t op_q;
 
@@ -72,6 +74,8 @@ module dgc_line_cache_sva
       last_req_q <= '0;
       probe_active_q <= 1'b0;
       probe_q <= '0;
+      data_seen_q <= 1'b0;
+      last_data_q <= '0;
       op_active_q <= 1'b0;
       op_q <= '0;
     end else begin
@@ -96,6 +100,11 @@ module dgc_line_cache_sva
       if (probe_valid_i && probe_ready_o) begin
         probe_active_q <= 1'b1;
         probe_q <= probe_i;
+        data_seen_q <= 1'b0;
+      end
+      if (presp_valid_o && presp_ready_i && presp_o.op == PROBE_DATA) begin
+        data_seen_q <= 1'b1;
+        last_data_q <= presp_o.addr;
       end
       if (presp_valid_o && presp_ready_i && presp_o.op == PROBE_DONE) begin
         probe_active_q <= 1'b0;
@@ -163,8 +172,17 @@ module dgc_line_cache_sva
                 $sampled(last_req_q.id));
   PrespMatch_A: assert property (presp_valid_o |->
       probe_active_q && presp_o.requester == probe_q.requester && presp_o.id == probe_q.id &&
-      presp_o.responder == Me && presp_o.addr == probe_q.base)
+      presp_o.responder == Me && presp_o.scope == probe_q.scope &&
+      ((presp_o.op == PROBE_DATA) ?
+       ((presp_o.addr & addr_t'(LINE_BYTES - 1)) == '0 &&
+        in_scope(presp_o.addr, probe_q.base, probe_q.scope)) :
+       (presp_o.op == PROBE_DONE && presp_o.addr == probe_q.base && presp_o.data == '0)))
     else $fatal(1, "cache %0d: probe response does not answer the accepted probe", AgentId);
+  OneProbe_A: assert property (probe_valid_i && probe_ready_o |-> !probe_active_q)
+    else $fatal(1, "cache %0d: accepted a probe before completing its predecessor", AgentId);
+  DataOrder_A: assert property (presp_valid_o && presp_ready_i && presp_o.op == PROBE_DATA |->
+      !data_seen_q || presp_o.addr > last_data_q)
+    else $fatal(1, "cache %0d: dirty probe lines are not in increasing address order", AgentId);
   OneOp_A: assert property (op_req_valid_i && op_req_ready_o |-> !op_active_q)
     else $fatal(1, "cache %0d: second operation accepted before op_done", AgentId);
   // A miss completes only after CommitAck (protocol: "The agent reports

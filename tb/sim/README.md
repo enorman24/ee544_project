@@ -10,7 +10,7 @@ make sim                 # compile if stale, run TEST (default smoke), check PAS
 make sim TEST=smoke SEED=3 WAVES=0 SIM_ARGS=+foo
 make sim TEST=pkg_check  # model-linked; see below
 make sim TEST=dpi_check  # model-linked; see below
-make sim TEST=line_trace  # line RTL vs the model; see below
+make sim TEST=line_trace  # line/region RTL vs the model; see below
 make sim-build           # compile only
 make view                # open runs/TEST/waves.fsdb in Verdi (needs a display)
 ```
@@ -100,7 +100,7 @@ refused. That proves VCS passes the arguments, including a 512-bit line, the
 way the adapter expects. It needs the 7-record test trace trace (the default
 `SIM_TRACE`); any config that replays it works.
 
-[`line_trace/`](line_trace/) is the line-mode RTL against the model. The
+[`line_trace/`](line_trace/) is the line and region RTL against the model. The
 DUT is `rtl/common/dgc_line_top.sv`. Memory is
 `tb/agents/dgc_tb_mem.sv`, with seeded stalls and latency up to F = 8 cycles,
 and SVA is bound from `tb/assertions/`. Records run one at a time. After each
@@ -108,7 +108,7 @@ and SVA is bound from `tb/assertions/`. Records run one at a time. After each
 cache slot, pointer, directory entry and counter. During the record it logs
 every accepted probe and memory write. `dgc_complete` compares all of them
 with the model. The run writes `runs/line_trace/result.json`
-(`backend: rtl`). Any line-mode trace and config work:
+(`backend: rtl`). Any line or region trace and config work:
 
 ```sh
 make sim TEST=line_trace                       # the producer/consumer test trace
@@ -118,20 +118,29 @@ make line-rtl-test                               # the three line test traces, e
 make rtl-test                                    # every RTL test; see below
 ```
 
-`make rtl-test` (`scripts/rtl_test.py`) is the full RTL regression, 38 cases
-in about a minute:
+`make rtl-test` (`scripts/rtl_test.py`) is the full RTL regression, 113 cases
+in about two minutes:
 - smoke;
 - pkg_check on three configs;
 - dpi_check;
-- the three line test traces with seeds 1-3;
+- the three line test traces with seeds 1-3 (9 cases);
+- 17 region-mode replays with seeds 1-3 (51 cases): the twelve region test
+  traces and the three line test traces, each with the config named in
+  [the test traces](../../workloads/tests/README.md#region-mode), plus
+  line-boundary and line-evict with one-line regions;
 - the four tiny synthetic presets, generated with `default.yml`
-  seed 0, replayed on `default.yml` and the small-capacity
-  `line-pressure.yml` with seeds 1-3.
+  seed 0, replayed on `default.yml`, the small-capacity
+  `line-pressure.yml`, `region-default.yml` and `region-evict.yml` with
+  seeds 1-3 (48 cases).
+
+Region case names include the config, as in
+`directed/line-evict-v1/region-evict/seed1`, and `RTL_TEST_FILTER=region`
+selects exactly the region cases.
 
 It prints PASS or FAIL per case and keeps going after a failure.
 `RTL_TEST_FILTER=<text>` runs only the matching cases. Each case's logs and
 `result.json` go to `runs/rtl-test/<case>/`, and `runs/rtl-test/summary.json`
-records each case's seed, F and watchdog. A failure at a named seq also gets
+records each case's mode, seed, F and watchdog. A failure at a named seq also gets
 `repro.trace` and a printed replay command. Same seed, same config, so the
 same cycles: the trace through the failing record replays the failure. It is a
 prefix, not a minimized trace. `runs/` is rewritten by the next run, so copy

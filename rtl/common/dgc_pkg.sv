@@ -1,4 +1,4 @@
-// Shared widths, enums and per-channel message structs for the line-mode RTL.
+// Shared widths, enums and per-channel message structs for the line and region RTL.
 // Line size comes from the generated dgc_cfg_pkg, which must be compiled first.
 // Fields a message doesn't use are driven to zero.
 //
@@ -86,6 +86,22 @@ package dgc_pkg;
     DIR_M = 3'd2
   } dir_state_e;
 
+  // Configuration arithmetic stays 64-bit until a checked controller width is used.
+  parameter bit REGION_MODE = dgc_cfg_pkg::CFG_MODE == dgc_cfg_pkg::CFG_MODE_REGION;
+  parameter longint unsigned UNIT_LINES = REGION_MODE ? dgc_cfg_pkg::CFG_REGION_LINES : 64'd1;
+  parameter longint unsigned UNIT_BYTES = dgc_cfg_pkg::CFG_LINE_BYTES * UNIT_LINES;
+  parameter longint unsigned DIRECTORY_ENTRIES = REGION_MODE ?
+      dgc_cfg_pkg::CFG_DIRECTORY_REGION_ENTRIES : dgc_cfg_pkg::CFG_DIRECTORY_LINE_ENTRIES;
+  parameter scope_e TRACKING_SCOPE = REGION_MODE ? SCOPE_REGION : SCOPE_LINE;
+
+  function automatic addr_t unit_of(addr_t address);
+    return address & ~addr_t'(UNIT_BYTES - 64'd1);
+  endfunction
+
+  function automatic logic in_scope(addr_t line, addr_t base, scope_e scope);
+    return (scope == SCOPE_REGION) ? unit_of(line) == base : line == base;
+  endfunction
+
   // ---- Protocol channels ----
   // Commit and CommitAck each have one message type, so their structs carry
   // no opcode.
@@ -97,13 +113,11 @@ package dgc_pkg;
     id_t id;
     addr_t line;
     line_data_t data;
+    logic last_line;  // releases: no other valid line of this unit remains
   } req_t;
 
-  // dir -> cache: GrantS, GrantM, ReleaseAck. data only for grants. scope says
-  // whether the permission covers the target's region (a coarse unit in dual
-  // mode, where the requester then promotes its other S lines in that region)
-  // or only the line; line RTL always drives LINE. line is the target line in
-  // both cases.
+  // dir -> cache: GrantS, GrantM, ReleaseAck. data only for grants. scope is
+  // configured LINE/REGION; line always names the individual target line.
   typedef struct packed {
     grant_op_e op;
     agent_t requester;
@@ -184,8 +198,8 @@ package dgc_pkg;
 
   // ---- Measurement events (not protocol messages) ----
   // One-cycle pulses, true in the cycle of the accepted handshake or state
-  // change they count. dgc_line_counters turns them into the metrics.md line
-  // diagnostic counters. A probe carries no cause, so a cache's probe
+  // change they count. dgc_line_counters turns them into diagnostics_v2
+  // counters. A probe carries no cause, so a cache's probe
   // invalidation takes its cause from dir_ev_t.replacement in the same cycle.
 
   typedef struct packed {
@@ -193,6 +207,7 @@ package dgc_pkg;
     logic read_hit, write_hit, data_miss, perm_miss;  // op_req accepted
     logic downgrade;      // a ProbeS turned an M line into S
     logic inval_probe;    // a ProbeI invalidated a valid line
+    addr_t affected_line;  // line changed by the probe, for collateral counts
     logic inval_release;  // a ReleaseAck invalidated the victim
   } cache_ev_t;
 
@@ -203,8 +218,12 @@ package dgc_pkg;
     logic mem_write;       // MemWrite accepted
     logic wb_probe;        // ProbeData accepted; cause from replacement
     logic wb_put;          // PutM accepted (cause cache_replacement)
+    logic entry_allocated;  // invalid slot allocated, or a victim slot reused
+    logic entry_freed;      // final registered holder released
+    logic entry_evicted;    // valid victim reused; paired with entry_allocated
     // Probes remove a replaced directory entry; otherwise they serve the demand.
     logic replacement;
+    addr_t target_line;  // original demand target, not the unit/probe base
   } dir_ev_t;
 
 endpackage
