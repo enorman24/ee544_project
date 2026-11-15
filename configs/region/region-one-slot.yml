@@ -1,0 +1,25 @@
+# Region-mode one-slot configuration (configuration format v1). Replay
+# workloads/tests/region-last-dirty-release-v1.trace: with one cache slot and
+# one region entry, a sole dirty line's release frees the entry before the next
+# request. Differs from region-default.yml in the cache size (cpu_cache_lines,
+# accel_cache_lines and cache_ways) and the region table size
+# (directory_region_entries and directory_region_ways).
+mode: region
+memory_bytes: 65536
+line_bytes: 64
+region_lines: 4
+agent_count: 2
+cpu_agents: 1
+cpu_cache_lines: 1
+accel_cache_lines: 1
+cache_ways: 1
+directory_line_entries: 16
+directory_line_ways: 16
+directory_region_entries: 1
+directory_region_ways: 1
+replacement: round_robin
+read_grant: shared
+dirty_transfer: memory
+upgrade_grant: data
+clean_eviction: notify
+seed: 0

@@ -1,14 +1,31 @@
 # pkg_check configuration (configuration format v1). Not for protocol
-# simulation. Every numeric field has a distinct value, so a swapped field is
-# caught; directory_region_entries needs more than 32 bits and seed needs the
-# top bit, so a truncated literal is caught. memory_bytes is the largest
-# allowed. Neither is allocated by the line model (memory is sparse), so
-# dgc_open can still build it. 64-byte lines keep the hand-computed struct widths.
+# simulation. Numeric fields have distinct values, so a swapped field is caught,
+# except that both cache sizes and cache_ways share a value and each ways field
+# equals its entries: every cache and table has one set. sets.yml checks
+# distinct ways and tree_plru.
+# directory_region_entries needs more than 32 bits and seed needs the top bit,
+# so a truncated literal is caught. read_grant is exclusive, the non-default
+# value, so a stuck-at-zero bit is caught (sets.yml does the same for
+# replacement); the RTL accepts only the default for the other word fields.
+# memory_bytes is the largest allowed. Neither is allocated by the line model
+# (memory is sparse), so dgc_open can still build it. 64-byte lines keep the
+# hand-computed struct widths.
 mode: line
 memory_bytes: 2147483648
 line_bytes: 64
 region_lines: 33554432
-cache_lines_per_agent: 5
+agent_count: 2
+cpu_agents: 1
+cpu_cache_lines: 5
+accel_cache_lines: 5
+cache_ways: 5
 directory_line_entries: 6
+directory_line_ways: 6
 directory_region_entries: 4294967297
+directory_region_ways: 4294967297
+replacement: round_robin
+read_grant: exclusive
+dirty_transfer: memory
+upgrade_grant: data
+clean_eviction: notify
 seed: 4294967295

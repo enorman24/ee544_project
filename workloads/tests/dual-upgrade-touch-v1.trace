@@ -1,0 +1,16 @@
+# A dual Upgrade touches the region entry it finds. Use
+# configs/dual/dual-sets-plru-perm.yml: 2-way tree_plru region sets. Regions
+# 0x1000, 0x1200 and 0x1400 are all in region-table set 0. The CPU owns
+# 0x1000's region, the accel splits A from it and owns 0x1200's, then the CPU
+# upgrades A and reads E in a third region: the victim is the accel's region.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 0 READ 0x1040 8 0x0 -
+2 1 WRITE 0x1200 8 0x2222222222222222 -
+3 1 READ 0x1000 8 0x1111111111111111 -
+4 1 READ 0x1240 8 0x0 -
+5 0 WRITE 0x1000 4 0x33333333 -
+6 0 READ 0x1400 8 0x0 -
+7 1 READ 0x1200 8 0x2222222222222222 -

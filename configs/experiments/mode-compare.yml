@@ -1,0 +1,22 @@
+# Mode comparison (docs/plans/2026-11-13-mode-comparison.md). Full YAML, read
+# only by scripts/compare_modes.py, which expands it into flat run configurations.
+base_config: configs/workloads/workloads-small.yml
+workloads:
+  - handoff-small
+  - bulk_shared-small
+  - bulk_shared-small-interleave0
+  - gemm-small
+  - llm_decode-small
+  - sparse_gather-small
+  - flag_queue-small
+  - flag_queue-small-separate
+  - read_shared-small
+seeds: [1, 2, 3]
+modes: [line, region, dual]
+read_grants: [exclusive, shared]
+# Each budget is the tracking_bits of line mode with L = factor * cpu_cache_lines.
+# full tracks every cached line (both agents); half is directory pressure.
+budgets:
+  full: 2
+  half: 1
+full_check_every: 1000

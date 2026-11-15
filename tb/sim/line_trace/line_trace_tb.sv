@@ -1,4 +1,4 @@
-// Line/region RTL end to end against the C++ model. The trace is any hardware-mode
+// Line/region/dual RTL end to end against the C++ model. The trace is any hardware-mode
 // trace (default: the producer/consumer test trace); see tb/sim/README.md.
 //
 // - Time 0: dgc_open parses +config= and +trace= with the model's parsers, and
@@ -7,7 +7,8 @@
 //   op_done the testbench checks that no work is pending, reports every cache slot, pointer,
 //   directory entry and counter through DPI, then dgc_complete(i, rdata)
 //   compares them and the read data with the model after record i. The
-//   memory reports each MemWrite as it happens (dgc_tb_mem).
+//   memory reports each MemWrite as it happens (dgc_tb_mem), and the testbench
+//   each accepted probe and FwdData.
 // - A per-record watchdog; after the last record, dgc_finish writes
 //   result.json (backend rtl) and the testbench prints the PASS token.
 // SVA (tb/assertions) is bound into the RTL; every assertion failure is $fatal.
@@ -19,23 +20,28 @@ module line_trace_tb;
   import dgc_pkg::*;
   import dgc_dpi_pkg::*;
 
-  localparam int CacheSlots = int'(dgc_cfg_pkg::CFG_CACHE_LINES_PER_AGENT);
   localparam int DirEntries = int'(DIRECTORY_ENTRIES);
   // Fairness bound: memory ready stalls and op_done ready stalls last at most
   // FairnessBound-1 cycles, and memory responds within FairnessBound cycles of
   // acceptance.
   localparam int FairnessBound = 8;
-  // A probe processes at most K=min(cache slots, unit lines) matches. Budget
+  // A probe processes at most K=min(largest cache, unit lines) matches. Budget
   // P=2*AGENTS probes for replacement plus demand, M=2+P*K memory operations
-  // for dirty release, target read and every match dirty. Each memory service
+  // for dirty release, target read and every match dirty. Dual mode adds a
+  // region replacement: one ProbeI per present line, at most min(R, largest cache)
+  // because the owner holds each in M (K is 1 there). Each memory service
   // costs at most 2*F+8 cycles; 2*K+4 covers scan/data and setup/done per probe.
   // The remaining 64 covers release/grant/commit and completion backpressure.
-  localparam longint unsigned ProbeLines = (64'(CacheSlots) < UNIT_LINES) ?
-      64'(CacheSlots) : UNIT_LINES;
-  localparam longint unsigned ProbeCount = 64'd2 * AGENTS;
+  // With forwarding, each probe target may add its FwdData state and handshake.
+  localparam longint unsigned ProbeLines = (MAX_CACHE_LINES < UNIT_LINES) ?
+      MAX_CACHE_LINES : UNIT_LINES;
+  localparam longint unsigned RegionProbes = !DUAL_MODE ? 64'd0 :
+      (MAX_CACHE_LINES < 64'(PRESENCE_W)) ? MAX_CACHE_LINES : 64'(PRESENCE_W);
+  localparam longint unsigned ProbeCount = 64'd2 * AGENTS + RegionProbes;
   localparam longint unsigned MemoryOps = 64'd2 + ProbeCount * ProbeLines;
+  localparam longint unsigned ForwardCycles = DIRTY_TRANSFER_FORWARD ? 64'd2 * ProbeCount : 64'd0;
   localparam longint unsigned Watchdog = MemoryOps * (64'd2 * FairnessBound + 64'd8) +
-      ProbeCount * (64'd2 * ProbeLines + 64'd4) + 64'd64;
+      ProbeCount * (64'd2 * ProbeLines + 64'd4) + ForwardCycles + 64'd64;
 
   logic clk = 1'b0;
   logic rst_n = 1'b0;
@@ -105,17 +111,54 @@ module line_trace_tb;
   endfunction
 
   // ---- State reporting ----
+  // One set's replacement state in the DPI's words: the round_robin pointer, or
+  // the tree_plru node bits 32 per word (see dgc_cache_replacement). The tree is
+  // zero-extended to the widest table's, and the high words are zero.
+  typedef enum int unsigned {
+    TableCache,
+    TableDirectory,
+    TableRegion
+  } table_e;
+  localparam int PlruWords = (PLRU_NODES + 1 + 31) / 32;
+
+  function automatic void report_replacement(table_e table_kind, int unsigned agent,
+                                             int unsigned set, logic [31:0] next_way,
+                                             plru_tree_t tree, int ways);
+    bit [32*PlruWords-1:0] bits;
+    int words;
+    if ($isunknown({next_way, tree})) begin
+      $fatal(1, "%s (agent %0d) set %0d replacement state holds X/Z", table_kind.name(), agent,
+             set);
+    end
+    bits = tree;
+    words = TREE_PLRU ? (ways + 31) / 32 : 1;
+    for (int w = 0; w < words; w++) begin
+      int unsigned word_bits;
+      word_bits = TREE_PLRU ? bits[32*w+:32] : next_way;
+      unique case (table_kind)
+        TableCache: must(c_dpi_dgc_cache_replacement(agent, set, w, word_bits));
+        TableDirectory: must(c_dpi_dgc_dir_replacement(set, w, word_bits));
+        default: must(c_dpi_dgc_region_replacement(set, w, word_bits));
+      endcase
+    end
+  endfunction
+
   // Each cache sits in a generate scope, so a procedural loop over agents
   // can't index it; one block per agent reports on report_go instead.
   logic report_go = 1'b0;
   bit report_done[AGENTS];
 
   for (genvar a = 0; a < AGENTS; a++) begin : g_report
+    localparam int CacheSlots = int'(cache_lines_of(a));
+    localparam int CacheSets = CacheSlots / CACHE_WAYS;
+
     always @(posedge report_go) begin
       if (dut.g_cache[a].u_cache.demand_state_q != dut.g_cache[a].u_cache.StDemIdle ||
           dut.g_cache[a].u_cache.probe_state_q != dut.g_cache[a].u_cache.StPrbIdle ||
           dut.g_cache[a].u_cache.u_sva.probe_active_q ||
-          dut.g_cache[a].u_cache.u_sva.out_req_q || dut.g_cache[a].u_cache.u_sva.op_active_q) begin
+          dut.g_cache[a].u_cache.u_sva.out_req_q || dut.g_cache[a].u_cache.u_sva.op_active_q ||
+          dut.g_cache[a].u_cache.u_sva.answered_q || dut.g_cache[a].u_cache.u_sva.fwd_sent_q ||
+          dut.g_cache[a].u_cache.u_sva.fwd_data_sent_q) begin
         $fatal(1, "cache %0d: controller or checker still active at completion", a);
       end
       for (int s = 0; s < CacheSlots; s++) begin
@@ -139,11 +182,48 @@ module line_trace_tb;
              LINE_BYTES
              ));
       end
-      if ($isunknown(dut.g_cache[a].u_cache.next_slot_q)) begin
-        $fatal(1, "cache %0d pointer is X/Z", a);
+      for (int s = 0; s < CacheSets; s++) begin
+        report_replacement(TableCache, a, s, dut.g_cache[a].u_cache.next_way_q[s],
+                           dut.g_cache[a].u_cache.plru_q[s], CACHE_WAYS);
       end
-      must(c_dpi_dgc_cache_pointer(a, dut.g_cache[a].u_cache.next_slot_q));
       report_done[a] = 1'b1;
+    end
+  end
+
+  // Dual mode's region table is reported the same way, from a generate block
+  // that exists only when there is one: outside dual the directory has no region
+  // table to name. Presence bit i is line i of the region.
+  bit region_report_done;
+  if (REGION_TABLE_ENTRIES > 0) begin : g_region_report
+    localparam int RegionSlots = int'(REGION_TABLE_ENTRIES);
+    localparam int PresenceWords = (PRESENCE_W + 31) / 32;
+
+    always @(posedge report_go) begin
+      for (int s = 0; s < RegionSlots; s++) begin
+        bit [32*PresenceWords-1:0] presence;
+        if ($isunknown(
+                {
+                  dut.u_dir.region_valid_q[s],
+                  dut.u_dir.region_base_q[s],
+                  dut.u_dir.region_owner_q[s],
+                  dut.u_dir.region_presence_q[s]
+                }
+            )) begin
+          $fatal(1, "region slot %0d holds X/Z", s);
+        end
+        presence = dut.u_dir.region_presence_q[s];
+        must(c_dpi_dgc_region_entry(
+             s, dut.u_dir.region_valid_q[s], dut.u_dir.region_base_q[s], dut.u_dir.region_owner_q[s]
+             ));
+        for (int w = 0; w < PresenceWords; w++) begin
+          must(c_dpi_dgc_region_presence(s, w, presence[32*w+:32]));
+        end
+      end
+      for (int s = 0; s < RegionSlots / REGION_TABLE_WAYS; s++) begin
+        report_replacement(TableRegion, 0, s, dut.u_dir.region_next_way_q[s],
+                           dut.u_dir.region_plru_q[s], REGION_TABLE_WAYS);
+      end
+      region_report_done = 1'b1;
     end
   end
 
@@ -158,10 +238,12 @@ module line_trace_tb;
     foreach (report_done[a]) begin
       report_done[a] = 1'b0;
     end
+    region_report_done = (REGION_TABLE_ENTRIES == 0);
     report_go = 1'b1;
     foreach (report_done[a]) begin
       wait (report_done[a]);
     end
+    wait (region_report_done);
     report_go = 1'b0;
 
     for (int s = 0; s < DirEntries; s++) begin
@@ -183,10 +265,10 @@ module line_trace_tb;
            dut.u_dir.dir_mask_q[s]
            ));
     end
-    if ($isunknown(dut.u_dir.next_slot_q)) begin
-      $fatal(1, "directory pointer is X/Z");
+    for (int s = 0; s < DirEntries / DIRECTORY_WAYS; s++) begin
+      report_replacement(TableDirectory, 0, s, dut.u_dir.dir_next_way_q[s], dut.u_dir.dir_plru_q[s],
+                         DIRECTORY_WAYS);
     end
-    must(c_dpi_dgc_dir_pointer(dut.u_dir.next_slot_q));
 
     report_counter("read_ops", dut.u_cnt.cnt_q.read_ops);
     report_counter("write_ops", dut.u_cnt.cnt_q.write_ops);
@@ -205,24 +287,60 @@ module line_trace_tb;
                    dut.u_cnt.cnt_q.invalidated_cache_replacement);
     report_counter("invalidated_lines.directory_replacement",
                    dut.u_cnt.cnt_q.invalidated_directory_replacement);
+    report_counter("invalidated_lines.split_replacement",
+                   dut.u_cnt.cnt_q.invalidated_split_replacement);
     report_counter("dirty_writeback_lines.coherence", dut.u_cnt.cnt_q.dirty_writeback_coherence);
     report_counter("dirty_writeback_lines.cache_replacement",
                    dut.u_cnt.cnt_q.dirty_writeback_cache_replacement);
     report_counter("dirty_writeback_lines.directory_replacement",
                    dut.u_cnt.cnt_q.dirty_writeback_directory_replacement);
+    report_counter("dirty_writeback_lines.split_replacement",
+                   dut.u_cnt.cnt_q.dirty_writeback_split_replacement);
     report_counter("false_invalidated_lines", dut.u_cnt.cnt_q.false_invalidated_lines);
     report_counter("collateral_downgraded_lines", dut.u_cnt.cnt_q.collateral_downgraded_lines);
-    report_counter("directory_evictions", dut.u_cnt.cnt_q.directory_evictions);
-    report_counter("peak_entries_live", dut.u_cnt.cnt_q.peak_entries_live);
+    report_counter("line_directory_evictions", dut.u_cnt.cnt_q.line_directory_evictions);
+    report_counter("region_directory_evictions", dut.u_cnt.cnt_q.region_directory_evictions);
+    report_counter("peak_line_entries_live", dut.u_cnt.cnt_q.peak_line_entries_live);
+    report_counter("peak_region_entries_live", dut.u_cnt.cnt_q.peak_region_entries_live);
+    report_counter("split_line_allocations", dut.u_cnt.cnt_q.split_line_allocations);
+    report_counter("split_owner_transfers", dut.u_cnt.cnt_q.split_owner_transfers);
+    // The RTL subset (notify, no software mode) never evicts silently or sends
+    // a software-cause message.
+    report_counter("invalidated_lines.software", '0);
+    report_counter("dirty_writeback_lines.software", '0);
+    report_counter("forwarded_lines", dut.u_cnt.cnt_q.forwarded_lines);
+    report_counter("permission_only_grants", dut.u_cnt.cnt_q.permission_only_grants);
+    report_counter("silent_evictions", '0);
+    report_counter("empty_probe_targets", dut.u_cnt.cnt_q.empty_probe_targets);
+    report_traffic();
   endtask
+
+  // Message counts by opcode and cause; the DPI derives the byte counts and
+  // link totals.
+  function automatic void report_traffic();
+    string msg_names[MSGS] = '{"GetS", "GetM", "Upgrade", "PutS", "PutM", "GrantS", "GrantM",
+                               "ReleaseAck", "ProbeS", "ProbeI", "ProbeData", "ProbeDone",
+                               "FwdData", "Commit", "CommitAck", "MemRead", "MemWrite", "MemData",
+                               "MemAck"};  // msg_e order
+    string cause_names[CAUSES] = '{"coherence", "cache_replacement", "directory_replacement",
+                                   "split_replacement"};  // cause_e order
+    for (int m = 0; m < MSGS; m++) begin
+      for (int c = 0; c < CAUSES; c++) begin
+        report_counter($sformatf("traffic_by_opcode.%s.%s.messages", msg_names[m], cause_names[c]),
+                       dut.u_cnt.messages_q[m][c]);
+      end
+      report_counter($sformatf("traffic_by_opcode.%s.software.messages", msg_names[m]), '0);
+    end
+  endfunction
 
   // At a completion boundary nothing may be in flight.
   task automatic check_idle(int unsigned seq);
     if (dut.u_dir.tx_q.valid) begin
       $fatal(1, "seq %0d: directory transaction still active after op_done", seq);
     end
-    if (|{dut.req_valid, dut.grant_valid, dut.probe_valid, dut.presp_valid, dut.commit_valid,
-          dut.cack_valid, mem_req_valid, mem_resp_valid, op_req_valid, op_done_valid}) begin
+    if (|{dut.req_valid, dut.grant_valid, dut.probe_valid, dut.presp_valid, dut.fwd_valid,
+          dut.commit_valid, dut.cack_valid, mem_req_valid, mem_resp_valid, op_req_valid,
+          op_done_valid}) begin
       $fatal(1, "seq %0d: a channel is still valid after op_done", seq);
     end
     if (!mem_idle) begin
@@ -236,10 +354,10 @@ module line_trace_tb;
     end
   endtask
 
-  // ---- Probe log ----
-  // Every accepted probe goes to the model comparison in acceptance order,
-  // like the memory's MemWrite log. Sampled at the handshake edge, before
-  // that edge's updates.
+  // ---- Probe and FwdData logs ----
+  // Every accepted probe and FwdData goes to the model comparison in acceptance
+  // order, like the memory's MemWrite log. Sampled at the handshake edge,
+  // before that edge's updates. The model names a probe by its scope's base.
   always @(posedge clk) begin
     if (rst_n) begin
       for (int a = 0; a < AGENTS; a++) begin
@@ -248,7 +366,19 @@ module line_trace_tb;
             $fatal(1, "probe to cache %0d is X/Z", a);
           end
           must(c_dpi_dgc_probe(
-               a, dut.probe[a].base, dut.probe[a].op == PROBE_I, int'(dut.probe[a].scope)));
+               a,
+               probe_base(
+                   dut.probe[a].addr, dut.probe[a].scope
+               ),
+               dut.probe[a].op == PROBE_I,
+               int'(dut.probe[a].scope)
+               ));
+        end
+        if (dut.fwd_valid[a] && dut.fwd_ready[a]) begin
+          if ($isunknown(dut.fwd[a])) begin
+            $fatal(1, "FwdData from cache %0d is X/Z", a);
+          end
+          must(c_dpi_dgc_fwd_data(a, dut.fwd[a].requester, dut.fwd[a].line, dut.fwd[a].dirty));
         end
       end
     end
@@ -307,9 +437,20 @@ module line_trace_tb;
     expect_field("memory_bytes", dgc_cfg_pkg::CFG_MEMORY_BYTES);
     expect_field("line_bytes", dgc_cfg_pkg::CFG_LINE_BYTES);
     expect_field("region_lines", dgc_cfg_pkg::CFG_REGION_LINES);
-    expect_field("cache_lines_per_agent", dgc_cfg_pkg::CFG_CACHE_LINES_PER_AGENT);
+    expect_field("agent_count", dgc_cfg_pkg::CFG_AGENT_COUNT);
+    expect_field("cpu_agents", dgc_cfg_pkg::CFG_CPU_AGENTS);
+    expect_field("cpu_cache_lines", dgc_cfg_pkg::CFG_CPU_CACHE_LINES);
+    expect_field("accel_cache_lines", dgc_cfg_pkg::CFG_ACCEL_CACHE_LINES);
+    expect_field("cache_ways", dgc_cfg_pkg::CFG_CACHE_WAYS);
     expect_field("directory_line_entries", dgc_cfg_pkg::CFG_DIRECTORY_LINE_ENTRIES);
+    expect_field("directory_line_ways", dgc_cfg_pkg::CFG_DIRECTORY_LINE_WAYS);
     expect_field("directory_region_entries", dgc_cfg_pkg::CFG_DIRECTORY_REGION_ENTRIES);
+    expect_field("directory_region_ways", dgc_cfg_pkg::CFG_DIRECTORY_REGION_WAYS);
+    expect_field("replacement", dgc_cfg_pkg::CFG_REPLACEMENT_TREE_PLRU);
+    expect_field("read_grant", dgc_cfg_pkg::CFG_READ_GRANT_EXCLUSIVE);
+    expect_field("dirty_transfer", dgc_cfg_pkg::CFG_DIRTY_TRANSFER_FORWARD);
+    expect_field("upgrade_grant", dgc_cfg_pkg::CFG_UPGRADE_GRANT_PERMISSION);
+    expect_field("clean_eviction", dgc_cfg_pkg::CFG_CLEAN_EVICTION_SILENT);
     expect_field("seed", dgc_cfg_pkg::CFG_SEED);
     if (config_errors != 0) begin
       $fatal(1, "dgc_cfg_pkg does not match +config=%s: rebuild for this config", config_path);
@@ -335,6 +476,10 @@ module line_trace_tb;
     for (int unsigned i = 0; i < records; i++) begin
       @(negedge clk);
       must(c_dpi_dgc_record(i, seq, agent, op, addr, size, value, has_value, peer));
+      // The trace parser already checks this; op_req[agent] would silently drop it.
+      if (agent >= AGENTS) begin
+        $fatal(1, "seq %0d: agent %0d is not below AGENTS %0d", seq, agent, AGENTS);
+      end
       rec_seq = seq;
       rec_cycles = 0;
       rec_busy = 1'b1;

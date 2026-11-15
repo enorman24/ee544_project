@@ -1,0 +1,11 @@
+# Needs configs/workloads/workloads-small.yml (1 MiB, 64 cache lines, 128 line entries,
+# 32 region entries). The 512-line pool is 8x one cache; 32 hot lines get 50%
+# of accesses; half of all operations write.
+pattern: random
+max_records: 1000000
+buffer_align: 4096
+lines: 512
+hot_lines: 32
+hot_percent: 50
+write_percent: 50
+ops: 20000

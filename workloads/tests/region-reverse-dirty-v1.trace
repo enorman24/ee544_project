@@ -1,4 +1,4 @@
-# Region-mode reverse-order dirty lines test trace. Use configs/region-default.yml.
+# Region-mode reverse-order dirty lines test trace. Use configs/region/region-default.yml.
 # Lines 0x0, 0x40, 0x80 and 0xc0 are all in region 0x0.
 # The walkthrough is in workloads/tests/README.md.
 DGTRACE 1

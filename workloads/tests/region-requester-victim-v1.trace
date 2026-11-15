@@ -1,5 +1,5 @@
 # Region-mode requester as replacement victim test trace.
-# Use configs/region-one-entry.yml. Lines 0x0 and 0xc0 are in region 0x0;
+# Use configs/region/region-one-entry.yml. Lines 0x0 and 0xc0 are in region 0x0;
 # 0x100 is in region 0x100. The walkthrough is in workloads/tests/README.md.
 DGTRACE 1
 # seq agent op address size value peer

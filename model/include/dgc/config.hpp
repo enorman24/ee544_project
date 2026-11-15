@@ -14,26 +14,58 @@ public:
 
 enum class Mode { Line, Region, Dual, Software };
 
-// Fixed by the protocol, not configurable: two agents (CPU 0, accelerator 1).
-constexpr std::uint32_t agent_count = 2;
+// What a GetS that finds its entry U or absent receives: GrantS or GrantM (MESI's E).
+enum class ReadGrant { Shared, Exclusive };
+
+// Victim choice inside a set, for every cache and directory table.
+enum class Replacement { RoundRobin, TreePlru };
+
+// How dirty data reaches a requester: through memory, or straight from the holder.
+enum class DirtyTransfer { Memory, Forward };
+
+// What a write to an S line receives: a full line (GetM) or permission only (Upgrade).
+enum class UpgradeGrant { Data, Permission };
+
+// Whether replacing a clean line sends PutS (notify) or nothing (silent).
+enum class CleanEviction { Notify, Silent };
 
 // No implicit configuration defaults: parsed files must supply every field.
+// Fields are in docs/configuration.md order.
 struct Config {
     Mode mode{Mode::Line};
     std::uint64_t memory_bytes{};
     std::uint64_t line_bytes{};
     std::uint64_t region_lines{};
-    std::uint64_t cache_lines_per_agent{};
+    std::uint32_t agent_count{};
+    std::uint32_t cpu_agents{};
+    std::uint64_t cpu_cache_lines{};
+    std::uint64_t accel_cache_lines{};
+    std::uint64_t cache_ways{};
     std::uint64_t directory_line_entries{};
+    std::uint64_t directory_line_ways{};
     std::uint64_t directory_region_entries{};
+    std::uint64_t directory_region_ways{};
+    Replacement replacement{Replacement::RoundRobin};
+    ReadGrant read_grant{ReadGrant::Shared};
+    DirtyTransfer dirty_transfer{DirtyTransfer::Memory};
+    UpgradeGrant upgrade_grant{UpgradeGrant::Data};
+    CleanEviction clean_eviction{CleanEviction::Notify};
     std::uint32_t seed{};
 };
 
-// The parser accepts all four mode names; the model runs line and region modes.
-// Throws InputError. Stream diagnostics include the physical source line.
+// Lines in agent's cache: CPUs are agents 0..cpu_agents-1, the rest accelerators.
+inline std::uint64_t cache_lines(const Config& config, std::uint32_t agent) {
+    return agent < config.cpu_agents ? config.cpu_cache_lines : config.accel_cache_lines;
+}
+
+// The parser accepts every value the specification allows, and CoherenceModel
+// runs all of them. Throws InputError. Stream diagnostics include the physical source line.
 // parse_config validates what it returns. For a Config built in code, CoherenceModel's
 // constructor validates it; nothing downstream checks it again.
 Config parse_config(std::istream& input);
 void validate_config(const Config& config);
+// Rejects, naming the field, a valid config the RTL cannot run
+// (docs/configuration.md, "RTL subset"). Shared by dgc_cfg_sv and the DPI adapter.
+void validate_rtl_subset(const Config& config);
 
 } // namespace dgc

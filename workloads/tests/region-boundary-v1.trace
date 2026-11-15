@@ -1,4 +1,4 @@
-# Region-mode region boundary test trace. Use configs/region-default.yml.
+# Region-mode region boundary test trace. Use configs/region/region-default.yml.
 # Line 0x10c0 is the last line of region 0x1000; line 0x1100 is the first line
 # of region 0x1100. The walkthrough is in workloads/tests/README.md.
 DGTRACE 1

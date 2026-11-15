@@ -1,0 +1,23 @@
+# Dual-mode small line table exclusive-read configuration (configuration format
+# v1): dual-small-l.yml with only read_grant changed (decision 0006). The random
+# stress preset runs on it, so line entries that start in U and get exclusive
+# grants are evicted by later splits.
+mode: dual
+memory_bytes: 65536
+line_bytes: 64
+region_lines: 4
+agent_count: 2
+cpu_agents: 1
+cpu_cache_lines: 8
+accel_cache_lines: 8
+cache_ways: 8
+directory_line_entries: 1
+directory_line_ways: 1
+directory_region_entries: 4
+directory_region_ways: 4
+replacement: round_robin
+read_grant: exclusive
+dirty_transfer: memory
+upgrade_grant: data
+clean_eviction: notify
+seed: 0

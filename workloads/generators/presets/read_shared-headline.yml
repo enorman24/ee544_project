@@ -1,0 +1,12 @@
+# Needs configs/workloads/workloads-headline.yml. 12288 lines of data (3x a CPU cache, fits the
+# accelerator cache) are read by all five agents in two passes; before the second pass
+# the CPUs rewrite 64 random lines and hand them to every other agent.
+pattern: read_shared
+max_records: 4000000
+buffer_align: 4096
+data_bytes: 786432
+passes: 2
+chunk_ops: 64
+update_every: 1
+updates: 64
+access_bytes: 8

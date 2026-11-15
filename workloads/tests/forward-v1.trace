@@ -1,0 +1,10 @@
+# Direct forwarding of a dirty line. Use configs/line/line-forward.yml,
+# region-forward.yml or dual-forward.yml. Line A is 0x1000. The accel's
+# 4-byte write keeps the CPU's upper bytes, so its forwarded GetM must install
+# the CPU's data, not memory's; the CPU's GetS is then forwarded back.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1122334455667788 -
+1 1 WRITE 0x1000 4 0xaabbccdd -
+2 0 READ 0x1000 8 0x11223344aabbccdd -

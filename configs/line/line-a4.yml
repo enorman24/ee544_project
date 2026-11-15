@@ -1,0 +1,24 @@
+# Four-agent line-mode configuration (configuration format v1): default.yml
+# with agent_count 4 and cpu_agents 2 (agents 0 and 1 CPUs, 2 and 3
+# accelerators). For the RTL's 4-agent replays (scripts/rtl_test.py) and
+# workloads/tests/three-sharers-v1.trace. Every cache keeps 8 lines: the RTL
+# runs only one set per cache, and one cache_ways serves both roles.
+mode: line
+memory_bytes: 65536
+line_bytes: 64
+region_lines: 4
+agent_count: 4
+cpu_agents: 2
+cpu_cache_lines: 8
+accel_cache_lines: 8
+cache_ways: 8
+directory_line_entries: 16
+directory_line_ways: 16
+directory_region_entries: 4
+directory_region_ways: 4
+replacement: round_robin
+read_grant: shared
+dirty_transfer: memory
+upgrade_grant: data
+clean_eviction: notify
+seed: 0

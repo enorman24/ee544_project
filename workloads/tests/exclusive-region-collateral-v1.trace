@@ -1,0 +1,9 @@
+# Exclusive-read collateral downgrade. Use configs/region/region-exclusive.yml.
+# Lines 0x1000, 0x1040 and 0x1080 are all in region 0x1000.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1040 8 0x0 -
+2 1 READ 0x1080 8 0x0 -
+3 0 READ 0x1000 8 0x0 -

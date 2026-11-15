@@ -2,6 +2,9 @@
 /build/
 /runs/
 
+# Downloaded input data for the spmv and bfs generators (make workload-fetch)
+/workloads/data/
+
 # Python environments and caches
 .venv/
 venv/

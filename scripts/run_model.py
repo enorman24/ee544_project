@@ -21,22 +21,44 @@ import sys
 import tempfile
 
 PROVENANCE_VERSION = 1
-CAUSES = ["coherence", "cache_replacement", "directory_replacement"]
+# Causes of the nested invalidated_lines and dirty_writeback_lines objects and of traffic.
+CAUSES = ["coherence", "cache_replacement", "directory_replacement", "split_replacement", "software"]
 CONFIG_FIELDS = {
     "mode": str, "memory_bytes": int, "line_bytes": int, "region_lines": int,
-    "cache_lines_per_agent": int, "directory_line_entries": int,
-    "directory_region_entries": int, "seed": int,
+    "agent_count": int, "cpu_agents": int, "cpu_cache_lines": int, "accel_cache_lines": int,
+    "cache_ways": int, "directory_line_entries": int, "directory_line_ways": int,
+    "directory_region_entries": int, "directory_region_ways": int, "replacement": str,
+    "read_grant": str, "dirty_transfer": str, "upgrade_grant": str, "clean_eviction": str,
+    "seed": int,
+}
+# Allowed values of the word fields other than mode.
+CONFIG_WORDS = {
+    "replacement": ("round_robin", "tree_plru"), "read_grant": ("shared", "exclusive"),
+    "dirty_transfer": ("memory", "forward"), "upgrade_grant": ("data", "permission"),
+    "clean_eviction": ("notify", "silent"),
 }
 COUNTERS = [
     "read_ops", "write_ops", "handoff_ops", "cache_read_hits", "cache_write_hits",
     "cache_data_misses", "cache_permission_misses", "directory_demand_lookups",
     "directory_release_lookups", "memory_line_reads", "memory_line_writes",
     "downgraded_lines", "invalidated_lines", "dirty_writeback_lines",
-    "false_invalidated_lines", "collateral_downgraded_lines", "directory_evictions", "peak_entries_live",
+    "false_invalidated_lines", "collateral_downgraded_lines",
+    "line_directory_evictions", "region_directory_evictions",
+    "peak_line_entries_live", "peak_region_entries_live",
+    "split_line_allocations", "split_owner_transfers",
+    "forwarded_lines", "permission_only_grants", "silent_evictions", "empty_probe_targets",
+    "traffic_by_opcode", "traffic_by_link",
 ]
+OPCODES = [
+    "GetS", "GetM", "Upgrade", "PutS", "PutM", "GrantS", "GrantM", "ReleaseAck", "ProbeS", "ProbeI",
+    "ProbeData", "ProbeDone", "FwdData", "Commit", "CommitAck", "MemRead", "MemWrite", "MemData", "MemAck",
+]
+LINKS = ["cache_to_directory", "directory_to_cache", "cache_to_cache", "directory_to_memory",
+         "memory_to_directory"]
+TRAFFIC_COUNTS = ["messages", "control_bytes", "payload_bytes", "logical_bytes"]
 RESULT_FIELDS = {
     "schema_version": 1, "status": "success", "backend": "model",
-    "measurement_scope": "diagnostics_v2",
+    "measurement_scope": "diagnostics_v4",
 }
 
 
@@ -70,6 +92,31 @@ def count(value):
     return type(value) is int and value >= 0
 
 
+def traffic_counts(value):
+    return (isinstance(value, dict) and list(value) == TRAFFIC_COUNTS and all(map(count, value.values()))
+            and value["logical_bytes"] == value["control_bytes"] + value["payload_bytes"])
+
+
+def check_traffic(counters):
+    by_opcode = counters["traffic_by_opcode"]
+    if not isinstance(by_opcode, dict) or list(by_opcode) != OPCODES:
+        raise RunFailure("result", "counters.traffic_by_opcode: unexpected opcodes")
+    for opcode, by_cause in by_opcode.items():
+        if not isinstance(by_cause, dict) or list(by_cause) != CAUSES:
+            raise RunFailure("result", f"counters.traffic_by_opcode.{opcode}: unexpected causes")
+        for cause, value in by_cause.items():
+            if not traffic_counts(value):
+                raise RunFailure("result", f"counters.traffic_by_opcode.{opcode}.{cause}: expected "
+                                 "integer messages, control, payload and logical bytes")
+    by_link = counters["traffic_by_link"]
+    if not isinstance(by_link, dict) or list(by_link) != LINKS:
+        raise RunFailure("result", "counters.traffic_by_link: unexpected links")
+    for link, value in by_link.items():
+        if not traffic_counts(value):
+            raise RunFailure("result", f"counters.traffic_by_link.{link}: expected integer messages, "
+                             "control, payload and logical bytes")
+
+
 def check_result(result):
     """Check that the JSON fields match the C++ result format."""
     expected_keys = set(RESULT_FIELDS) | {"mode", "completed_records", "configuration", "counters"}
@@ -86,14 +133,20 @@ def check_result(result):
     for key, kind in CONFIG_FIELDS.items():
         if (kind is int and not count(config[key])) or (kind is str and type(config[key]) is not str):
             raise RunFailure("result", f"configuration.{key}: wrong type")
-    if result["mode"] not in ("line", "region"):
-        raise RunFailure("result", "mode: expected line or region")
+    for key, allowed in CONFIG_WORDS.items():
+        if config[key] not in allowed:
+            raise RunFailure("result", f"configuration.{key}: expected {' or '.join(allowed)}")
+    if result["mode"] not in ("line", "region", "dual", "software"):
+        raise RunFailure("result", "mode: expected line, region, dual, or software")
     if config["mode"] != result["mode"]:
         raise RunFailure("result", "configuration.mode differs from result mode")
     counters = result["counters"]
     if not isinstance(counters, dict) or list(counters) != COUNTERS:
         raise RunFailure("result", "counters: unexpected fields")
+    check_traffic(counters)
     for key, value in counters.items():
+        if key in ("traffic_by_opcode", "traffic_by_link"):
+            continue
         if key in ("invalidated_lines", "dirty_writeback_lines"):
             if not isinstance(value, dict) or list(value) != CAUSES or not all(map(count, value.values())):
                 raise RunFailure("result", f"counters.{key}: expected integer counts by cause")
@@ -137,7 +190,8 @@ def execute(run_dir, args, provenance):
                          recorded_sha256=recorded, binary_sha256=sha256(binary))
     runner = run_dir / "model_runner"
     runner.chmod(0o700)
-    argv = [str(runner), "--config", str(run_dir / "config.yml"), "--trace", str(run_dir / "input.trace")]
+    argv = [str(runner), "--config", str(run_dir / "config.yml"), "--trace", str(run_dir / "input.trace"),
+            "--full-check-every", str(args.full_check_every)]
     provenance["invocation"]["runner_argv"] = argv
     try:
         process = subprocess.run(argv, capture_output=True, cwd=run_dir)
@@ -163,6 +217,11 @@ def execute(run_dir, args, provenance):
             raise RunFailure("trace_manifest", "trace was generated for line_bytes "
                              f"{generator['geometry']['line_bytes']}, run uses "
                              f"{result['configuration']['line_bytes']}")
+        configuration = result["configuration"]
+        for field in ("agent_count", "cpu_agents"):
+            if generator["agents"][field] != configuration[field]:
+                raise RunFailure("trace_manifest", f"trace was generated with {field} "
+                                 f"{generator['agents'][field]}, run uses {configuration[field]}")
         counted = {op: result["counters"][f"{op.lower()}_ops"] for op in ("READ", "WRITE", "HANDOFF")}
         if counted != generator["record_counts"]:
             raise RunFailure("trace_manifest", "manifest record_counts differ from the replay",
@@ -191,6 +250,8 @@ MANIFEST_FIELDS = {
         and all(count(n) for n in v.values()),
     "trace": lambda v: isinstance(v, dict) and isinstance(v.get("sha256"), str),
     "config": lambda v: isinstance(v, dict) and isinstance(v.get("sha256"), str),
+    "agents": lambda v: isinstance(v, dict) and all(
+        is_int(v.get(k)) and v[k] > 0 for k in ("agent_count", "cpu_agents")),
     "generator_source": lambda v: isinstance(v, dict) and isinstance(v.get("aggregate_sha256"), str),
 }
 
@@ -225,7 +286,11 @@ def main(argv=None):
     parser.add_argument("--trace", required=True)
     parser.add_argument("--output-root", required=True)
     parser.add_argument("--trace-manifest", help="generator manifest.json for --trace")
+    parser.add_argument("--full-check-every", type=int, default=1, metavar="N",
+                        help="full scoreboard check every N records (default 1: every record)")
     args = parser.parse_args(argv)
+    if args.full_check_every < 1:
+        parser.error("--full-check-every must be at least 1")
 
     started = utc_now()
     try:
@@ -245,6 +310,8 @@ def main(argv=None):
         "invocation": {"argv": [sys.executable] + sys.argv, "cwd": os.getcwd()},
         "python": {"version": platform.python_version(), "executable": sys.executable},
         "inputs": {},
+        # How strongly the replay was checked: 1 is the full check after every record.
+        "full_check_every": args.full_check_every,
         # Without --trace-manifest a trace has no recorded generator. The
         # configuration seed alone does not prove how the trace was produced.
         # With it, this becomes the checked generator manifest.

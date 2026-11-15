@@ -1,0 +1,34 @@
+# Design decisions
+
+- [0001: Initial protocol](0001-initial-protocol.md) — proposed details for the
+  selected MSI/two-agent starting point and October 19 specification milestone.
+- [0002: Line-mode acceptance](0002-line-mode-acceptance.md) — accepts the v1
+  line-mode simplifications and records planned forwarding and transient-state
+  work.
+- [0003: Line RTL interface](0003-line-rtl-interface.md) — accepted packed
+  message types, testbench memory, generated config package, channels, and
+  model comparison at completion boundaries.
+- [0004: Region-only mode acceptance](0004-region-mode-acceptance.md) — accepts
+  the region-only rules, with releases changed to carry a "last line in region"
+  bit; implemented in the model and RTL.
+- [0005: Dual-grain mode acceptance](0005-dual-mode-acceptance.md) — dual
+  mode with MGD's one-line split and presence bits; accepted, implemented
+  in the model and RTL.
+- [0006: Exclusive grant for a lone reader](0006-exclusive-read-grant.md) —
+  accepted: an option to grant M for a GetS that finds no entry, like MESI's
+  E state, so the mode comparison does not credit it to dual mode.
+- [0007: Realism pass](0007-realism-pass.md) — accepted, not yet in the specs or code: up to 16 agents,
+  set-associative tables with pseudo-LRU, forwarding, upgrades without data,
+  silent clean evictions, traffic counters, and software mode, each with a
+  setting that keeps today's behavior.
+
+Use `NNNN-short-title.md` for decisions that affect multiple components. Record:
+
+- Status and date.
+- The problem and relevant proposal constraints.
+- The selected behavior and alternatives considered.
+- Consequences for model, RTL, verification, and experiments.
+
+Protocol state choices, split/capacity behavior, trace encoding, simulator
+integration, and storage-budget comparisons merit records. Keep the current
+interface definitions in the main design documents; link to decisions for why.

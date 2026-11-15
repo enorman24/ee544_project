@@ -1,0 +1,14 @@
+# Needs configs/workloads/workloads-small.yml (1 MiB, 64 cache lines, 32 region entries).
+# The 2048-line table is 32x one cache. Every 4th step the CPU rewrites 16
+# random table lines and hands each to the accelerator; each step the
+# accelerator does 512 random lookups and writes a 16-line output buffer.
+pattern: sparse_gather
+max_records: 1000000
+buffer_align: 4096
+table_bytes: 131072
+lookups_per_step: 512
+steps: 16
+update_every: 4
+updates: 16
+out_bytes: 1024
+access_bytes: 8

@@ -1,0 +1,8 @@
+# Needs configs/workloads/workloads-small.yml (1 MiB, 64 cache lines) and `make workload-fetch`.
+# The whole 479x479 west0479 matrix (1910 nonzeros) is about 330 lines of data,
+# 5x one cache. Two power-iteration steps.
+pattern: spmv
+max_records: 1000000
+buffer_align: 4096
+rows: 479
+iterations: 2

@@ -1,0 +1,23 @@
+# Line-mode configuration with different CPU and accelerator cache sizes
+# (configuration format v1). Replay workloads/tests/cache-sizes-v1.trace. default.yml
+# with a 2-line CPU cache (one set) and a 4-line accelerator cache (two sets), both
+# 2-way.
+mode: line
+memory_bytes: 65536
+line_bytes: 64
+region_lines: 4
+agent_count: 2
+cpu_agents: 1
+cpu_cache_lines: 2
+accel_cache_lines: 4
+cache_ways: 2
+directory_line_entries: 16
+directory_line_ways: 16
+directory_region_entries: 4
+directory_region_ways: 4
+replacement: round_robin
+read_grant: shared
+dirty_transfer: memory
+upgrade_grant: data
+clean_eviction: notify
+seed: 0

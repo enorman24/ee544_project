@@ -1,0 +1,14 @@
+# CPU and accelerator cache sizes. Use configs/line/line-cache-sizes.yml (2 CPU lines,
+# 4 accelerator lines). Both agents read 0x1000, 0x1040, 0x1080, then 0x1000
+# again: the CPU misses on the repeat, the accelerator hits.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1040 8 0x0 -
+2 0 READ 0x1080 8 0x0 -
+3 0 READ 0x1000 8 0x0 -
+4 1 READ 0x1000 8 0x0 -
+5 1 READ 0x1040 8 0x0 -
+6 1 READ 0x1080 8 0x0 -
+7 1 READ 0x1000 8 0x0 -

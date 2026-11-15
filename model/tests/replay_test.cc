@@ -7,6 +7,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <map>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -21,8 +22,25 @@ void check(bool condition, const std::string& text) {
 }
 #define CHECK(condition) check((condition), #condition)
 
+// configs/default.yml, or configs/<mode>/<name>.yml for a name such as line-evict.
+std::string config_path(const std::string& name) {
+    if (name == "default") return "configs/default.yml";
+    return "configs/" + name.substr(0, name.find('-')) + "/" + name + ".yml";
+}
+
+// Two agents, fully associative tables, and the default protocol options.
 Config geometry(std::uint64_t cache = 2, std::uint64_t directory = 4) {
-    return {Mode::Line, 65536, 64, 4, cache, directory, 4, 0};
+    Config c;
+    c.mode = Mode::Line;
+    c.memory_bytes = 65536;
+    c.line_bytes = 64;
+    c.region_lines = 4;
+    c.agent_count = 2;
+    c.cpu_agents = 1;
+    c.cpu_cache_lines = c.accel_cache_lines = c.cache_ways = cache;
+    c.directory_line_entries = c.directory_line_ways = directory;
+    c.directory_region_entries = c.directory_region_ways = 4;
+    return c;
 }
 TraceRecord read(std::uint32_t seq, std::uint32_t agent, std::uint64_t address = 0x1000,
                  std::uint64_t size = 8, std::optional<std::uint64_t> value = std::nullopt) {
@@ -76,10 +94,10 @@ struct Run {
     }
 };
 void corrupt(const ByteScoreboard& board, Step s, const std::function<void(Step&)>& change,
-             const std::string& context) {
+             const std::string& context, bool full_check = true) {
     auto copy = board;
     change(s);
-    rejects<ModelError>([&] { copy.observe(s.record, s.result, s.snapshot); }, context);
+    rejects<ModelError>([&] { copy.observe(s.record, s.result, s.snapshot, full_check); }, context);
 }
 
 void scoreboard_accepts_history() {
@@ -209,14 +227,70 @@ void metrics_mapping() {
                                std::nullopt, DataSource::None, 0x1000});
     step.events.push_back({EventKind::Invalidate, Cause::CacheReplacement, 0, 0, std::nullopt, DataSource::None});
     step.events.push_back({EventKind::DirtyWriteback, Cause::DirectoryReplacement, 0, 0, std::nullopt, DataSource::None});
-    Metrics metrics;
+    Metrics metrics(geometry());
     metrics.observe(step);
     // read/write/handoff, hits, misses, demand/release, memory r/w, downgrades,
     // invalidations by cause, dirty writebacks by cause.
     CHECK((fields(metrics.counters()) ==
-           std::vector<std::uint64_t>{0, 1, 0, 1, 1, 1, 1, 2, 2, 1, 1, 1, 1, 1, 0, 1, 0, 1, 0, 0, 0, 0}));
+           std::vector<std::uint64_t>{0, 1, 0, 1, 1, 1, 1, 2, 2, 1, 1, 1, 1, 1, 0, 0, 1, 0, 1, 0,
+                                      0, 0, 0, 0, 0, 0, 0, 0}));
+    // Each of the 17 message kinds is one coherence message with a 10-byte
+    // header; PutM, GrantS, ProbeData, MemWrite and MemData carry a 64-byte
+    // line. This GrantM names no data source, so it is a grant without data.
+    const auto& v = metrics.v4_counters();
+    const auto traffic = [&](Opcode op) { return v.traffic_by_opcode[static_cast<std::size_t>(op)][0]; };
+    const auto link = [&](Link l) { return v.traffic_by_link[static_cast<std::size_t>(l)]; };
+    std::uint64_t coherence = 0, other = 0;
+    for (const auto& row : v.traffic_by_opcode) {
+        coherence += row[0].messages;
+        for (std::size_t cause = 1; cause < traffic_cause_count; ++cause) other += row[cause].messages;
+    }
+    CHECK(coherence == 17 && other == 0);
+    CHECK(traffic(Opcode::GetS).messages == 1 && traffic(Opcode::GetS).control_bytes == 10);
+    CHECK(traffic(Opcode::GetS).payload_bytes == 0 && traffic(Opcode::GetS).logical_bytes == 10);
+    CHECK(traffic(Opcode::MemData).payload_bytes == 64 && traffic(Opcode::MemData).logical_bytes == 74);
+    CHECK(traffic(Opcode::GrantM).payload_bytes == 0 && v.permission_only_grants == 1);
+    CHECK(traffic(Opcode::Upgrade).messages == 0 && traffic(Opcode::FwdData).messages == 0);
+    // Cache to directory: GetS, GetM, PutS, PutM, ProbeData, ProbeDone, Commit.
+    CHECK(link(Link::CacheToDirectory).messages == 7 && link(Link::CacheToDirectory).payload_bytes == 128);
+    // Directory to cache: GrantS, GrantM, ReleaseAck, ProbeS, ProbeI, CommitAck.
+    CHECK(link(Link::DirectoryToCache).messages == 6 && link(Link::DirectoryToCache).payload_bytes == 64);
+    CHECK(link(Link::DirectoryToMemory).messages == 2 && link(Link::DirectoryToMemory).payload_bytes == 64);
+    CHECK(link(Link::MemoryToDirectory).messages == 2 && link(Link::MemoryToDirectory).logical_bytes == 84);
+    CHECK(link(Link::CacheToCache).messages == 0 && v.empty_probe_targets == 0);
+    // An empty probe is counted at its ProbeDone; a grant with data has a payload.
+    StepResult more{1, 0, Op::Read, {}, {}};
+    more.events.push_back({EventKind::ProbeDone, Cause::DirectoryReplacement, 1, 0x1000, std::nullopt,
+                           DataSource::None, 0x1000});
+    more.events.back().empty_probe = true;
+    more.events.push_back({EventKind::GrantM, Cause::Coherence, 0, 0x1000, std::nullopt, DataSource::Memory, 0x1000});
+    // The protocol options' events: Upgrade is a demand, FwdData a cache-to-cache
+    // line, and a silent eviction counts but sends nothing.
+    more.events.push_back({EventKind::Upgrade, Cause::Coherence, 0, 0x1000, std::nullopt, DataSource::None, 0x1000});
+    more.events.push_back({EventKind::FwdData, Cause::Coherence, 1, 0x1000, std::nullopt, DataSource::Cache, 0x1000});
+    more.events.push_back({EventKind::SilentEviction, Cause::CacheReplacement, 0, 0x1040, std::nullopt,
+                           DataSource::None, 0x1040});
+    metrics.observe(more);
+    CHECK(metrics.counters().directory_demand_lookups == 3);
+    CHECK(traffic(Opcode::Upgrade).messages == 1 && traffic(Opcode::Upgrade).payload_bytes == 0);
+    CHECK(traffic(Opcode::FwdData).messages == 1 && traffic(Opcode::FwdData).payload_bytes == 64);
+    CHECK(link(Link::CacheToCache).messages == 1 && link(Link::CacheToCache).logical_bytes == 74);
+    CHECK(v.forwarded_lines == 1 && v.silent_evictions == 1);
+    CHECK(v.traffic_by_opcode[static_cast<std::size_t>(Opcode::PutS)][1].messages == 0);
+    CHECK(v.empty_probe_targets == 1 && v.permission_only_grants == 1);
+    CHECK(v.traffic_by_opcode[static_cast<std::size_t>(Opcode::ProbeDone)][2].messages == 1);
+    CHECK(traffic(Opcode::GrantM).messages == 2 && traffic(Opcode::GrantM).payload_bytes == 64);
     metrics.reset();
     CHECK(fields(metrics.counters()) == std::vector<std::uint64_t>(counter_count, 0));
+    for (const auto& item : v4_counter_values(metrics.v4_counters())) CHECK(item.second == 0);
+    // Two software causes and 4 scalars, then 19 opcodes x 5 causes and 5 links, 4 counts each.
+    CHECK(v4_counter_values(metrics.v4_counters()).size() == 2 + 4 + (19 * 5 + 5) * 4);
+    // At 16 agents the header is 5 + 32 + 2 * 5 + 32 + 1 = 80 bits, still 10 bytes.
+    auto wide = geometry();
+    wide.agent_count = 16;
+    Metrics sixteen(wide);
+    sixteen.observe(step);
+    CHECK(sixteen.v4_counters().traffic_by_opcode[0][0].control_bytes == 10);
 }
 
 void replay_handoff() {
@@ -244,9 +318,63 @@ void replay_handoff() {
            Bytes{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}));
 }
 
+std::uint64_t messages(const V4Counters& v, Opcode opcode) {
+    std::uint64_t n = 0;
+    for (const auto& by_cause : v.traffic_by_opcode[static_cast<std::size_t>(opcode)]) n += by_cause.messages;
+    return n;
+}
+
+// Identities between the traffic and the diagnostics_v3 counters. Each demand
+// gets exactly one grant or FwdData. The scalars are 0 unless their option is
+// on; under notify every probe target holds a line in the probe's scope.
+void check_traffic_totals(const Config& config, const ReplayResult& result, const std::string& context) {
+    const auto& c = result.counters;
+    const auto& v = result.v4_counters;
+    const auto demands = c.directory_demand_lookups, releases = c.directory_release_lookups;
+    check(messages(v, Opcode::GetS) + messages(v, Opcode::GetM) + messages(v, Opcode::Upgrade) == demands &&
+          messages(v, Opcode::Commit) == demands && messages(v, Opcode::CommitAck) == demands,
+          context + ": demand messages");
+    check(messages(v, Opcode::GrantS) + messages(v, Opcode::GrantM) + messages(v, Opcode::FwdData) == demands,
+          context + ": one grant per demand");
+    check(messages(v, Opcode::PutS) + messages(v, Opcode::PutM) == releases &&
+          messages(v, Opcode::ReleaseAck) == releases, context + ": release messages");
+    check(messages(v, Opcode::MemRead) == c.memory_line_reads && messages(v, Opcode::MemData) == c.memory_line_reads,
+          context + ": memory reads");
+    check(messages(v, Opcode::MemWrite) == c.memory_line_writes && messages(v, Opcode::MemAck) == c.memory_line_writes,
+          context + ": memory writes");
+    check(messages(v, Opcode::PutM) == c.dirty_writeback_lines.cache_replacement &&
+          messages(v, Opcode::ProbeData) == c.dirty_writeback_lines.coherence +
+              c.dirty_writeback_lines.directory_replacement + c.dirty_writeback_lines.split_replacement,
+          context + ": dirty lines");
+    check(messages(v, Opcode::ProbeDone) == messages(v, Opcode::ProbeS) + messages(v, Opcode::ProbeI),
+          context + ": one ProbeDone per probe");
+    TrafficCounts by_opcode, by_link;
+    const auto add = [](TrafficCounts& sum, const TrafficCounts& t) {
+        sum.messages += t.messages;
+        sum.control_bytes += t.control_bytes;
+        sum.payload_bytes += t.payload_bytes;
+        sum.logical_bytes += t.logical_bytes;
+    };
+    for (const auto& row : v.traffic_by_opcode)
+        for (const auto& t : row) {
+            check(t.logical_bytes == t.control_bytes + t.payload_bytes, context + ": logical bytes");
+            add(by_opcode, t);
+        }
+    for (const auto& t : v.traffic_by_link) add(by_link, t);
+    check(by_opcode.messages == by_link.messages && by_opcode.logical_bytes == by_link.logical_bytes &&
+          by_opcode.payload_bytes == by_link.payload_bytes, context + ": link totals");
+    check(v.forwarded_lines == messages(v, Opcode::FwdData) &&
+          v.forwarded_lines == v.traffic_by_link[static_cast<std::size_t>(Link::CacheToCache)].messages &&
+          v.permission_only_grants == messages(v, Opcode::Upgrade), context + ": option messages");
+    check((config.dirty_transfer == DirtyTransfer::Forward || v.forwarded_lines == 0) &&
+          (config.upgrade_grant == UpgradeGrant::Permission || v.permission_only_grants == 0) &&
+          (config.clean_eviction == CleanEviction::Silent || (v.silent_evictions == 0 && v.empty_probe_targets == 0)),
+          context + ": v4 scalars");
+}
+
 void region_trace_replay() {
     // Hand-derived counts from workloads/tests/README.md, independent of the
-    // implementation. Counter order is the shared diagnostics_v2 field order.
+    // implementation. Counter order is the shared diagnostics_v3 field order.
     struct Case {
         const char* trace;
         const char* config;
@@ -254,48 +382,49 @@ void region_trace_replay() {
     };
     const std::vector<Case> cases{
         {"region-read-sharing", "region-default",
-         {2, 0, 0, 0, 0, 2, 0, 2, 0, 2, 0, 0, {0, 0, 0}, {0, 0, 0}, 0, 0, 0, 1}},
+         {2, 0, 0, 0, 0, 2, 0, 2, 0, 2, 0, 0, {0, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 0, 1, 0, 0}},
         {"region-collateral-downgrade", "region-default",
-         {3, 1, 0, 0, 0, 4, 0, 4, 0, 4, 1, 2, {0, 0, 0}, {1, 0, 0}, 0, 2, 0, 1}},
+         {3, 1, 0, 0, 0, 4, 0, 4, 0, 4, 1, 2, {0, 0, 0, 0}, {1, 0, 0, 0}, 0, 2, 0, 0, 0, 1, 0, 0}},
         {"region-false-invalidation", "region-default",
-         {3, 1, 0, 0, 0, 3, 1, 4, 0, 4, 0, 0, {2, 0, 0}, {0, 0, 0}, 1, 0, 0, 1}},
+         {3, 1, 0, 0, 0, 3, 1, 4, 0, 4, 0, 0, {2, 0, 0, 0}, {0, 0, 0, 0}, 1, 0, 0, 0, 0, 1, 0, 0}},
         {"region-upgrade-promotion", "region-default",
-         {2, 2, 0, 0, 1, 2, 1, 3, 0, 3, 0, 0, {0, 0, 0}, {0, 0, 0}, 0, 0, 0, 1}},
+         {2, 2, 0, 0, 1, 2, 1, 3, 0, 3, 0, 0, {0, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 0, 1, 0, 0}},
         {"region-owner-miss", "region-default",
-         {1, 2, 0, 0, 1, 2, 0, 2, 0, 2, 0, 0, {0, 0, 0}, {0, 0, 0}, 0, 0, 0, 1}},
+         {1, 2, 0, 0, 1, 2, 0, 2, 0, 2, 0, 0, {0, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 0, 1, 0, 0}},
         {"region-release", "region-evict",
-         {5, 2, 0, 0, 0, 7, 0, 7, 3, 7, 0, 0, {2, 3, 0}, {0, 0, 0}, 2, 0, 0, 2}},
+         {5, 2, 0, 0, 0, 7, 0, 7, 3, 7, 0, 0, {2, 3, 0, 0}, {0, 0, 0, 0}, 2, 0, 0, 0, 0, 2, 0, 0}},
         {"region-table-evict", "region-evict",
-         {4, 1, 0, 0, 0, 5, 0, 5, 0, 5, 1, 0, {0, 0, 3}, {0, 0, 1}, 0, 0, 2, 2}},
+         {4, 1, 0, 0, 0, 5, 0, 5, 0, 5, 1, 0, {0, 0, 3, 0}, {0, 0, 1, 0}, 0, 0, 0, 2, 0, 2, 0, 0}},
         {"region-boundary", "region-default",
-         {2, 2, 0, 0, 0, 4, 0, 4, 0, 4, 2, 2, {0, 0, 0}, {2, 0, 0}, 0, 0, 0, 2}},
+         {2, 2, 0, 0, 0, 4, 0, 4, 0, 4, 2, 2, {0, 0, 0, 0}, {2, 0, 0, 0}, 0, 0, 0, 0, 0, 2, 0, 0}},
         {"producer-consumer", "region-default",
-         {3, 2, 2, 1, 0, 3, 1, 4, 0, 4, 2, 2, {1, 0, 0}, {2, 0, 0}, 0, 0, 0, 1}},
+         {3, 2, 2, 1, 0, 3, 1, 4, 0, 4, 2, 2, {1, 0, 0, 0}, {2, 0, 0, 0}, 0, 0, 0, 0, 0, 1, 0, 0}},
         {"line-evict", "region-evict",
-         {11, 4, 0, 1, 1, 13, 0, 13, 7, 13, 4, 4, {2, 7, 0}, {3, 1, 0}, 2, 3, 0, 1}},
+         {11, 4, 0, 1, 1, 13, 0, 13, 7, 13, 4, 4, {2, 7, 0, 0}, {3, 1, 0, 0}, 2, 3, 0, 0, 0, 1, 0, 0}},
         {"line-boundary", "region-default",
-         {9, 9, 2, 6, 6, 5, 1, 6, 0, 6, 3, 3, {1, 0, 0}, {3, 0, 0}, 0, 0, 0, 2}},
+         {9, 9, 2, 6, 6, 5, 1, 6, 0, 6, 3, 3, {1, 0, 0, 0}, {3, 0, 0, 0}, 0, 0, 0, 0, 0, 2, 0, 0}},
         {"region-last-dirty-release", "region-one-slot",
-         {3, 2, 0, 0, 0, 4, 1, 5, 1, 5, 2, 1, {1, 1, 0}, {1, 1, 0}, 1, 0, 0, 1}},
+         {3, 2, 0, 0, 0, 4, 1, 5, 1, 5, 2, 1, {1, 1, 0, 0}, {1, 1, 0, 0}, 1, 0, 0, 0, 0, 1, 0, 0}},
         {"region-write-miss-promotion", "region-default",
-         {3, 2, 0, 0, 1, 4, 0, 4, 0, 4, 2, 2, {1, 0, 0}, {2, 0, 0}, 1, 1, 0, 1}},
+         {3, 2, 0, 0, 1, 4, 0, 4, 0, 4, 2, 2, {1, 0, 0, 0}, {2, 0, 0, 0}, 1, 1, 0, 0, 0, 1, 0, 0}},
         {"region-reverse-dirty", "region-default",
-         {4, 4, 0, 0, 0, 7, 1, 8, 0, 8, 4, 4, {3, 0, 0}, {4, 0, 0}, 3, 4, 0, 1}},
+         {4, 4, 0, 0, 0, 7, 1, 8, 0, 8, 4, 4, {3, 0, 0, 0}, {4, 0, 0, 0}, 3, 4, 0, 0, 0, 1, 0, 0}},
         {"region-requester-victim", "region-one-entry",
-         {3, 2, 0, 0, 0, 5, 0, 5, 0, 5, 2, 0, {0, 0, 3}, {0, 0, 2}, 0, 0, 2, 1}},
+         {3, 2, 0, 0, 0, 5, 0, 5, 0, 5, 2, 0, {0, 0, 3, 0}, {0, 0, 2, 0}, 0, 0, 0, 2, 0, 1, 0, 0}},
         {"line-boundary", "region-r1-one-slot",
-         {9, 9, 2, 5, 6, 6, 1, 7, 2, 7, 3, 3, {1, 2, 2}, {3, 0, 0}, 0, 0, 2, 1}},
+         {9, 9, 2, 5, 6, 6, 1, 7, 2, 7, 3, 3, {1, 2, 2, 0}, {3, 0, 0, 0}, 0, 0, 0, 2, 0, 1, 0, 0}},
         {"line-evict", "region-r1-evict",
-         {11, 4, 0, 1, 0, 13, 1, 14, 3, 14, 4, 2, {1, 3, 6}, {2, 1, 1}, 0, 0, 5, 2}},
+         {11, 4, 0, 1, 0, 13, 1, 14, 3, 14, 4, 2, {1, 3, 6, 0}, {2, 1, 1, 0}, 0, 0, 0, 5, 0, 2, 0, 0}},
     };
     for (const auto& test : cases) {
-        std::ifstream config_file(std::string("configs/") + test.config + ".yml");
+        std::ifstream config_file(config_path(test.config));
         std::ifstream trace_file(std::string("workloads/tests/") + test.trace + "-v1.trace");
         CHECK(config_file.is_open() && trace_file.is_open());
         const auto config = parse_config(config_file);
         const auto records = parse_trace(trace_file, config);
         const auto result = replay(config, records); // Includes the byte scoreboard per record.
         CHECK(result.completed_records == records.size());
+        check_traffic_totals(config, result, std::string(test.trace) + " on " + test.config);
         const auto actual = counter_values(result.counters);
         const auto expected = counter_values(test.expected);
         CHECK(actual.size() == expected.size());
@@ -305,6 +434,180 @@ void region_trace_replay() {
                   ": expected " + std::to_string(expected[i].second) +
                   ", got " + std::to_string(actual[i].second));
     }
+}
+
+void dual_trace_replay() {
+    // Hand-derived counts from workloads/tests/README.md (Dual mode), made before
+    // running the model. Counter order is the shared diagnostics_v3 field order.
+    struct Case {
+        const char* trace;
+        const char* config;
+        Counters expected;
+    };
+    const std::vector<Case> cases{
+        {"dual-private", "dual-default",
+         {3, 2, 0, 1, 2, 2, 0, 2, 0, 2, 0, 0, {0, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 0, 1, 0, 0}},
+        {"dual-split-read", "dual-default",
+         {1, 3, 0, 0, 1, 3, 0, 3, 0, 3, 1, 1, {0, 0, 0, 0}, {1, 0, 0, 0}, 0, 0, 0, 0, 1, 1, 1, 1}},
+        {"dual-split-write", "dual-default",
+         {1, 3, 0, 1, 0, 3, 0, 3, 0, 3, 1, 0, {1, 0, 0, 0}, {1, 0, 0, 0}, 0, 0, 0, 0, 1, 1, 1, 1}},
+        {"dual-split-absent", "dual-default",
+         {2, 2, 0, 1, 0, 2, 1, 3, 0, 3, 0, 0, {0, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 1, 1, 1, 0}},
+        {"dual-line-precedence", "dual-default",
+         {1, 3, 0, 0, 0, 4, 0, 4, 0, 4, 2, 1, {1, 0, 0, 0}, {2, 0, 0, 0}, 0, 0, 0, 0, 1, 1, 1, 1}},
+        {"dual-release", "dual-one-slot",
+         {2, 1, 0, 0, 0, 3, 0, 3, 1, 3, 1, 0, {0, 1, 0, 0}, {0, 1, 0, 0}, 0, 0, 0, 0, 0, 2, 0, 0}},
+        {"dual-split-empties", "dual-default",
+         {2, 2, 0, 0, 1, 3, 0, 3, 0, 3, 1, 1, {0, 0, 0, 0}, {1, 0, 0, 0}, 0, 0, 0, 0, 1, 1, 1, 1}},
+        {"dual-region-evict", "dual-small-e",
+         {4, 3, 0, 1, 0, 6, 0, 6, 0, 6, 3, 1, {0, 0, 3, 0}, {1, 0, 2, 0}, 0, 0, 0, 2, 1, 1, 1, 1}},
+        {"dual-split-victim", "dual-small-l",
+         {2, 3, 0, 0, 0, 5, 0, 5, 0, 5, 3, 1, {1, 0, 0, 1}, {2, 0, 0, 1}, 0, 0, 1, 0, 1, 1, 2, 2}},
+        {"producer-consumer", "dual-default",
+         {3, 2, 2, 1, 0, 3, 1, 4, 0, 4, 2, 2, {1, 0, 0, 0}, {2, 0, 0, 0}, 0, 0, 0, 0, 1, 1, 1, 1}},
+        {"line-evict", "dual-default",
+         {11, 4, 0, 5, 0, 9, 1, 10, 0, 10, 4, 4, {1, 0, 0, 0}, {4, 0, 0, 0}, 0, 0, 0, 0, 4, 1, 4, 3}},
+        {"line-boundary", "dual-default",
+         {9, 9, 2, 6, 6, 5, 1, 6, 0, 6, 3, 3, {1, 0, 0, 0}, {3, 0, 0, 0}, 0, 0, 0, 0, 2, 1, 2, 2}},
+    };
+    for (const auto& test : cases) {
+        std::ifstream config_file(config_path(test.config));
+        std::ifstream trace_file(std::string("workloads/tests/") + test.trace + "-v1.trace");
+        CHECK(config_file.is_open() && trace_file.is_open());
+        const auto config = parse_config(config_file);
+        const auto records = parse_trace(trace_file, config);
+        const auto result = replay(config, records); // Includes the byte scoreboard per record.
+        CHECK(result.completed_records == records.size());
+        check_traffic_totals(config, result, std::string(test.trace) + " on " + test.config);
+        const auto actual = counter_values(result.counters);
+        const auto expected = counter_values(test.expected);
+        CHECK(actual.size() == expected.size());
+        for (std::size_t i = 0; i < expected.size(); ++i)
+            check(actual[i] == expected[i], std::string(test.trace) + " on " + test.config + " " +
+                  expected[i].first +
+                  ": expected " + std::to_string(expected[i].second) +
+                  ", got " + std::to_string(actual[i].second));
+    }
+}
+
+// Hand-derived counts from workloads/tests/README.md (Exclusive read grant), made
+// before running the model. Counter order is the shared diagnostics_v3 field order.
+void exclusive_trace_replay() {
+    struct Case {
+        const char* trace;
+        const char* config;
+        Counters expected;
+    };
+    const std::vector<Case> cases{
+        {"exclusive-private", "line-exclusive",
+         {1, 1, 0, 0, 1, 1, 0, 1, 0, 1, 0, 0, {0, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 1, 0, 0, 0}},
+        {"exclusive-private", "region-exclusive",
+         {1, 1, 0, 0, 1, 1, 0, 1, 0, 1, 0, 0, {0, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 0, 1, 0, 0}},
+        {"exclusive-private", "dual-exclusive",
+         {1, 1, 0, 0, 1, 1, 0, 1, 0, 1, 0, 0, {0, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 0, 1, 0, 0}},
+        {"exclusive-read-read", "line-exclusive",
+         {2, 0, 0, 0, 0, 2, 0, 2, 0, 2, 0, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 1, 0, 0, 0}},
+        {"exclusive-read-read", "region-exclusive",
+         {2, 0, 0, 0, 0, 2, 0, 2, 0, 2, 0, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 0, 1, 0, 0}},
+        {"exclusive-read-read", "dual-exclusive",
+         {2, 0, 0, 0, 0, 2, 0, 2, 0, 2, 0, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 1, 1, 1, 1}},
+        {"exclusive-read-write", "line-exclusive",
+         {1, 1, 0, 0, 0, 2, 0, 2, 0, 2, 0, 0, {1, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 1, 0, 0, 0}},
+        {"exclusive-read-write", "region-exclusive",
+         {1, 1, 0, 0, 0, 2, 0, 2, 0, 2, 0, 0, {1, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 0, 1, 0, 0}},
+        {"exclusive-read-write", "dual-exclusive",
+         {1, 1, 0, 0, 0, 2, 0, 2, 0, 2, 0, 0, {1, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 1, 1, 1, 1}},
+        {"exclusive-read-write-read", "line-exclusive",
+         {2, 1, 0, 0, 1, 2, 0, 2, 0, 2, 1, 1, {0, 0, 0, 0}, {1, 0, 0, 0}, 0, 0, 0, 0, 1, 0, 0, 0}},
+        {"exclusive-read-write-read", "region-exclusive",
+         {2, 1, 0, 0, 1, 2, 0, 2, 0, 2, 1, 1, {0, 0, 0, 0}, {1, 0, 0, 0}, 0, 0, 0, 0, 0, 1, 0, 0}},
+        {"exclusive-read-write-read", "dual-exclusive",
+         {2, 1, 0, 0, 1, 2, 0, 2, 0, 2, 1, 1, {0, 0, 0, 0}, {1, 0, 0, 0}, 0, 0, 0, 0, 1, 1, 1, 1}},
+        {"exclusive-region-collateral", "region-exclusive",
+         {4, 0, 0, 1, 0, 3, 0, 3, 0, 3, 0, 2, {0, 0, 0, 0}, {0, 0, 0, 0}, 0, 2, 0, 0, 0, 1, 0, 0}},
+        {"exclusive-dual-split", "dual-exclusive",
+         {2, 2, 0, 1, 1, 2, 0, 2, 0, 2, 0, 0, {0, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 1, 1, 1, 0}},
+    };
+    for (const auto& test : cases) {
+        std::ifstream config_file(config_path(test.config));
+        std::ifstream trace_file(std::string("workloads/tests/") + test.trace + "-v1.trace");
+        CHECK(config_file.is_open() && trace_file.is_open());
+        const auto config = parse_config(config_file);
+        CHECK(config.read_grant == ReadGrant::Exclusive);
+        const auto records = parse_trace(trace_file, config);
+        const auto result = replay(config, records);
+        CHECK(result.completed_records == records.size());
+        check_traffic_totals(config, result, std::string(test.trace) + " on " + test.config);
+        const auto actual = counter_values(result.counters);
+        const auto expected = counter_values(test.expected);
+        CHECK(actual.size() == expected.size());
+        for (std::size_t i = 0; i < expected.size(); ++i)
+            check(actual[i] == expected[i], std::string(test.trace) + " on " + test.config + " " +
+                  expected[i].first + ": expected " + std::to_string(expected[i].second) +
+                  ", got " + std::to_string(actual[i].second));
+    }
+    // Every other hand-written trace must still replay with the byte scoreboard
+    // passing, each in its own mode with the exclusive grant.
+    const std::vector<std::pair<const char*, const char*>> others{
+        {"producer-consumer", "line-exclusive"}, {"line-evict", "line-exclusive"},
+        {"line-boundary", "line-exclusive"},
+        {"region-read-sharing", "region-exclusive"}, {"region-collateral-downgrade", "region-exclusive"},
+        {"region-false-invalidation", "region-exclusive"}, {"region-upgrade-promotion", "region-exclusive"},
+        {"region-owner-miss", "region-exclusive"}, {"region-release", "region-exclusive"},
+        {"region-table-evict", "region-exclusive"}, {"region-boundary", "region-exclusive"},
+        {"region-last-dirty-release", "region-exclusive"}, {"region-write-miss-promotion", "region-exclusive"},
+        {"region-reverse-dirty", "region-exclusive"}, {"region-requester-victim", "region-exclusive"},
+        {"dual-private", "dual-exclusive"}, {"dual-split-read", "dual-exclusive"},
+        {"dual-split-write", "dual-exclusive"}, {"dual-split-absent", "dual-exclusive"},
+        {"dual-line-precedence", "dual-exclusive"}, {"dual-release", "dual-exclusive"},
+        {"dual-split-empties", "dual-exclusive"}, {"dual-region-evict", "dual-exclusive"},
+        {"dual-split-victim", "dual-exclusive"}, {"producer-consumer", "dual-exclusive"},
+        {"line-evict", "dual-exclusive"}, {"line-boundary", "dual-exclusive"},
+    };
+    for (const auto& [trace, config_name] : others) {
+        std::ifstream config_file(config_path(config_name));
+        std::ifstream trace_file(std::string("workloads/tests/") + trace + "-v1.trace");
+        CHECK(config_file.is_open() && trace_file.is_open());
+        const auto config = parse_config(config_file);
+        const auto records = parse_trace(trace_file, config);
+        const auto result = replay(config, records);
+        check(result.completed_records == records.size(),
+              std::string(trace) + " on " + config_name + ": incomplete");
+    }
+}
+
+// Region-mode traces have no hand counts in dual mode. They must replay with the
+// byte scoreboard passing, and dual mode sends no REGION-scope probes.
+void region_traces_in_dual_mode() {
+    const std::vector<std::pair<const char*, const char*>> traces{
+        {"region-read-sharing", "region-default"},
+        {"region-collateral-downgrade", "region-default"},
+        {"region-false-invalidation", "region-default"},
+        {"region-upgrade-promotion", "region-default"},
+        {"region-owner-miss", "region-default"},
+        {"region-release", "region-evict"},
+        {"region-table-evict", "region-evict"},
+        {"region-boundary", "region-default"},
+        {"region-last-dirty-release", "region-one-slot"},
+        {"region-write-miss-promotion", "region-default"},
+        {"region-reverse-dirty", "region-default"},
+        {"region-requester-victim", "region-one-entry"},
+    };
+    // Each trace on dual-default, then on its own region geometry in dual mode.
+    for (const auto& [trace, region_config] : traces)
+        for (const char* config_name : {"dual-default", region_config}) {
+            std::ifstream config_file(config_path(config_name));
+            std::ifstream trace_file(std::string("workloads/tests/") + trace + "-v1.trace");
+            CHECK(config_file.is_open() && trace_file.is_open());
+            auto config = parse_config(config_file);
+            config.mode = Mode::Dual;
+            const auto records = parse_trace(trace_file, config);
+            const auto result = replay(config, records);
+            const std::string context = std::string(trace) + " on " + config_name + " in dual mode";
+            check(result.completed_records == records.size(), context + ": incomplete");
+            check(result.counters.false_invalidated_lines == 0, context + ": false invalidation");
+            check(result.counters.collateral_downgraded_lines == 0, context + ": collateral downgrade");
+        }
 }
 
 void replay_replacements() {
@@ -351,9 +654,6 @@ void replay_rejections() {
     // malformed seq 2 is reported first as an input error.
     rejects<InputError>([] { replay(geometry(), {write(0, 0, 1), read(1, 1, 0x1000, 1, 2),
                                                  read(2, 0, 0x1001, 8)}); }, "seq 2");
-    auto unsupported = geometry();
-    unsupported.mode = Mode::Dual;
-    rejects<InputError>([&] { replay(unsupported, {}); }, "line");
     auto invalid = geometry();
     invalid.line_bytes = 48;
     rejects<InputError>([&] { replay(invalid, {}); }, "line_bytes");
@@ -368,7 +668,45 @@ void region_result_json() {
     std::ostringstream out;
     write_result_json(out, config, replay(config, {read(0, 0)}));
     CHECK(out.str().find("\"mode\": \"region\"") != std::string::npos);
-    CHECK(out.str().find("\"measurement_scope\": \"diagnostics_v2\"") != std::string::npos);
+    CHECK(out.str().find("\"measurement_scope\": \"diagnostics_v4\"") != std::string::npos);
+}
+
+// Table-specific counters follow the event's table, and the split counters and
+// split_replacement appear only in dual mode.
+void dual_metrics() {
+    Config config;
+    config.mode = Mode::Dual;
+    config.memory_bytes = 65536;
+    config.line_bytes = 64;
+    config.region_lines = 4;
+    config.agent_count = 2;
+    config.cpu_agents = 1;
+    config.cpu_cache_lines = config.accel_cache_lines = config.cache_ways = 4;
+    config.directory_line_entries = config.directory_line_ways = 1;
+    config.directory_region_entries = config.directory_region_ways = 2;
+    // Agent 0's lines and agent 1's second region are private; agent 1's write to
+    // 0x1000 splits it (line entry, owner transfer); agent 0's read of 0x1140
+    // splits the other region, evicting that line entry as a split replacement.
+    const auto result = replay(config, {write(0, 0, 0x11), write(1, 0, 0x12, 0x1040),
+                                        write(2, 1, 0x22, 0x1100), write(3, 1, 0x23),
+                                        read(4, 0, 0x1140)});
+    const auto& c = result.counters;
+    CHECK(c.peak_region_entries_live == 2 && c.peak_line_entries_live == 1);
+    CHECK(c.line_directory_evictions == 1 && c.region_directory_evictions == 0);
+    CHECK(c.split_line_allocations == 2 && c.split_owner_transfers == 1);
+    CHECK(c.invalidated_lines.split_replacement == 1 && c.dirty_writeback_lines.split_replacement == 1);
+    CHECK(c.invalidated_lines.directory_replacement == 0 && c.dirty_writeback_lines.directory_replacement == 0);
+    CHECK(c.invalidated_lines.coherence == 1 && c.dirty_writeback_lines.coherence == 1);
+    CHECK(c.false_invalidated_lines == 0);
+    std::ostringstream out;
+    write_result_json(out, config, result);
+    CHECK(out.str().find("\"mode\": \"dual\"") != std::string::npos);
+    CHECK(out.str().find("\"split_replacement\": 1") != std::string::npos);
+    CHECK(out.str().find("\"split_owner_transfers\": 1,\n") != std::string::npos);
+    // A line-mode run reports only the line table and no split activity.
+    const auto line = replay(geometry(), {write(0, 0, 1), read(1, 1)}).counters;
+    CHECK(line.peak_line_entries_live == 1 && line.peak_region_entries_live == 0);
+    CHECK(line.region_directory_evictions == 0 && line.split_line_allocations == 0);
 }
 
 void shared_metrics() {
@@ -382,20 +720,20 @@ void shared_metrics() {
     auto config = geometry(2, 1);
     // Two holders evicted together still cost one directory entry.
     auto c = replay(config, {read(0, 0), read(1, 1), read(2, 1, 0x1040)}).counters;
-    CHECK(json(config, c).find("\"directory_evictions\": 1") != std::string::npos);
-    CHECK(json(config, c).find("\"peak_entries_live\": 1") != std::string::npos);
+    CHECK(json(config, c).find("\"line_directory_evictions\": 1") != std::string::npos);
+    CHECK(json(config, c).find("\"peak_line_entries_live\": 1") != std::string::npos);
     // A release frees the old entry; allocating another is not an eviction.
     c = replay(geometry(1, 2), {write(0, 0, 1), read(1, 0, 0x1040)}).counters;
-    CHECK(json(config, c).find("\"directory_evictions\": 0") != std::string::npos);
-    CHECK(json(config, c).find("\"peak_entries_live\": 1") != std::string::npos);
-    Metrics metrics;
+    CHECK(json(config, c).find("\"line_directory_evictions\": 0") != std::string::npos);
+    CHECK(json(config, c).find("\"peak_line_entries_live\": 1") != std::string::npos);
+    Metrics metrics(config);
     CoherenceModel model(config);
     metrics.observe(model.apply(read(0, 0)));
     metrics.reset();
-    CHECK(json(config, metrics.counters()).find("\"peak_entries_live\": 0") != std::string::npos);
+    CHECK(json(config, metrics.counters()).find("\"peak_line_entries_live\": 0") != std::string::npos);
     model.reset();
     metrics.observe(model.apply(read(0, 0)));
-    CHECK(json(config, metrics.counters()).find("\"peak_entries_live\": 1") != std::string::npos);
+    CHECK(json(config, metrics.counters()).find("\"peak_line_entries_live\": 1") != std::string::npos);
 
     config.mode = Mode::Region;
     // Only one of the two downgraded lines is the target, even with a byte offset.
@@ -405,7 +743,7 @@ void shared_metrics() {
     CHECK(json(config, c).find("\"collateral_downgraded_lines\": 1") != std::string::npos);
     CHECK(json(config, c).find("\"false_invalidated_lines\": 2") != std::string::npos);
     // Directory replacement with non-target lines is excluded from both subsets.
-    config.directory_region_entries = 1;
+    config.directory_region_entries = config.directory_region_ways = 1;
     c = replay(config, {write(0, 0, 1), write(1, 0, 2, 0x1040), read(2, 1, 0x1100)}).counters;
     CHECK(c.invalidated_lines.directory_replacement == 2);
     CHECK(json(config, c).find("\"false_invalidated_lines\": 0") != std::string::npos);
@@ -417,23 +755,37 @@ void result_json() {
     std::ifstream trace_file("workloads/tests/producer-consumer-v1.trace");
     const auto config = parse_config(config_file);
     std::ostringstream out;
-    write_result_json(out, config, replay(config, parse_trace(trace_file, config)));
-    CHECK(out.str() ==
+    const auto replayed = replay(config, parse_trace(trace_file, config));
+    write_result_json(out, config, replayed);
+    // The diagnostics_v3 counters and the first traffic entry; the rest of the
+    // traffic is checked by traffic-traces, and the link totals end the result.
+    const std::string start =
         "{\n"
         "  \"schema_version\": 1,\n"
         "  \"status\": \"success\",\n"
         "  \"backend\": \"model\",\n"
         "  \"mode\": \"line\",\n"
-        "  \"measurement_scope\": \"diagnostics_v2\",\n"
+        "  \"measurement_scope\": \"diagnostics_v4\",\n"
         "  \"completed_records\": 7,\n"
         "  \"configuration\": {\n"
         "    \"mode\": \"line\",\n"
         "    \"memory_bytes\": 65536,\n"
         "    \"line_bytes\": 64,\n"
         "    \"region_lines\": 4,\n"
-        "    \"cache_lines_per_agent\": 8,\n"
+        "    \"agent_count\": 2,\n"
+        "    \"cpu_agents\": 1,\n"
+        "    \"cpu_cache_lines\": 8,\n"
+        "    \"accel_cache_lines\": 8,\n"
+        "    \"cache_ways\": 8,\n"
         "    \"directory_line_entries\": 16,\n"
+        "    \"directory_line_ways\": 16,\n"
         "    \"directory_region_entries\": 4,\n"
+        "    \"directory_region_ways\": 4,\n"
+        "    \"replacement\": \"round_robin\",\n"
+        "    \"read_grant\": \"shared\",\n"
+        "    \"dirty_transfer\": \"memory\",\n"
+        "    \"upgrade_grant\": \"data\",\n"
+        "    \"clean_eviction\": \"notify\",\n"
         "    \"seed\": 0\n"
         "  },\n"
         "  \"counters\": {\n"
@@ -452,19 +804,88 @@ void result_json() {
         "    \"invalidated_lines\": {\n"
         "      \"coherence\": 1,\n"
         "      \"cache_replacement\": 0,\n"
-        "      \"directory_replacement\": 0\n"
+        "      \"directory_replacement\": 0,\n"
+        "      \"split_replacement\": 0,\n"
+        "      \"software\": 0\n"
         "    },\n"
         "    \"dirty_writeback_lines\": {\n"
         "      \"coherence\": 2,\n"
         "      \"cache_replacement\": 0,\n"
-        "      \"directory_replacement\": 0\n"
+        "      \"directory_replacement\": 0,\n"
+        "      \"split_replacement\": 0,\n"
+        "      \"software\": 0\n"
         "    },\n"
         "    \"false_invalidated_lines\": 0,\n"
         "    \"collateral_downgraded_lines\": 0,\n"
-        "    \"directory_evictions\": 0,\n"
-        "    \"peak_entries_live\": 1\n"
+        "    \"line_directory_evictions\": 0,\n"
+        "    \"region_directory_evictions\": 0,\n"
+        "    \"peak_line_entries_live\": 1,\n"
+        "    \"peak_region_entries_live\": 0,\n"
+        "    \"split_line_allocations\": 0,\n"
+        "    \"split_owner_transfers\": 0,\n"
+        "    \"forwarded_lines\": 0,\n"
+        "    \"permission_only_grants\": 0,\n"
+        "    \"silent_evictions\": 0,\n"
+        "    \"empty_probe_targets\": 0,\n"
+        "    \"traffic_by_opcode\": {\n"
+        "      \"GetS\": {\n"
+        "        \"coherence\": {\n"
+        "          \"messages\": 2,\n"
+        "          \"control_bytes\": 20,\n"
+        "          \"payload_bytes\": 0,\n"
+        "          \"logical_bytes\": 20\n"
+        "        },\n"
+        "        \"cache_replacement\": {\n";
+    const std::string end =
+        "    \"traffic_by_link\": {\n"
+        "      \"cache_to_directory\": {\n"
+        "        \"messages\": 13,\n"
+        "        \"control_bytes\": 130,\n"
+        "        \"payload_bytes\": 128,\n"
+        "        \"logical_bytes\": 258\n"
+        "      },\n"
+        "      \"directory_to_cache\": {\n"
+        "        \"messages\": 11,\n"
+        "        \"control_bytes\": 110,\n"
+        "        \"payload_bytes\": 256,\n"
+        "        \"logical_bytes\": 366\n"
+        "      },\n"
+        "      \"cache_to_cache\": {\n"
+        "        \"messages\": 0,\n"
+        "        \"control_bytes\": 0,\n"
+        "        \"payload_bytes\": 0,\n"
+        "        \"logical_bytes\": 0\n"
+        "      },\n"
+        "      \"directory_to_memory\": {\n"
+        "        \"messages\": 6,\n"
+        "        \"control_bytes\": 60,\n"
+        "        \"payload_bytes\": 128,\n"
+        "        \"logical_bytes\": 188\n"
+        "      },\n"
+        "      \"memory_to_directory\": {\n"
+        "        \"messages\": 6,\n"
+        "        \"control_bytes\": 60,\n"
+        "        \"payload_bytes\": 256,\n"
+        "        \"logical_bytes\": 316\n"
+        "      }\n"
+        "    }\n"
         "  }\n"
-        "}\n");
+        "}\n";
+    const auto text = out.str();
+    CHECK(text.compare(0, start.size(), start) == 0);
+    CHECK(text.size() > end.size() && text.compare(text.size() - end.size(), end.size(), end) == 0);
+    // An RTL result is the same object with backend rtl and an rtl object
+    // after the counters.
+    const RtlRun rtl{1, 2, 3};
+    std::ostringstream rtl_out;
+    write_result_json(rtl_out, config, replayed, &rtl);
+    auto rtl_expected = text;
+    const std::string backend = "\"backend\": \"model\"";
+    rtl_expected.replace(rtl_expected.find(backend), backend.size(), "\"backend\": \"rtl\"");
+    rtl_expected.replace(rtl_expected.rfind("\n}"), 2,
+                         ",\n  \"rtl\": {\n    \"fairness_bound_cycles\": 1,\n    \"watchdog_cycles\": 2,\n"
+                         "    \"simulation_seed\": 3\n  }\n}");
+    CHECK(rtl_out.str() == rtl_expected);
     // Full 64-bit counters and the seed are written as exact decimal integers.
     ReplayResult big;
     big.counters.read_ops = 18446744073709551615ULL;
@@ -474,6 +895,126 @@ void result_json() {
     write_result_json(wide, seeded, big);
     CHECK(wide.str().find("\"read_ops\": 18446744073709551615,") != std::string::npos);
     CHECK(wide.str().find("\"seed\": 4294967295\n") != std::string::npos);
+}
+
+// Hand-derived traffic from workloads/tests/README.md (Traffic), made before
+// running the model. Each row is messages, control, payload and logical bytes;
+// rows not listed and the four v4 scalars are 0.
+void traffic_trace_replay() {
+    struct Row {
+        const char* path;
+        std::uint64_t messages, control_bytes, payload_bytes, logical_bytes;
+    };
+    struct Case {
+        const char* trace;
+        const char* config;
+        std::vector<Row> rows;
+    };
+    const std::vector<Case> cases{
+        {"producer-consumer", "default", {
+            {"traffic_by_opcode.GetS.coherence", 2, 20, 0, 20},
+            {"traffic_by_opcode.GetM.coherence", 2, 20, 0, 20},
+            {"traffic_by_opcode.GrantS.coherence", 2, 20, 128, 148},
+            {"traffic_by_opcode.GrantM.coherence", 2, 20, 128, 148},
+            {"traffic_by_opcode.ProbeS.coherence", 2, 20, 0, 20},
+            {"traffic_by_opcode.ProbeI.coherence", 1, 10, 0, 10},
+            {"traffic_by_opcode.ProbeData.coherence", 2, 20, 128, 148},
+            {"traffic_by_opcode.ProbeDone.coherence", 3, 30, 0, 30},
+            {"traffic_by_opcode.Commit.coherence", 4, 40, 0, 40},
+            {"traffic_by_opcode.CommitAck.coherence", 4, 40, 0, 40},
+            {"traffic_by_opcode.MemRead.coherence", 4, 40, 0, 40},
+            {"traffic_by_opcode.MemWrite.coherence", 2, 20, 128, 148},
+            {"traffic_by_opcode.MemData.coherence", 4, 40, 256, 296},
+            {"traffic_by_opcode.MemAck.coherence", 2, 20, 0, 20},
+            {"traffic_by_link.cache_to_directory", 13, 130, 128, 258},
+            {"traffic_by_link.directory_to_cache", 11, 110, 256, 366},
+            {"traffic_by_link.directory_to_memory", 6, 60, 128, 188},
+            {"traffic_by_link.memory_to_directory", 6, 60, 256, 316}}},
+        {"region-table-evict", "region-evict", {
+            {"traffic_by_opcode.GetS.coherence", 4, 40, 0, 40},
+            {"traffic_by_opcode.GetM.coherence", 1, 10, 0, 10},
+            {"traffic_by_opcode.GrantS.coherence", 3, 30, 192, 222},
+            {"traffic_by_opcode.GrantM.coherence", 2, 20, 128, 148},
+            {"traffic_by_opcode.Commit.coherence", 5, 50, 0, 50},
+            {"traffic_by_opcode.CommitAck.coherence", 5, 50, 0, 50},
+            {"traffic_by_opcode.MemRead.coherence", 5, 50, 0, 50},
+            {"traffic_by_opcode.MemData.coherence", 5, 50, 320, 370},
+            {"traffic_by_opcode.ProbeI.directory_replacement", 2, 20, 0, 20},
+            {"traffic_by_opcode.ProbeData.directory_replacement", 1, 10, 64, 74},
+            {"traffic_by_opcode.ProbeDone.directory_replacement", 2, 20, 0, 20},
+            {"traffic_by_opcode.MemWrite.directory_replacement", 1, 10, 64, 74},
+            {"traffic_by_opcode.MemAck.directory_replacement", 1, 10, 0, 10},
+            {"traffic_by_link.cache_to_directory", 13, 130, 64, 194},
+            {"traffic_by_link.directory_to_cache", 12, 120, 320, 440},
+            {"traffic_by_link.directory_to_memory", 6, 60, 64, 124},
+            {"traffic_by_link.memory_to_directory", 6, 60, 320, 380}}},
+        {"dual-split-victim", "dual-small-l", {
+            {"traffic_by_opcode.GetS.coherence", 2, 20, 0, 20},
+            {"traffic_by_opcode.GetM.coherence", 3, 30, 0, 30},
+            {"traffic_by_opcode.GrantS.coherence", 1, 10, 64, 74},
+            {"traffic_by_opcode.GrantM.coherence", 4, 40, 256, 296},
+            {"traffic_by_opcode.ProbeS.coherence", 1, 10, 0, 10},
+            {"traffic_by_opcode.ProbeI.coherence", 1, 10, 0, 10},
+            {"traffic_by_opcode.ProbeData.coherence", 2, 20, 128, 148},
+            {"traffic_by_opcode.ProbeDone.coherence", 2, 20, 0, 20},
+            {"traffic_by_opcode.Commit.coherence", 5, 50, 0, 50},
+            {"traffic_by_opcode.CommitAck.coherence", 5, 50, 0, 50},
+            {"traffic_by_opcode.MemRead.coherence", 5, 50, 0, 50},
+            {"traffic_by_opcode.MemWrite.coherence", 2, 20, 128, 148},
+            {"traffic_by_opcode.MemData.coherence", 5, 50, 320, 370},
+            {"traffic_by_opcode.MemAck.coherence", 2, 20, 0, 20},
+            {"traffic_by_opcode.ProbeI.split_replacement", 1, 10, 0, 10},
+            {"traffic_by_opcode.ProbeData.split_replacement", 1, 10, 64, 74},
+            {"traffic_by_opcode.ProbeDone.split_replacement", 1, 10, 0, 10},
+            {"traffic_by_opcode.MemWrite.split_replacement", 1, 10, 64, 74},
+            {"traffic_by_opcode.MemAck.split_replacement", 1, 10, 0, 10},
+            {"traffic_by_link.cache_to_directory", 16, 160, 192, 352},
+            {"traffic_by_link.directory_to_cache", 13, 130, 320, 450},
+            {"traffic_by_link.directory_to_memory", 8, 80, 192, 272},
+            {"traffic_by_link.memory_to_directory", 8, 80, 320, 400}}},
+        {"dual-release", "dual-one-slot", {
+            {"traffic_by_opcode.GetS.coherence", 2, 20, 0, 20},
+            {"traffic_by_opcode.GetM.coherence", 1, 10, 0, 10},
+            {"traffic_by_opcode.GrantM.coherence", 3, 30, 192, 222},
+            {"traffic_by_opcode.Commit.coherence", 3, 30, 0, 30},
+            {"traffic_by_opcode.CommitAck.coherence", 3, 30, 0, 30},
+            {"traffic_by_opcode.MemRead.coherence", 3, 30, 0, 30},
+            {"traffic_by_opcode.MemData.coherence", 3, 30, 192, 222},
+            {"traffic_by_opcode.PutM.cache_replacement", 1, 10, 64, 74},
+            {"traffic_by_opcode.ReleaseAck.cache_replacement", 1, 10, 0, 10},
+            {"traffic_by_opcode.MemWrite.cache_replacement", 1, 10, 64, 74},
+            {"traffic_by_opcode.MemAck.cache_replacement", 1, 10, 0, 10},
+            {"traffic_by_link.cache_to_directory", 7, 70, 64, 134},
+            {"traffic_by_link.directory_to_cache", 7, 70, 192, 262},
+            {"traffic_by_link.directory_to_memory", 4, 40, 64, 104},
+            {"traffic_by_link.memory_to_directory", 4, 40, 192, 232}}},
+    };
+    for (const auto& test : cases) {
+        std::ifstream config_file(config_path(test.config));
+        std::ifstream trace_file(std::string("workloads/tests/") + test.trace + "-v1.trace");
+        CHECK(config_file.is_open() && trace_file.is_open());
+        const auto config = parse_config(config_file);
+        const auto result = replay(config, parse_trace(trace_file, config));
+        const std::string context = std::string(test.trace) + " on " + test.config;
+        std::map<std::string, std::uint64_t> expected;
+        for (const auto& row : test.rows) {
+            const std::string path = row.path;
+            expected[path + ".messages"] = row.messages;
+            expected[path + ".control_bytes"] = row.control_bytes;
+            expected[path + ".payload_bytes"] = row.payload_bytes;
+            expected[path + ".logical_bytes"] = row.logical_bytes;
+        }
+        std::size_t listed = 0;
+        for (const auto& [path, value] : v4_counter_values(result.v4_counters)) {
+            const auto found = expected.find(path);
+            const auto want = found == expected.end() ? 0 : found->second;
+            listed += found != expected.end();
+            check(value == want, context + " " + path + ": expected " + std::to_string(want) +
+                  ", got " + std::to_string(value));
+        }
+        check(listed == expected.size(), context + ": a listed row is not a result path");
+        check_traffic_totals(config, result, context);
+    }
 }
 
 // ---- Directed regression ----------------------------------------------------
@@ -621,9 +1162,9 @@ Checked checked(const Config& config, std::vector<TraceRecord> records) {
     for (std::size_t i = 0; i < records.size(); ++i) records[i].seq = static_cast<std::uint32_t>(i);
     CoherenceModel model(config);
     ByteScoreboard board(config);
-    Metrics metrics;
+    Metrics metrics(config);
     Checked run;
-    std::array<std::uint32_t, agent_count> ids{};
+    std::vector<std::uint32_t> ids(config.agent_count);
     for (const auto& record : records) {
         const auto before = run.states.empty() ? model.snapshot() : run.states.back();
         auto result = model.apply(record);
@@ -641,7 +1182,10 @@ Checked checked(const Config& config, std::vector<TraceRecord> records) {
         run.states.push_back(std::move(state));
     }
     run.counters = metrics.counters();
-    check(fields(replay(config, records).counters) == fields(run.counters), "replay() disagrees");
+    const auto replayed = replay(config, records);
+    check(fields(replayed.counters) == fields(run.counters), "replay() disagrees");
+    check(v4_counter_values(replayed.v4_counters) == v4_counter_values(metrics.v4_counters()),
+          "replay() traffic disagrees");
     return run;
 }
 
@@ -705,7 +1249,8 @@ void directed_transitions() {
         write(0, 0, 0xbbbbbbbbbbbbbbbbULL, L(2)),
         read(0, 1, L(1), 8, 0xaaaaaaaaaaaaaaaaULL), read(0, 0, L(2), 8, 0xbbbbbbbbbbbbbbbbULL)});
     CHECK((fields(run.counters) ==
-           std::vector<std::uint64_t>{7, 7, 0, 3, 2, 7, 2, 9, 0, 9, 3, 2, 3, 0, 0, 3, 0, 0, 0, 0, 0, 3}));
+           std::vector<std::uint64_t>{7, 7, 0, 3, 2, 7, 2, 9, 0, 9, 3, 2, 3, 0, 0, 0, 3, 0, 0, 0,
+                                      0, 0, 0, 0, 3, 0, 0, 0}));
     CHECK(count(run.steps[3], EventKind::ProbeI) == 1 && count(run.steps[3], EventKind::ProbeData) == 0);
     CHECK(first(run.steps[5], EventKind::ProbeS).agent == 0 && count(run.steps[5], EventKind::Downgrade) == 1);
     CHECK(count(run.steps[7], EventKind::ProbeData) == 1 && count(run.steps[7], EventKind::Invalidate) == 1);
@@ -727,7 +1272,8 @@ void directed_evictions() {
         read(0, 0, L(0), 8, 0x0123456789abcdefULL), // dirty PutM of L1
         read(0, 1, L(1), 8, 0x5555555555555555ULL)});
     CHECK((fields(run.counters) ==
-           std::vector<std::uint64_t>{5, 2, 0, 0, 0, 6, 1, 7, 4, 7, 2, 1, 0, 4, 0, 1, 1, 0, 0, 0, 0, 2}));
+           std::vector<std::uint64_t>{5, 2, 0, 0, 0, 6, 1, 7, 4, 7, 2, 1, 0, 4, 0, 0, 1, 1, 0, 0,
+                                      0, 0, 0, 0, 2, 0, 0, 0}));
     CHECK(entry(run.states[2], L(0))->mask == 2 && entry(run.states[2], L(0))->state == DirectoryState::S);
     CHECK(entry(run.states[3], L(0)) == nullptr);
     CHECK(count(run.steps[2], EventKind::PutS) == 1 && count(run.steps[2], EventKind::MemWrite) == 0);
@@ -744,7 +1290,8 @@ void directed_directory() {
         read(0, 1, L(1), 8, 0x7777777777777777ULL),   // dirty data survived replacement
         read(0, 0, L(2), 8, 0x9999999999999999ULL)});
     CHECK((fields(run.counters) ==
-           std::vector<std::uint64_t>{4, 2, 0, 0, 0, 6, 0, 6, 0, 6, 2, 0, 0, 0, 5, 0, 0, 2, 0, 0, 4, 1}));
+           std::vector<std::uint64_t>{4, 2, 0, 0, 0, 6, 0, 6, 0, 6, 2, 0, 0, 0, 5, 0, 0, 0, 2, 0,
+                                      0, 0, 4, 0, 1, 0, 0, 0}));
     // Victim probes name the victim line and carry the triggering demand's key.
     std::vector<std::uint32_t> holders;
     for (const auto& e : run.steps[2].events)
@@ -783,15 +1330,15 @@ void directed_pointers() {
         read(0, 0, L(1)), write(0, 0, 1, L(1)), write(0, 1, 2, L(2)),
         read(0, 0, L(4)), read(0, 0, L(5)), read(0, 0, L(6))});
     const auto slot = [&](std::size_t step, std::size_t index) { return run.states[step].caches[0].slots[index]; };
-    CHECK(run.states[2].caches[0].next_slot == 0);
+    CHECK(run.states[2].caches[0].replacement.next_way[0] == 0);
     CHECK(first(run.steps[3], EventKind::PutS).line == L(0) && slot(3, 0).line == L(3));
-    for (const auto step : {3, 4, 5, 6}) CHECK(run.states[step].caches[0].next_slot == 1);
-    for (const auto step : {4, 5, 6}) CHECK(run.states[step].directory_next_slot == run.states[3].directory_next_slot);
+    for (const auto step : {3, 4, 5, 6}) CHECK(run.states[step].caches[0].replacement.next_way[0] == 1);
+    for (const auto step : {4, 5, 6}) CHECK(run.states[step].directory_replacement.next_way[0] == run.states[3].directory_replacement.next_way[0]);
     CHECK(slot(6, 2).state == CacheState::I);
     CHECK(count(run.steps[7], EventKind::PutS) == 0 && slot(7, 2).line == L(4));
-    CHECK(run.states[7].caches[0].next_slot == 0);
-    CHECK(first(run.steps[8], EventKind::PutS).line == L(3) && run.states[8].caches[0].next_slot == 1);
-    CHECK(first(run.steps[9], EventKind::PutM).line == L(1) && run.states[9].caches[0].next_slot == 2);
+    CHECK(run.states[7].caches[0].replacement.next_way[0] == 0);
+    CHECK(first(run.steps[8], EventKind::PutS).line == L(3) && run.states[8].caches[0].replacement.next_way[0] == 1);
+    CHECK(first(run.steps[9], EventKind::PutM).line == L(1) && run.states[9].caches[0].replacement.next_way[0] == 2);
 
     // Two cache holes, at slots 0 and 2, with the pointer at 1 (valid). The scan
     // starts at the pointer, so slot 2 wins; a scan from slot 0 would not.
@@ -799,7 +1346,7 @@ void directed_pointers() {
         read(0, 0, L(0)), read(0, 0, L(1)), read(0, 0, L(2)), read(0, 0, L(3)),
         write(0, 1, 3, L(3)), write(0, 1, 2, L(2)), read(0, 0, L(4))});
     CHECK(slot(5, 0).state == CacheState::I && slot(5, 1).state != CacheState::I);
-    CHECK(slot(5, 2).state == CacheState::I && run.states[5].caches[0].next_slot == 1);
+    CHECK(slot(5, 2).state == CacheState::I && run.states[5].caches[0].replacement.next_way[0] == 1);
     CHECK(count(run.steps[6], EventKind::PutS) == 0 && slot(6, 2).line == L(4));
     CHECK(slot(6, 0).state == CacheState::I);
 
@@ -807,20 +1354,20 @@ void directed_pointers() {
     run = checked(geometry(4, 2), {
         read(0, 0, L(0)), read(0, 0, L(1)), read(0, 0, L(2)), read(0, 0, L(1)),
         read(0, 1, L(1)), read(0, 0, L(3)), read(0, 0, L(1), 8, 0)});
-    CHECK(run.states[1].directory_next_slot == 0);
+    CHECK(run.states[1].directory_replacement.next_way[0] == 0);
     CHECK(first(run.steps[2], EventKind::ProbeI).line == L(0) && run.states[2].directory[0].base == L(2));
-    for (const auto step : {2, 3, 4}) CHECK(run.states[step].directory_next_slot == 1);
+    for (const auto step : {2, 3, 4}) CHECK(run.states[step].directory_replacement.next_way[0] == 1);
     CHECK(count(run.steps[5], EventKind::ProbeI) == 2 && run.states[5].directory[1].base == L(3));
-    CHECK(run.states[5].directory_next_slot == 0 && run.states[6].directory[0].base == L(1));
+    CHECK(run.states[5].directory_replacement.next_way[0] == 0 && run.states[6].directory[0].base == L(1));
 
     // Directory holes from releases: the scan takes the first invalid slot.
     run = checked(geometry(1, 3), {
         read(0, 0, L(0)), read(0, 1, L(1)), read(0, 1, L(2)), read(0, 1, L(3)), read(0, 1, L(4))});
     const auto& d = run.states[3].directory;
     CHECK(d[0].base == L(0) && d[1].valid && d[1].base == L(3) && !d[2].valid);
-    CHECK(run.states[3].directory_next_slot == 2);
+    CHECK(run.states[3].directory_replacement.next_way[0] == 2);
     CHECK(run.states[4].directory[2].base == L(4) && !run.states[4].directory[1].valid);
-    CHECK(run.states[4].directory_next_slot == 0);
+    CHECK(run.states[4].directory_replacement.next_way[0] == 0);
 }
 
 void directed_eof() {
@@ -836,6 +1383,625 @@ void directed_eof() {
     CHECK(checked(config, parse_trace(trace_file, config)).counters.memory_line_reads == 4);
 }
 
+// Hand-derived counts from workloads/tests/README.md (Agents, sets and
+// replacement), made before running the model, plus the events that show each
+// victim and the probe order. Counter order is the shared diagnostics_v3 field order.
+void sets_trace_replay() {
+    struct Events {
+        std::size_t seq;
+        EventKind kind;
+        std::vector<std::pair<std::uint32_t, std::uint64_t>> agent_lines; // Every such event, in order.
+    };
+    struct Case {
+        const char* trace;
+        const char* config;
+        std::uint64_t accel_cache_lines; // 0 keeps the config's value.
+        Counters expected;
+        std::vector<Events> events;
+    };
+    const Events sharers{3, EventKind::ProbeI, {{0, 0x1000}, {1, 0x1000}, {3, 0x1000}}};
+    const Events rr_cache{3, EventKind::PutS, {{0, 0x1000}}};
+    const Events plru_cache{3, EventKind::PutS, {{0, 0x1100}}};
+    const std::vector<Case> cases{
+        {"three-sharers", "line-sets-a4", 0,
+         {4, 1, 0, 0, 0, 5, 0, 5, 0, 5, 1, 1, {3, 0, 0, 0}, {1, 0, 0, 0}, 0, 0, 0, 0, 1, 0, 0, 0}, {sharers}},
+        {"three-sharers", "region-sets-a4", 0,
+         {4, 1, 0, 0, 0, 5, 0, 5, 0, 5, 1, 1, {3, 0, 0, 0}, {1, 0, 0, 0}, 0, 0, 0, 0, 0, 1, 0, 0}, {sharers}},
+        {"three-sharers", "dual-sets-a4", 0,
+         {4, 1, 0, 0, 0, 5, 0, 5, 0, 5, 1, 2, {3, 0, 0, 0}, {1, 0, 0, 0}, 0, 0, 0, 0, 1, 1, 1, 1}, {sharers}},
+        {"line-sets-conflict", "line-sets-rr", 0,
+         {9, 0, 0, 1, 0, 8, 0, 8, 2, 8, 0, 0, {0, 2, 2, 0}, {0, 0, 0, 0}, 0, 0, 1, 0, 4, 0, 0, 0},
+         {rr_cache, {8, EventKind::ProbeI, {{0, 0x1040}, {1, 0x1040}}}}},
+        {"line-sets-conflict", "line-sets-plru", 0,
+         {9, 0, 0, 2, 0, 7, 0, 7, 1, 7, 0, 0, {0, 1, 1, 0}, {0, 0, 0, 0}, 0, 0, 1, 0, 4, 0, 0, 0},
+         {plru_cache, {8, EventKind::ProbeI, {{0, 0x1140}}}}},
+        {"region-sets-conflict", "region-sets-rr", 0,
+         {9, 0, 0, 1, 0, 8, 0, 8, 2, 8, 0, 0, {0, 2, 2, 0}, {0, 0, 0, 0}, 0, 0, 0, 1, 0, 4, 0, 0},
+         {rr_cache, {8, EventKind::ProbeI, {{1, 0x1300}}},
+          {8, EventKind::Invalidate, {{1, 0x1300}, {1, 0x1340}}}}},
+        {"region-sets-conflict", "region-sets-plru", 0,
+         {9, 0, 0, 2, 0, 7, 0, 7, 1, 7, 0, 0, {0, 1, 1, 0}, {0, 0, 0, 0}, 0, 0, 0, 1, 0, 4, 0, 0},
+         {plru_cache, {8, EventKind::ProbeI, {{0, 0x1500}}}}},
+        {"dual-sets-conflict", "dual-sets-rr", 0,
+         {13, 0, 0, 1, 0, 12, 0, 12, 2, 12, 0, 0, {0, 2, 2, 2}, {0, 0, 0, 0}, 0, 0, 1, 1, 2, 4, 3, 0},
+         {rr_cache, {8, EventKind::ProbeI, {{1, 0x1300}, {1, 0x1340}}},
+          {12, EventKind::ProbeI, {{0, 0x1080}, {1, 0x1080}}}}},
+        {"dual-sets-conflict", "dual-sets-plru", 0,
+         {13, 0, 0, 2, 0, 11, 0, 11, 1, 11, 0, 0, {0, 1, 1, 1}, {0, 0, 0, 0}, 0, 0, 1, 1, 2, 4, 3, 0},
+         {plru_cache, {8, EventKind::ProbeI, {{0, 0x1540}}}, {12, EventKind::ProbeI, {{1, 0x1280}}}}},
+        {"cache-sizes", "line-cache-sizes", 0,
+         {8, 0, 0, 1, 0, 7, 0, 7, 2, 7, 0, 0, {0, 2, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 3, 0, 0, 0},
+         {{7, EventKind::ReadHit, {{1, 0x1000}}}}},
+        // The same trace with equal cache sizes: the accel repeats the CPU's misses.
+        {"cache-sizes", "line-cache-sizes", 2,
+         {8, 0, 0, 0, 0, 8, 0, 8, 4, 8, 0, 0, {0, 4, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 3, 0, 0, 0},
+         {{6, EventKind::PutS, {{1, 0x1000}}}, {7, EventKind::PutS, {{1, 0x1040}}}}},
+    };
+    for (const auto& test : cases) {
+        std::ifstream config_file(config_path(test.config));
+        std::ifstream trace_file(std::string("workloads/tests/") + test.trace + "-v1.trace");
+        CHECK(config_file.is_open() && trace_file.is_open());
+        auto config = parse_config(config_file);
+        if (test.accel_cache_lines != 0) config.accel_cache_lines = test.accel_cache_lines;
+        const auto records = parse_trace(trace_file, config);
+        const std::string context = std::string(test.trace) + " on " + test.config +
+            (test.accel_cache_lines != 0 ? " with accel_cache_lines " + std::to_string(test.accel_cache_lines) : "");
+        CoherenceModel model(config);
+        ByteScoreboard board(config);
+        Metrics metrics(config);
+        std::vector<StepResult> steps;
+        for (const auto& record : records) {
+            steps.push_back(model.apply(record));
+            board.observe(record, steps.back(), model.snapshot());
+            metrics.observe(steps.back());
+        }
+        const auto actual = counter_values(metrics.counters());
+        const auto expected = counter_values(test.expected);
+        CHECK(actual.size() == expected.size());
+        for (std::size_t i = 0; i < expected.size(); ++i)
+            check(actual[i] == expected[i], context + " " + expected[i].first + ": expected " +
+                  std::to_string(expected[i].second) + ", got " + std::to_string(actual[i].second));
+        const auto replayed = replay(config, records);
+        CHECK(fields(replayed.counters) == fields(metrics.counters()));
+        check_traffic_totals(config, replayed, context);
+        for (const auto& want : test.events) {
+            std::vector<std::pair<std::uint32_t, std::uint64_t>> got;
+            for (const auto& e : steps.at(want.seq).events)
+                if (e.kind == want.kind) got.emplace_back(e.agent, e.line);
+            check(got == want.agent_lines, context + ": events of seq " + std::to_string(want.seq));
+        }
+        if (config.mode == Mode::Line) checked(config, records); // Also the line-mode event order.
+    }
+}
+
+// Hand-derived counts from workloads/tests/README.md (Protocol options), made
+// before running the model. A traffic row is messages and payload bytes; control
+// bytes are 10 per message. Counters and traffic entries not listed are 0.
+void option_trace_replay() {
+    struct Row {
+        const char* path;
+        std::uint64_t messages, payload_bytes;
+    };
+    struct Case {
+        const char* trace;
+        const char* config;
+        bool exclusive; // Sets read_grant: exclusive in code.
+        Counters expected;
+        std::uint64_t forwarded, permission_only, silent, empty_probes;
+        std::vector<Row> rows;
+    };
+    const std::vector<Row> forward_rows{
+        {"traffic_by_opcode.GetS.coherence", 1, 0}, {"traffic_by_opcode.GetM.coherence", 2, 0},
+        {"traffic_by_opcode.GrantM.coherence", 1, 64}, {"traffic_by_opcode.ProbeS.coherence", 1, 0},
+        {"traffic_by_opcode.ProbeI.coherence", 1, 0}, {"traffic_by_opcode.ProbeData.coherence", 1, 64},
+        {"traffic_by_opcode.ProbeDone.coherence", 2, 0}, {"traffic_by_opcode.FwdData.coherence", 2, 128},
+        {"traffic_by_opcode.Commit.coherence", 3, 0}, {"traffic_by_opcode.CommitAck.coherence", 3, 0},
+        {"traffic_by_opcode.MemRead.coherence", 1, 0}, {"traffic_by_opcode.MemData.coherence", 1, 64},
+        {"traffic_by_opcode.MemWrite.coherence", 1, 64}, {"traffic_by_opcode.MemAck.coherence", 1, 0},
+        {"traffic_by_link.cache_to_directory", 9, 64}, {"traffic_by_link.directory_to_cache", 6, 64},
+        {"traffic_by_link.cache_to_cache", 2, 128}, {"traffic_by_link.directory_to_memory", 2, 64},
+        {"traffic_by_link.memory_to_directory", 2, 64}};
+    // forward-scope in line mode with read_grant exclusive and in dual mode:
+    // D's clean M holder is probed but does not forward.
+    const std::vector<Row> clean_holder_rows{
+        {"traffic_by_opcode.GetS.coherence", 3, 0}, {"traffic_by_opcode.GetM.coherence", 3, 0},
+        {"traffic_by_opcode.GrantS.coherence", 1, 64}, {"traffic_by_opcode.GrantM.coherence", 4, 256},
+        {"traffic_by_opcode.ProbeS.coherence", 2, 0}, {"traffic_by_opcode.ProbeData.coherence", 1, 64},
+        {"traffic_by_opcode.ProbeDone.coherence", 2, 0}, {"traffic_by_opcode.FwdData.coherence", 1, 64},
+        {"traffic_by_opcode.Commit.coherence", 6, 0}, {"traffic_by_opcode.CommitAck.coherence", 6, 0},
+        {"traffic_by_opcode.MemRead.coherence", 5, 0}, {"traffic_by_opcode.MemData.coherence", 5, 320},
+        {"traffic_by_opcode.MemWrite.coherence", 1, 64}, {"traffic_by_opcode.MemAck.coherence", 1, 0},
+        {"traffic_by_link.cache_to_directory", 15, 64}, {"traffic_by_link.directory_to_cache", 13, 320},
+        {"traffic_by_link.cache_to_cache", 1, 64}, {"traffic_by_link.directory_to_memory", 6, 64},
+        {"traffic_by_link.memory_to_directory", 6, 320}};
+    const std::vector<Row> silent_rows{
+        {"traffic_by_opcode.GetS.coherence", 4, 0}, {"traffic_by_opcode.GetM.coherence", 2, 0},
+        {"traffic_by_opcode.GrantS.coherence", 4, 256}, {"traffic_by_opcode.GrantM.coherence", 2, 128},
+        {"traffic_by_opcode.ProbeI.coherence", 1, 0}, {"traffic_by_opcode.ProbeDone.coherence", 1, 0},
+        {"traffic_by_opcode.Commit.coherence", 6, 0}, {"traffic_by_opcode.CommitAck.coherence", 6, 0},
+        {"traffic_by_opcode.MemRead.coherence", 6, 0}, {"traffic_by_opcode.MemData.coherence", 6, 384},
+        {"traffic_by_opcode.PutM.cache_replacement", 1, 64},
+        {"traffic_by_opcode.ReleaseAck.cache_replacement", 1, 0},
+        {"traffic_by_opcode.MemWrite.cache_replacement", 1, 64},
+        {"traffic_by_opcode.MemAck.cache_replacement", 1, 0},
+        {"traffic_by_link.cache_to_directory", 14, 64}, {"traffic_by_link.directory_to_cache", 14, 384},
+        {"traffic_by_link.directory_to_memory", 7, 64}, {"traffic_by_link.memory_to_directory", 7, 384}};
+    // silent-then-write: only the GrantS/GrantM split differs between modes
+    // (dual grants the first three reads as M); no Upgrade is sent.
+    const auto silent_write_rows = [](std::uint64_t grant_s, std::uint64_t grant_m) {
+        return std::vector<Row>{
+            {"traffic_by_opcode.GetS.coherence", 4, 0}, {"traffic_by_opcode.GetM.coherence", 1, 0},
+            {"traffic_by_opcode.GrantS.coherence", grant_s, 64 * grant_s},
+            {"traffic_by_opcode.GrantM.coherence", grant_m, 64 * grant_m},
+            {"traffic_by_opcode.ProbeS.coherence", 1, 0}, {"traffic_by_opcode.ProbeData.coherence", 1, 64},
+            {"traffic_by_opcode.ProbeDone.coherence", 1, 0},
+            {"traffic_by_opcode.Commit.coherence", 5, 0}, {"traffic_by_opcode.CommitAck.coherence", 5, 0},
+            {"traffic_by_opcode.MemRead.coherence", 5, 0}, {"traffic_by_opcode.MemData.coherence", 5, 320},
+            {"traffic_by_opcode.MemWrite.coherence", 1, 64}, {"traffic_by_opcode.MemAck.coherence", 1, 0},
+            {"traffic_by_link.cache_to_directory", 12, 64}, {"traffic_by_link.directory_to_cache", 11, 320},
+            {"traffic_by_link.directory_to_memory", 6, 64}, {"traffic_by_link.memory_to_directory", 6, 320}};
+    };
+    // upgrade-touch: dual grants seq 5 as M; on the 2-way config seq 5 also
+    // releases B from the CPU and replaces B's line entry.
+    const auto upgrade_touch_rows = [](std::uint64_t grant_s, std::uint64_t grant_m, bool replaced) {
+        const std::uint64_t r = replaced ? 1 : 0;
+        std::vector<Row> rows{
+            {"traffic_by_opcode.GetS.coherence", 4, 0}, {"traffic_by_opcode.GetM.coherence", 2, 0},
+            {"traffic_by_opcode.Upgrade.coherence", 1, 0},
+            {"traffic_by_opcode.GrantS.coherence", grant_s, 64 * grant_s},
+            {"traffic_by_opcode.GrantM.coherence", grant_m, 64 * (grant_m - 1)},
+            {"traffic_by_opcode.ProbeS.coherence", 3, 0}, {"traffic_by_opcode.ProbeI.coherence", 1, 0},
+            {"traffic_by_opcode.ProbeData.coherence", 3, 192}, {"traffic_by_opcode.ProbeDone.coherence", 4, 0},
+            {"traffic_by_opcode.Commit.coherence", 7, 0}, {"traffic_by_opcode.CommitAck.coherence", 7, 0},
+            {"traffic_by_opcode.MemRead.coherence", 6, 0}, {"traffic_by_opcode.MemData.coherence", 6, 384},
+            {"traffic_by_opcode.MemWrite.coherence", 3, 192}, {"traffic_by_opcode.MemAck.coherence", 3, 0},
+            {"traffic_by_link.cache_to_directory", 21 + 2 * r, 192},
+            {"traffic_by_link.directory_to_cache", 18 + 2 * r, 384},
+            {"traffic_by_link.directory_to_memory", 9, 192}, {"traffic_by_link.memory_to_directory", 9, 384}};
+        if (replaced)
+            rows.insert(rows.end(), {{"traffic_by_opcode.PutS.cache_replacement", 1, 0},
+                                     {"traffic_by_opcode.ReleaseAck.cache_replacement", 1, 0},
+                                     {"traffic_by_opcode.ProbeI.directory_replacement", 1, 0},
+                                     {"traffic_by_opcode.ProbeDone.directory_replacement", 1, 0}});
+        return rows;
+    };
+    const std::vector<Case> cases{
+        {"forward", "line-forward", false,
+         {1, 2, 0, 0, 0, 3, 0, 3, 0, 1, 1, 1, {1, 0, 0, 0}, {1, 0, 0, 0}, 0, 0, 0, 0, 1, 0, 0, 0},
+         2, 0, 0, 0, forward_rows},
+        {"forward", "region-forward", false,
+         {1, 2, 0, 0, 0, 3, 0, 3, 0, 1, 1, 1, {1, 0, 0, 0}, {1, 0, 0, 0}, 0, 0, 0, 0, 0, 1, 0, 0},
+         2, 0, 0, 0, forward_rows},
+        {"forward", "dual-forward", false,
+         {1, 2, 0, 0, 0, 3, 0, 3, 0, 1, 1, 1, {1, 0, 0, 0}, {1, 0, 0, 0}, 0, 0, 0, 0, 1, 1, 1, 1},
+         2, 0, 0, 0, forward_rows},
+        {"forward-scope", "line-forward", false,
+         {3, 3, 0, 0, 0, 6, 0, 6, 0, 5, 1, 1, {0, 0, 0, 0}, {1, 0, 0, 0}, 0, 0, 0, 0, 4, 0, 0, 0},
+         1, 0, 0, 0, {
+            {"traffic_by_opcode.GetS.coherence", 3, 0}, {"traffic_by_opcode.GetM.coherence", 3, 0},
+            {"traffic_by_opcode.GrantS.coherence", 2, 128}, {"traffic_by_opcode.GrantM.coherence", 3, 192},
+            {"traffic_by_opcode.ProbeS.coherence", 1, 0}, {"traffic_by_opcode.ProbeData.coherence", 1, 64},
+            {"traffic_by_opcode.ProbeDone.coherence", 1, 0}, {"traffic_by_opcode.FwdData.coherence", 1, 64},
+            {"traffic_by_opcode.Commit.coherence", 6, 0}, {"traffic_by_opcode.CommitAck.coherence", 6, 0},
+            {"traffic_by_opcode.MemRead.coherence", 5, 0}, {"traffic_by_opcode.MemData.coherence", 5, 320},
+            {"traffic_by_opcode.MemWrite.coherence", 1, 64}, {"traffic_by_opcode.MemAck.coherence", 1, 0},
+            {"traffic_by_link.cache_to_directory", 14, 64}, {"traffic_by_link.directory_to_cache", 12, 320},
+            {"traffic_by_link.cache_to_cache", 1, 64}, {"traffic_by_link.directory_to_memory", 6, 64},
+            {"traffic_by_link.memory_to_directory", 6, 320}}},
+        {"forward-scope", "line-forward", true,
+         {3, 3, 0, 0, 0, 6, 0, 6, 0, 5, 1, 2, {0, 0, 0, 0}, {1, 0, 0, 0}, 0, 0, 0, 0, 4, 0, 0, 0},
+         1, 0, 0, 0, clean_holder_rows},
+        {"forward-scope", "region-forward", false,
+         {3, 3, 0, 0, 0, 6, 0, 6, 0, 5, 3, 6, {1, 0, 0, 0}, {3, 0, 0, 0}, 1, 4, 0, 0, 0, 1, 0, 0},
+         1, 0, 0, 0, {
+            {"traffic_by_opcode.GetS.coherence", 3, 0}, {"traffic_by_opcode.GetM.coherence", 3, 0},
+            {"traffic_by_opcode.GrantS.coherence", 2, 128}, {"traffic_by_opcode.GrantM.coherence", 3, 192},
+            {"traffic_by_opcode.ProbeS.coherence", 2, 0}, {"traffic_by_opcode.ProbeI.coherence", 1, 0},
+            {"traffic_by_opcode.ProbeData.coherence", 3, 192}, {"traffic_by_opcode.ProbeDone.coherence", 3, 0},
+            {"traffic_by_opcode.FwdData.coherence", 1, 64},
+            {"traffic_by_opcode.Commit.coherence", 6, 0}, {"traffic_by_opcode.CommitAck.coherence", 6, 0},
+            {"traffic_by_opcode.MemRead.coherence", 5, 0}, {"traffic_by_opcode.MemData.coherence", 5, 320},
+            {"traffic_by_opcode.MemWrite.coherence", 3, 192}, {"traffic_by_opcode.MemAck.coherence", 3, 0},
+            {"traffic_by_link.cache_to_directory", 18, 192}, {"traffic_by_link.directory_to_cache", 14, 320},
+            {"traffic_by_link.cache_to_cache", 1, 64}, {"traffic_by_link.directory_to_memory", 8, 192},
+            {"traffic_by_link.memory_to_directory", 8, 320}}},
+        {"forward-scope", "dual-forward", false,
+         {3, 3, 0, 0, 0, 6, 0, 6, 0, 5, 1, 2, {0, 0, 0, 0}, {1, 0, 0, 0}, 0, 0, 0, 0, 2, 1, 2, 2},
+         1, 0, 0, 0, clean_holder_rows},
+        {"region-getm-fwd", "region-forward", false,
+         {2, 3, 0, 0, 0, 5, 0, 5, 0, 4, 2, 1, {2, 0, 0, 0}, {2, 0, 0, 0}, 1, 1, 0, 0, 0, 1, 0, 0},
+         1, 0, 0, 0, {
+            {"traffic_by_opcode.GetS.coherence", 2, 0}, {"traffic_by_opcode.GetM.coherence", 3, 0},
+            {"traffic_by_opcode.GrantS.coherence", 2, 128}, {"traffic_by_opcode.GrantM.coherence", 2, 128},
+            {"traffic_by_opcode.ProbeS.coherence", 1, 0}, {"traffic_by_opcode.ProbeI.coherence", 1, 0},
+            {"traffic_by_opcode.ProbeData.coherence", 2, 128}, {"traffic_by_opcode.ProbeDone.coherence", 2, 0},
+            {"traffic_by_opcode.FwdData.coherence", 1, 64},
+            {"traffic_by_opcode.Commit.coherence", 5, 0}, {"traffic_by_opcode.CommitAck.coherence", 5, 0},
+            {"traffic_by_opcode.MemRead.coherence", 4, 0}, {"traffic_by_opcode.MemData.coherence", 4, 256},
+            {"traffic_by_opcode.MemWrite.coherence", 2, 128}, {"traffic_by_opcode.MemAck.coherence", 2, 0},
+            {"traffic_by_link.cache_to_directory", 14, 128}, {"traffic_by_link.directory_to_cache", 11, 256},
+            {"traffic_by_link.cache_to_cache", 1, 64}, {"traffic_by_link.directory_to_memory", 6, 128},
+            {"traffic_by_link.memory_to_directory", 6, 256}}},
+        {"region-fwd-above", "region-forward", false,
+         {3, 5, 0, 0, 1, 6, 1, 7, 0, 5, 4, 3, {3, 0, 0, 0}, {4, 0, 0, 0}, 2, 2, 0, 0, 0, 1, 0, 0},
+         2, 0, 0, 0, {
+            {"traffic_by_opcode.GetS.coherence", 3, 0}, {"traffic_by_opcode.GetM.coherence", 4, 0},
+            {"traffic_by_opcode.GrantS.coherence", 2, 128}, {"traffic_by_opcode.GrantM.coherence", 3, 192},
+            {"traffic_by_opcode.ProbeS.coherence", 2, 0}, {"traffic_by_opcode.ProbeI.coherence", 2, 0},
+            {"traffic_by_opcode.ProbeData.coherence", 4, 256}, {"traffic_by_opcode.ProbeDone.coherence", 4, 0},
+            {"traffic_by_opcode.FwdData.coherence", 2, 128},
+            {"traffic_by_opcode.Commit.coherence", 7, 0}, {"traffic_by_opcode.CommitAck.coherence", 7, 0},
+            {"traffic_by_opcode.MemRead.coherence", 5, 0}, {"traffic_by_opcode.MemData.coherence", 5, 320},
+            {"traffic_by_opcode.MemWrite.coherence", 4, 256}, {"traffic_by_opcode.MemAck.coherence", 4, 0},
+            {"traffic_by_link.cache_to_directory", 22, 256}, {"traffic_by_link.directory_to_cache", 16, 320},
+            {"traffic_by_link.cache_to_cache", 2, 128}, {"traffic_by_link.directory_to_memory", 9, 256},
+            {"traffic_by_link.memory_to_directory", 9, 320}}},
+        {"upgrade", "line-permission", false,
+         {4, 2, 0, 0, 0, 4, 2, 6, 0, 4, 1, 1, {1, 0, 0, 0}, {1, 0, 0, 0}, 0, 0, 0, 0, 2, 0, 0, 0},
+         0, 2, 0, 0, {
+            {"traffic_by_opcode.GetS.coherence", 4, 0}, {"traffic_by_opcode.Upgrade.coherence", 2, 0},
+            {"traffic_by_opcode.GrantS.coherence", 4, 256}, {"traffic_by_opcode.GrantM.coherence", 2, 0},
+            {"traffic_by_opcode.ProbeS.coherence", 1, 0}, {"traffic_by_opcode.ProbeI.coherence", 1, 0},
+            {"traffic_by_opcode.ProbeData.coherence", 1, 64}, {"traffic_by_opcode.ProbeDone.coherence", 2, 0},
+            {"traffic_by_opcode.Commit.coherence", 6, 0}, {"traffic_by_opcode.CommitAck.coherence", 6, 0},
+            {"traffic_by_opcode.MemRead.coherence", 4, 0}, {"traffic_by_opcode.MemData.coherence", 4, 256},
+            {"traffic_by_opcode.MemWrite.coherence", 1, 64}, {"traffic_by_opcode.MemAck.coherence", 1, 0},
+            {"traffic_by_link.cache_to_directory", 15, 64}, {"traffic_by_link.directory_to_cache", 14, 256},
+            {"traffic_by_link.directory_to_memory", 5, 64}, {"traffic_by_link.memory_to_directory", 5, 256}}},
+        {"upgrade", "region-permission", false,
+         {4, 2, 0, 0, 1, 4, 1, 5, 0, 4, 2, 2, {1, 0, 0, 0}, {2, 0, 0, 0}, 0, 1, 0, 0, 0, 1, 0, 0},
+         0, 1, 0, 0, {
+            {"traffic_by_opcode.GetS.coherence", 4, 0}, {"traffic_by_opcode.Upgrade.coherence", 1, 0},
+            {"traffic_by_opcode.GrantS.coherence", 4, 256}, {"traffic_by_opcode.GrantM.coherence", 1, 0},
+            {"traffic_by_opcode.ProbeS.coherence", 1, 0}, {"traffic_by_opcode.ProbeI.coherence", 1, 0},
+            {"traffic_by_opcode.ProbeData.coherence", 2, 128}, {"traffic_by_opcode.ProbeDone.coherence", 2, 0},
+            {"traffic_by_opcode.Commit.coherence", 5, 0}, {"traffic_by_opcode.CommitAck.coherence", 5, 0},
+            {"traffic_by_opcode.MemRead.coherence", 4, 0}, {"traffic_by_opcode.MemData.coherence", 4, 256},
+            {"traffic_by_opcode.MemWrite.coherence", 2, 128}, {"traffic_by_opcode.MemAck.coherence", 2, 0},
+            {"traffic_by_link.cache_to_directory", 14, 128}, {"traffic_by_link.directory_to_cache", 12, 256},
+            {"traffic_by_link.directory_to_memory", 6, 128}, {"traffic_by_link.memory_to_directory", 6, 256}}},
+        {"upgrade", "dual-permission", false,
+         {4, 2, 0, 0, 1, 4, 1, 5, 0, 4, 1, 2, {1, 0, 0, 0}, {1, 0, 0, 0}, 0, 0, 0, 0, 1, 1, 1, 1},
+         0, 1, 0, 0, {
+            {"traffic_by_opcode.GetS.coherence", 4, 0}, {"traffic_by_opcode.Upgrade.coherence", 1, 0},
+            {"traffic_by_opcode.GrantS.coherence", 2, 128}, {"traffic_by_opcode.GrantM.coherence", 3, 128},
+            {"traffic_by_opcode.ProbeS.coherence", 2, 0}, {"traffic_by_opcode.ProbeI.coherence", 1, 0},
+            {"traffic_by_opcode.ProbeData.coherence", 1, 64}, {"traffic_by_opcode.ProbeDone.coherence", 3, 0},
+            {"traffic_by_opcode.Commit.coherence", 5, 0}, {"traffic_by_opcode.CommitAck.coherence", 5, 0},
+            {"traffic_by_opcode.MemRead.coherence", 4, 0}, {"traffic_by_opcode.MemData.coherence", 4, 256},
+            {"traffic_by_opcode.MemWrite.coherence", 1, 64}, {"traffic_by_opcode.MemAck.coherence", 1, 0},
+            {"traffic_by_link.cache_to_directory", 14, 64}, {"traffic_by_link.directory_to_cache", 13, 256},
+            {"traffic_by_link.directory_to_memory", 5, 64}, {"traffic_by_link.memory_to_directory", 5, 256}}},
+        {"upgrade-touch", "line-permission", false,
+         {4, 3, 0, 0, 0, 6, 1, 7, 0, 6, 3, 3, {1, 0, 0, 0}, {3, 0, 0, 0}, 0, 0, 0, 0, 3, 0, 0, 0},
+         0, 1, 0, 0, upgrade_touch_rows(4, 3, false)},
+        {"upgrade-touch", "region-permission", false,
+         {4, 3, 0, 0, 0, 6, 1, 7, 0, 6, 3, 3, {1, 0, 0, 0}, {3, 0, 0, 0}, 0, 0, 0, 0, 0, 3, 0, 0},
+         0, 1, 0, 0, upgrade_touch_rows(4, 3, false)},
+        {"upgrade-touch", "dual-permission", false,
+         {4, 3, 0, 0, 0, 6, 1, 7, 0, 6, 3, 3, {1, 0, 0, 0}, {3, 0, 0, 0}, 0, 0, 0, 0, 2, 2, 2, 2},
+         0, 1, 0, 0, upgrade_touch_rows(3, 4, false)},
+        {"upgrade-touch", "line-sets-plru-perm", false,
+         {4, 3, 0, 0, 0, 6, 1, 7, 1, 6, 3, 3, {1, 1, 1, 0}, {3, 0, 0, 0}, 0, 0, 1, 0, 2, 0, 0, 0},
+         0, 1, 0, 0, upgrade_touch_rows(4, 3, true)},
+        {"dual-upgrade-touch", "dual-sets-plru-perm", false,
+         {5, 3, 0, 0, 0, 7, 1, 8, 0, 7, 2, 1, {1, 0, 3, 0}, {1, 0, 1, 0}, 0, 0, 0, 2, 1, 2, 1, 1},
+         0, 1, 0, 0, {
+            {"traffic_by_opcode.GetS.coherence", 5, 0}, {"traffic_by_opcode.GetM.coherence", 2, 0},
+            {"traffic_by_opcode.Upgrade.coherence", 1, 0},
+            {"traffic_by_opcode.GrantS.coherence", 1, 64}, {"traffic_by_opcode.GrantM.coherence", 7, 384},
+            {"traffic_by_opcode.ProbeS.coherence", 1, 0}, {"traffic_by_opcode.ProbeI.coherence", 1, 0},
+            {"traffic_by_opcode.ProbeData.coherence", 1, 64}, {"traffic_by_opcode.ProbeDone.coherence", 2, 0},
+            {"traffic_by_opcode.Commit.coherence", 8, 0}, {"traffic_by_opcode.CommitAck.coherence", 8, 0},
+            {"traffic_by_opcode.MemRead.coherence", 7, 0}, {"traffic_by_opcode.MemData.coherence", 7, 448},
+            {"traffic_by_opcode.MemWrite.coherence", 1, 64}, {"traffic_by_opcode.MemAck.coherence", 1, 0},
+            {"traffic_by_opcode.ProbeI.directory_replacement", 3, 0},
+            {"traffic_by_opcode.ProbeData.directory_replacement", 1, 64},
+            {"traffic_by_opcode.ProbeDone.directory_replacement", 3, 0},
+            {"traffic_by_opcode.MemWrite.directory_replacement", 1, 64},
+            {"traffic_by_opcode.MemAck.directory_replacement", 1, 0},
+            {"traffic_by_link.cache_to_directory", 23, 128}, {"traffic_by_link.directory_to_cache", 21, 448},
+            {"traffic_by_link.directory_to_memory", 9, 128}, {"traffic_by_link.memory_to_directory", 9, 448}}},
+        {"silent-then-write", "line-silent-perm", false,
+         {4, 1, 0, 0, 0, 5, 0, 5, 0, 5, 1, 1, {0, 2, 0, 0}, {1, 0, 0, 0}, 0, 0, 0, 0, 3, 0, 0, 0},
+         0, 0, 2, 0, silent_write_rows(4, 1)},
+        {"silent-then-write", "region-silent-perm", false,
+         {4, 1, 0, 0, 0, 5, 0, 5, 0, 5, 1, 1, {0, 2, 0, 0}, {1, 0, 0, 0}, 0, 0, 0, 0, 0, 3, 0, 0},
+         0, 0, 2, 0, silent_write_rows(4, 1)},
+        {"silent-then-write", "dual-silent-perm", false,
+         {4, 1, 0, 0, 0, 5, 0, 5, 0, 5, 1, 1, {0, 2, 0, 0}, {1, 0, 0, 0}, 0, 0, 0, 0, 1, 3, 1, 1},
+         0, 0, 2, 0, silent_write_rows(1, 4)},
+        {"dual-upgrade-stale", "dual-silent-perm", false,
+         {5, 1, 0, 0, 0, 5, 1, 6, 0, 5, 1, 2, {0, 2, 0, 0}, {1, 0, 0, 0}, 0, 0, 0, 0, 1, 2, 1, 1},
+         0, 1, 2, 1, {
+            {"traffic_by_opcode.GetS.coherence", 5, 0}, {"traffic_by_opcode.Upgrade.coherence", 1, 0},
+            {"traffic_by_opcode.GrantS.coherence", 2, 128}, {"traffic_by_opcode.GrantM.coherence", 4, 192},
+            {"traffic_by_opcode.ProbeS.coherence", 2, 0}, {"traffic_by_opcode.ProbeI.coherence", 1, 0},
+            {"traffic_by_opcode.ProbeData.coherence", 1, 64}, {"traffic_by_opcode.ProbeDone.coherence", 3, 0},
+            {"traffic_by_opcode.Commit.coherence", 6, 0}, {"traffic_by_opcode.CommitAck.coherence", 6, 0},
+            {"traffic_by_opcode.MemRead.coherence", 5, 0}, {"traffic_by_opcode.MemData.coherence", 5, 320},
+            {"traffic_by_opcode.MemWrite.coherence", 1, 64}, {"traffic_by_opcode.MemAck.coherence", 1, 0},
+            {"traffic_by_link.cache_to_directory", 16, 64}, {"traffic_by_link.directory_to_cache", 15, 320},
+            {"traffic_by_link.directory_to_memory", 6, 64}, {"traffic_by_link.memory_to_directory", 6, 320}}},
+        {"silent", "line-silent", false,
+         {4, 2, 0, 0, 0, 5, 1, 6, 1, 6, 1, 0, {0, 2, 0, 0}, {0, 1, 0, 0}, 0, 0, 0, 0, 3, 0, 0, 0},
+         0, 0, 1, 1, silent_rows},
+        {"silent", "region-silent", false,
+         {4, 2, 0, 0, 0, 5, 1, 6, 1, 6, 1, 0, {0, 2, 0, 0}, {0, 1, 0, 0}, 0, 0, 0, 0, 0, 3, 0, 0},
+         0, 0, 1, 1, silent_rows},
+        {"silent", "dual-silent", false,
+         {4, 2, 0, 0, 1, 5, 0, 5, 1, 5, 1, 0, {0, 2, 0, 0}, {0, 1, 0, 0}, 0, 0, 0, 0, 1, 3, 1, 1},
+         0, 0, 1, 1, {
+            {"traffic_by_opcode.GetS.coherence", 4, 0}, {"traffic_by_opcode.GetM.coherence", 1, 0},
+            {"traffic_by_opcode.GrantM.coherence", 5, 320},
+            {"traffic_by_opcode.ProbeI.coherence", 1, 0}, {"traffic_by_opcode.ProbeDone.coherence", 1, 0},
+            {"traffic_by_opcode.Commit.coherence", 5, 0}, {"traffic_by_opcode.CommitAck.coherence", 5, 0},
+            {"traffic_by_opcode.MemRead.coherence", 5, 0}, {"traffic_by_opcode.MemData.coherence", 5, 320},
+            {"traffic_by_opcode.PutM.cache_replacement", 1, 64},
+            {"traffic_by_opcode.ReleaseAck.cache_replacement", 1, 0},
+            {"traffic_by_opcode.MemWrite.cache_replacement", 1, 64},
+            {"traffic_by_opcode.MemAck.cache_replacement", 1, 0},
+            {"traffic_by_link.cache_to_directory", 12, 64}, {"traffic_by_link.directory_to_cache", 12, 320},
+            {"traffic_by_link.directory_to_memory", 6, 64}, {"traffic_by_link.memory_to_directory", 6, 320}}},
+    };
+    const auto load = [](const char* trace, const char* config_name) {
+        std::ifstream config_file(config_path(config_name));
+        std::ifstream trace_file(std::string("workloads/tests/") + trace + "-v1.trace");
+        CHECK(config_file.is_open() && trace_file.is_open());
+        const auto config = parse_config(config_file);
+        return std::make_pair(config, parse_trace(trace_file, config));
+    };
+    for (const auto& test : cases) {
+        auto [config, records] = load(test.trace, test.config);
+        if (test.exclusive) config.read_grant = ReadGrant::Exclusive;
+        const auto result = replay(config, records);
+        const std::string context = std::string(test.trace) + " on " + test.config +
+                                    (test.exclusive ? " with read_grant exclusive" : "");
+        const auto actual = counter_values(result.counters);
+        const auto expected = counter_values(test.expected);
+        for (std::size_t i = 0; i < expected.size(); ++i)
+            check(actual[i] == expected[i], context + " " + expected[i].first + ": expected " +
+                  std::to_string(expected[i].second) + ", got " + std::to_string(actual[i].second));
+        std::map<std::string, std::uint64_t> wanted{
+            {"forwarded_lines", test.forwarded}, {"permission_only_grants", test.permission_only},
+            {"silent_evictions", test.silent}, {"empty_probe_targets", test.empty_probes}};
+        for (const auto& row : test.rows) {
+            const std::string path = row.path;
+            wanted[path + ".messages"] = row.messages;
+            wanted[path + ".control_bytes"] = 10 * row.messages;
+            wanted[path + ".payload_bytes"] = row.payload_bytes;
+            wanted[path + ".logical_bytes"] = 10 * row.messages + row.payload_bytes;
+        }
+        std::size_t listed = 0;
+        for (const auto& [path, value] : v4_counter_values(result.v4_counters)) {
+            const auto found = wanted.find(path);
+            const auto want = found == wanted.end() ? 0 : found->second;
+            listed += found != wanted.end();
+            check(value == want, context + " " + path + ": expected " + std::to_string(want) +
+                  ", got " + std::to_string(value));
+        }
+        check(listed == wanted.size(), context + ": a listed row is not a result path");
+        check_traffic_totals(config, result, context);
+    }
+
+    // Message order of the line-mode cases (docs/protocol.md): a forwarded GetM
+    // sends no ProbeData; a forwarded GetS sends FwdData, then the same line to
+    // memory; neither has a grant or a memory read. An Upgrade reads no memory.
+    // A silent eviction sends nothing, and the later probe finds nothing.
+    const auto steps = [&](const char* trace, const char* config_name) {
+        const auto [config, records] = load(trace, config_name);
+        CoherenceModel model(config);
+        std::vector<StepResult> result;
+        for (const auto& record : records) result.push_back(model.apply(record));
+        return result;
+    };
+    const auto kinds = [](const StepResult& step) {
+        std::vector<EventKind> list;
+        for (const auto& e : step.events) list.push_back(e.kind);
+        return list;
+    };
+    using K = EventKind;
+    const auto forward = steps("forward", "line-forward");
+    CHECK((kinds(forward[1]) == std::vector<K>{K::DataMiss, K::GetM, K::ProbeI, K::FwdData, K::Invalidate,
+                                               K::ProbeDone, K::Commit, K::CommitAck}));
+    CHECK((kinds(forward[2]) == std::vector<K>{K::DataMiss, K::GetS, K::ProbeS, K::FwdData, K::ProbeData,
+                                               K::DirtyWriteback, K::MemWrite, K::MemAck, K::Downgrade,
+                                               K::ProbeDone, K::Commit, K::CommitAck}));
+    CHECK(forward[1].events[3].agent == 0 && forward[1].events[3].transaction->requester == 1);
+    CHECK(forward[1].events[5].forwarded && forward[2].events[9].forwarded);
+    // The clean holder of D answers without forwarding.
+    const auto scope = steps("forward-scope", "region-forward");
+    CHECK(scope[5].events.back().kind == K::CommitAck && count(scope[5], K::FwdData) == 0);
+    CHECK(!first(scope[5], K::ProbeDone).forwarded && count(scope[5], K::MemRead) == 1);
+    const auto upgrade = steps("upgrade", "line-permission");
+    CHECK((kinds(upgrade[3]) == std::vector<K>{K::PermissionMiss, K::Upgrade, K::ProbeI, K::Invalidate,
+                                               K::ProbeDone, K::GrantM, K::Commit, K::CommitAck}));
+    CHECK(first(upgrade[3], K::GrantM).data_source == DataSource::None);
+    const auto silent = steps("silent", "line-silent");
+    CHECK((kinds(silent[2]) == std::vector<K>{K::DataMiss, K::SilentEviction, K::Invalidate, K::GetS,
+                                              K::DirectoryAllocate, K::MemRead, K::MemData, K::GrantS,
+                                              K::Commit, K::CommitAck}));
+    CHECK(!silent[2].events[1].transaction && silent[2].events[2].cause == Cause::CacheReplacement);
+    CHECK((kinds(silent[3]) == std::vector<K>{K::DataMiss, K::GetM, K::ProbeI, K::ProbeDone, K::MemRead,
+                                              K::MemData, K::GrantM, K::Commit, K::CommitAck}));
+    CHECK(silent[3].events[3].empty_probe && silent[3].events[3].agent == 0);
+
+    // Covering registration: after seq 2 the CPU's stale registration is legal
+    // with silent and breaks the notify-only rules.
+    for (const auto& [config_name, error] : std::vector<std::pair<const char*, const char*>>{
+             {"line-silent", "registered agent has no cached line"},
+             {"region-silent", "registered agent has no cached line"},
+             {"dual-silent", "present line is not held by its owner"}}) {
+        auto [config, records] = load("silent", config_name);
+        CoherenceModel model(config);
+        for (std::size_t i = 0; i < 3; ++i) model.apply(records[i]);
+        validate_snapshot(config, model.snapshot());
+        config.clean_eviction = CleanEviction::Notify;
+        const auto stale = model.snapshot(); // Structured bindings cannot be captured in C++17.
+        const auto notify = config;
+        rejects<ModelError>([&] { validate_snapshot(notify, stale); }, error);
+    }
+}
+
+// Hand-derived counts from workloads/tests/README.md (Software mode), made
+// before running the model. Every message has cause software; counters and
+// traffic entries not listed are 0.
+void software_trace_replay() {
+    struct Row {
+        const char* path;
+        std::uint64_t messages, control_bytes, payload_bytes, logical_bytes;
+    };
+    struct Case {
+        const char* trace;
+        const char* config;
+        Counters expected;
+        std::uint64_t invalidated_software, flushed;
+        std::vector<Row> rows;
+    };
+    const std::vector<Case> cases{
+        {"producer-consumer", "software-default",
+         {3, 2, 2, 1, 1, 3, 0, 0, 0, 3, 2, 0, {0, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 0, 0, 0, 0}, 1, 2, {
+            {"traffic_by_opcode.MemRead.software", 3, 30, 0, 30},
+            {"traffic_by_opcode.MemData.software", 3, 30, 192, 222},
+            {"traffic_by_opcode.MemWrite.software", 2, 20, 128, 148},
+            {"traffic_by_opcode.MemAck.software", 2, 20, 0, 20},
+            {"traffic_by_link.directory_to_memory", 5, 50, 128, 178},
+            {"traffic_by_link.memory_to_directory", 5, 50, 192, 242}}},
+        {"software-handoff", "software-default",
+         {4, 1, 1, 1, 0, 4, 0, 0, 0, 4, 1, 0, {0, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 0, 0, 0, 0}, 1, 1, {
+            {"traffic_by_opcode.MemRead.software", 4, 40, 0, 40},
+            {"traffic_by_opcode.MemData.software", 4, 40, 256, 296},
+            {"traffic_by_opcode.MemWrite.software", 1, 10, 64, 74},
+            {"traffic_by_opcode.MemAck.software", 1, 10, 0, 10},
+            {"traffic_by_link.directory_to_memory", 5, 50, 64, 114},
+            {"traffic_by_link.memory_to_directory", 5, 50, 256, 306}}},
+        {"software-evict", "software-evict",
+         {3, 2, 0, 0, 0, 5, 0, 0, 0, 5, 2, 0, {0, 3, 0, 0}, {0, 2, 0, 0}, 0, 0, 0, 0, 0, 0, 0, 0}, 0, 0, {
+            {"traffic_by_opcode.MemRead.software", 5, 50, 0, 50},
+            {"traffic_by_opcode.MemData.software", 5, 50, 320, 370},
+            {"traffic_by_opcode.MemWrite.software", 2, 20, 128, 148},
+            {"traffic_by_opcode.MemAck.software", 2, 20, 0, 20},
+            {"traffic_by_link.directory_to_memory", 7, 70, 128, 198},
+            {"traffic_by_link.memory_to_directory", 7, 70, 320, 390}}},
+    };
+    const auto load = [](const char* trace, const char* config_name) {
+        std::ifstream config_file(config_path(config_name));
+        std::ifstream trace_file(std::string("workloads/tests/") + trace + "-v1.trace");
+        CHECK(config_file.is_open() && trace_file.is_open());
+        const auto config = parse_config(config_file);
+        return std::make_pair(config, parse_trace(trace_file, config));
+    };
+    for (const auto& test : cases) {
+        const auto [config, records] = load(test.trace, test.config);
+        const auto result = replay(config, records);
+        const std::string context = std::string(test.trace) + " on " + test.config;
+        const auto actual = counter_values(result.counters);
+        const auto expected = counter_values(test.expected);
+        for (std::size_t i = 0; i < expected.size(); ++i)
+            check(actual[i] == expected[i], context + " " + expected[i].first + ": expected " +
+                  std::to_string(expected[i].second) + ", got " + std::to_string(actual[i].second));
+        std::map<std::string, std::uint64_t> wanted{{"invalidated_lines.software", test.invalidated_software},
+                                                    {"dirty_writeback_lines.software", test.flushed}};
+        for (const auto& row : test.rows) {
+            const std::string path = row.path;
+            wanted[path + ".messages"] = row.messages;
+            wanted[path + ".control_bytes"] = row.control_bytes;
+            wanted[path + ".payload_bytes"] = row.payload_bytes;
+            wanted[path + ".logical_bytes"] = row.logical_bytes;
+        }
+        std::size_t listed = 0;
+        for (const auto& [path, value] : v4_counter_values(result.v4_counters)) {
+            const auto found = wanted.find(path);
+            const auto want = found == wanted.end() ? 0 : found->second;
+            listed += found != wanted.end();
+            check(value == want, context + " " + path + ": expected " + std::to_string(want) +
+                  ", got " + std::to_string(value));
+        }
+        check(listed == wanted.size(), context + ": a listed row is not a result path");
+    }
+    // The evictions wrote both dirty lines; the CPU ends with B in way 0, A in way 1.
+    const auto [evict_config, evict_records] = load("software-evict", "software-evict");
+    const auto evicted = replay(evict_config, evict_records).final_state;
+    CHECK(evicted.memory.at(0x1000)[0] == 0x88 && evicted.memory.at(0x1040)[0] == 0x08);
+    CHECK(evicted.caches[0].slots[0].line == 0x1040 && evicted.caches[0].slots[1].line == 0x1000);
+    CHECK(!evicted.caches[0].slots[0].dirty && !evicted.caches[0].slots[1].dirty);
+    // A software result names its mode and the software cause.
+    const auto [handoff_config, handoff_records] = load("software-handoff", "software-default");
+    std::ostringstream json;
+    write_result_json(json, handoff_config, replay(handoff_config, handoff_records));
+    CHECK(json.str().find("\"mode\": \"software\"") != std::string::npos);
+    CHECK(json.str().find("\"split_replacement\": 0,\n      \"software\": 1\n") != std::string::npos);
+    // The rejected handoff and the missing return handoff fail in software mode
+    // and complete in line mode, where HANDOFF does nothing.
+    for (const auto& [trace, error] : std::vector<std::pair<const char*, const char*>>{
+             {"software-handoff-reject", "seq 2 agent 0 address 8192: HANDOFF: consumer 1 holds dirty line 8256"},
+             {"software-missing-handoff", "seq 4 read data: byte 0x1000 expected 0x11 actual 0x88"}}) {
+        const auto software = load(trace, "software-default"); // Lambdas cannot capture bindings in C++17.
+        if (std::string(trace) == "software-handoff-reject")
+            rejects<InputError>([&] { replay(software.first, software.second); }, error);
+        else
+            rejects<ModelError>([&] { replay(software.first, software.second); }, error);
+        const auto [line, line_records] = load(trace, "default");
+        CHECK(replay(line, line_records).completed_records == line_records.size());
+    }
+}
+
+// Without a full check the scoreboard still checks completion, read data, and
+// the lines the record touched; anything else waits for the next full check.
+void scoreboard_touched_lines_only() {
+    // The last record is a read hit on 0x1000; line 0x2000 is cached but untouched.
+    Run run(geometry());
+    const auto last = run.until_last({write(0, 0, 0x11), write(1, 0, 0x22, 0x2000), read(2, 0, 0x1000, 8, 0x11)});
+    auto accepted = run.board;
+    accepted.observe(last.record, last.result, last.snapshot, false);
+
+    corrupt(run.board, last, [](Step& s) { s.result.read_bytes[0] ^= 1; }, "read data", false);
+    corrupt(run.board, last, [](Step& s) { s.result.seq = 9; }, "completion", false);
+    corrupt(run.board, last, [](Step& s) { cached(s.snapshot, 0).data[1] = 5; }, "architectural memory", false);
+
+    auto corrupt_untouched = [](Step& s) { cached(s.snapshot, 0, 0x2000).data[0] ^= 1; };
+    auto skipping = run.board;
+    auto unchecked = last;
+    corrupt_untouched(unchecked);
+    skipping.observe(unchecked.record, unchecked.result, unchecked.snapshot, false);
+    corrupt(run.board, last, corrupt_untouched, "architectural memory");
+
+    // The same holds for an invariant violation outside the record's lines.
+    Run shared(geometry());
+    const auto clean = shared.until_last({write(0, 0, 0x55), read(1, 1), write(2, 0, 0x66, 0x2000)});
+    auto clean_changed = clean;
+    cached(clean_changed.snapshot, 1).data[0] ^= 1;
+    auto still_accepted = shared.board;
+    still_accepted.observe(clean_changed.record, clean_changed.result, clean_changed.snapshot, false);
+    corrupt(shared.board, clean, [](Step& s) { cached(s.snapshot, 1).data[0] ^= 1; }, "invariant");
+
+    // A line named only by an event (an eviction victim) is still compared.
+    Run remote(geometry(1, 2));
+    const auto evicted = remote.until_last({write(0, 0, 0x1122334455667788ULL), read(1, 0, 0x1040)});
+    corrupt(remote.board, evicted, [](Step& s) { s.snapshot.memory.at(0x1000)[3] ^= 1; },
+            "architectural memory", false);
+}
+
+// replay() with a sparser full check gives the same result, and the last record
+// is always fully checked.
+void replay_full_check_interval() {
+    const std::vector<TraceRecord> records{write(0, 0, 0x1122334455667788ULL), read(1, 0, 0x1040),
+                                           read(2, 1, 0x1000, 8, 0x1122334455667788ULL),
+                                           write(3, 1, 0x99, 0x1040), read(4, 0, 0x1040, 8, 0x99)};
+    const auto every = replay(geometry(1, 4), records);
+    for (const std::uint64_t interval : {2, 3, 5, 1000}) {
+        const auto sparse = replay(geometry(1, 4), records, interval);
+        CHECK(fields(sparse.counters) == fields(every.counters));
+        CHECK(sparse.completed_records == every.completed_records);
+        CHECK(sparse.final_state.memory == every.final_state.memory);
+        CHECK(sparse.final_state.next_seq == every.final_state.next_seq);
+    }
+    rejects<InputError>([&] { replay(geometry(), records, 0); }, "full_check_every");
+    // A wrong literal is a per-record check at any interval.
+    rejects<ModelError>([] { replay(geometry(), {write(0, 0, 1), read(1, 1, 0x1000, 1, 2)}, 1000); },
+                        "read expectation");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -845,13 +2011,18 @@ int main(int argc, char** argv) {
         {"scoreboard-reads", scoreboard_reads},
         {"scoreboard-metadata", scoreboard_metadata},
         {"scoreboard-reset", scoreboard_reset},
+        {"scoreboard-touched-lines", scoreboard_touched_lines_only},
+        {"full-check-interval", replay_full_check_interval},
         {"metrics", metrics_mapping}, {"handoff", replay_handoff},
         {"replacements", replay_replacements}, {"boundaries", replay_boundaries},
-        {"rejections", replay_rejections}, {"json", result_json}, {"region-json", region_result_json}, {"shared-metrics", shared_metrics},
+        {"rejections", replay_rejections}, {"json", result_json}, {"region-json", region_result_json}, {"dual-metrics", dual_metrics}, {"shared-metrics", shared_metrics},
         {"region-traces", region_trace_replay},
+        {"dual-traces", [] { dual_trace_replay(); region_traces_in_dual_mode(); }},
+        {"exclusive-traces", exclusive_trace_replay}, {"traffic-traces", traffic_trace_replay},
         {"widths", directed_widths}, {"transitions", directed_transitions},
         {"evictions", directed_evictions}, {"directory", directed_directory},
-        {"pointers", directed_pointers}, {"eof", directed_eof}};
+        {"pointers", directed_pointers}, {"eof", directed_eof}, {"sets-traces", sets_trace_replay},
+        {"option-traces", option_trace_replay}, {"software-traces", software_trace_replay}};
     unsigned ran = 0;
     for (const auto& test : tests) {
         if (argc == 2 && test.first != argv[1]) continue;

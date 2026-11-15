@@ -1,0 +1,13 @@
+# Forwarding with other lines in the probe's scope. Use configs/line/line-forward.yml,
+# region-forward.yml or dual-forward.yml. Lines A 0x1000, B 0x1040, C 0x1080
+# and D 0x10c0 share one region. Seq 2 forwards dirty B while (in region mode)
+# dirty A goes to memory; seq 5 finds D clean at its holder, so memory supplies it.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 0 WRITE 0x1040 8 0x2222222222222222 -
+2 1 READ 0x1040 8 0x2222222222222222 -
+3 0 READ 0x10c0 8 0x0 -
+4 0 WRITE 0x1080 8 0x3333333333333333 -
+5 1 READ 0x10c0 8 0x0 -

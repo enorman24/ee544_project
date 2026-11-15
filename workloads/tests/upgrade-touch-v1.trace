@@ -1,0 +1,15 @@
+# An Upgrade's replacement touch and its kept bytes. Use configs/line/line-permission.yml,
+# region-permission.yml, dual-permission.yml or line-sets-plru-perm.yml. Lines
+# A 0x1000, B 0x1200 and C 0x1400 are in cache set 0, line-table set 0 and
+# region-table set 0 of the 2-way set-associative configs. The accel writes A
+# and B, the CPU reads both, then upgrades A and reads C.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 1 WRITE 0x1000 8 0x1111111111111111 -
+1 1 WRITE 0x1200 8 0x2222222222222222 -
+2 0 READ 0x1000 8 0x1111111111111111 -
+3 0 READ 0x1200 8 0x2222222222222222 -
+4 0 WRITE 0x1000 4 0x33333333 -
+5 0 READ 0x1400 8 0x0 -
+6 1 READ 0x1000 8 0x1111111133333333 -

@@ -1,0 +1,12 @@
+# Forwarded GetM in region mode with another dirty line in the probe's scope.
+# Use configs/region/region-forward.yml. Lines A 0x1000 and B 0x1040 share one region.
+# The CPU holds both dirty; the accel's GetM for B probes the whole region, so
+# A goes to memory (a false invalidation) while B is forwarded to the accel.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 0 WRITE 0x1040 8 0x2222222222222222 -
+2 1 WRITE 0x1040 4 0x33333333 -
+3 0 READ 0x1000 8 0x1111111111111111 -
+4 0 READ 0x1040 8 0x2222222233333333 -

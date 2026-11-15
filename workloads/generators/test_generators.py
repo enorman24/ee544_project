@@ -24,19 +24,26 @@ sys.path.insert(0, str(HERE))
 
 import yaml  # noqa: E402
 
+import bfs  # noqa: E402
 import generate  # noqa: E402
-from dgtrace import GenerationError, Layout, TraceBuilder, rng_stream  # noqa: E402
+import realdata  # noqa: E402
+import spmv  # noqa: E402
+from dgtrace import (GenerationError, Layout, TraceBuilder, block_owner,  # noqa: E402
+                     block_range, rng_stream)
 
 ROOT = HERE.parents[1]
 RUNNER = ROOT / os.environ.get("DGC_MODEL_RUNNER", "build/model/model_runner")
 TINY_CONFIG = ROOT / "configs/default.yml"
-SMALL_CONFIG = ROOT / "configs/workloads-small.yml"
+SOFTWARE_CONFIG = ROOT / "configs/software/software-default.yml"  # default.yml in software mode
+SMALL_CONFIG = ROOT / "configs/workloads/workloads-small.yml"
 PRESETS = HERE / "presets"
 LINE = 64
 MEMORY = 65536
-PATTERNS = ("handoff", "bulk_shared", "gemm", "llm_decode")
+PATTERNS = ("handoff", "bulk_shared", "gemm", "llm_decode", "sparse_gather", "flag_queue",
+            "random", "read_shared")
 TINY = [f"{p}-tiny" for p in PATTERNS]
 SMALL = [f"{p}-small" for p in PATTERNS]
+SEED_CHOSEN_ADDRESSES = ("bulk_shared", "sparse_gather", "random", "read_shared")
 
 # Update together with the pattern's VERSION when output intentionally changes.
 EXPECTED_TRACE_HASHES = {
@@ -44,6 +51,10 @@ EXPECTED_TRACE_HASHES = {
     "bulk_shared-tiny": "f14b8db795db539d001553653c369484b55a3bd683375ce2c575b9bdc4b82e8c",
     "gemm-tiny": "9e5f83dfd36805b62b447ad38d6ac3dd6dc6957afb19b9bec974035286e70df6",
     "llm_decode-tiny": "c1191f137f8a44071070a64c1352e8de105cfe986ef3547d5496b369b6784ac7",
+    "sparse_gather-tiny": "13932bf904d5f43bd7641565313de683ef55c84c35374188c8f1d4297cb8e92f",
+    "flag_queue-tiny": "840cc16843f9ba7ea8473246a5645270291f443aa07900c874ff35bc744c1992",
+    "random-tiny": "fd734129591b671a6b3c868efd755b8031e677da54133b26d0afd5f57cffdadf",
+    "read_shared-tiny": "ba30976c6a2e31eb500f312b69949e312a44621e42aceb64d7bfe98573970c7d",
 }
 
 
@@ -244,12 +255,124 @@ class PresetTest(unittest.TestCase):
                     self.assertRaises(GenerationError):
                 build(name, **override)
 
+    def test_new_patterns_reject_bad_parameters(self):
+        cases = [("sparse_gather-tiny", o) for o in (
+            {"access_bytes": 3}, {"steps": 0}, {"lookups_per_step": 0}, {"update_every": 0},
+            {"table_bytes": 100}, {"out_bytes": 0}, {"updates": 65})]
+        cases += [("flag_queue-tiny", o) for o in (
+            {"separate_control": 2}, {"batch": 9}, {"batch": 0}, {"slots": 0},
+            {"messages": 0}, {"slot_bytes": 96}, {"access_bytes": 0})]
+        cases += [("random-tiny", o) for o in (
+            {"hot_lines": 0}, {"hot_lines": 24}, {"hot_percent": 101}, {"write_percent": 101},
+            {"ops": 0}, {"lines": 100000})]
+        cases += [("read_shared-tiny", o) for o in (
+            {"data_bytes": 100}, {"passes": 0}, {"chunk_ops": 0}, {"updates": 0},
+            {"updates": 13}, {"access_bytes": 16})]
+        for name, override in cases:
+            with self.subTest(name=name, override=override), \
+                    self.assertRaises(GenerationError):
+                build(name, **override)
+
+    def test_small_new_presets_fit_small_config(self):
+        for name in ("sparse_gather-small", "flag_queue-small", "random-small",
+                     "read_shared-small"):
+            with self.subTest(name=name):
+                build(name, cfg=SMALL_CONFIG)
+
+    def test_flag_queue_control_placement(self):
+        # separate_control 0: head, tail and ring share one allocation, so the
+        # first slots share a region with the control lines.
+        _, together = build("flag_queue-tiny", separate_control=0)
+        _, apart = build("flag_queue-tiny", separate_control=1)
+        self.assertEqual(set(together["buffers"]), {"control_and_ring"})
+        self.assertEqual(set(apart["buffers"]), {"control", "ring"})
+        self.assertGreaterEqual(apart["buffers"]["ring"]["base"] // (4 * LINE),
+                                1 + apart["buffers"]["control"]["base"] // (4 * LINE))
+
+    def test_random_hands_off_before_sharing(self):
+        # build() would raise on a missing handoff; also check sharing happens.
+        _, f = build("random-tiny")
+        self.assertGreater(f["record_counts"]["HANDOFF"], 0)
+        self.assertEqual(f["buffers"]["pool"]["bytes"], 24 * LINE)
+
+    def test_read_shared_counts_and_no_updates(self):
+        p = preset("read_shared-tiny")
+        elements = p["data_bytes"] // p["access_bytes"]
+        _, f = build("read_shared-tiny")
+        self.assertEqual(f["record_counts"]["READ"], 2 * p["passes"] * elements)
+        # Only pass 2 updates: 2 lines, one handoff each.
+        self.assertEqual(f["record_counts"]["HANDOFF"], 1 + p["updates"])
+        _, f = build("read_shared-tiny", update_every=0, updates=0)
+        self.assertEqual(f["record_counts"]["HANDOFF"], 1)
+        self.assertEqual(f["record_counts"]["WRITE"], elements)
+
     def test_bulk_rejects_bad_parameters(self):
         for override in ({"private_bytes": 96}, {"interleave_lines": 3}, {"shared_every": 0},
                          {"chunk_ops": 0}, {"shared_lines": 0}, {"access_bytes": 0},
                          {"access_bytes": 3}):
             with self.subTest(override=override), self.assertRaises(GenerationError):
                 build("bulk_shared-tiny", **override)
+
+
+class StatisticsTest(unittest.TestCase):
+    def hand_counted_builder(self):
+        # 64-byte lines. CPU: lines 0x000, 0x040, 0x100. Accelerator: 0x080, 0x100,
+        # 0x400 (0x108 repeats line 0x100). The HANDOFF covering 0x300 touches nothing.
+        b = builder()
+        b.write(0, 0x000, 8)
+        b.write(0, 0x040, 8)
+        b.write(0, 0x100, 8)
+        b.write(1, 0x080, 8)
+        b.handoff(0, 1, 0x100, 64)
+        b.read(1, 0x100, 8)
+        b.read(1, 0x108, 8)
+        b.rmw(1, 0x400, 8)
+        b.handoff(0, 1, 0x300, 64)
+        return b
+
+    def test_four_line_regions(self):
+        # Regions of 256 B: {0x000, 0x040, 0x080} is region 0, 0x100 region 1, 0x400
+        # region 4. Both agents use regions 0 and 1; only region 1 shares a line.
+        self.assertEqual(self.hand_counted_builder().statistics(4), {
+            "region_lines": 4, "lines_touched": 5, "lines_touched_by_agent": [3, 3],
+            "lines_touched_by_both": 1, "regions_touched": 3, "regions_touched_by_both": 2,
+            "regions_touched_by_both_without_shared_line": 1,
+            "mean_lines_per_region": 5 / 3, "max_lines_per_region": 3})
+
+    def test_one_line_regions(self):
+        # A region is one line, so regions follow lines and no region is falsely shared.
+        s = self.hand_counted_builder().statistics(1)
+        self.assertEqual((s["regions_touched"], s["regions_touched_by_both"],
+                          s["regions_touched_by_both_without_shared_line"],
+                          s["mean_lines_per_region"], s["max_lines_per_region"]),
+                         (5, 1, 0, 1.0, 1))
+
+    def test_empty_trace(self):
+        s = builder().statistics(4)
+        self.assertEqual((s["lines_touched"], s["regions_touched"], s["mean_lines_per_region"],
+                          s["max_lines_per_region"]), (0, 0, 0.0, 0))
+
+    def test_manifest_has_statistics_that_follow_region_lines(self):
+        data, f = build("bulk_shared-tiny")
+        self.assertEqual(f["trace_statistics"]["region_lines"], 4)
+        _, wide = generate.build(preset("bulk_shared-tiny"), config(TINY_CONFIG) | {"region_lines": 8},
+                                 0, "bulk_shared-tiny")
+        self.assertEqual(wide["trace_statistics"]["region_lines"], 8)
+        self.assertEqual(wide["trace_statistics"]["lines_touched"], f["trace_statistics"]["lines_touched"])
+        self.assertNotEqual(wide["trace_statistics"]["regions_touched"],
+                            f["trace_statistics"]["regions_touched"])
+        for bad in (0, 3, True, "4"):
+            with self.subTest(region_lines=bad), self.assertRaises(GenerationError):
+                generate.build(preset("bulk_shared-tiny"), config(TINY_CONFIG) | {"region_lines": bad},
+                               0, "x")
+
+    def test_comparison_variant_presets(self):
+        _, interleaved = build("bulk_shared-small", cfg=SMALL_CONFIG)
+        _, contiguous = build("bulk_shared-small-interleave0", cfg=SMALL_CONFIG)
+        self.assertLess(contiguous["trace_statistics"]["regions_touched_by_both_without_shared_line"],
+                        interleaved["trace_statistics"]["regions_touched_by_both_without_shared_line"])
+        _, separate = build("flag_queue-small-separate", cfg=SMALL_CONFIG)
+        self.assertEqual(set(separate["buffers"]), {"control", "ring"})
 
 
 class PatternTest(TempDir):
@@ -261,7 +384,7 @@ class PatternTest(TempDir):
                 b, _ = build(name, seed=2)
                 addrs = lambda d: [r.split()[1:5] for r in body(d)]
                 self.assertNotEqual(body(a), body(b))
-                if name.startswith("bulk_shared"):  # the only seed-chosen addresses
+                if name.split("-")[0] in SEED_CHOSEN_ADDRESSES:
                     self.assertNotEqual(addrs(a), addrs(b))
                 else:
                     self.assertEqual(addrs(a), addrs(b))
@@ -438,6 +561,16 @@ class PatternTest(TempDir):
                                  (f["record_counts"]["READ"], f["record_counts"]["WRITE"],
                                   f["record_counts"]["HANDOFF"]))
 
+    def test_tiny_presets_replay_in_software_mode(self):
+        # The two handoff rules give every trace the HANDOFFs software caches
+        # need, so a stale copy would fail the model's read check.
+        for name in TINY:
+            with self.subTest(name=name):
+                data, f = build(name)
+                c = replay(self, SOFTWARE_CONFIG, data)
+                self.assertEqual(c["handoff_ops"], f["record_counts"]["HANDOFF"])
+                self.assertEqual(c["directory_demand_lookups"], 0)
+
     @unittest.skipUnless(os.environ.get("DGC_WORKLOAD_SLOW") == "1",
                          "small-preset replay takes minutes; set WORKLOAD_SLOW=1")
     def test_small_presets_replay_in_line_mode(self):
@@ -459,18 +592,24 @@ class PatternTest(TempDir):
         # HANDOFF is a no-op in line mode.
         data, _ = build("handoff-tiny", iterations=1, buffers=1, in_bytes=64, out_bytes=64)
         c = replay(self, TINY_CONFIG, data)
-        self.assertEqual(c, {
+        expected = {
             "read_ops": 16, "write_ops": 16, "handoff_ops": 2, "cache_read_hits": 14,
             "cache_write_hits": 14, "cache_data_misses": 4, "cache_permission_misses": 0,
             "directory_demand_lookups": 4, "directory_release_lookups": 0,
             "memory_line_reads": 4, "memory_line_writes": 2, "downgraded_lines": 2,
             "invalidated_lines": {"coherence": 0, "cache_replacement": 0,
-                                  "directory_replacement": 0},
+                                  "directory_replacement": 0, "split_replacement": 0,
+                                  "software": 0},
             "dirty_writeback_lines": {"coherence": 2, "cache_replacement": 0,
-                                      "directory_replacement": 0},
+                                      "directory_replacement": 0, "split_replacement": 0,
+                                      "software": 0},
             "false_invalidated_lines": 0, "collateral_downgraded_lines": 0,
-            "directory_evictions": 0, "peak_entries_live": 2,
-        })
+            "line_directory_evictions": 0, "region_directory_evictions": 0,
+            "peak_line_entries_live": 2, "peak_region_entries_live": 0,
+            "split_line_allocations": 0, "split_owner_transfers": 0,
+        }
+        # Result format v4 adds counters; the hand-counted v3 ones must not change.
+        self.assertEqual({name: c[name] for name in expected}, expected)
 
 
 class CliTest(TempDir):
@@ -539,6 +678,645 @@ class CliTest(TempDir):
                            "--seed", 0, "--out-root", out)
         self.assertEqual(missing.returncode, 1)
         self.assertEqual(self.cli("--preset", "x").returncode, 2)
+
+
+REAL_PATTERNS = ("spmv", "bfs")
+# Update together with the pattern's VERSION when output intentionally changes.
+EXPECTED_REAL_TRACE_HASHES = {
+    "spmv-tiny": "4c303e0585fa96c91c4a9449d4139608835dc10fec22b76919633df5f67d8205",
+    "bfs-tiny": "e51d03c244c7da99405f1c3499104b0dd655a267a8226975bd97e3c15c989e8d",
+}
+DATA_PRESENT = all((realdata.DATA_DIR / d["file"]).exists() for d in realdata.DATASETS.values())
+NEEDS_DATA = unittest.skipUnless(DATA_PRESENT, "input data not downloaded; run `make workload-fetch`")
+
+MATRIX_MARKET = "%%MatrixMarket matrix coordinate real general\n% comment\n3 3 4\n"
+
+
+def bits(x):
+    return spmv.real_to_bits(x)
+
+
+def rows_of(data):
+    """(op, address, size, value) of each READ or WRITE record (HANDOFFs left out)."""
+    return [(op, int(addr, 16), int(size), int(value, 16))
+            for _, _, op, addr, size, value, _ in (r.split() for r in body(data)) if op != "HANDOFF"]
+
+
+def parsed(b):
+    """The same for a builder's records, with HANDOFFs left out."""
+    return rows_of(b.render([]))
+
+
+class RealDataParserTest(TempDir):
+    def test_matrix_market_and_leading_block(self):
+        rows, cols, entries = realdata.parse_matrix_market(
+            MATRIX_MARKET + "3 1 -1.0\n1 3 1.5\n1 1 2.0\n2 2 1e0\n")
+        self.assertEqual((rows, cols), (3, 3))
+        self.assertEqual(realdata.leading_block_csr(rows, cols, entries, 3),
+                         ([0, 2, 3, 4], [0, 2, 1, 0], [2.0, 1.5, 1.0, -1.0]))
+        self.assertEqual(realdata.leading_block_csr(rows, cols, entries, 2),
+                         ([0, 1, 2], [0, 1], [2.0, 1.0]))
+        for size in (0, 4):
+            with self.assertRaises(GenerationError):
+                realdata.leading_block_csr(rows, cols, entries, size)
+
+    def test_matrix_market_rejects_bad_files(self):
+        head = MATRIX_MARKET
+        for text in ["", "%%MatrixMarket matrix coordinate pattern general\n3 3 0\n",
+                     "%%MatrixMarket matrix coordinate real symmetric\n3 3 0\n",
+                     head + "1 1 1.0\n1 1 2.0\n1 2 1.0\n1 3 1.0\n",    # duplicate
+                     head + "1 1 1.0\n",                                 # count mismatch
+                     head + "1 1 1.0\n1 2 1.0\n1 3 1.0\n4 1 1.0\n",      # row out of range
+                     head + "0 1 1.0\n1 2 1.0\n1 3 1.0\n2 1 1.0\n",      # not 1-based
+                     head + "1 1 nan\n1 2 1.0\n1 3 1.0\n2 1 1.0\n",
+                     head + "1 1 1.0 junk\n1 2 1.0\n1 3 1.0\n2 1 1.0\n",
+                     head.replace("3 3 4", "3 3") + "1 1 1.0\n"]:
+            with self.subTest(text=text), self.assertRaises(GenerationError):
+                realdata.parse_matrix_market(text)
+
+    def test_edge_list_and_bfs_prefix(self):
+        # Original ids 10..14: edges 10-11, 10-12, 11-13, a self-loop, a repeat, and an
+        # edge listed in both directions; vertex 14 is isolated from the rest.
+        edges = realdata.parse_edge_list(
+            "# comment\n10\t11\n11\t10\n10\t12\n11\t13\n12\t12\n10\t11\n14\t14\n")
+        ids, adjacency = realdata.undirected_adjacency(edges)
+        self.assertEqual(ids, [10, 11, 12, 13, 14])
+        self.assertEqual(adjacency, [[1, 2], [0, 3], [0], [1], []])
+        # Highest degree (tie: lowest id) is vertex 0; BFS order 0, 1, 2, 3.
+        self.assertEqual(realdata.bfs_prefix_csr(adjacency, 4),
+                         ([0, 2, 4, 5, 6], [1, 2, 0, 3, 0, 1], [0, 1, 2, 3]))
+        # A prefix of 3 keeps only edges inside it.
+        self.assertEqual(realdata.bfs_prefix_csr(adjacency, 3)[:2], ([0, 2, 3, 4], [1, 2, 0, 0]))
+        for size in (0, 6, 5):  # 5: the component has only 4 vertices
+            with self.assertRaises(GenerationError):
+                realdata.bfs_prefix_csr(adjacency, size)
+
+    def test_edge_list_rejects_bad_lines(self):
+        for text in ["1 2\n", "1\t2\t3\n", "a\tb\n", "-1\t2\n", "1\t2 # c\n", "1234567890\t1\n"]:
+            with self.subTest(text=text), self.assertRaises(GenerationError):
+                realdata.parse_edge_list(text)
+
+    def test_missing_and_modified_input_files_fail_clearly(self):
+        with self.assertRaisesRegex(GenerationError, "make workload-fetch"):
+            realdata.read_text("west0479", self.temp)
+        (self.temp / realdata.DATASETS["west0479"]["file"]).write_bytes(b"not the pinned file")
+        with self.assertRaisesRegex(GenerationError, "not the pinned"):
+            realdata.read_text("west0479", self.temp)
+
+
+class SpmvTest(unittest.TestCase):
+    A = ([0, 2, 2, 4], [0, 2, 0, 1], [2.0, 1.5, -1.0, 4.0])  # row 1 is empty
+
+    def run_kernel(self, x0, iterations):
+        b = builder()
+        layout = Layout(MEMORY, 4096)
+        spmv.run(b, layout, self.A, x0, iterations)
+        return b, layout.buffers
+
+    def test_hand_checked_one_iteration(self):
+        b, buffers = self.run_kernel([1.0, 2.0, 4.0], 1)
+        # CPU writes 4 row_ptr + 4 col_idx + 4 values + 3 x; the accelerator reads 4 row_ptr
+        # and 3 reads for each of 4 nonzeros, writes 3 y; the CPU reads 3 y. Handoffs: 4 + y.
+        self.assertEqual(b.counts, {"READ": 4 + 12 + 3, "WRITE": 15 + 3, "HANDOFF": 5})
+        y = buffers["y"]["base"]
+        # y = [2*1 + 1.5*4, 0 (empty row), -1*1 + 4*2]
+        self.assertEqual(parsed(b)[-3:], [("READ", y + 8 * i, 8, bits(v))
+                                          for i, v in enumerate([8.0, 0.0, 7.0])])
+
+    def test_two_iterations_normalize_y_into_next_x(self):
+        b, buffers = self.run_kernel([1.0, 2.0, 4.0], 2)
+        x, y = buffers["x"]["base"], buffers["y"]["base"]
+        x_writes = [(op, a, s, v) for op, a, s, v in parsed(b)
+                    if op == "WRITE" and x <= a < x + 24]
+        self.assertEqual(x_writes[3:], [("WRITE", x + 8 * i, 8, bits(v))  # y / 8.0
+                                        for i, v in enumerate([1.0, 0.0, 0.875])])
+        # Second y = [2*1 + 1.5*0.875, 0, -1*1 + 4*0]
+        self.assertEqual(parsed(b)[-3:], [("READ", y + 8 * i, 8, bits(v))
+                                          for i, v in enumerate([3.3125, 0.0, -1.0])])
+        # The matrix is handed over once; x and y each iteration.
+        self.assertEqual(b.counts["HANDOFF"], 4 + 1 + 1 + 1)
+
+    def test_rejects_bad_inputs(self):
+        with self.assertRaises(GenerationError):
+            spmv.run(builder(), Layout(MEMORY, 4096), ([0, 0], [], []), [1.0], 1)
+        with self.assertRaises(GenerationError):  # y is all zeros, cannot normalize
+            spmv.run(builder(), Layout(MEMORY, 4096), ([0, 1], [0], [0.0]), [1.0], 2)
+        with self.assertRaises(GenerationError):  # float64 overflow
+            spmv.run(builder(), Layout(MEMORY, 4096), ([0, 1], [0], [1e308]), [1e308], 1)
+
+
+class BfsTest(unittest.TestCase):
+    # Edges 0-1, 0-2, 1-3: levels 0, 1, 1, 2.
+    G = ([0, 2, 4, 5, 6], [1, 2, 0, 3, 0, 1])
+
+    def test_hand_checked_levels_and_queues(self):
+        b = builder()
+        layout = Layout(MEMORY, 4096)
+        self.assertEqual(bfs.run(b, layout, self.G), [0, 1, 1, 2])
+        base = {name: layout.buffers[name]["base"] for name in layout.buffers}
+        writes = [(a, v) for op, a, _, v in parsed(b) if op == "WRITE"]
+        # Queue counts: each level finds 2, 1, then 0 vertices; the CPU seeds 1 and then
+        # copies 2 and 1 into the frontier.
+        self.assertEqual([v for a, v in writes if a == base["discovered"]], [2, 1, 0])
+        self.assertEqual([v for a, v in writes if a == base["frontier"]], [1, 2, 1])
+        # Levels are depth + 1: vertex 0 seeded by the CPU, then 1, 2 at depth 1 and 3 at depth 2.
+        level = base["level"]
+        self.assertEqual([(a - level, v) for a, v in writes if level <= a < level + 16],
+                         [(0, 1), (4, 2), (8, 2), (12, 3)])
+        # Handoffs: 4 setup, 3 discovered, 2 frontier, 1 level.
+        self.assertEqual(b.counts["HANDOFF"], 4 + 3 + 2 + 1)
+        # Reads: 3 levels x (1 count) + 4 frontier entries + 8 row_ptr + 6 col_idx + 6 levels
+        # on the accelerator; 3 discovered counts + 3 entries + 4 levels on the CPU.
+        self.assertEqual(b.counts["READ"], 3 + 4 + 8 + 6 + 6 + 3 + 3 + 4)
+
+    def test_rejects_bad_inputs(self):
+        with self.assertRaises(GenerationError):
+            bfs.run(builder(), Layout(MEMORY, 4096), ([0, 0], []))
+
+
+class RealPresetTest(TempDir):
+    @NEEDS_DATA
+    def test_tiny_traces_are_pinned_and_labeled_synthetic(self):
+        for name, digest in EXPECTED_REAL_TRACE_HASHES.items():
+            with self.subTest(name=name):
+                data, fields = build(name)
+                self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
+                self.assertIs(fields["synthetic"], True)
+                dataset = fields["input_data"]
+                self.assertEqual(dataset["sha256"], realdata.DATASETS[dataset["dataset"]]["sha256"])
+                self.assertIn("selection", dataset)
+                self.assertEqual(fields["generator_version"],
+                                 generate.PATTERNS[fields["pattern"]].VERSION)
+
+    @NEEDS_DATA
+    def test_seed_changes_only_the_starting_vector(self):
+        a, b_ = build("spmv-tiny", seed=1)[0], build("spmv-tiny", seed=2)[0]
+        self.assertNotEqual(body(a), body(b_))
+        self.assertEqual([r.split()[1:5] for r in body(a)], [r.split()[1:5] for r in body(b_)])
+        # BFS has no seeded choice: every value is computed from the graph.
+        self.assertEqual(body(build("bfs-tiny", seed=1)[0]), body(build("bfs-tiny", seed=2)[0]))
+
+    @NEEDS_DATA
+    def test_spmv_matches_a_direct_product_and_bfs_matches_a_queue_search(self):
+        csr, _ = realdata.load_matrix("west0479", 48)
+        row_ptr, col_idx, values = csr
+        data, _ = build("spmv-tiny", iterations=1)
+        stream = rng_stream(0, spmv.CHOICE_STREAM)
+        x0 = [1.0 + stream.randrange(1 << 20) / (1 << 20) for _ in range(48)]
+        y = []
+        for i in range(48):
+            total = 0.0
+            for e in range(row_ptr[i], row_ptr[i + 1]):
+                total += values[e] * x0[col_idx[e]]
+            y.append(total)
+        self.assertEqual([v for _, _, _, v in rows_of(data)[-48:]], [bits(v) for v in y])
+
+        (g_ptr, g_col), _ = realdata.load_graph("ca-GrQc", 96)
+        reference, queue = [-1] * 96, [0]
+        reference[0] = 0
+        for v in queue:
+            for u in g_col[g_ptr[v]:g_ptr[v + 1]]:
+                if reference[u] < 0:
+                    reference[u] = reference[v] + 1
+                    queue.append(u)
+        levels = [v - 1 for _, _, _, v in rows_of(build("bfs-tiny")[0])[-96:]]
+        self.assertEqual(levels, reference)
+
+    @NEEDS_DATA
+    def test_bad_sizes_are_rejected(self):
+        for name, override in [("spmv-tiny", {"rows": 0}), ("spmv-tiny", {"rows": 480}),
+                               ("spmv-tiny", {"iterations": 0}), ("bfs-tiny", {"vertices": 1}),
+                               ("bfs-tiny", {"vertices": 6000})]:
+            with self.subTest(name=name, override=override), self.assertRaises(GenerationError):
+                build(name, **override)
+
+    @NEEDS_DATA
+    def test_small_presets_fit_small_config(self):
+        for name in ("spmv-small", "bfs-small"):
+            with self.subTest(name=name):
+                build(name, cfg=SMALL_CONFIG)
+
+    @NEEDS_DATA
+    def test_tiny_presets_replay_in_line_mode(self):
+        for name in ("spmv-tiny", "bfs-tiny"):
+            with self.subTest(name=name):
+                data, f = build(name)
+                c = replay(self, TINY_CONFIG, data)
+                self.assertEqual((c["read_ops"], c["write_ops"], c["handoff_ops"]),
+                                 (f["record_counts"]["READ"], f["record_counts"]["WRITE"],
+                                  f["record_counts"]["HANDOFF"]))
+
+
+# Trace hashes of two-agent presets that the tiny-preset hashes above do not
+# cover (seed 0, configs/workloads/workloads-small.yml). They must not change when
+# patterns gain agents.
+EXPECTED_SMALL_TRACE_HASHES = {
+    "bulk_shared-small-interleave0": "f6f5504ed0ec146d2bf37193deb1119362a7ee0c81503bdf9c42c38016330b6f",
+    "bulk_shared-small": "f5d3838d770b54f24a384b2b1ad967c05e3a11871372b03eb348e9a07012b965",
+    "flag_queue-small-separate": "ffacafde01d1bc9db3e0441cda9ce8ded92c9a6f00b4ec1ccb3f47a2c7b2390a",
+    "flag_queue-small": "ec0a532065d016b51397e6bc7b8e0a8539eb06f1c5bc3c5d7ab75d30fde16584",
+    "gemm-small": "269b48d5b5cca5afae725cb798b9619efa3e80fc770c10458acc2f55db3ac21f",
+    "handoff-small": "966539d860a18c13365565cce6898fce47acd308a567eeb8a839d8e60176ab3c",
+    "llm_decode-small": "2f3739db11972dbd6c05d6aaebf9da98a1e19f4d2c69517539d3b72c6224946f",
+    "random-small": "8059bc7385ac2669624144042c05cc5b68e18d18ceedaa16606770c9cacb8c40",
+    "read_shared-small": "38978d88b7a3e5c0fbfa022ec3d13e1f2072ddd045f57a5c1dbe4175cc740c92",
+    "sparse_gather-small": "18de9432d7fc0743fae9906e75b881a4da2fba18563321b060082f55be04b616",
+}
+EXPECTED_REAL_SMALL_TRACE_HASHES = {
+    "bfs-small": "504244e1181733da7602062f2170bd6e4dbd2abe4f9c5adf792e5edb1f2f0f18",
+    "spmv-small": "79da2642688b0dfeff94bea8b2059a42656dc8882223e53675c2a33cb1ce2bc0",
+}
+# Four agents (CPUs 0 and 1, accelerators 2 and 3) with 64 KiB of memory, like the
+# tiny presets' configuration; the tests change its agent count and role split.
+FOUR_AGENT_CONFIG = ROOT / "configs/line/line-sets-a4.yml"
+HEADLINE_CONFIG = ROOT / "configs/workloads/workloads-headline.yml"
+HEADLINE = [f"{p}-headline" for p in PATTERNS]
+
+
+def agents_config(agents, cpus, base=FOUR_AGENT_CONFIG):
+    return config(base) | {"agent_count": agents, "cpu_agents": cpus}
+
+
+def build_agents(name, agents, cpus, seed=0, **override):
+    return generate.build(preset(name) | override, agents_config(agents, cpus), seed, name)
+
+
+def agent_builder(agents, cpus):
+    return TraceBuilder(LINE, MEMORY, 1000, random.Random(0), agents, cpus)
+
+
+def accesses(data):
+    """(agent, op, address, size) of each READ or WRITE record."""
+    return [r for r in ops(data) if r[1] != "HANDOFF"]
+
+
+def agents_of(data):
+    return [r[0] for r in accesses(data)]
+
+
+class AgentToolsTest(unittest.TestCase):
+    def test_partition_gives_whole_lines_with_longer_slices_first(self):
+        b = agent_builder(2, 1)
+        # 10 lines over 4 parts: 3, 3, 2, 2.
+        self.assertEqual(b.partition(0x1000, 10 * LINE, 4),
+                         [(0x1000, 3 * LINE), (0x1000 + 3 * LINE, 3 * LINE),
+                          (0x1000 + 6 * LINE, 2 * LINE), (0x1000 + 8 * LINE, 2 * LINE)])
+        # 2 lines over 4 parts: the last two are empty.
+        self.assertEqual(b.partition(0, 2 * LINE, 4),
+                         [(0, LINE), (LINE, LINE), (2 * LINE, 0), (2 * LINE, 0)])
+        self.assertEqual(b.partition(0x40, 5 * LINE, 1), [(0x40, 5 * LINE)])
+
+    def test_block_owner_and_block_range_agree(self):
+        # Element i of 10 goes to agent i * 4 // 10.
+        self.assertEqual([block_owner(i, 10, 4) for i in range(10)],
+                         [0, 0, 0, 1, 1, 2, 2, 2, 3, 3])
+        self.assertEqual([list(block_range(part, 10, 4)) for part in range(4)],
+                         [[0, 1, 2], [3, 4], [5, 6, 7], [8, 9]])
+        self.assertEqual(list(block_range(1, 1, 2)), [])
+        for count, parts in ((7, 3), (48, 5), (3, 4)):
+            self.assertEqual([i for part in range(parts) for i in block_range(part, count, parts)],
+                             list(range(count)))
+            for part in range(parts):
+                self.assertTrue(all(block_owner(i, count, parts) == part
+                                    for i in block_range(part, count, parts)))
+
+    def test_acquire_hands_over_only_what_is_not_already_visible(self):
+        b = agent_builder(3, 1)
+        b.acquire(1, 0x00)                  # nothing written yet
+        b.write(0, 0x00, 8)
+        b.acquire(1, 0x08)                  # same line: HANDOFF 0 -> 1
+        b.acquire(1, 0x10)                  # already handed over
+        b.read(1, 0x00, 8)
+        b.write(1, 0x00, 8)
+        b.acquire(1, 0x00)                  # its own write
+        b.acquire(2, 0x20)                  # HANDOFF 1 -> 2
+        b.acquire(0, 0x00)                  # HANDOFF 1 -> 0
+        self.assertEqual(ops(b.render([])), [
+            (0, "WRITE", 0, 8), (0, "HANDOFF", 0, 64, 1), (1, "READ", 0, 8), (1, "WRITE", 0, 8),
+            (1, "HANDOFF", 0, 64, 2), (1, "HANDOFF", 0, 64, 0)])
+
+    def test_roles_and_agent_range(self):
+        b = agent_builder(5, 4)
+        self.assertEqual((b.cpus, b.accels), ((0, 1, 2, 3), (4,)))
+        b.write(4, 0, 8)
+        with self.assertRaises(GenerationError):
+            b.write(5, 0x40, 8)
+        self.assertEqual(agent_builder(3, 3).accels, ())
+
+    def test_three_agent_statistics(self):
+        # 64-byte lines, regions of 4 lines (256 B). All reads, so no handoffs are needed.
+        # Agent 0: 0x000, 0x040, 0x200. Agent 1: 0x040, 0x080, 0x2c0. Agent 2: 0x040, 0x400.
+        b = agent_builder(3, 1)
+        for agent, addrs in ((0, (0x000, 0x040, 0x200)), (1, (0x040, 0x080, 0x2C0)),
+                             (2, (0x040, 0x400))):
+            for addr in addrs:
+                b.read(agent, addr, 8)
+        # Region 0 holds 0x000, 0x040, 0x080 (all three agents; 0x040 is shared). Region 2
+        # holds 0x200 and 0x2c0 (agents 0 and 1, no shared line). Region 4 holds 0x400.
+        self.assertEqual(b.statistics(4), {
+            "region_lines": 4, "lines_touched": 6, "lines_touched_by_agent": [3, 3, 2],
+            "lines_touched_by_both": 1, "regions_touched": 3, "regions_touched_by_both": 2,
+            "regions_touched_by_both_without_shared_line": 1,
+            "mean_lines_per_region": 2.0, "max_lines_per_region": 3})
+        self.assertEqual(b.agent_statistics(4), {
+            "agent_count": 3, "cpu_agents": 1, "regions_touched_by_agent": [2, 2, 2],
+            "lines_touched_by_agent_count": [5, 0, 1], "regions_touched_by_agent_count": [1, 1, 1],
+            "lines_touched_by_more_than_one_agent": 1, "regions_touched_by_more_than_one_agent": 2})
+
+    def test_two_agent_statistics_by_agent_count(self):
+        # CPU: lines 0x000, 0x040, 0x100. Accelerator: 0x080, 0x100, 0x400. Regions of 4 lines:
+        # region 0 has both agents, region 1 has both (0x100 is shared), region 4 only agent 1.
+        b = builder()
+        for addr in (0x000, 0x040, 0x100):
+            b.read(0, addr, 8)
+        for addr in (0x080, 0x100, 0x400):
+            b.read(1, addr, 8)
+        s = b.agent_statistics(4)
+        self.assertEqual((s["agent_count"], s["cpu_agents"]), (2, 1))
+        self.assertEqual(s["lines_touched_by_agent_count"], [4, 1])
+        self.assertEqual(s["regions_touched_by_agent_count"], [1, 2])
+        self.assertEqual(s["regions_touched_by_more_than_one_agent"], 2)
+        self.assertEqual(b.statistics(4)["regions_touched_by_both"], 2)
+
+    def test_bad_agent_settings_are_rejected(self):
+        good = config(TINY_CONFIG)
+        for bad in (good | {"agent_count": 1}, good | {"agent_count": 17},
+                    good | {"agent_count": True}, good | {"cpu_agents": 0},
+                    good | {"cpu_agents": 3}, good | {"cpu_agents": 1.0},
+                    {k: v for k, v in good.items() if k != "agent_count"},
+                    {k: v for k, v in good.items() if k != "cpu_agents"}):
+            with self.subTest(bad=bad), self.assertRaises(GenerationError):
+                generate.build(preset("handoff-tiny"), bad, 0, "x")
+
+    def test_patterns_that_need_an_accelerator_say_so(self):
+        for name in ("handoff-tiny", "gemm-tiny", "llm_decode-tiny", "sparse_gather-tiny",
+                     "flag_queue-tiny"):
+            with self.subTest(name=name), self.assertRaisesRegex(GenerationError, "needs an accel"):
+                build_agents(name, 3, 3)
+        for name in ("bulk_shared-tiny", "read_shared-tiny", "random-tiny"):
+            with self.subTest(name=name):
+                build_agents(name, 3, 3)  # every agent plays the same part
+
+
+class AgentPatternTest(TempDir):
+    def replay_agents(self, name, agents, cpus, cfg=FOUR_AGENT_CONFIG, mode=None, **override):
+        """Generate with the agent count and role split, replay (in `mode`, if given), and
+        check the record counts."""
+        settings = agents_config(agents, cpus, cfg) | ({"mode": mode} if mode else {})
+        data, f = generate.build(preset(name) | override, settings, 0, name)
+        path = self.temp / f"agents{agents}-cpus{cpus}.yml"
+        path.write_text("".join(f"{k}: {v}\n" for k, v in settings.items()))
+        c = replay(self, path, data)
+        self.assertEqual((c["read_ops"], c["write_ops"], c["handoff_ops"]),
+                         (f["record_counts"]["READ"], f["record_counts"]["WRITE"],
+                          f["record_counts"]["HANDOFF"]))
+        return data, f
+
+    def test_every_tiny_pattern_replays_at_three_four_and_five_agents(self):
+        for agents, cpus in ((4, 2), (5, 4), (3, 1)):
+            for name in TINY:
+                with self.subTest(name=name, agents=agents, cpus=cpus):
+                    _, f = self.replay_agents(name, agents, cpus)
+                    stats = f["trace_statistics"]
+                    self.assertEqual(len(stats["lines_touched_by_agent"]), agents)
+                    self.assertEqual(f["agents"], {"agent_count": agents, "cpu_agents": cpus})
+                    if name != "llm_decode-tiny":  # its one-line KV entry has one shard
+                        self.assertTrue(all(stats["lines_touched_by_agent"]), stats)
+                    self.assertEqual(sum(stats["regions_touched_by_agent_count"]),
+                                     stats["regions_touched"])
+                    self.assertEqual(stats["regions_touched_by_more_than_one_agent"],
+                                     stats["regions_touched_by_both"])
+
+    @NEEDS_DATA
+    def test_every_tiny_pattern_replays_in_software_mode_at_four_agents(self):
+        for name in TINY:
+            with self.subTest(name=name):
+                self.replay_agents(name, 4, 2, mode="software")
+
+    def test_real_data_patterns_replay_at_three_four_and_five_agents(self):
+        for agents, cpus in ((4, 2), (5, 4), (3, 1)):
+            for name in ("spmv-tiny", "bfs-tiny"):
+                with self.subTest(name=name, agents=agents, cpus=cpus):
+                    self.replay_agents(name, agents, cpus)
+
+    @NEEDS_DATA
+    def test_real_data_results_do_not_depend_on_the_agent_count(self):
+        # The final records read y (spmv) or the levels (bfs) back on CPU 0; the values
+        # are computed from the data, so they match the two-agent trace.
+        for name, count in (("spmv-tiny", 48), ("bfs-tiny", 96)):
+            with self.subTest(name=name):
+                two = [v for _, _, _, v in rows_of(build(name)[0])[-count:]]
+                for agents, cpus in ((4, 2), (5, 4), (3, 1)):
+                    values = [v for _, _, _, v in rows_of(build_agents(name, agents, cpus)[0])[-count:]]
+                    self.assertEqual(values, two)
+
+    def test_two_agents_with_one_cpu_is_the_two_agent_trace(self):
+        for name in TINY:
+            with self.subTest(name=name):
+                self.assertEqual(build_agents(name, 2, 1)[0], build(name)[0])
+
+    def test_handoff_at_five_agents(self):
+        # 4 CPUs, 1 accelerator, one iteration: in = 8 lines (2 per CPU), out = 2 lines.
+        # CPU c writes in[c * 128, c * 128 + 128): 16 words each. The accelerator reads all 64
+        # input words and writes 16 output words, which every CPU reads.
+        # WRITE = 64 + 16, READ = 64 + 4 * 16, HANDOFF = 4 (CPU to accelerator) + 4 (back).
+        data, f = self.replay_agents("handoff-tiny", 5, 4, in_bytes=512, out_bytes=128,
+                                     iterations=1, buffers=1)
+        self.assertEqual(f["record_counts"], {"READ": 128, "WRITE": 80, "HANDOFF": 8})
+        inp = f["buffers"]["in0"]["base"]
+        writes = [(a, addr) for a, op, addr, _ in accesses(data) if op == "WRITE" and addr < inp + 512]
+        self.assertEqual([a for a, _ in writes], [0] * 16 + [1] * 16 + [2] * 16 + [3] * 16)
+        self.assertEqual([addr for _, addr in writes], list(range(inp, inp + 512, 8)))
+        self.assertEqual(set(f["buffers"]), {"in0", "out0"})
+
+    def test_handoff_with_two_accelerators_gives_each_its_output(self):
+        # 1 CPU, 2 accelerators: the CPU writes in (64 words); each accelerator reads all of
+        # it and writes its own 16-word out buffer; the CPU reads both.
+        # HANDOFF = 2 (in to each accelerator) + 2 (each out to the CPU).
+        data, f = self.replay_agents("handoff-tiny", 3, 1, in_bytes=512, out_bytes=128,
+                                     iterations=1, buffers=1)
+        self.assertEqual(f["record_counts"], {"READ": 64 * 2 + 32, "WRITE": 64 + 32, "HANDOFF": 4})
+        self.assertEqual(set(f["buffers"]), {"in0", "out0_acc0", "out0_acc1"})
+        for acc in (1, 2):
+            base = f["buffers"][f"out0_acc{acc - 1}"]["base"]
+            written = [addr for a, op, addr, _ in accesses(data) if op == "WRITE" and a == acc]
+            self.assertEqual(written, list(range(base, base + 128, 8)))
+
+    def test_bulk_shared_gives_every_agent_its_own_blocks(self):
+        for agents, cpus in ((4, 2), (5, 4), (3, 3)):
+            with self.subTest(agents=agents):
+                data, f = self.replay_agents("bulk_shared-tiny", agents, cpus)
+                p = preset("bulk_shared-tiny")
+                private = p["passes"] * p["private_bytes"] // p["access_bytes"]
+                per_agent = private + private // p["shared_every"]
+                self.assertEqual(f["record_counts"]["READ"], agents * per_agent)
+                self.assertEqual(f["record_counts"]["WRITE"], agents * per_agent)
+                base = f["buffers"]["private_interleaved"]["base"] // LINE
+                shared = f["buffers"]["shared"]["base"] // LINE
+                lines = {a: set() for a in range(agents)}
+                for agent, op, addr, _ in accesses(data):
+                    if op != "HANDOFF" and not shared <= addr // LINE < shared + p["shared_lines"]:
+                        lines[agent].add(addr // LINE)
+                # interleave_lines is 1, so agent a owns lines base + agents * j + a.
+                for agent in range(agents):
+                    self.assertEqual(lines[agent], {base + agents * j + agent for j in range(8)})
+                self.assertEqual(f["buffers"]["private_interleaved"]["bytes"],
+                                 agents * p["private_bytes"])
+
+    def test_gemm_tiles_alternate_between_accelerators(self):
+        # 8x8x8 doubles, 4x4x4 tiles: 4 C tiles, taken by accelerators 1 and 2 in turn
+        # (tiles 0 and 2 by 1, tiles 1 and 3 by 2). A C row is one line, so tiles 0 and 1
+        # (and 2 and 3) write the two halves of the same four lines.
+        # HANDOFF over 2 iterations: B to each accelerator once (2); A to each, per iteration
+        # (2 + 2); C back to the CPU, per iteration (2 + 2); and one-line hand-overs
+        # between accelerators before a write. Iteration 1: tile 1 takes 4 lines from tile 0
+        # and tile 3 takes 4 from tile 2 (8). Iteration 2: every tile takes its 4 lines from
+        # the other accelerator (16).
+        data, f = self.replay_agents("gemm-tiny", 3, 1)
+        self.assertEqual(f["record_counts"]["HANDOFF"], 2 + 4 + 4 + 8 + 16)
+        c = f["buffers"]["C"]["base"]
+        for agent, op, addr, _ in accesses(data):
+            if op == "WRITE" and c <= addr < c + 512:
+                self.assertEqual(agent, 1 if addr % 64 < 32 else 2)
+
+    def test_llm_decode_steps_rotate_over_the_cpus(self):
+        # 4 CPUs, 1 accelerator: step t writes io_in on CPU t and the same CPU reads io_out.
+        data, f = self.replay_agents("llm_decode-tiny", 5, 4)
+        io_in, io_out = f["buffers"]["io_in"]["base"], f["buffers"]["io_out"]["base"]
+        writers = [a for a, op, addr, _ in accesses(data) if op == "WRITE" and addr == io_in]
+        readers = [a for a, op, addr, _ in accesses(data) if op == "READ" and addr == io_out]
+        self.assertEqual((writers, readers), ([0, 1, 2, 3], [0, 1, 2, 3]))
+        # The 16 weight lines are written by the CPUs in four 4-line slices.
+        weights = f["buffers"]["weights"]["base"]
+        for cpu in range(4):
+            written = [addr for a, op, addr, _ in accesses(data)
+                       if op == "WRITE" and a == cpu and weights <= addr < weights + 1024]
+            self.assertEqual(written, list(range(weights + 256 * cpu, weights + 256 * (cpu + 1), 8)))
+
+    def test_llm_decode_shards_weights_and_kv_over_accelerators(self):
+        # 1 CPU, 2 accelerators (agents 1 and 2): 16 weight lines, 8 each. The one-line KV
+        # entry belongs to the first accelerator, so the second has no KV region.
+        data, f = self.replay_agents("llm_decode-tiny", 3, 1)
+        weights = f["buffers"]["weights"]["base"]
+        for acc, first in ((1, weights), (2, weights + 512)):
+            read = {addr for a, op, addr, _ in accesses(data)
+                    if op == "READ" and a == acc and weights <= addr < weights + 1024}
+            self.assertEqual(read, set(range(first, first + 512, 8)))
+        self.assertEqual(set(f["buffers"]), {"weights", "kv_cache0", "io_in", "io_out"})
+
+    def test_sparse_gather_keeps_its_random_lookups_at_any_agent_count(self):
+        # Lookups and updates draw from one seeded stream in the same order, so the table
+        # addresses read and written match the two-agent trace.
+        two, f2 = build("sparse_gather-tiny")
+        five, f5 = build_agents("sparse_gather-tiny", 5, 4)
+        table = f2["buffers"]["table"]
+        in_table = lambda addr: table["base"] <= addr < table["base"] + table["bytes"]
+        lookups = lambda data, reader: [addr for a, op, addr, _ in accesses(data)
+                                        if op == "READ" and a == reader and in_table(addr)]
+        self.assertEqual(lookups(five, 4), lookups(two, 1))
+        # The first 512 table writes fill the table; the rest are updates (4 lines every 2nd step).
+        updates = lambda data: [addr for _, op, addr, _ in accesses(data)
+                                if op == "WRITE" and in_table(addr)][512:]
+        self.assertEqual(updates(five), updates(two))
+        self.assertEqual({k: f5["record_counts"][k] for k in ("READ", "WRITE")},
+                         {k: f2["record_counts"][k] for k in ("READ", "WRITE")})
+        # HANDOFF: 4 table slices + 4 steps * 4 updates + 8 outputs, plus a CPU-to-CPU
+        # hand-over of the line before an update whenever another CPU wrote it last
+        # (the initial slice owner, or an earlier update).
+        records = ops(five)
+        cpu_to_cpu = [i for i, r in enumerate(records) if r[1] == "HANDOFF" and r[0] < 4 and r[4] < 4]
+        self.assertEqual(f5["record_counts"]["HANDOFF"], 4 + 16 + 8 + len(cpu_to_cpu))
+        self.assertGreater(len(cpu_to_cpu), 0)
+        for i in cpu_to_cpu:
+            _, _, line, _, consumer = records[i]
+            nxt = records[i + 1]
+            self.assertEqual((nxt[0], nxt[1], nxt[2] - nxt[2] % LINE), (consumer, "WRITE", line))
+        # Step s's output is read by CPU s mod 4.
+        out = f5["buffers"]["out"]["base"]
+        self.assertEqual([a for a, op, addr, _ in accesses(five) if op == "READ" and addr == out],
+                         [0, 1, 2, 3, 0, 1, 2, 3])
+
+    def test_sparse_gather_splits_lookups_over_accelerators(self):
+        # 17 lookups per step over 3 accelerators: 6, 6 and 5 (8 steps).
+        data, f = build_agents("sparse_gather-tiny", 4, 1, lookups_per_step=17)
+        table = f["buffers"]["table"]
+        readers = [a for a, op, addr, _ in accesses(data)
+                   if op == "READ" and table["base"] <= addr < table["base"] + table["bytes"]]
+        self.assertEqual([readers.count(a) for a in (1, 2, 3)], [6 * 8, 6 * 8, 5 * 8])
+
+    def test_flag_queue_has_a_queue_per_cpu_and_accelerator_pair(self):
+        _, two = build("flag_queue-tiny")
+        for agents, cpus, queues in ((4, 2, 4), (5, 4, 4), (3, 1, 2)):
+            with self.subTest(agents=agents):
+                _, f = self.replay_agents("flag_queue-tiny", agents, cpus)
+                self.assertEqual(f["record_counts"],
+                                 {op: queues * n for op, n in two["record_counts"].items()})
+                self.assertEqual(set(f["buffers"]),
+                                 {f"control_and_ring{q}" for q in range(queues)})
+
+    def test_read_shared_has_every_agent_read_every_pass(self):
+        # 768 B = 12 lines = 96 words; 4 passes; 2 lines rewritten before pass 2 only.
+        # 4 agents, 2 CPUs: READ = 4 agents * 4 passes * 96; WRITE = 96 + 2;
+        # HANDOFF = 2 slices * 3 other agents + 2 updates * 3.
+        data, f = self.replay_agents("read_shared-tiny", 4, 2)
+        self.assertEqual(f["record_counts"], {"READ": 1536, "WRITE": 98, "HANDOFF": 12})
+        writers = [a for a, op, _, _ in accesses(data) if op == "WRITE"]
+        self.assertEqual(writers, [0] * 48 + [1] * 48 + [0, 1])
+
+    def test_random_uses_every_agent(self):
+        data, _ = build_agents("random-tiny", 5, 1)
+        self.assertEqual(set(agents_of(data)), {0, 1, 2, 3, 4})
+
+    def test_five_agent_traces_are_deterministic_and_seeded(self):
+        for name in TINY:
+            with self.subTest(name=name):
+                a, _ = build_agents(name, 5, 4, seed=1)
+                self.assertEqual(a, build_agents(name, 5, 4, seed=1)[0])
+                self.assertNotEqual(body(a), body(build_agents(name, 5, 4, seed=2)[0]))
+
+    @unittest.skipUnless(os.environ.get("DGC_WORKLOAD_SLOW") == "1",
+                         "replays the small presets; set WORKLOAD_SLOW=1")
+    def test_small_presets_replay_at_four_agents(self):
+        for name in SMALL:
+            with self.subTest(name=name):
+                self.replay_agents(name, 4, 2, cfg=SMALL_CONFIG)
+
+
+class SmallPresetIdentityTest(unittest.TestCase):
+    def test_two_agent_small_traces_are_unchanged(self):
+        for name, digest in EXPECTED_SMALL_TRACE_HASHES.items():
+            with self.subTest(name=name):
+                data, _ = build(name, cfg=SMALL_CONFIG)
+                self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
+
+    @NEEDS_DATA
+    def test_two_agent_real_data_small_traces_are_unchanged(self):
+        for name, digest in EXPECTED_REAL_SMALL_TRACE_HASHES.items():
+            with self.subTest(name=name):
+                data, _ = build(name, cfg=SMALL_CONFIG)
+                self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
+
+
+class HeadlinePresetTest(unittest.TestCase):
+    def test_footprints_exceed_the_caches_they_are_meant_to_exercise(self):
+        cfg = config(HEADLINE_CONFIG)
+        self.assertEqual((cfg["agent_count"], cfg["cpu_agents"], cfg["cpu_cache_lines"],
+                          cfg["accel_cache_lines"], cfg["region_lines"]), (5, 4, 4096, 16384, 16))
+        # bulk_shared gives every agent the same array size, which fits the accelerator
+        # cache; read_shared's data fits it by design.
+        fits_accelerator = {"bulk_shared-headline", "read_shared-headline"}
+        for name in HEADLINE:
+            with self.subTest(name=name):
+                data, f = generate.build(preset(name), cfg, 0, name)
+                per_agent = f["trace_statistics"]["lines_touched_by_agent"]
+                self.assertTrue(all(n > cfg["cpu_cache_lines"] for n in per_agent[:4]), per_agent)
+                if name in fits_accelerator:
+                    self.assertLessEqual(per_agent[4], cfg["accel_cache_lines"])
+                else:
+                    self.assertGreater(per_agent[4], cfg["accel_cache_lines"], per_agent)
+                self.assertLessEqual(f["records"], preset(name)["max_records"])
+                self.assertLess(len(data), 64 << 20)
+                self.assertGreater(f["trace_statistics"]["regions_touched_by_more_than_one_agent"], 0)
 
 
 if __name__ == "__main__":

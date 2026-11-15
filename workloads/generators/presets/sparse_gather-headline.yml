@@ -1,0 +1,13 @@
+# Needs configs/workloads/workloads-headline.yml. The 32768-line table is 2x the accelerator
+# cache, so about half the random lookups miss. Every 4th step the CPUs rewrite 256
+# random table lines and hand each to the accelerator.
+pattern: sparse_gather
+max_records: 4000000
+buffer_align: 4096
+table_bytes: 2097152
+lookups_per_step: 8192
+steps: 48
+update_every: 4
+updates: 256
+out_bytes: 4096
+access_bytes: 8

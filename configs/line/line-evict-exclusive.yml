@@ -1,0 +1,23 @@
+# Line-mode small-capacity exclusive-read configuration (configuration format
+# v1): line-evict.yml with only read_grant changed (decision 0006). The random
+# stress preset runs on it, so exclusive grants meet cache and directory
+# replacement.
+mode: line
+memory_bytes: 65536
+line_bytes: 64
+region_lines: 4
+agent_count: 2
+cpu_agents: 1
+cpu_cache_lines: 2
+accel_cache_lines: 2
+cache_ways: 2
+directory_line_entries: 2
+directory_line_ways: 2
+directory_region_entries: 4
+directory_region_ways: 4
+replacement: round_robin
+read_grant: exclusive
+dirty_transfer: memory
+upgrade_grant: data
+clean_eviction: notify
+seed: 0

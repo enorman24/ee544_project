@@ -1,0 +1,23 @@
+# Line-mode set-associative configuration with permission upgrades
+# (configuration format v1): line-sets-plru.yml with only upgrade_grant
+# changed to permission. Its 2-way tree_plru sets let an Upgrade's touch decide
+# the next victim in workloads/tests/upgrade-touch-v1.trace.
+mode: line
+memory_bytes: 65536
+line_bytes: 64
+region_lines: 4
+agent_count: 2
+cpu_agents: 1
+cpu_cache_lines: 8
+accel_cache_lines: 8
+cache_ways: 2
+directory_line_entries: 8
+directory_line_ways: 2
+directory_region_entries: 4
+directory_region_ways: 2
+replacement: tree_plru
+read_grant: shared
+dirty_transfer: memory
+upgrade_grant: permission
+clean_eviction: notify
+seed: 0

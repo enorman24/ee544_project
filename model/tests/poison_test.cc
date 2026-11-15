@@ -49,8 +49,19 @@ constexpr unsigned long replay_sweep_bound = 20000;
 void arm(unsigned long n) { countdown = n; }
 void disarm() { countdown = 0; }
 
+// Two agents, fully associative tables, and the default protocol options.
 Config geometry(std::uint64_t cache, std::uint64_t directory) {
-    return {Mode::Line, 65536, 64, 4, cache, directory, 4, 0};
+    Config c;
+    c.mode = Mode::Line;
+    c.memory_bytes = 65536;
+    c.line_bytes = 64;
+    c.region_lines = 4;
+    c.agent_count = 2;
+    c.cpu_agents = 1;
+    c.cpu_cache_lines = c.accel_cache_lines = c.cache_ways = cache;
+    c.directory_line_entries = c.directory_line_ways = directory;
+    c.directory_region_entries = c.directory_region_ways = 4;
+    return c;
 }
 TraceRecord read(std::uint32_t seq, std::uint32_t agent, std::uint64_t address = 0x1000,
                  std::uint64_t size = 8) {
@@ -73,9 +84,9 @@ template<class Error> void rejects(const std::function<void()>& action, const st
 void expect_cold(const Config& cfg, const ModelSnapshot& s) {
     CHECK(s.memory.empty() && s.next_seq == 0);
     CHECK(s.next_transaction_id[0] == 0 && s.next_transaction_id[1] == 0);
-    CHECK(s.directory_next_slot == 0 && s.directory.size() == cfg.directory_line_entries);
+    CHECK(s.directory_replacement.next_way[0] == 0 && s.directory.size() == cfg.directory_line_entries);
     for (const auto& cache : s.caches) {
-        CHECK(cache.next_slot == 0 && cache.slots.size() == cfg.cache_lines_per_agent);
+        CHECK(cache.replacement.next_way[0] == 0 && cache.slots.size() == cfg.cpu_cache_lines);
         for (const auto& slot : cache.slots) CHECK(slot.state == CacheState::I && !slot.dirty);
     }
     for (const auto& slot : s.directory) CHECK(!slot.valid);

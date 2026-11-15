@@ -1,0 +1,13 @@
+# Silent clean evictions. Use configs/line/line-silent.yml, region-silent.yml or
+# dual-silent.yml (2 cache slots). Lines A 0x1000, B 0x1100, C 0x1200 and
+# D 0x1300 are in four regions. Seq 2 drops clean A silently, so seq 3's probe
+# of the CPU finds nothing; seq 5's dirty victim B still sends PutM.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1100 8 0x0 -
+2 0 READ 0x1200 8 0x0 -
+3 1 WRITE 0x1000 8 0x1111111111111111 -
+4 0 WRITE 0x1100 8 0x2222222222222222 -
+5 0 READ 0x1300 8 0x0 -

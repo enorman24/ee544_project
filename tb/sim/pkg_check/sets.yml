@@ -1,0 +1,25 @@
+# pkg_check configuration (configuration format v1) for sets and tree_plru. Not
+# for protocol simulation. Each table has its own ways (cache 2, line table 8,
+# region table 16) and set count (CPU cache 2, accelerator caches 8, line
+# table 4, region table 8), so a swapped ways field is caught, and the widest
+# tree (16 ways, 15 nodes, 4 levels) belongs to the region table, which only
+# dual mode has. 64-byte lines keep the hand-computed struct widths.
+mode: dual
+memory_bytes: 65536
+line_bytes: 64
+region_lines: 8
+agent_count: 3
+cpu_agents: 1
+cpu_cache_lines: 4
+accel_cache_lines: 16
+cache_ways: 2
+directory_line_entries: 32
+directory_line_ways: 8
+directory_region_entries: 128
+directory_region_ways: 16
+replacement: tree_plru
+read_grant: shared
+dirty_transfer: memory
+upgrade_grant: data
+clean_eviction: notify
+seed: 7

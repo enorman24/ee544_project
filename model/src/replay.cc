@@ -3,7 +3,9 @@
 
 namespace dgc {
 
-ReplayResult replay(const Config& config, const std::vector<TraceRecord>& records) {
+ReplayResult replay(const Config& config, const std::vector<TraceRecord>& records,
+                    std::uint64_t full_check_every) {
+    if (full_check_every == 0) throw InputError("full_check_every: must be at least 1");
     CoherenceModel model(config); // Validates the configuration and mode.
     // Typed callers get the same all-or-nothing guarantee as the trace parser.
     for (std::size_t i = 0; i < records.size(); ++i) {
@@ -17,13 +19,15 @@ ReplayResult replay(const Config& config, const std::vector<TraceRecord>& record
     }
 
     ByteScoreboard board(config);
-    Metrics metrics;
-    for (const auto& record : records) {
-        const auto result = model.apply(record);
-        board.observe(record, result, model.snapshot());
+    Metrics metrics(config);
+    for (std::size_t i = 0; i < records.size(); ++i) {
+        const bool full_check = (i + 1) % full_check_every == 0 || i + 1 == records.size();
+        // The scoreboard's full check validates the invariants, so apply need not.
+        const auto result = model.apply(records[i], false);
+        board.observe(records[i], result, model.snapshot(), full_check);
         metrics.observe(result);
     }
-    return {metrics.counters(), records.size(), model.snapshot()};
+    return {metrics.counters(), metrics.v4_counters(), records.size(), model.snapshot()};
 }
 
 } // namespace dgc

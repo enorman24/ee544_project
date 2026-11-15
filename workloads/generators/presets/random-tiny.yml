@@ -1,0 +1,12 @@
+# Fits configs/default.yml and its small-capacity variants (64 KiB, 8 cache
+# lines per agent, 16 line entries, 4 region entries, 4-line regions). The
+# 24-line pool spans 6 regions, more than the caches and directory tables
+# hold. 4 hot lines get 50% of accesses; half of all operations write.
+pattern: random
+max_records: 10000
+buffer_align: 4096
+lines: 24
+hot_lines: 4
+hot_percent: 50
+write_percent: 50
+ops: 2000

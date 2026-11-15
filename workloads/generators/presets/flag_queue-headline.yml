@@ -1,0 +1,12 @@
+# Needs configs/workloads/workloads-headline.yml. One queue per CPU (the accelerator serves all
+# four): 512 slots of 16 lines, 8192 lines per ring and 32768 over the four rings
+# (2x the accelerator cache). 1024 messages per queue wrap each ring once.
+pattern: flag_queue
+max_records: 4000000
+buffer_align: 4096
+slots: 512
+slot_bytes: 1024
+messages: 1024
+batch: 16
+separate_control: 0
+access_bytes: 8

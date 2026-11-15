@@ -1,0 +1,18 @@
+# Quick end-to-end check of scripts/compare_modes.py: the tiny presets on the
+# default.yml geometry, one seed. Same format as mode-compare.yml.
+base_config: configs/default.yml
+workloads:
+  - handoff-tiny
+  - bulk_shared-tiny
+  - gemm-tiny
+  - llm_decode-tiny
+  - sparse_gather-tiny
+  - flag_queue-tiny
+  - read_shared-tiny
+seeds: [1]
+modes: [line, region, dual]
+read_grants: [exclusive, shared]
+budgets:
+  full: 2
+  half: 1
+full_check_every: 1000

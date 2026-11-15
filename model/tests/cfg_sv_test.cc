@@ -1,11 +1,13 @@
-// Tests for dgc_cfg_sv (model/tools/): expected package text for the default configuration
-// config, every mode, exact wide values, and usage/input/output failures.
+// Tests for dgc_cfg_sv (model/tools/): expected package text for the default
+// configuration, a 4-agent one and a set-associative one, every RTL mode, exact
+// wide values, the RTL-subset rejections, and usage/input/output failures.
 #include "../tools/cfg_sv.hpp"
 
 #include <functional>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -23,8 +25,11 @@ const std::string sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456
 
 const std::string config_text =
     "mode: line\nmemory_bytes: 65536\nline_bytes: 64\nregion_lines: 4\n"
-    "cache_lines_per_agent: 8\ndirectory_line_entries: 16\n"
-    "directory_region_entries: 4\nseed: 0\n";
+    "agent_count: 2\ncpu_agents: 1\ncpu_cache_lines: 8\naccel_cache_lines: 8\ncache_ways: 8\n"
+    "directory_line_entries: 16\ndirectory_line_ways: 16\n"
+    "directory_region_entries: 4\ndirectory_region_ways: 4\nreplacement: round_robin\n"
+    "read_grant: shared\ndirty_transfer: memory\nupgrade_grant: data\nclean_eviction: notify\n"
+    "seed: 0\n";
 
 std::string changed(std::string text, const std::string& key, const std::string& value) {
     const auto begin = text.find(key + ": ");
@@ -74,9 +79,20 @@ const std::string expected_output =
     "  localparam longint unsigned CFG_MEMORY_BYTES = 64'd65536;\n"
     "  localparam longint unsigned CFG_LINE_BYTES = 64'd64;\n"
     "  localparam longint unsigned CFG_REGION_LINES = 64'd4;\n"
-    "  localparam longint unsigned CFG_CACHE_LINES_PER_AGENT = 64'd8;\n"
+    "  localparam int unsigned CFG_AGENT_COUNT = 32'd2;\n"
+    "  localparam int unsigned CFG_CPU_AGENTS = 32'd1;\n"
+    "  localparam longint unsigned CFG_CPU_CACHE_LINES = 64'd8;\n"
+    "  localparam longint unsigned CFG_ACCEL_CACHE_LINES = 64'd8;\n"
+    "  localparam longint unsigned CFG_CACHE_WAYS = 64'd8;\n"
     "  localparam longint unsigned CFG_DIRECTORY_LINE_ENTRIES = 64'd16;\n"
+    "  localparam longint unsigned CFG_DIRECTORY_LINE_WAYS = 64'd16;\n"
     "  localparam longint unsigned CFG_DIRECTORY_REGION_ENTRIES = 64'd4;\n"
+    "  localparam longint unsigned CFG_DIRECTORY_REGION_WAYS = 64'd4;\n"
+    "  localparam bit CFG_REPLACEMENT_TREE_PLRU = 1'b0;\n"
+    "  localparam bit CFG_READ_GRANT_EXCLUSIVE = 1'b0;\n"
+    "  localparam bit CFG_DIRTY_TRANSFER_FORWARD = 1'b0;\n"
+    "  localparam bit CFG_UPGRADE_GRANT_PERMISSION = 1'b0;\n"
+    "  localparam bit CFG_CLEAN_EVICTION_SILENT = 1'b0;\n"
     "  localparam int unsigned CFG_SEED = 32'd0;\n"
     "endpackage\n";
 
@@ -91,8 +107,7 @@ void default_output() {
 
 void modes() {
     const std::vector<std::pair<std::string, std::string>> cases{
-        {"line", "CFG_MODE_LINE"}, {"region", "CFG_MODE_REGION"},
-        {"dual", "CFG_MODE_DUAL"}, {"software", "CFG_MODE_SOFTWARE"}};
+        {"line", "CFG_MODE_LINE"}, {"region", "CFG_MODE_REGION"}, {"dual", "CFG_MODE_DUAL"}};
     for (const auto& c : cases) {
         const auto text = package(changed(config_text, "mode", c.first));
         CHECK(contains(text, "localparam cfg_mode_e CFG_MODE = " + c.second + ";\n"));
@@ -102,22 +117,121 @@ void modes() {
     CHECK(static_cast<int>(dgc::Mode::Dual) == 2 && static_cast<int>(dgc::Mode::Software) == 3);
 }
 
+// Any agent count from 2 to 16 reaches the package; configs/line/line-a4.yml is
+// configs/default.yml with agent_count 4 and cpu_agents 2.
+void agents() {
+    auto expected = expected_output;
+    const std::string count = "CFG_AGENT_COUNT = 32'd2;", cpus = "CFG_CPU_AGENTS = 32'd1;";
+    expected.replace(expected.find(count), count.size(), "CFG_AGENT_COUNT = 32'd4;");
+    expected.replace(expected.find(cpus), cpus.size(), "CFG_CPU_AGENTS = 32'd2;");
+    const auto r = run({"--config", "configs/line/line-a4.yml", "--sha256", sha});
+    CHECK(r.status == 0);
+    CHECK(r.err.empty());
+    CHECK(r.out == expected);
+    for (const auto* n : {"3", "16"}) {
+        const auto text = package(changed(config_text, "agent_count", n));
+        CHECK(contains(text, std::string("localparam int unsigned CFG_AGENT_COUNT = 32'd") + n + ";\n"));
+    }
+}
+
+// Sets, tree_plru and differing cache sizes reach the package unchanged;
+// configs/line/line-sets-a4.yml is configs/line/line-a4.yml with CPU caches of 8 lines and
+// accelerator caches of 16, 4 ways everywhere, a 16-entry line table, an 8-entry
+// region table and tree_plru.
+void sets() {
+    auto expected = expected_output;
+    const std::vector<std::pair<std::string, std::string>> edits{
+        {"CFG_AGENT_COUNT = 32'd2;", "CFG_AGENT_COUNT = 32'd4;"},
+        {"CFG_CPU_AGENTS = 32'd1;", "CFG_CPU_AGENTS = 32'd2;"},
+        {"CFG_ACCEL_CACHE_LINES = 64'd8;", "CFG_ACCEL_CACHE_LINES = 64'd16;"},
+        {"CFG_CACHE_WAYS = 64'd8;", "CFG_CACHE_WAYS = 64'd4;"},
+        {"CFG_DIRECTORY_LINE_WAYS = 64'd16;", "CFG_DIRECTORY_LINE_WAYS = 64'd4;"},
+        {"CFG_DIRECTORY_REGION_ENTRIES = 64'd4;", "CFG_DIRECTORY_REGION_ENTRIES = 64'd8;"},
+        {"CFG_REPLACEMENT_TREE_PLRU = 1'b0;", "CFG_REPLACEMENT_TREE_PLRU = 1'b1;"}};
+    for (const auto& edit : edits) expected.replace(expected.find(edit.first), edit.first.size(), edit.second);
+    const auto r = run({"--config", "configs/line/line-sets-a4.yml", "--sha256", sha});
+    CHECK(r.status == 0);
+    CHECK(r.err.empty());
+    CHECK(r.out == expected);
+    // Each value the RTL used to reject: two sets in the accelerator caches only,
+    // sets in every cache, sets in each table, and tree_plru with one set.
+    const std::vector<std::tuple<std::string, std::string, std::string>> cases{
+        {"accel_cache_lines", "16", "CFG_ACCEL_CACHE_LINES = 64'd16;\n"},
+        {"cache_ways", "4", "CFG_CACHE_WAYS = 64'd4;\n"},
+        {"directory_line_ways", "8", "CFG_DIRECTORY_LINE_WAYS = 64'd8;\n"},
+        {"directory_region_ways", "2", "CFG_DIRECTORY_REGION_WAYS = 64'd2;\n"},
+        {"replacement", "tree_plru", "CFG_REPLACEMENT_TREE_PLRU = 1'b1;\n"}};
+    for (const auto& c : cases)
+        check(contains(package(changed(config_text, std::get<0>(c), std::get<1>(c))), std::get<2>(c)),
+              std::get<0>(c) + ": " + std::get<1>(c) + " not in the package");
+}
+
+void read_grant() {
+    CHECK(contains(package(config_text), "localparam bit CFG_READ_GRANT_EXCLUSIVE = 1'b0;\n"));
+    CHECK(contains(package(changed(config_text, "read_grant", "exclusive")),
+                   "localparam bit CFG_READ_GRANT_EXCLUSIVE = 1'b1;\n"));
+}
+
+// forward runs in the RTL: the package carries its bit.
+void dirty_transfer() {
+    CHECK(contains(package(config_text), "localparam bit CFG_DIRTY_TRANSFER_FORWARD = 1'b0;\n"));
+    CHECK(contains(package(changed(config_text, "dirty_transfer", "forward")),
+                   "localparam bit CFG_DIRTY_TRANSFER_FORWARD = 1'b1;\n"));
+}
+
+// permission runs in the RTL: the package carries its bit.
+void upgrade_grant() {
+    CHECK(contains(package(config_text), "localparam bit CFG_UPGRADE_GRANT_PERMISSION = 1'b0;\n"));
+    CHECK(contains(package(changed(config_text, "upgrade_grant", "permission")),
+                   "localparam bit CFG_UPGRADE_GRANT_PERMISSION = 1'b1;\n"));
+}
+
 void wide_values() {
     auto text = changed(config_text, "memory_bytes", "2147483648");
     text = changed(text, "line_bytes", "8");
     text = changed(text, "region_lines", "268435456");
-    text = changed(text, "cache_lines_per_agent", "18446744073709551615");
+    for (const auto& key : {"cpu_cache_lines", "accel_cache_lines", "cache_ways"})
+        text = changed(text, key, "18446744073709551615");
     text = changed(text, "directory_line_entries", "4294967297");
+    text = changed(text, "directory_line_ways", "4294967297");
     text = changed(text, "directory_region_entries", "1");
+    text = changed(text, "directory_region_ways", "1");
     text = changed(text, "seed", "4294967295");
     const auto out = package(text);
     CHECK(contains(out, "CFG_MEMORY_BYTES = 64'd2147483648;\n"));
     CHECK(contains(out, "CFG_LINE_BYTES = 64'd8;\n"));
     CHECK(contains(out, "CFG_REGION_LINES = 64'd268435456;\n"));
-    CHECK(contains(out, "CFG_CACHE_LINES_PER_AGENT = 64'd18446744073709551615;\n"));
+    CHECK(contains(out, "CFG_CPU_CACHE_LINES = 64'd18446744073709551615;\n"));
+    CHECK(contains(out, "CFG_ACCEL_CACHE_LINES = 64'd18446744073709551615;\n"));
+    CHECK(contains(out, "CFG_CACHE_WAYS = 64'd18446744073709551615;\n"));
     CHECK(contains(out, "CFG_DIRECTORY_LINE_ENTRIES = 64'd4294967297;\n"));
+    CHECK(contains(out, "CFG_DIRECTORY_LINE_WAYS = 64'd4294967297;\n"));
     CHECK(contains(out, "CFG_DIRECTORY_REGION_ENTRIES = 64'd1;\n"));
+    CHECK(contains(out, "CFG_DIRECTORY_REGION_WAYS = 64'd1;\n"));
     CHECK(contains(out, "localparam int unsigned CFG_SEED = 32'd4294967295;\n"));
+    // Every agent a CPU: accel_cache_lines is inactive and may differ.
+    text = changed(changed(config_text, "cpu_agents", "2"), "accel_cache_lines", "16");
+    CHECK(contains(package(text), "CFG_CPU_AGENTS = 32'd2;\n"));
+    CHECK(contains(package(text), "CFG_ACCEL_CACHE_LINES = 64'd16;\n"));
+}
+
+// Valid configurations the RTL cannot run: each is rejected, naming its field,
+// before anything is written.
+void rtl_subset() {
+    const std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> cases{
+        {"mode", {{"mode", "software"}}},
+        {"clean_eviction", {{"clean_eviction", "silent"}}}};
+    for (const auto& c : cases) {
+        auto text = config_text;
+        for (const auto& field : c.second) text = changed(text, field.first, field.second);
+        std::istringstream input(text);
+        const auto cfg = dgc::parse_config(input); // Valid, so only the RTL check rejects it.
+        std::ostringstream out;
+        std::string message;
+        try { dgc::write_cfg_package(out, cfg, sha); } catch (const dgc::InputError& e) { message = e.what(); }
+        check(message.rfind(c.first + ": the RTL", 0) == 0, c.first + " accepted or misnamed: " + message);
+        CHECK(out.str().empty());
+    }
 }
 
 void usage_errors() {
@@ -174,7 +288,9 @@ void output_errors() {
 
 int main(int argc, char** argv) {
     const std::vector<std::pair<std::string, std::function<void()>>> tests{
-        {"expected-output", default_output}, {"modes", modes}, {"wide", wide_values},
+        {"expected-output", default_output}, {"agents", agents}, {"sets", sets}, {"modes", modes},
+        {"read-grant", read_grant}, {"dirty-transfer", dirty_transfer}, {"upgrade-grant", upgrade_grant},
+        {"wide", wide_values}, {"rtl-subset", rtl_subset},
         {"usage", usage_errors}, {"input", input_errors}, {"output", output_errors}};
     unsigned ran = 0;
     for (const auto& test : tests) {

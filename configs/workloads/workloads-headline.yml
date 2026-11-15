@@ -1,0 +1,30 @@
+# Run configuration for the *-headline workload presets (configuration format v1):
+# the sizes of the headline comparison in decisions/0007-realism-pass.md row 14,
+# 4 CPUs with 4096-line caches (256 KB) and 1 accelerator with 16384 lines (1 MB),
+# 8-way caches, 16-way directory tables, tree_plru, regions of 16 lines (1 KB).
+# The generators use only line_bytes, memory_bytes, agent_count and cpu_agents (the
+# roles) from it; the rest lets the model replay the traces. The tables hold as many
+# line entries as there are cache lines and 1/16 as many region entries, which is
+# not one of the headline comparison's storage budgets. read_grant is exclusive; the
+# other protocol options keep the values the model runs.
+# The full byte check after every record is very slow at this size, so headline runs
+# set WORKLOAD_FULL_CHECK_EVERY=1000; the result records the interval.
+mode: line
+memory_bytes: 16777216
+line_bytes: 64
+region_lines: 16
+agent_count: 5
+cpu_agents: 4
+cpu_cache_lines: 4096
+accel_cache_lines: 16384
+cache_ways: 8
+directory_line_entries: 32768
+directory_line_ways: 16
+directory_region_entries: 2048
+directory_region_ways: 16
+replacement: tree_plru
+read_grant: exclusive
+dirty_transfer: memory
+upgrade_grant: data
+clean_eviction: notify
+seed: 0

@@ -1,4 +1,4 @@
-# Sized for configs/workloads-small.yml. Non-square 64x32x48 with 4-byte
+# Sized for configs/workloads/workloads-small.yml. Non-square 64x32x48 with 4-byte
 # elements: A 192, B 96, C 128 lines; one 16x16 A+B tile pair is 32 lines
 # against a 64-line cache.
 pattern: gemm

@@ -1,4 +1,4 @@
-# Line-mode eviction test trace. Use configs/line-evict.yml (2 cache slots per
+# Line-mode eviction test trace. Use configs/line/line-evict.yml (2 cache slots per
 # agent, 2 directory entries). Lines A 0x1000, B 0x1040, C 0x1080, D 0x10c0.
 # The walkthrough is in workloads/tests/README.md.
 DGTRACE 1

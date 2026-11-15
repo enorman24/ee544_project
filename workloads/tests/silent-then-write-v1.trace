@@ -1,0 +1,12 @@
+# A write to a silently evicted S line is a miss. Use configs/line/line-silent-perm.yml,
+# region-silent-perm.yml or dual-silent-perm.yml (2 cache slots, permission
+# upgrades). Lines A 0x1000, B 0x1100 and C 0x1200 are in three regions. Seq 2
+# drops clean A silently, so seq 3 finds A absent and sends GetM, not Upgrade.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1100 8 0x0 -
+2 0 READ 0x1200 8 0x0 -
+3 0 WRITE 0x1000 8 0x1111111111111111 -
+4 1 READ 0x1000 8 0x1111111111111111 -

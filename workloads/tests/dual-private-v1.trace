@@ -1,0 +1,10 @@
+# Dual-mode private region test trace. Use configs/dual/dual-default.yml. Region
+# 0x1000 uses lines 0x1000 and 0x1040; only the CPU touches it.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1040 8 0x0 -
+2 0 WRITE 0x1000 8 0x1122334455667788 -
+3 0 WRITE 0x1040 8 0x8877665544332211 -
+4 0 READ 0x1000 8 0x1122334455667788 -

@@ -1,0 +1,23 @@
+# Dual-mode small region table configuration (configuration format v1). Replay
+# workloads/tests/dual-region-evict-v1.trace: with one region entry, a miss in a
+# second region replaces the first while a line entry of it survives. Differs
+# from dual-default.yml only in directory_region_entries.
+mode: dual
+memory_bytes: 65536
+line_bytes: 64
+region_lines: 4
+agent_count: 2
+cpu_agents: 1
+cpu_cache_lines: 8
+accel_cache_lines: 8
+cache_ways: 8
+directory_line_entries: 16
+directory_line_ways: 16
+directory_region_entries: 1
+directory_region_ways: 1
+replacement: round_robin
+read_grant: shared
+dirty_transfer: memory
+upgrade_grant: data
+clean_eviction: notify
+seed: 0

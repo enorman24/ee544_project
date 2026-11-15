@@ -1,4 +1,4 @@
-# Needs configs/workloads-small.yml (1 MiB). Input (256 lines) is four times
+# Needs configs/workloads/workloads-small.yml (1 MiB). Input (256 lines) is four times
 # one cache (64 lines), so it streams; output (64 lines) about fits.
 pattern: handoff
 max_records: 1000000

@@ -4,8 +4,9 @@
 usage: generate.py --preset FILE.yml --config RUN.yml --seed N --out-root DIR
 
 The preset (full YAML, Python-only) names the pattern and every parameter; no
-defaults are hidden. From the flat run configuration only line_bytes and
-memory_bytes are read; the trace never depends on mode or capacity fields. PyYAML is more lenient than the flat-subset C++ parser
+defaults are hidden. From the flat run configuration the trace uses only
+line_bytes, memory_bytes, agent_count and cpu_agents (the agents' roles), never
+mode or capacity fields; region_lines feeds only the manifest's trace_statistics. PyYAML is more lenient than the flat-subset C++ parser
 (it accepts hex, `_` separators, duplicate keys, and inline comments), so
 the C++ parser stays authoritative: replay rejects such a config even when
 generation succeeded. Output goes to a new directory under --out-root, which is
@@ -27,16 +28,24 @@ import tempfile
 
 import yaml
 
+import bfs
 import bulk_shared
+import flag_queue
 import gemm
 import handoff
 import llm_decode
+import random_stress  # not named random.py, which would shadow the standard library
+import read_shared
+import sparse_gather
+import spmv
 from dgtrace import GenerationError, Layout, TraceBuilder, is_pow2, rng_stream
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 PATTERNS = {"handoff": handoff, "bulk_shared": bulk_shared, "gemm": gemm,
-            "llm_decode": llm_decode}
+            "llm_decode": llm_decode, "sparse_gather": sparse_gather,
+            "flag_queue": flag_queue, "random": random_stress,
+            "read_shared": read_shared, "spmv": spmv, "bfs": bfs}
 COMMON = ("pattern", "max_records", "buffer_align")
 VALUE_STREAM = 0
 
@@ -88,17 +97,38 @@ def geometry(config):
     return geo
 
 
+def agents_of(config):
+    """(agent_count, cpu_agents): agents 0..cpu_agents-1 are CPUs, the rest accelerators."""
+    agent_count, cpu_agents = config.get("agent_count"), config.get("cpu_agents")
+    if not is_int(agent_count) or not 2 <= agent_count <= 16:
+        raise GenerationError("configuration agent_count must be an integer from 2 to 16")
+    if not is_int(cpu_agents) or not 1 <= cpu_agents <= agent_count:
+        raise GenerationError("configuration cpu_agents must be an integer from 1 to agent_count")
+    return agent_count, cpu_agents
+
+
+def region_lines_of(config):
+    """Only the trace statistics use region_lines; the trace never depends on it."""
+    region_lines = config.get("region_lines")
+    if not is_int(region_lines) or not is_pow2(region_lines):
+        raise GenerationError("configuration region_lines must be a positive power of two")
+    return region_lines
+
+
 def build(preset, config, seed, preset_name):
     """Return (trace bytes, manifest fields) without touching the filesystem."""
     if not is_int(seed) or not 0 <= seed < 1 << 32:
         raise GenerationError("seed must be an integer in 0..2^32-1")
     module = check_preset(preset)
     geo = geometry(config)
+    region_lines = region_lines_of(config)
+    agent_count, cpu_agents = agents_of(config)
     params = {k: preset[k] for k in module.PARAMS}
     b = TraceBuilder(geo["line_bytes"], geo["memory_bytes"], preset["max_records"],
-                     rng_stream(seed, VALUE_STREAM))
+                     rng_stream(seed, VALUE_STREAM),
+                     agent_count, cpu_agents)
     layout = Layout(geo["memory_bytes"], preset["buffer_align"])
-    module.generate(b, layout, params, seed)
+    input_data = module.generate(b, layout, params, seed)  # real-data patterns return details
     pattern = preset["pattern"]
     # The preset file name stays out of the trace bytes (it is in the
     # manifest), so a renamed copy of a preset yields the same trace.
@@ -115,10 +145,14 @@ def build(preset, config, seed, preset_name):
         "parameters": {k: preset[k] for k in COMMON[1:]} | params,
         "seed": seed,
         "geometry": geo,
+        "agents": {"agent_count": agent_count, "cpu_agents": cpu_agents},
         "buffers": layout.buffers,
         "record_counts": dict(b.counts),
         "records": len(b.records),
+        "trace_statistics": b.statistics(region_lines) | b.agent_statistics(region_lines),
     }
+    if input_data is not None:
+        fields["input_data"] = input_data
     return data, fields
 
 

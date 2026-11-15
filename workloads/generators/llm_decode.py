@@ -6,9 +6,17 @@ t: the CPU writes `io_in` (token input) and publishes it; the accelerator reads
 it, streams all the weights, reads KV entries 0..pos-1, appends entry pos,
 writes `io_out` and publishes it; the CPU reads `io_out`. There are no layers
 or attention math, and the KV cache stays private to the accelerator.
+
+With more agents the accelerators shard the model, like tensor parallelism.
+Each accelerator streams its own slice of the weights, keeps its own slice of
+every KV entry in a private region, and writes its slice of `io_out`; each
+slice is a nearly equal run of lines. The CPUs write the weights in slices and
+hand each accelerator the parts it streams. Decode step t is handled by CPU
+t mod (number of CPUs), like a request thread: it writes `io_in`, which the
+CPU of the previous step handed over, and reads all of `io_out`.
 """
 
-from dgtrace import ACCESS_SIZES, GenerationError
+from dgtrace import ACCESS_SIZES, GenerationError, indexed_name, require_accelerators
 
 VERSION = 2  # 2: Python's random instead of an in-repo splitmix64
 DESCRIPTION = ("Synthetic LLM decode memory pattern: per step the accelerator streams "
@@ -17,11 +25,17 @@ DESCRIPTION = ("Synthetic LLM decode memory pattern: per step the accelerator st
 PARAMS = ("weight_bytes", "kv_bytes_per_token", "prompt_tokens", "decode_steps",
           "io_bytes", "access_bytes")
 
-CPU, ACC = 0, 1
+
+def overlap(first, second):
+    """The (start, length) both (start, length) slices cover, or None."""
+    low = max(first[0], second[0])
+    high = min(first[0] + first[1], second[0] + second[1])
+    return (low, high - low) if high > low else None
 
 
 def generate(b, layout, p, seed):
     del seed  # only write values (drawn by the builder) depend on the seed
+    require_accelerators(b, "llm_decode")
     size = p["access_bytes"]
     if size not in ACCESS_SIZES:
         raise GenerationError(f"access_bytes must be one of {ACCESS_SIZES}")
@@ -30,37 +44,58 @@ def generate(b, layout, p, seed):
     for key in ("weight_bytes", "kv_bytes_per_token", "io_bytes"):
         if p[key] <= 0 or p[key] % b.line_bytes:
             raise GenerationError(f"{key} must be a positive multiple of line_bytes")
+    cpus, accels = b.cpus, b.accels
     tokens = p["prompt_tokens"] + p["decode_steps"]
-    kv_entry = p["kv_bytes_per_token"]
     weights = layout.alloc("weights", p["weight_bytes"])
-    kv = layout.alloc("kv_cache", tokens * kv_entry)
+    kv_slice_bytes = [length for _, length in b.partition(0, p["kv_bytes_per_token"], len(accels))]
+    kv = [layout.alloc(indexed_name("kv_cache", j, len(accels)), tokens * length) if length else None
+          for j, length in enumerate(kv_slice_bytes)]
     io_in = layout.alloc("io_in", p["io_bytes"])
     io_out = layout.alloc("io_out", p["io_bytes"])
+    weights_written = b.partition(weights, p["weight_bytes"], len(cpus))
+    weights_streamed = b.partition(weights, p["weight_bytes"], len(accels))
+    io_out_written = b.partition(io_out, p["io_bytes"], len(accels))
 
     def each(start, length):
         return range(start, start + length, size)
 
-    for a in each(weights, p["weight_bytes"]):
-        b.write(CPU, a, size)
-    b.handoff(CPU, ACC, weights, p["weight_bytes"])
-    for a in each(kv, p["prompt_tokens"] * kv_entry):
-        b.write(ACC, a, size)
+    for cpu, (start, length) in zip(cpus, weights_written):
+        for a in each(start, length):
+            b.write(cpu, a, size)
+    for cpu, written in zip(cpus, weights_written):
+        for acc, streamed in zip(accels, weights_streamed):
+            shared = overlap(written, streamed)
+            if shared:
+                b.handoff(cpu, acc, *shared)
+    for acc, base, length in zip(accels, kv, kv_slice_bytes):
+        if base is not None:
+            for a in each(base, p["prompt_tokens"] * length):
+                b.write(acc, a, size)
 
     for t in range(p["decode_steps"]):
         pos = p["prompt_tokens"] + t
+        cpu = cpus[t % len(cpus)]
+        previous = cpus[(t - 1) % len(cpus)]
+        if t > 0 and previous != cpu:
+            b.handoff(previous, cpu, io_in, p["io_bytes"])
         for a in each(io_in, p["io_bytes"]):
-            b.write(CPU, a, size)
-        b.handoff(CPU, ACC, io_in, p["io_bytes"])
-        for a in each(io_in, p["io_bytes"]):
-            b.read(ACC, a, size)
-        for a in each(weights, p["weight_bytes"]):
-            b.read(ACC, a, size)
-        for a in each(kv, pos * kv_entry):
-            b.read(ACC, a, size)
-        for a in each(kv + pos * kv_entry, kv_entry):
-            b.write(ACC, a, size)
+            b.write(cpu, a, size)
+        for acc in accels:
+            b.handoff(cpu, acc, io_in, p["io_bytes"])
+        for acc, streamed, base, length, (out_start, out_length) in zip(
+                accels, weights_streamed, kv, kv_slice_bytes, io_out_written):
+            for a in each(io_in, p["io_bytes"]):
+                b.read(acc, a, size)
+            for a in each(*streamed):
+                b.read(acc, a, size)
+            if base is not None:
+                for a in each(base, pos * length):
+                    b.read(acc, a, size)
+                for a in each(base + pos * length, length):
+                    b.write(acc, a, size)
+            for a in each(out_start, out_length):
+                b.write(acc, a, size)
+            if out_length:
+                b.handoff(acc, cpu, out_start, out_length)
         for a in each(io_out, p["io_bytes"]):
-            b.write(ACC, a, size)
-        b.handoff(ACC, CPU, io_out, p["io_bytes"])
-        for a in each(io_out, p["io_bytes"]):
-            b.read(CPU, a, size)
+            b.read(cpu, a, size)

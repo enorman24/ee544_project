@@ -1,0 +1,14 @@
+# Needs configs/workloads/workloads-headline.yml. Every agent streams its own 8192-line array
+# (2x a CPU cache, half the accelerator cache) twice, in 4-line blocks interleaved
+# across the five agents, so a 16-line region holds several agents' lines; 64
+# lock-style shared lines.
+pattern: bulk_shared
+max_records: 4000000
+buffer_align: 4096
+private_bytes: 524288
+interleave_lines: 4
+shared_lines: 64
+shared_every: 64
+chunk_ops: 256
+passes: 2
+access_bytes: 8
