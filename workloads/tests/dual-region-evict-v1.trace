@@ -1,4 +1,4 @@
-# Dual-mode region replacement test trace. Use configs/dual-small-e.yml (1
+# Dual-mode region replacement test trace. Use configs/dual/dual-small-e.yml (1
 # region entry). Region A 0x1000 has lines A0 0x1000, A1 0x1040, A2 0x1080;
 # region B 0x1100 has line B0 0x1100.
 # The walkthrough is in workloads/tests/README.md.

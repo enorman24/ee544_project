@@ -1,4 +1,4 @@
-# Dual-mode private region test trace. Use configs/dual-default.yml. Region
+# Dual-mode private region test trace. Use configs/dual/dual-default.yml. Region
 # 0x1000 uses lines 0x1000 and 0x1040; only the CPU touches it.
 # The walkthrough is in workloads/tests/README.md.
 DGTRACE 1

@@ -33,7 +33,10 @@ generators or hand-written test traces  -->  trace + config
 A trace is a globally serial list of READ, WRITE, and HANDOFF records, so one
 operation runs at a time. Every execution is therefore trivially sequentially
 consistent, and the project measures coherence costs, not consistency behavior. The
-protocol is MSI with two agents and writes dirty data back through memory.
+protocol is MSI with 2 to 16 agents in the model and the RTL, and writes dirty
+data back through memory by default; options add an exclusive read grant,
+direct cache-to-cache forwarding, Upgrades without data and silent clean
+evictions (the RTL runs all but silent evictions).
 
 A dirty cache line has writes that have not reached memory. A probe asks a cache
 to give up write permission or invalidate its copy so another agent can access
@@ -45,16 +48,25 @@ SystemVerilog assertions (SVA) check message handling between completed operatio
 - **Line mode works:** the model and the RTL agree after every record, with a
   data scoreboard and SVA, across the test traces and small generated workloads
   in `make rtl-test`.
-- **Workload generators** cover all four patterns. Their traces are synthetic access
-  patterns, not application executions.
+- **Workload generators** cover the four proposal patterns and six more
+  (sparse gather, flag queue, read sharing, random, and SpMV and BFS on a real
+  matrix and graph). Their traces are synthetic access patterns, not application
+  executions.
 - **Region mode works in the model and the RTL:** directed traces match
   hand-calculated counters, with a byte scoreboard, and the RTL agrees with the
   model in `make rtl-test`.
 - **Dual mode works in the model and the RTL:** directed traces match
   hand-calculated counters, with a byte scoreboard and the dual invariants, and
   the RTL agrees with the model in `make rtl-test`.
-- **Software mode remains proposed and unimplemented.** There are no
-  cross-mode evaluation results yet.
+- **Software mode works in the model only:** valid/dirty caches with explicit
+  HANDOFF flushes and invalidations; directed traces match hand-calculated
+  counters, and a trace missing a handoff fails with a stale read.
+- **Caches and directory tables can be set-associative**, with round-robin or
+  tree pseudo-LRU replacement, and results count traffic by message type and
+  link, in the model and the RTL.
+- **First mode comparison:** `make compare` runs line, region, and dual mode on
+  the model at equal tracking bits; the results (324 runs, synthetic workloads,
+  model only) are in [`results/mode-compare/`](results/mode-compare/).
 
 ## Where to start reading
 
@@ -79,6 +91,15 @@ SystemVerilog assertions (SVA) check message handling between completed operatio
 
 From the repository root, with GNU Make and Python 3. `make help` lists every target.
 
+A first run on a UW ECE lab machine:
+
+```sh
+git clone git@github.com:enorman24/ee544_project.git && cd ee544_project
+make setup                          # .venv, CACTI, and the SpMV/BFS input data (needs network)
+make model-test                     # the model and generators; no license needed
+RTL_TEST_TIER=smoke make rtl-test   # 6 RTL cases against the model; needs VCS and the license
+```
+
 | Command | What it does |
 | --- | --- |
 | `make setup` | Set up a fresh checkout: runs `make venv`, `make cacti`, and `make workload-fetch` (needs network) |
@@ -88,16 +109,23 @@ From the repository root, with GNU Make and Python 3. `make help` lists every ta
 | `make model-only-test` | Run `model-test` with the VCS and Verdi paths hidden, to confirm the model doesn't depend on them |
 | `make model-run` | Replay the default trace and config; saves `result.json` under `runs/model/` |
 | `make workload-fetch` | Download and verify the real input data (a matrix and a graph) for the `spmv` and `bfs` presets into `workloads/data/` |
+| `make workload-test` | Test the generators alone (`WORKLOAD_SLOW=1` adds the small presets); `make model-test` also runs it |
 | `make workload-run WORKLOAD_PRESET=gemm-tiny` | Generate a synthetic trace and replay it in the model; `WORKLOAD_FULL_CHECK_EVERY=N` runs the full check every N records (default 1) |
-| `make compare` | Compare line, region, and dual modes on the model at equal tracking bits (`COMPARE_EXPERIMENT=`, `COMPARE_JOBS=`); writes `results/<experiment>/`, see [`configs/`](configs/README.md#experiments) |
+| `make compare` | Compare line, region, and dual modes on the model at equal tracking bits (`COMPARE_EXPERIMENT=`, `COMPARE_JOBS=` 1 to 8); writes `results/<experiment>/`, see [`configs/`](configs/README.md#experiments) |
+| `make latency-estimate RESULTS="runs/model/<run>/result.json ..."` | Print a modeled latency estimate (additive, with a coefficient sweep) from saved results and `configs/experiments/latency-coefficients.yml`; never written into `result.json` |
+| `make cacti-estimate RESULTS="runs/model/<run>/result.json ..."` | Print a CACTI estimate of directory-table area, energy per access, and leakage at 22 nm (`CACTI_TECH_NM=`); builds CACTI first |
+| `make estimate-test` | Test the latency and CACTI estimate scripts |
 | `make sim TEST=line_trace` | Run the line/region/dual RTL against the model on one trace |
-| `make rtl-test` | Run the full RTL regression; logs go to `runs/rtl-test/` |
+| `make rtl-test` | Run the full RTL regression, up to 8 jobs at once (2 simulations, `RTL_TEST_CASE_JOBS=`); logs go to `runs/rtl-test/`. `RTL_TEST_TIER=core` or `smoke` runs a subset into `runs/rtl-test-subset/`; see [`tb/sim/`](tb/sim/README.md) |
+| `make quick` | Run the checks the changed files call for (docs, lint, model tests, the core RTL tier); not a substitute for `make rtl-test` |
 | `make view TEST=line_trace` | Open the waveform in Verdi |
 | `make sv-lint`, `make sv-format-check` | Check SystemVerilog style with Verible |
 | `make check` | Check Markdown links |
 
 The simulator targets default to the UW ECE lab VCS Q-2020.03-SP1 and Verdi and need
-the UW Synopsys license server; see [`tb/sim/`](tb/sim/README.md). The model builds
+the UW Synopsys license server; see [`tb/sim/`](tb/sim/README.md). The paths in
+`mk/env.mk` point at a course install; if you can't read it, set `VCS_HOME` and
+`VERDI_HOME` in `mk/local.mk`. The model builds
 with the system g++ and needs no license; see [`model/`](model/README.md). For
 generator options, see [`workloads/generators/`](workloads/generators/README.md).
 Verible isn't on the lab machines: install a
@@ -113,8 +141,8 @@ Verible isn't on the lab machines: install a
 | `tb/` | Testbench memory, assertions, the DPI adapter, and test tops in `sim/` |
 | `model/` | C++ reference model and its tests |
 | `workloads/` | Trace generators and hand-written test traces |
-| `configs/` | Mode and geometry configurations |
+| `configs/` | Run configurations: `default.yml`, one folder per mode (`line/`, `region/`, `dual/`, `software/`), `workloads/` for the generated presets, and `experiments/` for `make compare` |
 | `scripts/` | Model runner, RTL regression, and doc checks |
 | `mk/` | Tool paths; per-user overrides go in the ignored `mk/local.mk` |
-| `results/` | Curated results (empty so far) |
+| `results/` | Curated results: the mode comparison |
 | `build/`, `runs/` | Disposable build products and run output |

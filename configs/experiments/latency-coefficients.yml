@@ -1,0 +1,73 @@
+# Coefficients for scripts/latency_estimate.py (docs/metrics.md, "Latency and
+# software maintenance"). Every value is an assumption chosen to be plausible
+# for an on-chip directory system; none is measured or taken from a
+# publication or from the RTL. The estimate is a sweep over the listed values,
+# not a prediction: the headline figure is the ratio between modes under the
+# same coefficients.
+#
+# Cost model, all cycles, additive and sequential:
+#   cache_hit_cycles          per cache read or write hit
+#   directory_lookup_cycles   per accepted demand or release lookup
+#   <link>_message_cycles     per message on that link class
+#   payload_cycles_per_byte   per data byte on any link (1 / bytes per cycle)
+#   memory_read_cycles        per memory line read, beyond its link messages
+#   memory_write_cycles       per memory line write, beyond its link messages
+#   software_handoff_cycles   per HANDOFF in software mode (c_handoff in metrics.md)
+#   software_flush_cycles     per flushed line in software mode (c_flush)
+#   software_invalidate_cycles per line a HANDOFF invalidates in software mode (c_invalidate)
+# The three software coefficients make up the software maintenance cost C, which
+# applies only to software-mode results. The flushes' memory writes and messages
+# are charged by the coefficients above, not by c_flush.
+coefficients:
+  cache_hit_cycles:
+    value: 4
+    sweep: [2, 4, 8]
+    note: assumption; a first-level cache hit
+  directory_lookup_cycles:
+    value: 10
+    sweep: [5, 10, 20]
+    note: assumption; one tag search plus state update in a directory slice
+  cache_to_directory_message_cycles:
+    value: 10
+    sweep: [5, 10, 20]
+    note: assumption; one on-chip network crossing
+  directory_to_cache_message_cycles:
+    value: 10
+    sweep: [5, 10, 20]
+    note: assumption; one on-chip network crossing
+  cache_to_cache_message_cycles:
+    value: 10
+    sweep: [5, 10, 20]
+    note: assumption; one on-chip network crossing
+  directory_to_memory_message_cycles:
+    value: 10
+    sweep: [5, 10, 20]
+    note: assumption; directory to memory controller crossing
+  memory_to_directory_message_cycles:
+    value: 10
+    sweep: [5, 10, 20]
+    note: assumption; memory controller to directory crossing
+  payload_cycles_per_byte:
+    value: 0.125
+    sweep: [0.0625, 0.125, 0.25]
+    note: assumption; 8 bytes per cycle, so a 64-byte line adds 8 cycles per hop
+  memory_read_cycles:
+    value: 100
+    sweep: [50, 100, 200]
+    note: assumption; DRAM access time seen by the memory controller
+  memory_write_cycles:
+    value: 100
+    sweep: [50, 100, 200]
+    note: assumption; DRAM write time, charged although a controller could buffer it
+  software_handoff_cycles:
+    value: 100
+    sweep: [50, 100, 200]
+    note: assumption; one release/acquire synchronization between agents, with no cache scan beyond the per-line costs
+  software_flush_cycles:
+    value: 10
+    sweep: [5, 10, 20]
+    note: assumption; issuing one cache-line clean instruction, without its memory write
+  software_invalidate_cycles:
+    value: 5
+    sweep: [2, 5, 10]
+    note: assumption; issuing one cache-line invalidate instruction

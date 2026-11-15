@@ -2,10 +2,12 @@
 
 #include "dgc/coherence_model.hpp"
 
+#include <array>
 #include <utility>
 
 namespace dgc {
 
+// The four causes the RTL counts; software is in V4Counters.
 struct CauseCounts {
     std::uint64_t coherence{}, cache_replacement{}, directory_replacement{}, split_replacement{};
 };
@@ -57,15 +59,66 @@ static_assert(sizeof(Counters) == counter_count * sizeof(std::uint64_t),
 // Flat result-JSON paths, including each cause, for DPI and completeness tests.
 std::vector<std::pair<std::string, std::uint64_t>> counter_values(const Counters&);
 
+// Message opcodes in result-JSON order. Upgrade and FwdData appear only with
+// upgrade_grant: permission and dirty_transfer: forward.
+enum class Opcode {
+    GetS, GetM, Upgrade, PutS, PutM, GrantS, GrantM, ReleaseAck, ProbeS, ProbeI,
+    ProbeData, ProbeDone, FwdData, Commit, CommitAck, MemRead, MemWrite, MemData, MemAck
+};
+constexpr std::size_t opcode_count = static_cast<std::size_t>(Opcode::MemAck) + 1;
+enum class Link { CacheToDirectory, DirectoryToCache, CacheToCache, DirectoryToMemory, MemoryToDirectory };
+constexpr std::size_t link_count = static_cast<std::size_t>(Link::MemoryToDirectory) + 1;
+// One per Cause, in Cause order.
+constexpr std::size_t traffic_cause_count = static_cast<std::size_t>(Cause::Software) + 1;
+
+// Result-JSON keys, indexed by Opcode, by Cause and by Link.
+constexpr std::array<const char*, opcode_count> opcode_names{
+    "GetS", "GetM", "Upgrade", "PutS", "PutM", "GrantS", "GrantM", "ReleaseAck", "ProbeS", "ProbeI",
+    "ProbeData", "ProbeDone", "FwdData", "Commit", "CommitAck", "MemRead", "MemWrite", "MemData", "MemAck"};
+constexpr std::array<const char*, traffic_cause_count> traffic_cause_names{
+    "coherence", "cache_replacement", "directory_replacement", "split_replacement", "software"};
+constexpr std::array<const char*, link_count> link_names{
+    "cache_to_directory", "directory_to_cache", "cache_to_cache", "directory_to_memory",
+    "memory_to_directory"};
+
+struct TrafficCounts {
+    std::uint64_t messages{}, control_bytes{}, payload_bytes{}, logical_bytes{};
+};
+
+// The diagnostics_v4 additions to Counters, in result-JSON order. They are
+// kept apart from Counters, whose fields are the diagnostics_v3 set. The first two
+// are the software cause of the nested invalidated_lines and
+// dirty_writeback_lines objects (the HANDOFF invalidations and flushes).
+struct V4Counters {
+    std::uint64_t invalidated_lines_software{};
+    std::uint64_t dirty_writeback_lines_software{};
+    std::uint64_t forwarded_lines{};
+    std::uint64_t permission_only_grants{};
+    std::uint64_t silent_evictions{};
+    std::uint64_t empty_probe_targets{};
+    std::array<std::array<TrafficCounts, traffic_cause_count>, opcode_count> traffic_by_opcode{};
+    std::array<TrafficCounts, link_count> traffic_by_link{};
+};
+
+// Flat result-JSON paths of the additions, such as invalidated_lines.software
+// and traffic_by_opcode.GetS.coherence.messages.
+std::vector<std::pair<std::string, std::uint64_t>> v4_counter_values(const V4Counters&);
+
 // Accumulates counters from completed steps; kept outside the protocol core.
+// The configuration's agent count sets the message header size.
 class Metrics {
 public:
+    explicit Metrics(const Config&);
     void reset();
     void observe(const StepResult&);
     const Counters& counters() const;
+    const V4Counters& v4_counters() const;
 
 private:
+    std::uint64_t header_bytes_;
+    std::uint64_t line_bytes_;
     Counters counters_;
+    V4Counters v4_;
     std::uint64_t line_entries_live_{};
     std::uint64_t region_entries_live_{};
 };

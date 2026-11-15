@@ -3,6 +3,7 @@
 #include "dgc/coherence_model.hpp"
 
 #include <map>
+#include <unordered_map>
 
 namespace dgc {
 
@@ -28,9 +29,13 @@ private:
     std::map<std::uint64_t, Bytes> expected_;
 
     std::uint8_t expected(std::uint64_t address) const;
-    static std::map<std::uint64_t, const Bytes*> dirty_lines(const ModelSnapshot&);
-    void compare_line(const TraceRecord&, const ModelSnapshot&,
-                      const std::map<std::uint64_t, const Bytes*>& dirty, std::uint64_t line) const;
+    static std::unordered_map<std::uint64_t, const Bytes*> dirty_lines(const ModelSnapshot&);
+    const Bytes* dirty_copy(const ModelSnapshot&, std::uint64_t line) const;
+    // Architectural memory is each byte's dirty cache copy if one exists,
+    // otherwise backing memory (zero when absent). EOF never drains caches, so
+    // raw backing memory alone would be stale. data and wanted are null for a
+    // line of zeroes.
+    void compare_line(const TraceRecord&, std::uint64_t line, const Bytes* data, const Bytes* wanted) const;
     void compare_all_memory(const TraceRecord&, const ModelSnapshot&) const;
 };
 

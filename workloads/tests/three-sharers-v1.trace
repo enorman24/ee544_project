@@ -1,0 +1,13 @@
+# Three sharers invalidated in agent-ID order. Use configs/line/line-sets-a4.yml,
+# region-sets-a4.yml or dual-sets-a4.yml, or the fully associative
+# line-a4.yml, region-a4.yml or dual-a4.yml (4 agents each); the counts are the
+# same. Line 0x1000 is read by agents 3, 1 and 0 in that order, then written by
+# agent 2.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 3 READ 0x1000 8 0x0 -
+1 1 READ 0x1000 8 0x0 -
+2 0 READ 0x1000 8 0x0 -
+3 2 WRITE 0x1000 8 0x1122334455667788 -
+4 3 READ 0x1000 8 0x1122334455667788 -

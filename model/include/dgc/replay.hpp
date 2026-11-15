@@ -6,6 +6,7 @@ namespace dgc {
 
 struct ReplayResult {
     Counters counters;
+    V4Counters v4_counters;
     std::uint64_t completed_records{};
     ModelSnapshot final_state; // Stable state at EOF; caches are not drained.
 };

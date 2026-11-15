@@ -1,4 +1,4 @@
-# Dual-mode line entry precedence test trace. Use configs/dual-default.yml.
+# Dual-mode line entry precedence test trace. Use configs/dual/dual-default.yml.
 # Region 0x1000 uses lines 0x1000 and 0x1040. After seq 2 the CPU owns the region
 # entry and the accelerator owns the line entry for 0x1000.
 # The walkthrough is in workloads/tests/README.md.

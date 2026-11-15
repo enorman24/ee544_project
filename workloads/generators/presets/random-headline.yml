@@ -1,0 +1,10 @@
+# Needs configs/workloads/workloads-headline.yml. The 65536-line pool is 4x the accelerator
+# cache; 2048 hot lines get half of the accesses; 40% of operations write.
+pattern: random
+max_records: 4000000
+buffer_align: 4096
+lines: 65536
+hot_lines: 2048
+hot_percent: 50
+write_percent: 40
+ops: 400000

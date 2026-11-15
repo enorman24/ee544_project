@@ -7,13 +7,20 @@ Every `update_every` steps, before that step's lookups, the CPU writes one
 element of each of `updates` seeded-random table lines and hands each line to
 the accelerator separately, so sharing lands on scattered single lines.
 
+With more agents the CPUs write the table in slices (nearly equal runs of
+lines) and hand each slice to every accelerator. The accelerators split each
+step's `lookups_per_step` lookups (the first ones take one extra when it does
+not divide) and each writes its slice of the output. CPU j mod (number of CPUs)
+writes update j, and the CPU numbered step mod (number of CPUs) reads the
+output.
+
 The table is several times the cache, so a region usually sees about one
 touched line before its lines are evicted: low spatial locality. Lookups are
 uniformly random, not skewed like real embedding traffic, and the output
 values are random, not computed from the lookups.
 """
 
-from dgtrace import ACCESS_SIZES, GenerationError, rng_stream
+from dgtrace import ACCESS_SIZES, GenerationError, require_accelerators, rng_stream
 
 VERSION = 1
 DESCRIPTION = ("Synthetic sparse lookups: the accelerator reads seeded-random table "
@@ -23,11 +30,11 @@ PARAMS = ("table_bytes", "lookups_per_step", "steps", "update_every", "updates",
           "out_bytes", "access_bytes")
 CHOICE_STREAM = 1  # random stream for lookups and updates, separate from write values
 
-CPU, ACC = 0, 1
-
 
 def generate(b, layout, p, seed):
+    require_accelerators(b, "sparse_gather")
     line, size = b.line_bytes, p["access_bytes"]
+    cpus, accels = b.cpus, b.accels
     if size not in ACCESS_SIZES:
         raise GenerationError(f"access_bytes must be one of {ACCESS_SIZES}")
     for key in ("lookups_per_step", "steps", "update_every"):
@@ -46,20 +53,34 @@ def generate(b, layout, p, seed):
     def element(line_index):
         return table + line_index * line + choose.randrange(line // size) * size
 
-    for a in range(table, table + p["table_bytes"], size):
-        b.write(CPU, a, size)
-    b.handoff(CPU, ACC, table, p["table_bytes"])
+    table_slices = b.partition(table, p["table_bytes"], len(cpus))
+    for cpu, (start, length) in zip(cpus, table_slices):
+        for a in range(start, start + length, size):
+            b.write(cpu, a, size)
+    for cpu, (start, length) in zip(cpus, table_slices):
+        for acc in accels:
+            if length:
+                b.handoff(cpu, acc, start, length)
+    out_slices = b.partition(out, p["out_bytes"], len(accels))
+    lookups_each, lookups_extra = divmod(p["lookups_per_step"], len(accels))
 
     for step in range(p["steps"]):
         if step % p["update_every"] == 0:
-            for line_index in choose.sample(range(table_lines), p["updates"]):
+            for j, line_index in enumerate(choose.sample(range(table_lines), p["updates"])):
+                cpu = cpus[j % len(cpus)]
                 addr = element(line_index)
-                b.write(CPU, addr, size)
-                b.handoff(CPU, ACC, addr - addr % line, line)
-        for _ in range(p["lookups_per_step"]):
-            b.read(ACC, element(choose.randrange(table_lines)), size)
+                b.acquire(cpu, addr)
+                b.write(cpu, addr, size)
+                for acc in accels:
+                    b.handoff(cpu, acc, addr - addr % line, line)
+        reader = cpus[step % len(cpus)]
+        for j, acc in enumerate(accels):
+            for _ in range(lookups_each + (j < lookups_extra)):
+                b.read(acc, element(choose.randrange(table_lines)), size)
+            start, length = out_slices[j]
+            for a in range(start, start + length, size):
+                b.write(acc, a, size)
+            if length:
+                b.handoff(acc, reader, start, length)
         for a in range(out, out + p["out_bytes"], size):
-            b.write(ACC, a, size)
-        b.handoff(ACC, CPU, out, p["out_bytes"])
-        for a in range(out, out + p["out_bytes"], size):
-            b.read(CPU, a, size)
+            b.read(reader, a, size)

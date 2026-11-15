@@ -1,0 +1,23 @@
+# Region-mode silent-eviction configuration with permission upgrades (configuration format v1):
+# region-default.yml with 2-line caches (one set) and clean_eviction silent, so a
+# clean victim is dropped with no message, and upgrade_grant permission, so a write
+# to an S line sends Upgrade. Model only. Use it for silent-then-write-v1.
+mode: region
+memory_bytes: 65536
+line_bytes: 64
+region_lines: 4
+agent_count: 2
+cpu_agents: 1
+cpu_cache_lines: 2
+accel_cache_lines: 2
+cache_ways: 2
+directory_line_entries: 16
+directory_line_ways: 16
+directory_region_entries: 4
+directory_region_ways: 4
+replacement: round_robin
+read_grant: shared
+dirty_transfer: memory
+upgrade_grant: permission
+clean_eviction: silent
+seed: 0

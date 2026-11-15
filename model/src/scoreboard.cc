@@ -91,32 +91,36 @@ void ByteScoreboard::observe(const TraceRecord& r, const StepResult& result,
                  address += config_.line_bytes)
                 lines.insert(address);
         for (const auto& event : result.events) lines.insert(event.line);
-        const auto dirty = dirty_lines(snapshot);
-        for (const auto line : lines) compare_line(r, snapshot, dirty, line);
+        for (const auto line : lines) {
+            const Bytes* data = dirty_copy(snapshot, line);
+            const auto memory = snapshot.memory.find(line);
+            if (!data && memory != snapshot.memory.end()) data = &memory->second;
+            const auto wanted = expected_.find(line);
+            compare_line(r, line, data, wanted == expected_.end() ? nullptr : &wanted->second);
+        }
     }
     ++next_seq_;
 }
 
-std::map<std::uint64_t, const Bytes*> ByteScoreboard::dirty_lines(const ModelSnapshot& snapshot) {
-    std::map<std::uint64_t, const Bytes*> dirty;
-    for (std::uint32_t agent = 0; agent < agent_count; ++agent)
-        for (const auto& slot : snapshot.caches[agent].slots)
+std::unordered_map<std::uint64_t, const Bytes*> ByteScoreboard::dirty_lines(const ModelSnapshot& snapshot) {
+    std::unordered_map<std::uint64_t, const Bytes*> dirty;
+    for (const auto& cache : snapshot.caches)
+        for (const auto& slot : cache.slots)
             if (slot.state != CacheState::I && slot.dirty) dirty[slot.line] = &slot.data;
     return dirty;
 }
 
-// Architectural memory is each byte's dirty cache copy if one exists, otherwise
-// backing memory (zero when absent). EOF never drains caches, so raw backing
-// memory alone would be stale.
-void ByteScoreboard::compare_line(const TraceRecord& r, const ModelSnapshot& snapshot,
-                                  const std::map<std::uint64_t, const Bytes*>& dirty,
-                                  std::uint64_t line) const {
-    const auto cached = dirty.find(line);
-    const auto memory = snapshot.memory.find(line);
-    const Bytes* data = cached != dirty.end() ? cached->second
-                      : memory != snapshot.memory.end() ? &memory->second : nullptr;
-    const auto found = expected_.find(line);
-    const Bytes* wanted = found != expected_.end() ? &found->second : nullptr;
+// One set lookup per agent, so a record's check does not scan whole caches.
+const Bytes* ByteScoreboard::dirty_copy(const ModelSnapshot& snapshot, std::uint64_t line) const {
+    for (const auto& cache : snapshot.caches) {
+        const auto slot = find_cache_slot(config_, cache, line);
+        if (slot != cache.slots.size() && cache.slots[slot].dirty) return &cache.slots[slot].data;
+    }
+    return nullptr;
+}
+
+void ByteScoreboard::compare_line(const TraceRecord& r, std::uint64_t line, const Bytes* data,
+                                  const Bytes* wanted) const {
     if (data && wanted && *data == *wanted) return;
     // Find the lowest differing byte, treating a missing line as zeros.
     for (std::size_t i = 0; i < config_.line_bytes; ++i) {
@@ -127,18 +131,30 @@ void ByteScoreboard::compare_line(const TraceRecord& r, const ModelSnapshot& sna
 }
 
 // Checking every model-resident or scoreboard-touched line catches lost stores
-// and writes outside a store's footprint.
+// and writes outside a store's footprint. Lines the trace never stored to must
+// be zero.
 void ByteScoreboard::compare_all_memory(const TraceRecord& r, const ModelSnapshot& snapshot) const {
     const auto dirty = dirty_lines(snapshot);
-    for (const auto& item : expected_) compare_line(r, snapshot, dirty, item.first);
-    // Lines the trace never stored to must be zero; expected_ lines were checked above.
-    const auto check_unwritten = [&](std::uint64_t line) {
-        if (expected_.count(line) == 0) compare_line(r, snapshot, dirty, line);
+    const auto architectural = [&](std::uint64_t line, const Bytes* memory) {
+        const auto found = dirty.find(line);
+        return found != dirty.end() ? found->second : memory;
     };
-    for (const auto& item : snapshot.memory) check_unwritten(item.first);
-    for (std::uint32_t agent = 0; agent < agent_count; ++agent)
-        for (const auto& slot : snapshot.caches[agent].slots)
-            if (slot.state != CacheState::I) check_unwritten(slot.line);
+    // expected_ and memory are both ordered by line, so one walk pairs them.
+    auto memory = snapshot.memory.begin();
+    const auto end = snapshot.memory.end();
+    for (const auto& item : expected_) {
+        for (; memory != end && memory->first < item.first; ++memory)
+            compare_line(r, memory->first, architectural(memory->first, &memory->second), nullptr);
+        const Bytes* stored = nullptr;
+        if (memory != end && memory->first == item.first) stored = &(memory++)->second;
+        compare_line(r, item.first, architectural(item.first, stored), &item.second);
+    }
+    for (; memory != end; ++memory)
+        compare_line(r, memory->first, architectural(memory->first, &memory->second), nullptr);
+    // Dirty lines in neither map; a clean copy's bytes are the invariants' check.
+    for (const auto& item : dirty)
+        if (expected_.count(item.first) == 0 && snapshot.memory.count(item.first) == 0)
+            compare_line(r, item.first, item.second, nullptr);
 }
 
 } // namespace dgc

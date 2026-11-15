@@ -7,13 +7,13 @@
 namespace dgc {
 
 void validate_record(const TraceRecord& r, const Config& c) {
-    if (r.agent >= agent_count) throw InputError("agent: outside the two agents");
+    if (r.agent >= c.agent_count) throw InputError("agent: must be below agent_count");
     // Subtraction avoids endpoint overflow, including full-memory HANDOFF.
     if (r.size == 0 || r.address >= c.memory_bytes || r.size > c.memory_bytes - r.address)
         throw InputError("address/size: nonempty range must fit memory_bytes");
     if (r.op == Op::Handoff) {
-        if (!r.peer || *r.peer >= agent_count || *r.peer == r.agent)
-            throw InputError("peer: HANDOFF requires the other agent");
+        if (!r.peer || *r.peer >= c.agent_count || *r.peer == r.agent)
+            throw InputError("peer: HANDOFF requires another agent below agent_count");
         if (r.value) throw InputError("value: HANDOFF requires -");
         if (r.address % c.line_bytes != 0 || r.size % c.line_bytes != 0)
             throw InputError("address/size: HANDOFF must be line aligned");

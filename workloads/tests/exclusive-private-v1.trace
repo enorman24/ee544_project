@@ -1,4 +1,4 @@
-# Exclusive-read private read then write. Use configs/line-exclusive.yml,
+# Exclusive-read private read then write. Use configs/line/line-exclusive.yml,
 # region-exclusive.yml or dual-exclusive.yml. Line A is 0x1000.
 # The walkthrough is in workloads/tests/README.md.
 DGTRACE 1

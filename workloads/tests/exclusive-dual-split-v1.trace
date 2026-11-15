@@ -1,5 +1,5 @@
 # Exclusive-read split on a line the owner does not hold. Use
-# configs/dual-exclusive.yml. Region 0x1000 uses lines 0x1000 and 0x1040.
+# configs/dual/dual-exclusive.yml. Region 0x1000 uses lines 0x1000 and 0x1040.
 # The walkthrough is in workloads/tests/README.md.
 DGTRACE 1
 # seq agent op address size value peer

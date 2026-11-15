@@ -1,0 +1,23 @@
+# pkg_check configuration with 16 agents (configuration format v1): wide.yml
+# with agent_count 16 and cpu_agents 7, a value no other field has, so the
+# 4-bit agent field in every struct and a swapped agent field are both caught.
+# Not for protocol simulation; see wide.yml for the other values.
+mode: line
+memory_bytes: 2147483648
+line_bytes: 64
+region_lines: 33554432
+agent_count: 16
+cpu_agents: 7
+cpu_cache_lines: 5
+accel_cache_lines: 5
+cache_ways: 5
+directory_line_entries: 6
+directory_line_ways: 6
+directory_region_entries: 4294967297
+directory_region_ways: 4294967297
+replacement: round_robin
+read_grant: exclusive
+dirty_transfer: memory
+upgrade_grant: data
+clean_eviction: notify
+seed: 4294967295

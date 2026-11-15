@@ -5,20 +5,25 @@ accelerator reads it, writes an output buffer and publishes that; the CPU
 reads the output. `buffers: 2` alternates two buffer sets (double buffering).
 In a globally serialized trace that changes reuse distance and cache
 footprint, not overlap. Values are random, not computed from the input.
+
+With more agents the work is data-parallel. Each CPU writes its slice of the
+input (`in_bytes` split into nearly equal runs of lines) and hands it to every
+accelerator. Each accelerator reads the whole input, writes its own output
+buffer (`out_bytes`) and hands it to every CPU. Each CPU reads every output.
+One CPU and one accelerator is the two-agent pattern.
 """
 
-from dgtrace import ACCESS_SIZES, GenerationError
+from dgtrace import ACCESS_SIZES, GenerationError, require_accelerators
 
 VERSION = 3  # 3: Python's random instead of an in-repo splitmix64
 DESCRIPTION = ("Synthetic CPU-to-accelerator data passing: CPU writes input, handoff, "
                "accelerator reads input and writes output, handoff, CPU reads output.")
 PARAMS = ("in_bytes", "out_bytes", "iterations", "buffers", "access_bytes")
 
-CPU, ACC = 0, 1
-
 
 def generate(b, layout, p, seed):
     del seed  # only write values (drawn by the builder) depend on the seed
+    require_accelerators(b, "handoff")
     if p["access_bytes"] not in ACCESS_SIZES:
         raise GenerationError(f"access_bytes must be one of {ACCESS_SIZES}")
     if p["buffers"] not in (1, 2):
@@ -29,18 +34,35 @@ def generate(b, layout, p, seed):
         if p[key] <= 0 or p[key] % b.line_bytes:
             raise GenerationError(f"{key} must be a positive multiple of line_bytes")
     size = p["access_bytes"]
-    sets = [(layout.alloc(f"in{i}", p["in_bytes"]), layout.alloc(f"out{i}", p["out_bytes"]))
-            for i in range(p["buffers"])]
+    cpus, accels = b.cpus, b.accels
+    sets = []
+    for i in range(p["buffers"]):
+        inp = layout.alloc(f"in{i}", p["in_bytes"])
+        outs = [layout.alloc(f"out{i}" if len(accels) == 1 else f"out{i}_acc{j}", p["out_bytes"])
+                for j in range(len(accels))]
+        sets.append((inp, outs))
+
+    def each(start, length):
+        return range(start, start + length, size)
 
     for it in range(p["iterations"]):
-        inp, out = sets[it % p["buffers"]]
-        for a in range(inp, inp + p["in_bytes"], size):
-            b.write(CPU, a, size)
-        b.handoff(CPU, ACC, inp, p["in_bytes"])
-        for a in range(inp, inp + p["in_bytes"], size):
-            b.read(ACC, a, size)
-        for a in range(out, out + p["out_bytes"], size):
-            b.write(ACC, a, size)
-        b.handoff(ACC, CPU, out, p["out_bytes"])
-        for a in range(out, out + p["out_bytes"], size):
-            b.read(CPU, a, size)
+        inp, outs = sets[it % p["buffers"]]
+        in_slices = b.partition(inp, p["in_bytes"], len(cpus))
+        for cpu, (start, length) in zip(cpus, in_slices):
+            for a in each(start, length):
+                b.write(cpu, a, size)
+        for cpu, (start, length) in zip(cpus, in_slices):
+            for acc in accels:
+                if length:
+                    b.handoff(cpu, acc, start, length)
+        for acc, out in zip(accels, outs):
+            for a in each(inp, p["in_bytes"]):
+                b.read(acc, a, size)
+            for a in each(out, p["out_bytes"]):
+                b.write(acc, a, size)
+            for cpu in cpus:
+                b.handoff(acc, cpu, out, p["out_bytes"])
+        for cpu in cpus:
+            for out in outs:
+                for a in each(out, p["out_bytes"]):
+                    b.read(cpu, a, size)

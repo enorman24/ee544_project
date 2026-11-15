@@ -1,4 +1,4 @@
-# Dual-mode owner release test trace. Use configs/dual-one-slot.yml (1 cache
+# Dual-mode owner release test trace. Use configs/dual/dual-one-slot.yml (1 cache
 # slot per agent). Region A 0x1000 has line 0x1000; region B 0x1100 has line
 # 0x1100. The walkthrough is in workloads/tests/README.md.
 DGTRACE 1

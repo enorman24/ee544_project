@@ -1,4 +1,4 @@
-# Region-mode last dirty line release test trace. Use configs/region-one-slot.yml.
+# Region-mode last dirty line release test trace. Use configs/region/region-one-slot.yml.
 # Lines 0x1000 and 0x1040 are both in region 0x1000.
 # The walkthrough is in workloads/tests/README.md.
 DGTRACE 1

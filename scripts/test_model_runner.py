@@ -23,21 +23,54 @@ RUNNER = Path(os.environ.get("DGC_MODEL_RUNNER", ROOT / "build/model/model_runne
 BUILD_INFO = Path(os.environ.get("DGC_MODEL_BUILD_INFO", str(RUNNER) + ".build.json"))
 CONFIG = ROOT / "configs/default.yml"
 TRACE = ROOT / "workloads/tests/producer-consumer-v1.trace"
+OPCODES = ["GetS", "GetM", "Upgrade", "PutS", "PutM", "GrantS", "GrantM", "ReleaseAck", "ProbeS",
+           "ProbeI", "ProbeData", "ProbeDone", "FwdData", "Commit", "CommitAck", "MemRead", "MemWrite",
+           "MemData", "MemAck"]
+TRAFFIC_CAUSES = ["coherence", "cache_replacement", "directory_replacement", "split_replacement",
+                  "software"]
+LINKS = ["cache_to_directory", "directory_to_cache", "cache_to_cache", "directory_to_memory",
+         "memory_to_directory"]
+TRAFFIC_COUNTS = ["messages", "control_bytes", "payload_bytes", "logical_bytes"]
+
+
+def traffic(by_opcode, by_link):
+    """Traffic objects that are 0 except the given (messages, control, payload, logical) counts."""
+    def counts(values):
+        return dict(zip(TRAFFIC_COUNTS, values))
+    return {
+        "traffic_by_opcode": {op: {cause: counts(by_opcode.get((op, cause), (0, 0, 0, 0)))
+                                   for cause in TRAFFIC_CAUSES} for op in OPCODES},
+        "traffic_by_link": {link: counts(by_link.get(link, (0, 0, 0, 0))) for link in LINKS},
+    }
+
+
+# Hand counts from workloads/tests/README.md (Traffic, producer/consumer).
 HANDOFF_COUNTERS = {
     "read_ops": 3, "write_ops": 2, "handoff_ops": 2, "cache_read_hits": 1,
     "cache_write_hits": 0, "cache_data_misses": 3, "cache_permission_misses": 1,
     "directory_demand_lookups": 4, "directory_release_lookups": 0,
     "memory_line_reads": 4, "memory_line_writes": 2, "downgraded_lines": 2,
     "invalidated_lines": {"coherence": 1, "cache_replacement": 0, "directory_replacement": 0,
-                          "split_replacement": 0},
+                          "split_replacement": 0, "software": 0},
     "dirty_writeback_lines": {"coherence": 2, "cache_replacement": 0, "directory_replacement": 0,
-                              "split_replacement": 0},
+                              "split_replacement": 0, "software": 0},
     "false_invalidated_lines": 0, "collateral_downgraded_lines": 0,
     "line_directory_evictions": 0, "region_directory_evictions": 0,
     "peak_line_entries_live": 1, "peak_region_entries_live": 0,
     "split_line_allocations": 0, "split_owner_transfers": 0,
+    "forwarded_lines": 0, "permission_only_grants": 0, "silent_evictions": 0, "empty_probe_targets": 0,
+    **traffic({("GetS", "coherence"): (2, 20, 0, 20), ("GetM", "coherence"): (2, 20, 0, 20),
+                ("GrantS", "coherence"): (2, 20, 128, 148), ("GrantM", "coherence"): (2, 20, 128, 148),
+                ("ProbeS", "coherence"): (2, 20, 0, 20), ("ProbeI", "coherence"): (1, 10, 0, 10),
+                ("ProbeData", "coherence"): (2, 20, 128, 148), ("ProbeDone", "coherence"): (3, 30, 0, 30),
+                ("Commit", "coherence"): (4, 40, 0, 40), ("CommitAck", "coherence"): (4, 40, 0, 40),
+                ("MemRead", "coherence"): (4, 40, 0, 40), ("MemWrite", "coherence"): (2, 20, 128, 148),
+                ("MemData", "coherence"): (4, 40, 256, 296), ("MemAck", "coherence"): (2, 20, 0, 20)},
+               {"cache_to_directory": (13, 130, 128, 258), "directory_to_cache": (11, 110, 256, 366),
+                "directory_to_memory": (6, 60, 128, 188), "memory_to_directory": (6, 60, 256, 316)}),
 }
-# The same trace in region mode uses only the region table.
+# The same trace in region mode uses only the region table and sends the same
+# messages: each probe's region holds only the target line.
 REGION_COUNTERS = dict(HANDOFF_COUNTERS, peak_line_entries_live=0, peak_region_entries_live=1)
 
 
@@ -105,11 +138,17 @@ class RunnerTest(unittest.TestCase):
         _, failure = self.reject("generated for line_bytes", trace=trace,
                                  manifest=self.write("line_bytes.json", json.dumps(changed)))
         self.assertEqual(failure["stage"], "trace_manifest")
+        for field, other in (("agent_count", 3), ("cpu_agents", 2)):
+            wrong = dict(data, agents=dict(data["agents"], **{field: other}))
+            _, failure = self.reject(f"generated with {field}", trace=trace,
+                                     manifest=self.write("agents.json", json.dumps(wrong)))
+            self.assertEqual(failure["stage"], "trace_manifest")
         # Forged, incomplete or mistyped manifests never reach result.json.
         forged = [("schema_version", v) for v in (2, True, 1.0)]
         forged += [("synthetic", False), ("synthetic", 1), ("pattern", ""), ("seed", -1),
                    ("generator_version", "1"), ("parameters", []), ("config", {}),
-                   ("record_counts", {"READ": 1}), ("generator_source", {})]
+                   ("record_counts", {"READ": 1}), ("generator_source", {}),
+                   ("agents", {"agent_count": 2})]
         for key, value in forged:
             with self.subTest(key=key, value=value):
                 _, failure = self.reject(f"missing or invalid {key}", trace=trace, manifest=self.write(
@@ -165,11 +204,11 @@ class RunnerTest(unittest.TestCase):
         path, result = self.succeed()
         self.assertEqual(result["schema_version"], 1)
         self.assertEqual((result["status"], result["backend"], result["mode"]), ("success", "model", "line"))
-        self.assertEqual(result["measurement_scope"], "diagnostics_v3")
+        self.assertEqual(result["measurement_scope"], "diagnostics_v4")
         self.assertEqual(result["completed_records"], 7)
         self.assertEqual(result["counters"], HANDOFF_COUNTERS)
-        self.assertEqual(len(result["configuration"]), 9)
-        self.assertEqual(result["configuration"]["cache_lines_per_agent"], 8)
+        self.assertEqual(len(result["configuration"]), 19)
+        self.assertEqual(result["configuration"]["cpu_cache_lines"], 8)
         self.assertEqual(result["configuration"]["read_grant"], "shared")
         text = path.read_text()
         for word in ("latency", "cycle"):
@@ -238,7 +277,7 @@ class RunnerTest(unittest.TestCase):
         _, result = self.succeed(config=region)
         self.assertEqual(result["mode"], "region")
         self.assertEqual(result["configuration"]["mode"], "region")
-        self.assertEqual(result["measurement_scope"], "diagnostics_v3")
+        self.assertEqual(result["measurement_scope"], "diagnostics_v4")
         self.assertEqual(result["counters"], REGION_COUNTERS)
 
     def test_dual_result(self):
@@ -247,12 +286,22 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(result["mode"], "dual")
         self.assertEqual(result["configuration"]["mode"], "dual")
 
+    def test_software_result(self):
+        # Hand counts from workloads/tests/README.md (Software mode, producer/consumer).
+        _, result = self.succeed(config=ROOT / "configs/software/software-default.yml")
+        self.assertEqual(result["mode"], "software")
+        counters = result["counters"]
+        self.assertEqual(counters["invalidated_lines"]["software"], 1)
+        self.assertEqual(counters["dirty_writeback_lines"]["software"], 2)
+        self.assertEqual(counters["directory_demand_lookups"], 0)
+        self.assertEqual(counters["traffic_by_link"]["directory_to_memory"]["messages"], 5)
+
     def test_exclusive_read_grant_result(self):
         exclusive = self.write("exclusive.yml",
                                CONFIG.read_text().replace("read_grant: shared", "read_grant: exclusive"))
         _, result = self.succeed(config=exclusive)
         self.assertEqual(result["configuration"]["read_grant"], "exclusive")
-        self.assertEqual(len(result["configuration"]), 9)
+        self.assertEqual(len(result["configuration"]), 19)
 
     def test_rejected_runs_leave_no_result(self):
         rows = TRACE.read_text().splitlines()
@@ -263,8 +312,8 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(failure["stage"], "execute")
         self.assertIn("read expectation", (run / "stderr.log").read_text())
         self.assertEqual((run / "input.trace").read_bytes(), wrong.read_bytes())
-        unsupported = self.write("software.yml", CONFIG.read_text().replace("mode: line", "mode: software"))
-        self.reject("line, region, and dual modes", config=unsupported)
+        invalid = self.write("invalid.yml", CONFIG.read_text().replace("dirty_transfer: memory", "dirty_transfer: relay"))
+        run, _ = self.reject("dirty_transfer: expected memory or forward", config=invalid)
         run, failure = self.reject("capture", config=self.temp / "missing.yml")
         self.assertEqual(failure["stage"], "capture")
         self.reject("capture", trace=self.temp / "missing.trace")
@@ -303,6 +352,14 @@ class RunnerTest(unittest.TestCase):
         binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
         self.reject("read_ops", binary=binary, build_info=info)
         result = json.loads(good)
+        result["counters"]["traffic_by_link"]["cache_to_cache"]["logical_bytes"] = 1
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("traffic_by_link.cache_to_cache", binary=binary, build_info=info)
+        result = json.loads(good)
+        del result["counters"]["traffic_by_opcode"]["FwdData"]
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("traffic_by_opcode", binary=binary, build_info=info)
+        result = json.loads(good)
         result["configuration"]["mode"] = "region"
         binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
         self.reject("configuration.mode", binary=binary, build_info=info)
@@ -311,9 +368,13 @@ class RunnerTest(unittest.TestCase):
         binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
         self.reject("configuration.read_grant", binary=binary, build_info=info)
         result = json.loads(good)
-        result["mode"] = result["configuration"]["mode"] = "software"
+        result["mode"] = result["configuration"]["mode"] = "hybrid"
         binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
         self.reject("mode", binary=binary, build_info=info)
+        result = json.loads(good)
+        del result["counters"]["invalidated_lines"]["software"]  # an RTL-style four-cause object
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("counters.invalidated_lines", binary=binary, build_info=info)
 
     def test_runs_never_overwrite(self):
         first, _ = self.succeed()

@@ -1,0 +1,12 @@
+# Upgrades without data. Use configs/line/line-permission.yml, region-permission.yml
+# or dual-permission.yml. Lines A 0x1000 and B 0x1040 share one region. The CPU
+# writes A and B while holding them in S (in region and dual mode B is M by then).
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1040 8 0x0 -
+2 1 READ 0x1000 8 0x0 -
+3 0 WRITE 0x1000 8 0x1111111111111111 -
+4 0 WRITE 0x1040 8 0x2222222222222222 -
+5 1 READ 0x1000 8 0x1111111111111111 -

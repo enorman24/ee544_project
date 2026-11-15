@@ -1,6 +1,7 @@
 // Test-local DPI-C function for pkg_check: the C++ enum values the SV enums
 // must equal. Config fields come from the adapter (tb/dpi/dgc_dpi.cc).
 #include "dgc/coherence_model.hpp"
+#include "dgc/metrics.hpp"
 #include "dgc/trace.hpp"
 
 #include <cstdint>
@@ -18,6 +19,7 @@ template<class E> std::uint64_t as_int(E v) { return static_cast<std::uint64_t>(
 // Returns 0 and the integer value of a C++ enum constant named Type::Value.
 extern "C" int pkg_check_cpp_enum(const char* name, unsigned long long* value) {
     using dgc::CacheState;
+    using dgc::Cause;
     using dgc::DirectoryState;
     using dgc::Op;
     const std::map<std::string, std::uint64_t> values{
@@ -27,7 +29,11 @@ extern "C" int pkg_check_cpp_enum(const char* name, unsigned long long* value) {
         {"CacheState::M", as_int(CacheState::M)},
         {"DirectoryState::U", as_int(DirectoryState::U)},
         {"DirectoryState::S", as_int(DirectoryState::S)},
-        {"DirectoryState::M", as_int(DirectoryState::M)}};
+        {"DirectoryState::M", as_int(DirectoryState::M)},
+        {"Cause::Coherence", as_int(Cause::Coherence)},
+        {"Cause::CacheReplacement", as_int(Cause::CacheReplacement)},
+        {"Cause::DirectoryReplacement", as_int(Cause::DirectoryReplacement)},
+        {"Cause::SplitReplacement", as_int(Cause::SplitReplacement)}};
     const auto found = values.find(name);
     if (found == values.end()) {
         last_error = std::string("unknown name ") + name;
@@ -35,6 +41,13 @@ extern "C" int pkg_check_cpp_enum(const char* name, unsigned long long* value) {
     }
     *value = found->second;
     return 0;
+}
+
+// The model's opcode names in Opcode order (the result's traffic_by_opcode keys).
+extern "C" int pkg_check_opcode_count() { return static_cast<int>(dgc::opcode_count); }
+
+extern "C" const char* pkg_check_opcode_name(int index) {
+    return dgc::opcode_names.at(static_cast<std::size_t>(index));
 }
 
 extern "C" const char* pkg_check_last_error() { return last_error.c_str(); }

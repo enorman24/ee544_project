@@ -1,4 +1,4 @@
-# Dual-mode split replacement test trace. Use configs/dual-small-l.yml (1 line
+# Dual-mode split replacement test trace. Use configs/dual/dual-small-l.yml (1 line
 # entry). Region 0x1000 uses lines 0x1000 and 0x1040.
 # The walkthrough is in workloads/tests/README.md.
 DGTRACE 1

@@ -14,8 +14,19 @@ void check(bool condition, const std::string& text) {
 }
 #define CHECK(condition) check((condition), #condition)
 
+// Two agents, fully associative tables, and the default protocol options.
 Config geometry(std::uint64_t cache = 2, std::uint64_t directory = 4) {
-    return {Mode::Line, 65536, 64, 4, cache, directory, 4, ReadGrant::Shared, 0};
+    Config c;
+    c.mode = Mode::Line;
+    c.memory_bytes = 65536;
+    c.line_bytes = 64;
+    c.region_lines = 4;
+    c.agent_count = 2;
+    c.cpu_agents = 1;
+    c.cpu_cache_lines = c.accel_cache_lines = c.cache_ways = cache;
+    c.directory_line_entries = c.directory_line_ways = directory;
+    c.directory_region_entries = c.directory_region_ways = 4;
+    return c;
 }
 TraceRecord read(std::uint32_t seq, std::uint32_t agent, std::uint64_t address = 0x1000,
                  std::uint64_t size = 8) {
@@ -62,11 +73,44 @@ void cold_and_validation() {
     CHECK(s.memory.empty() && s.next_seq == 0);
     CHECK(s.caches[0].slots.size() == 2 && s.directory.size() == 4);
     CHECK(s.next_transaction_id[0] == 0 && s.next_transaction_id[1] == 0);
-    CHECK(s.dual_regions.empty() && s.dual_region_next_slot == 0);
+    CHECK(s.dual_regions.empty() && s.dual_region_replacement.next_way.empty());
     validate_snapshot(cfg, s);
+    // Software mode has no directory, and the protocol options are inactive there.
     auto software = cfg;
     software.mode = Mode::Software;
-    rejects<InputError>([&] { CoherenceModel unused(software); }, "line, region, and dual");
+    software.dirty_transfer = DirtyTransfer::Forward;
+    software.upgrade_grant = UpgradeGrant::Permission;
+    software.clean_eviction = CleanEviction::Silent;
+    CoherenceModel software_model(software);
+    CHECK(software_model.snapshot().directory.empty() && software_model.snapshot().dual_regions.empty());
+    validate_snapshot(software, software_model.snapshot());
+    // The model runs every protocol option in every hardware mode.
+    for (const auto mode : {Mode::Line, Mode::Region, Mode::Dual}) {
+        auto options = software;
+        options.mode = mode;
+        validate_snapshot(options, CoherenceModel(options).snapshot());
+    }
+    // More agents, per-role cache sizes, sets and tree_plru all run. Caches of 2
+    // and 4 lines with 2 ways have 1 and 2 sets; the tables have 2 sets each.
+    auto wide = cfg;
+    wide.mode = Mode::Dual;
+    wide.agent_count = 4;
+    wide.cpu_agents = 2;
+    wide.accel_cache_lines = 4;
+    wide.cache_ways = wide.directory_line_ways = wide.directory_region_ways = 2;
+    wide.replacement = Replacement::TreePlru;
+    const auto w = CoherenceModel(wide).snapshot();
+    CHECK(w.caches.size() == 4 && w.next_transaction_id.size() == 4);
+    CHECK(w.caches[1].slots.size() == 2 && w.caches[2].slots.size() == 4);
+    CHECK(w.caches[1].replacement.tree.size() == 1 && w.caches[2].replacement.tree.size() == 2);
+    CHECK(w.caches[2].replacement.next_way.empty());
+    CHECK(w.directory_replacement.tree.size() == 2 && w.dual_region_replacement.tree.size() == 2);
+    validate_snapshot(wide, w);
+    // With every agent a CPU the accelerator size is inactive.
+    auto all_cpus = cfg;
+    all_cpus.cpu_agents = 2;
+    all_cpus.accel_cache_lines = 4;
+    CHECK(CoherenceModel(all_cpus).snapshot().caches[1].slots.size() == cfg.cpu_cache_lines);
     rejects<InputError>([&] { model.apply(read(1, 0)); }, "seq");
     rejects<InputError>([&] { model.apply(write(0, 0, 256, 0, 1)); }, "seq 0");
     CHECK(model.snapshot().next_seq == 0 && model.snapshot().memory.empty());
@@ -83,8 +127,8 @@ void cold_and_validation() {
     model.apply(write(1, 0, 7));
     model.reset();
     s = model.snapshot();
-    CHECK(s.memory.empty() && s.next_seq == 0 && s.directory_next_slot == 0);
-    CHECK(s.next_transaction_id[0] == 0 && s.caches[0].next_slot == 0);
+    CHECK(s.memory.empty() && s.next_seq == 0 && s.directory_replacement.next_way[0] == 0);
+    CHECK(s.next_transaction_id[0] == 0 && s.caches[0].replacement.next_way[0] == 0);
     for (const auto& cache : s.caches) for (const auto& slot : cache.slots)
         CHECK(slot.state == CacheState::I && !slot.dirty);
     for (const auto& slot : s.directory) CHECK(!slot.valid);
@@ -103,8 +147,8 @@ void private_hits_and_upgrade() {
     CHECK(count(upgrade, EventKind::MemRead) == 1 && count(upgrade, EventKind::ProbeI) == 0);
     CHECK(event(upgrade, EventKind::GrantM).data_source == DataSource::Memory);
     CHECK(event(upgrade, EventKind::GetM).transaction->id == 1);
-    CHECK(model.snapshot().caches[0].next_slot == before.caches[0].next_slot);
-    CHECK(model.snapshot().directory_next_slot == before.directory_next_slot);
+    CHECK(model.snapshot().caches[0].replacement.next_way[0] == before.caches[0].replacement.next_way[0]);
+    CHECK(model.snapshot().directory_replacement.next_way[0] == before.directory_replacement.next_way[0]);
     hit = model.apply(write(3, 0, 0xaabb, 0x1002, 2));
     CHECK(hit.events.size() == 1 && hit.events[0].kind == EventKind::WriteHit);
     CHECK(hit.read_bytes.empty());
@@ -225,8 +269,8 @@ void invariant_rejections() {
     broken([](auto& s) { s.caches[0].slots[0] = CacheLine{}; });
     broken([](auto& s) { s.directory[1] = s.directory[0]; });
     broken([](auto& s) { s.caches[0].slots[1] = s.caches[0].slots[0]; });
-    broken([](auto& s) { s.caches[0].next_slot = 2; });
-    broken([](auto& s) { s.directory_next_slot = 4; });
+    broken([](auto& s) { s.caches[0].replacement.next_way[0] = 2; });
+    broken([](auto& s) { s.directory_replacement.next_way[0] = 4; });
     broken([](auto& s) { s.caches[0].slots[0].state = CacheState::M; });
     broken([](auto& s) { s.memory[0x1000] = Bytes(63, 0); });
     // Snapshot is a copy: corrupting it must not alter the live model.
@@ -236,7 +280,7 @@ void invariant_rejections() {
 void region_registration() {
     auto cfg = geometry();
     cfg.mode = Mode::Region;
-    cfg.directory_region_entries = 2;
+    cfg.directory_region_entries = cfg.directory_region_ways = 2;
     CoherenceModel line_model(geometry());
     line_model.apply(read(0, 0, 0x1040));
     auto s = line_model.snapshot();
@@ -253,7 +297,7 @@ void region_registration() {
 Config region_geometry(std::uint64_t cache = 4, std::uint64_t regions = 2) {
     auto cfg = geometry(cache);
     cfg.mode = Mode::Region;
-    cfg.directory_region_entries = regions;
+    cfg.directory_region_entries = cfg.directory_region_ways = regions;
     return cfg;
 }
 
@@ -285,12 +329,12 @@ void region_sharing_and_boundaries() {
     CHECK(count(sharing, EventKind::ProbeS) == 0 && count(sharing, EventKind::ProbeI) == 0);
     CHECK(entry(run.snapshot()).mask == 3);
     CHECK(entry(run.snapshot()).state == DirectoryState::S);
-    CHECK(run.snapshot().directory_next_slot == 1);
+    CHECK(run.snapshot().directory_replacement.next_way[0] == 1);
     run.apply(read(2, 1, 0x1100));
     CHECK(entry(run.snapshot(), 0x1100).mask == 2);
-    CHECK(run.snapshot().directory_next_slot == 0);
+    CHECK(run.snapshot().directory_replacement.next_way[0] == 0);
     run.model.reset();
-    CHECK(run.snapshot().directory.size() == 2 && run.snapshot().directory_next_slot == 0);
+    CHECK(run.snapshot().directory.size() == 2 && run.snapshot().directory_replacement.next_way[0] == 0);
 }
 
 void region_ordered_probes() {
@@ -358,11 +402,11 @@ void region_release_rules() {
     CHECK(count(released, EventKind::PutM) == 1);
     CHECK(entry(run.snapshot()).mask == 1 && entry(run.snapshot()).state == DirectoryState::M);
     CHECK(run.snapshot().memory.at(0x1000)[0] == 0x11);
-    const auto pointer = run.snapshot().directory_next_slot;
+    const auto pointer = run.snapshot().directory_replacement.next_way[0];
     released = run.apply(read(3, 0, 0x1140));
     CHECK(count(released, EventKind::PutM) == 1);
     CHECK(event(released, EventKind::DirectoryFree).table == DirectoryTable::Region);
-    CHECK(run.snapshot().directory_next_slot == pointer);
+    CHECK(run.snapshot().directory_replacement.next_way[0] == pointer);
     const auto s = run.snapshot();
     CHECK(std::none_of(s.directory.begin(), s.directory.end(),
                       [](const DirectoryEntry& e) { return e.valid && e.base == 0x1000; }));
@@ -373,7 +417,7 @@ void region_release_rules() {
     const auto next = only.apply(read(1, 0, 0x1040));
     CHECK(position(next, EventKind::ReleaseAck) < position(next, EventKind::GetS));
     CHECK(count(next, EventKind::GrantS) == 1 && count(next, EventKind::GrantM) == 0);
-    CHECK(only.snapshot().directory_next_slot == 2); // Free did not reset or advance it.
+    CHECK(only.snapshot().directory_replacement.next_way[0] == 2); // Free did not reset or advance it.
     CHECK(!only.snapshot().directory[0].valid && only.snapshot().directory[1].base == 0x1000);
     CHECK(only.apply(read(2, 0, 0x1000)).read_bytes[0] == 0x33);
 }
@@ -446,7 +490,7 @@ void dual_private_regions() {
     auto s = run.snapshot();
     CHECK(cached(s, 0).state == CacheState::M && !cached(s, 0).dirty);
     CHECK(region(s).owner == 0 && region(s).presence == std::vector<bool>({true, false, false, false}));
-    CHECK(no_line_entries(s) && s.dual_region_next_slot == 1);
+    CHECK(no_line_entries(s) && s.dual_region_replacement.next_way[0] == 1);
     const auto hit = run.apply(write(1, 0, 0x11));
     CHECK(hit.events.size() == 1 && hit.events[0].kind == EventKind::WriteHit);
     // The owner's miss on another line of its region sets that line's bit.
@@ -455,10 +499,10 @@ void dual_private_regions() {
     CHECK(count(owner_miss, EventKind::ProbeS) == 0 && count(owner_miss, EventKind::ProbeI) == 0);
     s = run.snapshot();
     CHECK(region(s).presence == std::vector<bool>({true, true, false, false}));
-    CHECK(cached(s, 0, 0x1040).state == CacheState::M && s.dual_region_next_slot == 1);
+    CHECK(cached(s, 0, 0x1040).state == CacheState::M && s.dual_region_replacement.next_way[0] == 1);
     run.apply(write(3, 1, 0x22, 0x1100));
     s = run.snapshot();
-    CHECK(region(s, 0x1100).owner == 1 && s.dual_region_next_slot == 0 && no_line_entries(s));
+    CHECK(region(s, 0x1100).owner == 1 && s.dual_region_replacement.next_way[0] == 0 && no_line_entries(s));
     CHECK(run.apply(read(4, 0, 0x1000)).read_bytes[0] == 0x11);
 }
 
@@ -476,13 +520,13 @@ void dual_release_rules() {
     released = run.apply(read(3, 0, 0x1100));
     CHECK(count(released, EventKind::PutS) == 1 && count(released, EventKind::DirectoryFree) == 0);
     CHECK(region(run.snapshot()).presence == std::vector<bool>({false, false, true, false}));
-    const auto pointer = run.snapshot().dual_region_next_slot;
+    const auto pointer = run.snapshot().dual_region_replacement.next_way[0];
     released = run.apply(read(4, 0, 0x1140)); // Releases 0x1080, the region's last present line.
     CHECK(event(released, EventKind::DirectoryFree).table == DirectoryTable::Region);
     CHECK(event(released, EventKind::DirectoryFree).line == 0x1000);
     CHECK(position(released, EventKind::DirectoryFree) < position(released, EventKind::ReleaseAck));
     const auto s = run.snapshot();
-    CHECK(s.dual_region_next_slot == pointer);
+    CHECK(s.dual_region_replacement.next_way[0] == pointer);
     CHECK(std::none_of(s.dual_regions.begin(), s.dual_regions.end(),
                        [](const RegionEntry& e) { return e.valid && e.base == 0x1000; }));
     CHECK(run.apply(read(5, 0, 0x1000)).read_bytes[0] == 0x11);
@@ -501,7 +545,7 @@ void dual_release_rules() {
     CHECK(position(refill, EventKind::ReleaseAck) < position(refill, EventKind::GetS));
     CHECK(position(refill, EventKind::GetS) < position(refill, EventKind::DirectoryAllocate));
     const auto refilled = again.snapshot();
-    CHECK(!refilled.dual_regions[0].valid && refilled.dual_region_next_slot == 0);
+    CHECK(!refilled.dual_regions[0].valid && refilled.dual_region_replacement.next_way[0] == 0);
     CHECK(refilled.dual_regions[1].valid && refilled.dual_regions[1].base == 0x1000);
     CHECK(refilled.dual_regions[1].presence == std::vector<bool>({false, true, false, false}));
     CHECK(again.apply(read(2, 0, 0x1000)).read_bytes[0] == 0x44);
@@ -678,7 +722,7 @@ void dual_split_frees_region() {
     CHECK(position(split, EventKind::DirectoryFree) < position(split, EventKind::CommitAck));
     auto s = run.snapshot();
     CHECK(std::none_of(s.dual_regions.begin(), s.dual_regions.end(), [](const RegionEntry& e) { return e.valid; }));
-    CHECK(s.dual_region_next_slot == 1 && entry(s).mask == 2);
+    CHECK(s.dual_region_replacement.next_way[0] == 1 && entry(s).mask == 2);
     // A new region entry for the same region coexists with the line entry.
     const auto owner = run.apply(read(2, 0, 0x1040));
     CHECK(event(owner, EventKind::DirectoryAllocate).table == DirectoryTable::Region);
@@ -714,7 +758,7 @@ void dual_split_frees_region() {
 // are split replacements, and its region's presence bits are untouched.
 void dual_split_victim() {
     auto cfg = dual_geometry();
-    cfg.directory_line_entries = 1;
+    cfg.directory_line_entries = cfg.directory_line_ways = 1;
     RegionRun run(cfg);
     run.apply(write(0, 0, 0x11, 0x1000));
     run.apply(write(1, 0, 0x12, 0x1040));
@@ -805,7 +849,7 @@ void dual_invariant_rejections() {
     broken([&](auto& s) { s.dual_regions[1] = at(s); }, "duplicate region tag");
     broken([](auto& s) { s.dual_regions[1] = {true, 0x2000, 0, std::vector<bool>(4)}; }, "no present lines");
     broken([](auto& s) { s.dual_regions[1].presence[0] = true; }, "invalid region slot has presence bits");
-    broken([](auto& s) { s.dual_region_next_slot = 2; }, "region table pointer out of bounds");
+    broken([](auto& s) { s.dual_region_replacement.next_way[0] = 2; }, "region table pointer out of bounds");
     broken([](auto& s) { s.dual_regions.pop_back(); }, "region table capacity mismatch");
     broken([&](auto& s) {
         for (auto& slot : s.caches[0].slots) if (slot.line == 0x1040) slot.state = CacheState::S;
@@ -921,6 +965,173 @@ void exclusive_dual_grants() {
     CHECK(count(run.apply(read(4, 0, 0x2000)), EventKind::GrantM) == 1);
 }
 
+TraceRecord handoff(std::uint32_t seq, std::uint32_t producer, std::uint32_t consumer,
+                    std::uint64_t address, std::uint64_t size) {
+    return {seq, producer, Op::Handoff, address, size, std::nullopt, consumer};
+}
+
+// Software mode (protocol, Software baseline): valid/dirty caches, memory
+// traffic only, and HANDOFF rules 1-3.
+void software_caches() {
+    auto cfg = geometry(4);
+    cfg.mode = Mode::Software;
+    CoherenceModel model(cfg);
+    // A write miss reads memory and dirties the line.
+    auto r = model.apply(write(0, 1, 0x1, 0x1000, 1));
+    CHECK(r.events.size() == 3 && r.events[0].kind == EventKind::DataMiss &&
+          r.events[1].kind == EventKind::MemRead && r.events[2].kind == EventKind::MemData);
+    CHECK(r.events[1].cause == Cause::Software && r.events[1].transaction->id == 0);
+    CHECK(cached(model.snapshot(), 1).state == CacheState::M && cached(model.snapshot(), 1).dirty);
+    // Without a handoff the CPU reads memory's stale zeros; nothing checks that here.
+    model.apply(read(1, 0));
+    model.apply(write(2, 0, 0x2, 0x1080, 1));
+    // Rule 1: the accel holds dirty 0x1000, so a CPU handoff covering it fails
+    // before any change, and the model can go on.
+    rejects<InputError>([&] { model.apply(handoff(3, 0, 1, 0x1000, 256)); },
+                        "seq 3 agent 0 address 4096: HANDOFF: consumer 1 holds dirty line 4096");
+    CHECK(cached(model.snapshot(), 0, 0x1080).dirty && model.snapshot().memory.empty());
+    CHECK(model.snapshot().next_seq == 3);
+    // The accel hands 0x1000 back: its flush keeps the line valid and clean,
+    // and the CPU's stale copy is invalidated.
+    r = model.apply(handoff(3, 1, 0, 0x1000, 64));
+    CHECK(r.events.size() == 4 && r.events[0].kind == EventKind::DirtyWriteback &&
+          r.events[0].cause == Cause::Software && r.events[1].kind == EventKind::MemWrite &&
+          r.events[2].kind == EventKind::MemAck && r.events[3].kind == EventKind::Invalidate &&
+          r.events[3].agent == 0 && r.events[3].cause == Cause::Software);
+    CHECK(!cached(model.snapshot(), 1).dirty && model.snapshot().memory.at(0x1000)[0] == 0x01);
+    CHECK(find_cache_slot(cfg, model.snapshot().caches[0], 0x1000) == 4);
+    // A range longer than the cache is scanned, still in address order: 0x1040
+    // (slot 2) is flushed before 0x1080 (slot 1).
+    model.apply(write(4, 0, 0x3, 0x1040, 1));
+    r = model.apply(handoff(5, 0, 1, 0, 65536));
+    std::vector<std::uint64_t> flushed;
+    for (const auto& e : r.events) if (e.kind == EventKind::MemWrite) flushed.push_back(e.line);
+    CHECK((flushed == std::vector<std::uint64_t>{0x1040, 0x1080}));
+    CHECK(count(r, EventKind::Invalidate) == 1 && event(r, EventKind::Invalidate).line == 0x1000);
+    validate_snapshot(cfg, model.snapshot());
+    // Clean copies may differ from memory, but two dirty copies mean a missing handoff.
+    auto broken = model.snapshot();
+    broken.caches[0].slots[0] = {CacheState::M, true, 0x1000, Bytes(64)};
+    broken.caches[1].slots[0] = {CacheState::M, true, 0x1000, Bytes(64)};
+    rejects<ModelError>([&] { validate_snapshot(cfg, broken); }, "multiple dirty holders");
+}
+
+// The tree layout and touch rule in docs/protocol.md, on the bits alone.
+void tree_plru_order() {
+    // W = 1 has no nodes and always chooses way 0.
+    std::vector<bool> none;
+    CHECK(plru_victim(none, 0, 1) == 0);
+    plru_touch(none, 0, 1, 0);
+    CHECK(none.empty());
+    // W = 2 is true LRU: one bit pointing away from the last touch.
+    std::vector<bool> two(1);
+    CHECK(plru_victim(two, 0, 2) == 0);
+    plru_touch(two, 0, 2, 0);
+    CHECK(two[0] && plru_victim(two, 0, 2) == 1);
+    plru_touch(two, 0, 2, 1);
+    CHECK(!two[0] && plru_victim(two, 0, 2) == 0);
+    // W = 4, the protocol's example: touching way 1 sets node 0 to 1, node 1 to 0.
+    std::vector<bool> four(3);
+    plru_touch(four, 0, 4, 1);
+    CHECK((four == std::vector<bool>{true, false, false}) && plru_victim(four, 0, 4) == 2);
+    // Victims after each touch of 0, 1, 2, 3 from reset.
+    four.assign(3, false);
+    const std::size_t victims[] = {2, 2, 0, 0};
+    for (std::size_t way = 0; way < 4; ++way) {
+        plru_touch(four, 0, 4, way);
+        CHECK(plru_victim(four, 0, 4) == victims[way]);
+    }
+    // Touching 0 then 2 leaves node 1 pointing at way 1.
+    four.assign(3, false);
+    plru_touch(four, 0, 4, 0);
+    plru_touch(four, 0, 4, 2);
+    CHECK((four == std::vector<bool>{false, true, true}) && plru_victim(four, 0, 4) == 1);
+    // W = 8: touching every way in order makes way 0 the victim, as LRU would.
+    std::vector<bool> eight(7);
+    for (std::size_t way = 0; way < 8; ++way) plru_touch(eight, 0, 8, way);
+    CHECK(plru_victim(eight, 0, 8) == 0);
+    plru_touch(eight, 0, 8, 0);
+    CHECK(plru_victim(eight, 0, 8) == 4);
+    // Set s's bits start at s * (W - 1); touching set 1 leaves set 0 alone.
+    std::vector<bool> sets(6);
+    plru_touch(sets, 1, 4, 0);
+    CHECK((sets == std::vector<bool>{false, false, false, true, true, false}));
+    CHECK(plru_victim(sets, 0, 4) == 0 && plru_victim(sets, 1, 4) == 2);
+}
+
+// Set placement, set-local victims and per-set state in the model.
+void set_lookup() {
+    const auto line = [](std::uint64_t n) { return 0x1000 + 64 * n; }; // Line number 64 + n, set n % 2.
+    // Caches of 4 lines with 2 ways: set 0 holds even lines in slots 0-1, set 1 odd lines in 2-3.
+    auto cfg = geometry(4, 8);
+    cfg.cache_ways = 2;
+    CoherenceModel rr(cfg);
+    for (const std::uint64_t n : {0, 2}) rr.apply(read(static_cast<std::uint32_t>(n / 2), 0, line(n)));
+    auto evicting = rr.apply(read(2, 0, line(4)));
+    CHECK(event(evicting, EventKind::PutS).line == line(0)); // Set 1 is still empty.
+    rr.apply(read(3, 0, line(1)));
+    auto s = rr.snapshot();
+    CHECK(s.caches[0].slots[0].line == line(4) && s.caches[0].slots[1].line == line(2));
+    CHECK(s.caches[0].slots[2].line == line(1) && s.caches[0].slots[3].state == CacheState::I);
+    CHECK((s.caches[0].replacement.next_way == std::vector<std::size_t>{1, 1}));
+    // A hit moves no round_robin pointer; the next victim in set 0 is way 1.
+    rr.apply(read(4, 0, line(4)));
+    CHECK(event(rr.apply(read(5, 0, line(6))), EventKind::PutS).line == line(2));
+    // A copy in the wrong set is an invariant failure.
+    s = rr.snapshot();
+    std::swap(s.caches[0].slots[1], s.caches[0].slots[3]);
+    rejects<ModelError>([&] { validate_snapshot(cfg, s); }, "cache line is in the wrong set");
+
+    // One set of 4 ways: after fills of ways 0-3 and hits on lines 1 then 0,
+    // round_robin replaces way 0 (its pointer) and tree_plru way 2.
+    for (const auto policy : {Replacement::RoundRobin, Replacement::TreePlru}) {
+        auto one_set = geometry(4, 16);
+        one_set.replacement = policy;
+        CoherenceModel model(one_set);
+        std::uint32_t seq = 0;
+        for (const std::uint64_t n : {0, 1, 2, 3, 1, 0}) model.apply(read(seq++, 0, line(n)));
+        const auto victim = event(model.apply(read(seq++, 0, line(4))), EventKind::PutS).line;
+        CHECK(victim == (policy == Replacement::RoundRobin ? line(0) : line(2)));
+        // An invalidation touches nothing: tree_plru refills the freed way first.
+        model.apply(write(seq++, 1, 5, line(1)));
+        const auto refill = model.apply(read(seq++, 0, line(5)));
+        CHECK(count(refill, EventKind::PutS) == 0 && model.snapshot().caches[0].slots[1].line == line(5));
+    }
+
+    // A region's lines fall in different sets; a probe still finds them all, in address order.
+    auto region = geometry(4, 8);
+    region.mode = Mode::Region;
+    region.cache_ways = 2;
+    CoherenceModel coarse(region);
+    for (std::uint32_t n = 0; n < 4; ++n) coarse.apply(write(n, 0, n + 1, line(3 - n)));
+    const auto probed = coarse.apply(write(4, 1, 9, line(1)));
+    std::vector<std::uint64_t> invalidated, written;
+    for (const auto& e : probed.events) {
+        if (e.kind == EventKind::Invalidate) invalidated.push_back(e.line);
+        if (e.kind == EventKind::MemWrite) written.push_back(e.line);
+    }
+    const std::vector<std::uint64_t> in_order{line(0), line(1), line(2), line(3)};
+    CHECK(invalidated == in_order && written == in_order);
+
+    // Dual tree_plru: a demand whose line entry takes precedence still touches the
+    // region entry it finds. One region set of 2 ways holds the CPU's regions
+    // 0x1000 (way 0) and 0x1100 (way 1); the CPU's read of 0x1040, tracked by a
+    // line entry since the accel's split, touches way 0, so the next region
+    // allocation evicts 0x1100.
+    auto dual = geometry(4, 4);
+    dual.mode = Mode::Dual;
+    dual.directory_region_entries = dual.directory_region_ways = 2;
+    dual.replacement = Replacement::TreePlru;
+    CoherenceModel touched(dual);
+    touched.apply(read(0, 0, 0x1000));
+    touched.apply(read(1, 1, 0x1040)); // Split: line entry for 0x1040.
+    touched.apply(read(2, 0, 0x1100));
+    touched.apply(read(3, 0, 0x1040)); // Line entry wins; region 0x1000 is touched.
+    const auto evicted = touched.apply(read(4, 1, 0x1200));
+    CHECK(event(evicted, EventKind::DirectoryEvict).line == 0x1100);
+    CHECK(event(evicted, EventKind::ProbeI).agent == 0 && event(evicted, EventKind::ProbeI).line == 0x1100);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -940,7 +1151,8 @@ int main(int argc, char** argv) {
         {"dual-replacement-lines", dual_replacement_keeps_line_entries},
         {"dual-invariants", dual_invariant_rejections},
         {"exclusive-line", exclusive_line_grants}, {"exclusive-region", exclusive_region_grants},
-        {"exclusive-dual", exclusive_dual_grants}};
+        {"exclusive-dual", exclusive_dual_grants},
+        {"tree-plru", tree_plru_order}, {"sets", set_lookup}, {"software", software_caches}};
     unsigned ran = 0;
     for (const auto& test : tests) {
         if (argc == 2 && test.first != argv[1]) continue;

@@ -5,15 +5,27 @@
 #include <array>
 #include <limits>
 #include <map>
+#include <vector>
 
 namespace dgc {
 namespace {
 
 bool power_of_two(std::uint64_t n) { return n != 0 && (n & (n - 1)) == 0; }
 
-const std::array<std::string, 9> fields{
-    "mode", "memory_bytes", "line_bytes", "region_lines", "cache_lines_per_agent",
-    "directory_line_entries", "directory_region_entries", "read_grant", "seed"};
+const std::array<std::string, 19> fields{
+    "mode", "memory_bytes", "line_bytes", "region_lines", "agent_count", "cpu_agents",
+    "cpu_cache_lines", "accel_cache_lines", "cache_ways", "directory_line_entries",
+    "directory_line_ways", "directory_region_entries", "directory_region_ways", "replacement",
+    "read_grant", "dirty_transfer", "upgrade_grant", "clean_eviction", "seed"};
+
+// Each entry count is a positive multiple of its ways; tree_plru needs power-of-two ways.
+void check_ways(const Config& c, const std::string& ways_field, std::uint64_t ways,
+                const std::string& entries_field, std::uint64_t entries) {
+    if (ways == 0) throw InputError(ways_field + ": must be positive");
+    if (entries % ways != 0) throw InputError(entries_field + ": must be a multiple of " + ways_field);
+    if (c.replacement == Replacement::TreePlru && !power_of_two(ways))
+        throw InputError(ways_field + ": tree_plru needs a power of two");
+}
 
 struct Field {
     std::string value;
@@ -31,6 +43,22 @@ void validate_config(const Config& c) {
     case ReadGrant::Shared: case ReadGrant::Exclusive: break;
     default: throw InputError("read_grant: unsupported value");
     }
+    switch (c.replacement) {
+    case Replacement::RoundRobin: case Replacement::TreePlru: break;
+    default: throw InputError("replacement: unsupported value");
+    }
+    switch (c.dirty_transfer) {
+    case DirtyTransfer::Memory: case DirtyTransfer::Forward: break;
+    default: throw InputError("dirty_transfer: unsupported value");
+    }
+    switch (c.upgrade_grant) {
+    case UpgradeGrant::Data: case UpgradeGrant::Permission: break;
+    default: throw InputError("upgrade_grant: unsupported value");
+    }
+    switch (c.clean_eviction) {
+    case CleanEviction::Notify: case CleanEviction::Silent: break;
+    default: throw InputError("clean_eviction: unsupported value");
+    }
     // At most 2^31, so addresses and HANDOFF byte counts both fit 32 bits.
     if (!power_of_two(c.memory_bytes) || c.memory_bytes > (std::uint64_t{1} << 31))
         throw InputError("memory_bytes: expected power of two at most 2^31");
@@ -39,9 +67,26 @@ void validate_config(const Config& c) {
     // Division before multiplication prevents overflow for enormous region_lines.
     if (!power_of_two(c.region_lines) || c.region_lines > c.memory_bytes / c.line_bytes)
         throw InputError("region_lines: expected power of two with region size <= memory_bytes");
-    if (c.cache_lines_per_agent == 0) throw InputError("cache_lines_per_agent: must be positive");
+    if (c.agent_count < 2 || c.agent_count > 16) throw InputError("agent_count: expected 2 through 16");
+    if (c.cpu_agents < 1 || c.cpu_agents > c.agent_count)
+        throw InputError("cpu_agents: expected 1 through agent_count");
+    // Inactive fields (accel_cache_lines with no accelerators, the table a mode
+    // does not use) are validated too.
+    if (c.cpu_cache_lines == 0) throw InputError("cpu_cache_lines: must be positive");
+    if (c.accel_cache_lines == 0) throw InputError("accel_cache_lines: must be positive");
     if (c.directory_line_entries == 0) throw InputError("directory_line_entries: must be positive");
     if (c.directory_region_entries == 0) throw InputError("directory_region_entries: must be positive");
+    check_ways(c, "cache_ways", c.cache_ways, "cpu_cache_lines", c.cpu_cache_lines);
+    check_ways(c, "cache_ways", c.cache_ways, "accel_cache_lines", c.accel_cache_lines);
+    check_ways(c, "directory_line_ways", c.directory_line_ways, "directory_line_entries",
+               c.directory_line_entries);
+    check_ways(c, "directory_region_ways", c.directory_region_ways, "directory_region_entries",
+               c.directory_region_entries);
+}
+
+void validate_rtl_subset(const Config& c) {
+    if (c.mode == Mode::Software) throw InputError("mode: the RTL runs only line, region, and dual modes");
+    if (c.clean_eviction != CleanEviction::Notify) throw InputError("clean_eviction: the RTL runs only notify");
 }
 
 Config parse_config(std::istream& input) {
@@ -97,25 +142,39 @@ Config parse_config(std::istream& input) {
             throw InputError("configuration line " + std::to_string(f.line) + ": " + e.what());
         }
     };
+    // Names are listed in enum order, so the index is the enum value.
+    const auto choice = [&](const std::string& key, const std::vector<std::string>& names) {
+        const auto& value = values.at(key).value;
+        const auto found = std::find(names.begin(), names.end(), value);
+        if (found != names.end()) return static_cast<int>(found - names.begin());
+        std::string expected;
+        for (std::size_t i = 0; i < names.size(); ++i)
+            expected += (i == 0 ? "" : i + 1 < names.size() ? ", " : names.size() > 2 ? ", or " : " or ")
+                        + names[i];
+        throw InputError(key + ": expected " + expected);
+    };
+    constexpr auto max32 = std::numeric_limits<std::uint32_t>::max();
     Config c;
     c.memory_bytes = integer("memory_bytes");
     c.line_bytes = integer("line_bytes");
     c.region_lines = integer("region_lines");
-    c.cache_lines_per_agent = integer("cache_lines_per_agent");
+    c.agent_count = static_cast<std::uint32_t>(integer("agent_count", max32));
+    c.cpu_agents = static_cast<std::uint32_t>(integer("cpu_agents", max32));
+    c.cpu_cache_lines = integer("cpu_cache_lines");
+    c.accel_cache_lines = integer("accel_cache_lines");
+    c.cache_ways = integer("cache_ways");
     c.directory_line_entries = integer("directory_line_entries");
+    c.directory_line_ways = integer("directory_line_ways");
     c.directory_region_entries = integer("directory_region_entries");
-    c.seed = static_cast<std::uint32_t>(integer("seed", std::numeric_limits<std::uint32_t>::max()));
+    c.directory_region_ways = integer("directory_region_ways");
+    c.seed = static_cast<std::uint32_t>(integer("seed", max32));
     try {
-        const auto& mode = values.at("mode").value;
-        if (mode == "line") c.mode = Mode::Line;
-        else if (mode == "region") c.mode = Mode::Region;
-        else if (mode == "dual") c.mode = Mode::Dual;
-        else if (mode == "software") c.mode = Mode::Software;
-        else throw InputError("mode: expected line, region, dual, or software");
-        const auto& grant = values.at("read_grant").value;
-        if (grant == "shared") c.read_grant = ReadGrant::Shared;
-        else if (grant == "exclusive") c.read_grant = ReadGrant::Exclusive;
-        else throw InputError("read_grant: expected shared or exclusive");
+        c.mode = static_cast<Mode>(choice("mode", {"line", "region", "dual", "software"}));
+        c.replacement = static_cast<Replacement>(choice("replacement", {"round_robin", "tree_plru"}));
+        c.read_grant = static_cast<ReadGrant>(choice("read_grant", {"shared", "exclusive"}));
+        c.dirty_transfer = static_cast<DirtyTransfer>(choice("dirty_transfer", {"memory", "forward"}));
+        c.upgrade_grant = static_cast<UpgradeGrant>(choice("upgrade_grant", {"data", "permission"}));
+        c.clean_eviction = static_cast<CleanEviction>(choice("clean_eviction", {"notify", "silent"}));
         validate_config(c);
     } catch (const InputError& e) {
         const std::string message(e.what());

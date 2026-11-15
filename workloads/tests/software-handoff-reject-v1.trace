@@ -1,0 +1,10 @@
+# Rejected software handoff. Use configs/software/software-default.yml. The accelerator
+# writes B 0x2040, so it holds a dirty line inside the range of the CPU's
+# HANDOFF of A and B at seq 2: software mode rejects the HANDOFF before it
+# flushes anything, as an input error at seq 2. Valid in hardware modes, where
+# the HANDOFF does nothing. The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 1 WRITE 0x2040 8 0xaabbccddeeff0011 -
+1 0 WRITE 0x2000 8 0x1122334455667788 -
+2 0 HANDOFF 0x2000 128 - 1

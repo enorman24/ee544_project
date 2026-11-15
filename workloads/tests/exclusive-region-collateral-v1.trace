@@ -1,4 +1,4 @@
-# Exclusive-read collateral downgrade. Use configs/region-exclusive.yml.
+# Exclusive-read collateral downgrade. Use configs/region/region-exclusive.yml.
 # Lines 0x1000, 0x1040 and 0x1080 are all in region 0x1000.
 # The walkthrough is in workloads/tests/README.md.
 DGTRACE 1

@@ -15,7 +15,7 @@ include workloads/workloads.mk
 include mk/verible.mk
 include mk/cacti.mk
 
-.PHONY: help setup venv check dirs clean compare
+.PHONY: help setup venv check dirs clean compare estimate-test latency-estimate cacti-estimate quick
 
 # One-time setup of a fresh checkout: the Python environment, CACTI, and the
 # real input data for the spmv and bfs presets.
@@ -37,6 +37,23 @@ compare: $(MODEL_RUNNER_INFO) | $(VENV)/.installed
 	$(PYTHON) scripts/compare_modes.py --experiment "$$DGC_COMPARE_EXPERIMENT" \
 	  --binary "$$DGC_MODEL_RUNNER" --build-info "$$DGC_MODEL_BUILD_INFO" --jobs $(COMPARE_JOBS) \
 	  --work-root "$$DGC_COMPARE_WORK_ROOT" --results-root "$$DGC_COMPARE_RESULTS_ROOT"
+
+# Estimates from saved model results (docs/metrics.md): RESULTS is one or more
+# result.json files, e.g. RESULTS="runs/model/<run>/result.json".
+LATENCY_COEFFICIENTS ?= configs/experiments/latency-coefficients.yml
+CACTI_TECH_NM ?= 22
+
+latency-estimate: | $(VENV)/.installed
+	test -n "$(RESULTS)" || { echo 'set RESULTS="path/result.json ..."'; exit 1; }
+	$(PYTHON) scripts/latency_estimate.py --coefficients $(LATENCY_COEFFICIENTS) $(RESULTS)
+
+cacti-estimate: $(CACTI) | $(VENV)/.installed
+	test -n "$(RESULTS)" || { echo 'set RESULTS="path/result.json ..."'; exit 1; }
+	$(PYTHON) scripts/cacti_estimate.py --cacti-dir $(CACTI_DIR) --tech-nm $(CACTI_TECH_NM) $(RESULTS)
+
+estimate-test: | $(VENV)/.installed
+	$(PYTHON) scripts/test_latency_estimate.py
+	$(PYTHON) scripts/test_cacti_estimate.py
 
 help:
 	@printf '%s\n' 'Available commands:'
@@ -60,12 +77,16 @@ help:
 	  'make workload-run'      'Generate and replay a workload (WORKLOAD_FULL_CHECK_EVERY=N)' \
 	  'make workload-test'     'Test generators (WORKLOAD_SLOW=1 adds small presets)' \
 	  'make compare'           'Compare modes on the model (COMPARE_EXPERIMENT=, COMPARE_JOBS=)' \
+	  'make latency-estimate'  'Modeled latency from RESULTS="result.json ..." (LATENCY_COEFFICIENTS=)' \
+	  'make cacti-estimate'    'CACTI area and energy from RESULTS="result.json ..." (CACTI_TECH_NM=)' \
+	  'make estimate-test'     'Test the latency and CACTI estimate scripts' \
 	  'make dirs'              'Create build/ and runs/' \
 	  'make env'               'Show tool paths and license server' \
 	  'make sim-build'         'Compile TEST with VCS' \
 	  'make sim'               'Build and run TEST; check PASS' \
 	  'make line-rtl-test'     'Run all line-mode RTL test traces' \
-	  'make rtl-test'          'Run full RTL regression (RTL_TEST_FILTER=)' \
+	  'make rtl-test'          'Run the RTL regression (RTL_TEST_TIER=, _JOBS=, _CASE_JOBS=, _FILTER=)' \
+	  'make quick'             'Checks for the changed files; not the full regression' \
 	  'make view'              'Open TEST waveform in Verdi' \
 	  'make sv-lint'           'Lint SystemVerilog with Verible' \
 	  'make sv-format'         'Format SystemVerilog with Verible, in place' \
@@ -91,6 +112,10 @@ $(VENV)/.installed: requirements.txt
 
 check: $(VENV)/.installed
 	$(PYTHON) scripts/check_docs.py
+
+# Checks chosen from the files changed since the last commit; see scripts/quick_check.py.
+quick: | $(VENV)/.installed
+	@$(PYTHON) scripts/quick_check.py
 
 dirs:
 	@mkdir -p build runs

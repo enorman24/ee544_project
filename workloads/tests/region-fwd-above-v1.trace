@@ -1,0 +1,16 @@
+# Forwarding the lowest line of a region probe's scope. Use
+# configs/region/region-forward.yml. Lines A 0x1000 and B 0x1040 share one region.
+# The CPU holds both dirty and A is the target, so the holder forwards A first
+# and still writes B, above it, to memory: for a GetS at seq 2 and for a GetM
+# at seq 5.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 0 WRITE 0x1040 8 0x2222222222222222 -
+2 1 READ 0x1000 8 0x1111111111111111 -
+3 0 WRITE 0x1040 8 0x3333333333333333 -
+4 0 WRITE 0x1000 8 0x4444444444444444 -
+5 1 WRITE 0x1000 4 0x55555555 -
+6 0 READ 0x1040 8 0x3333333333333333 -
+7 0 READ 0x1000 8 0x4444444455555555 -

@@ -22,11 +22,13 @@ void check(bool condition, const std::string& what) {
 
 const std::string config_text =
     "mode: line\nmemory_bytes: 65536\nline_bytes: 64\nregion_lines: 4\n"
-    "cache_lines_per_agent: 8\ndirectory_line_entries: 16\n"
-    "directory_region_entries: 4\nread_grant: shared\nseed: 0\n";
+    "agent_count: 2\ncpu_agents: 1\ncpu_cache_lines: 8\naccel_cache_lines: 8\ncache_ways: 8\n"
+    "directory_line_entries: 16\ndirectory_line_ways: 16\n"
+    "directory_region_entries: 4\ndirectory_region_ways: 4\nreplacement: round_robin\n"
+    "read_grant: shared\ndirty_transfer: memory\nupgrade_grant: data\nclean_eviction: notify\n"
+    "seed: 0\n";
 
-std::string changed(const std::string& key, const std::string& value) {
-    auto text = config_text;
+std::string changed(const std::string& key, const std::string& value, std::string text = config_text) {
     const auto begin = text.find(key + ": ");
     if (begin == std::string::npos) throw std::runtime_error("bad test key");
     text.replace(begin, text.find('\n', begin) - begin, key + ": " + value);
@@ -60,9 +62,13 @@ void handoff_parsing() {
     const auto cfg = dgc::parse_config(cfg_input);
     CHECK(cfg.mode == dgc::Mode::Line);
     CHECK(cfg.memory_bytes == 65536 && cfg.line_bytes == 64 && cfg.region_lines == 4);
-    CHECK(cfg.cache_lines_per_agent == 8 && cfg.directory_line_entries == 16);
-    CHECK(cfg.directory_region_entries == 4 && cfg.seed == 0);
-    CHECK(cfg.read_grant == dgc::ReadGrant::Shared);
+    CHECK(cfg.agent_count == 2 && cfg.cpu_agents == 1);
+    CHECK(cfg.cpu_cache_lines == 8 && cfg.accel_cache_lines == 8 && cfg.cache_ways == 8);
+    CHECK(cfg.directory_line_entries == 16 && cfg.directory_line_ways == 16);
+    CHECK(cfg.directory_region_entries == 4 && cfg.directory_region_ways == 4 && cfg.seed == 0);
+    CHECK(cfg.replacement == dgc::Replacement::RoundRobin && cfg.read_grant == dgc::ReadGrant::Shared);
+    CHECK(cfg.dirty_transfer == dgc::DirtyTransfer::Memory && cfg.upgrade_grant == dgc::UpgradeGrant::Data);
+    CHECK(cfg.clean_eviction == dgc::CleanEviction::Notify);
     std::ifstream input("workloads/tests/producer-consumer-v1.trace");
     CHECK(input.is_open());
     const auto rows = dgc::parse_trace(input, cfg);
@@ -91,10 +97,30 @@ void config_valid_forms() {
     CHECK(config(changed("read_grant", "shared")).read_grant == dgc::ReadGrant::Shared);
     CHECK(config(changed("read_grant", "exclusive")).read_grant == dgc::ReadGrant::Exclusive);
     CHECK(config(changed("memory_bytes", "2147483648")).memory_bytes == 2147483648ULL);
-    CHECK(config(changed("directory_line_entries", "1")).directory_line_entries == 1);
-    CHECK(config(changed("cache_lines_per_agent", "3")).cache_lines_per_agent == 3);
-    CHECK(config(changed("cache_lines_per_agent", "18446744073709551615"))
-              .cache_lines_per_agent == std::numeric_limits<std::uint64_t>::max());
+    CHECK(config(changed("directory_line_ways", "1", changed("directory_line_entries", "1")))
+              .directory_line_entries == 1);
+    const auto three = changed("cache_ways", "3", changed("cpu_cache_lines", "3", changed("accel_cache_lines", "3")));
+    CHECK(config(three).cpu_cache_lines == 3 && config(three).cache_ways == 3);
+    const auto max = std::to_string(std::numeric_limits<std::uint64_t>::max());
+    CHECK(config(changed("cache_ways", max, changed("cpu_cache_lines", max, changed("accel_cache_lines", max))))
+              .cpu_cache_lines == std::numeric_limits<std::uint64_t>::max());
+
+    // Values the parser accepts beyond what the model runs.
+    auto cfg = config(changed("cpu_agents", "16", changed("agent_count", "16")));
+    CHECK(cfg.agent_count == 16 && cfg.cpu_agents == 16);
+    cfg = config(changed("accel_cache_lines", "16", changed("cache_ways", "2")));
+    CHECK(cfg.cpu_cache_lines == 8 && cfg.accel_cache_lines == 16 && cfg.cache_ways == 2);
+    cfg = config(changed("directory_line_ways", "1", changed("directory_region_ways", "2")));
+    CHECK(cfg.directory_line_ways == 1 && cfg.directory_region_ways == 2);
+    // Non-power-of-two sets are allowed: 12 entries, 4 ways, 3 sets.
+    CHECK(config(changed("directory_line_ways", "4", changed("directory_line_entries", "12")))
+              .directory_line_entries == 12);
+    CHECK(config(changed("replacement", "tree_plru")).replacement == dgc::Replacement::TreePlru);
+    CHECK(config(changed("dirty_transfer", "forward")).dirty_transfer == dgc::DirtyTransfer::Forward);
+    CHECK(config(changed("upgrade_grant", "permission")).upgrade_grant == dgc::UpgradeGrant::Permission);
+    CHECK(config(changed("clean_eviction", "silent")).clean_eviction == dgc::CleanEviction::Silent);
+    // accel_cache_lines is still validated when every agent is a CPU.
+    rejects([] { config(changed("accel_cache_lines", "0", changed("cpu_agents", "2"))); }, "accel_cache_lines");
 }
 
 void config_lexical_rejections() {
@@ -130,16 +156,45 @@ void config_semantic_rejections() {
         {"memory_bytes", "128"}, {"line_bytes", "0"}, {"line_bytes", "4"},
         {"line_bytes", "24"}, {"line_bytes", "131072"}, {"region_lines", "0"},
         {"region_lines", "3"}, {"region_lines", "2048"},
-        {"region_lines", "9223372036854775808"}, {"cache_lines_per_agent", "0"},
-        {"directory_line_entries", "0"}, {"directory_region_entries", "0"}};
+        {"region_lines", "9223372036854775808"},
+        {"agent_count", "0"}, {"agent_count", "1"}, {"agent_count", "17"}, {"agent_count", "4294967298"},
+        {"cpu_agents", "0"}, {"cpu_agents", "3"}, {"cpu_cache_lines", "0"}, {"accel_cache_lines", "0"},
+        {"accel_cache_lines", "12"}, {"cache_ways", "0"}, {"cache_ways", "3"}, {"cache_ways", "16"},
+        {"directory_line_entries", "0"}, {"directory_line_entries", "24"},
+        {"directory_line_ways", "0"}, {"directory_line_ways", "5"},
+        {"directory_region_entries", "0"}, {"directory_region_entries", "6"},
+        {"directory_region_ways", "0"}, {"directory_region_ways", "3"},
+        {"replacement", "lru"}, {"replacement", "1"}, {"dirty_transfer", "other"},
+        {"upgrade_grant", "other"}, {"clean_eviction", "other"}};
     for (const auto& item : cases)
         rejects([&] { config(changed(item.first, item.second)); }, item.first);
+    // tree_plru needs power-of-two ways in every cache and table, active or not.
+    for (const auto& ways : {"cache_ways", "directory_line_ways", "directory_region_ways"}) {
+        const std::string entries = ways == std::string("cache_ways") ? "cpu_cache_lines" :
+            ways == std::string("directory_line_ways") ? "directory_line_entries" : "directory_region_entries";
+        auto text = changed(entries, "6", changed(ways, "3"));
+        if (entries == "cpu_cache_lines") text = changed("accel_cache_lines", "6", text);
+        CHECK(config(text).replacement == dgc::Replacement::RoundRobin);
+        rejects([&] { config(changed("replacement", "tree_plru", text)); }, ways);
+    }
     auto cfg = config();
     cfg.mode = static_cast<dgc::Mode>(99);
     rejects([&] { dgc::validate_config(cfg); }, "mode");
     cfg = config();
     cfg.read_grant = static_cast<dgc::ReadGrant>(99);
     rejects([&] { dgc::validate_config(cfg); }, "read_grant");
+    cfg = config();
+    cfg.replacement = static_cast<dgc::Replacement>(99);
+    rejects([&] { dgc::validate_config(cfg); }, "replacement");
+    cfg = config();
+    cfg.dirty_transfer = static_cast<dgc::DirtyTransfer>(99);
+    rejects([&] { dgc::validate_config(cfg); }, "dirty_transfer");
+    cfg = config();
+    cfg.upgrade_grant = static_cast<dgc::UpgradeGrant>(99);
+    rejects([&] { dgc::validate_config(cfg); }, "upgrade_grant");
+    cfg = config();
+    cfg.clean_eviction = static_cast<dgc::CleanEviction>(99);
+    rejects([&] { dgc::validate_config(cfg); }, "clean_eviction");
 }
 
 void encoding_and_line_endings() {
@@ -156,7 +211,7 @@ void encoding_and_line_endings() {
         rejects([&] { config(std::string(prefix) + config_text); }, "line 1");
     auto lone_cr = config_text;
     lone_cr.back() = '\r';
-    rejects([&] { config(lone_cr); }, "line 9");
+    rejects([&] { config(lone_cr); }, "line 19");
     rejects([] { trace("DGTRACE 1\r"); }, "line 1");
     rejects([] { trace(u8"# café\nDGTRACE 1\n"); }, "line 1");
 }
@@ -183,6 +238,13 @@ void trace_valid_forms() {
     cfg.line_bytes = 2147483648ULL;
     cfg.region_lines = 1;
     CHECK(trace("DGTRACE 1\n0 0 HANDOFF 0x0 2147483648 - 1\n", cfg).size() == 1);
+
+    // Agent and peer IDs run to agent_count - 1.
+    const auto four = config(changed("agent_count", "4"));
+    const auto wide = trace("DGTRACE 1\n0 3 READ 0x0 1 - -\n1 2 HANDOFF 0x0 64 - 3\n", four);
+    CHECK(wide[0].agent == 3 && wide[1].agent == 2 && wide[1].peer == 3);
+    rejects([&] { trace("DGTRACE 1\n0 4 READ 0x0 1 - -\n", four); }, "agent");
+    rejects([&] { trace("DGTRACE 1\n0 0 HANDOFF 0x0 64 - 4\n", four); }, "peer");
 }
 
 void trace_header_rejections() {

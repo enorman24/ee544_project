@@ -1,4 +1,4 @@
-# Region-mode release test trace. Use configs/region-evict.yml (2 cache slots
+# Region-mode release test trace. Use configs/region/region-evict.yml (2 cache slots
 # per agent, 2 region entries). Region A 0x1000 has lines A0 0x1000, A1 0x1040,
 # A2 0x1080, A3 0x10c0; region B 0x1100 has line B0 0x1100.
 # The walkthrough is in workloads/tests/README.md.

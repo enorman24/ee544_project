@@ -2,7 +2,6 @@
 
 #include "dgc/trace.hpp"
 
-#include <array>
 #include <map>
 
 namespace dgc {
@@ -17,8 +16,9 @@ public:
 enum class CacheState { I, S, M };
 enum class DirectoryState { U, S, M };
 // Dual-mode line-table victims are SplitReplacement; DirectoryReplacement covers
-// every other directory victim.
-enum class Cause { Coherence, CacheReplacement, DirectoryReplacement, SplitReplacement };
+// every other directory victim. Software is software mode's memory traffic and
+// its HANDOFF flushes and invalidations.
+enum class Cause { Coherence, CacheReplacement, DirectoryReplacement, SplitReplacement, Software };
 enum class DataSource { None, Memory, Cache };
 // Region mode's single table is the region table; dual mode has both.
 enum class DirectoryTable { Line, Region };
@@ -33,7 +33,11 @@ enum class EventKind {
     DirectoryAllocate, DirectoryFree, DirectoryEvict,
     // Dual mode, at Commit: Split names the requester; PresenceTransfer names the
     // owner whose presence bit became the new line entry's M state.
-    Split, PresenceTransfer
+    Split, PresenceTransfer,
+    // Upgrade is a demand message (upgrade_grant: permission). FwdData names its
+    // sender, the holder (dirty_transfer: forward). SilentEviction marks a clean
+    // victim replaced with no message (clean_eviction: silent); its Invalidate follows.
+    Upgrade, FwdData, SilentEviction
 };
 
 struct TransactionKey {
@@ -50,6 +54,8 @@ struct Event {
     DataSource data_source{DataSource::None}; // Origin of data, where applicable.
     std::uint64_t target_line{}; // Triggering target, distinct from a probed/victim line.
     DirectoryTable table{DirectoryTable::Line}; // Set on DirectoryAllocate/Free/Evict.
+    bool empty_probe{}; // ProbeDone: the target held no valid line in the probe's scope.
+    bool forwarded{}; // ProbeDone: the holder sent the target line in FwdData.
 };
 
 struct StepResult {
@@ -60,6 +66,8 @@ struct StepResult {
     std::vector<Event> events;
 };
 
+// Software caches have only valid and dirty bits, and any valid line may be
+// written, so every valid software line is M.
 struct CacheLine {
     CacheState state{CacheState::I};
     bool dirty{};
@@ -67,9 +75,25 @@ struct CacheLine {
     Bytes data;
 };
 
+// Victim-choice state of one cache or directory table, kept per set. Slot
+// set * ways + way holds a way of set set. Only the configured policy's vector
+// is sized; the other is empty.
+struct ReplacementState {
+    std::vector<std::size_t> next_way; // round_robin: each set's next way.
+    // tree_plru: W - 1 node bits per set of W ways; set s's node n is
+    // tree[s * (W - 1) + n]. Node 0 is the root, and node n's children are
+    // 2n + 1 (the lower-numbered half of its ways) and 2n + 2.
+    std::vector<bool> tree;
+};
+
+// tree_plru on one set's node bits: the way they point to, and the update that
+// makes every node on way's path point away from it. W is a power of two.
+std::size_t plru_victim(const std::vector<bool>& tree, std::size_t set, std::size_t ways);
+void plru_touch(std::vector<bool>& tree, std::size_t set, std::size_t ways, std::size_t way);
+
 struct CacheSnapshot {
-    std::vector<CacheLine> slots;
-    std::size_t next_slot{};
+    std::vector<CacheLine> slots; // Slot set * cache_ways + way.
+    ReplacementState replacement;
 };
 
 struct DirectoryEntry {
@@ -88,17 +112,23 @@ struct RegionEntry {
     std::vector<bool> presence; // One bit per line in address order; always R bits.
 };
 
+// Tables index sets by unit number mod sets: the line number in caches and the
+// line table, the region number in the region table.
 struct ModelSnapshot {
-    std::array<CacheSnapshot, agent_count> caches;
+    std::vector<CacheSnapshot> caches; // One per agent.
     std::vector<DirectoryEntry> directory; // The line table in dual mode.
-    std::size_t directory_next_slot{};
+    ReplacementState directory_replacement;
     std::vector<RegionEntry> dual_regions; // Empty outside dual mode.
-    std::size_t dual_region_next_slot{};
+    ReplacementState dual_region_replacement; // Empty outside dual mode.
     std::map<std::uint64_t, Bytes> memory; // Absent lines contain zeroes.
-    // Wraps at 2^32, like the RTL's counter; no trace comes close.
-    std::array<std::uint32_t, agent_count> next_transaction_id{};
+    // One per agent. Wraps at 2^32, like the RTL's counter; no trace comes close.
+    std::vector<std::uint32_t> next_transaction_id;
     std::uint64_t next_seq{};
 };
+
+// The slot holding a valid copy of line in cache, or cache.slots.size() if none.
+// Searches only the line's set.
+std::size_t find_cache_slot(const Config&, const CacheSnapshot& cache, std::uint64_t line);
 
 // Checks cache permissions and directory/memory agreement after each operation.
 // The runner separately checks data against the trace writes with ByteScoreboard.
@@ -106,14 +136,16 @@ void validate_snapshot(const Config&, const ModelSnapshot&);
 
 class CoherenceModel {
 public:
+    // Validates the configuration (validate_config); the model runs every valid one.
     explicit CoherenceModel(const Config&);
     // Cold reset discards dirty data; a runner must reset its scoreboard/counters too.
     void reset();
-    // InputError before mutation for malformed/out-of-order records. ModelError
+    // InputError before mutation for malformed/out-of-order records and for a
+    // software HANDOFF whose consumer holds a dirty line in its range. ModelError
     // aborts the run on internal failure; apply/snapshot then require reset.
     // READ expectations are checked by the runner, not by this protocol core.
     // validate_state = false skips the invariant check after the record; replay
-    // does that only between its full checks, which validate the same state.
+    // always skips it, because its scoreboard's full check validates the same state.
     StepResult apply(const TraceRecord&, bool validate_state = true);
     // Valid until the next apply() or reset(); copy it to keep it longer.
     const ModelSnapshot& snapshot() const;
@@ -130,11 +162,14 @@ private:
     ModelSnapshot state_;
     bool failed_{true};
 
-    std::size_t find_cache(std::uint32_t agent, std::uint64_t line) const;
     std::uint64_t unit_base(std::uint64_t line) const;
     std::uint64_t region_base(std::uint64_t line) const;
+    std::size_t directory_ways() const;
+    std::size_t directory_set(std::uint64_t unit) const;
+    std::size_t region_set(std::uint64_t base) const;
     std::size_t find_directory(std::uint64_t unit) const;
     std::size_t find_region(std::uint64_t base) const;
+    std::vector<std::size_t> unit_slots(std::uint32_t agent, std::uint64_t unit) const;
     Transaction request(std::uint32_t agent, std::uint64_t line, EventKind kind,
                         Cause cause, StepResult& result);
     void emit(StepResult&, EventKind, std::uint32_t agent, std::uint64_t line,
@@ -142,14 +177,18 @@ private:
               DirectoryTable table = DirectoryTable::Line) const;
     Bytes memory_read(const Transaction&, StepResult&);
     void writeback(const CacheLine&, std::uint32_t agent, const Transaction&, StepResult&);
-    void probe(std::uint32_t agent, std::uint64_t unit, bool invalidate,
-               const Transaction&, StepResult&);
+    std::optional<Bytes> probe(std::uint32_t agent, std::uint64_t unit, bool invalidate,
+                               const Transaction&, StepResult&);
     void clear_presence(RegionEntry&, std::uint64_t line, const Transaction&, StepResult&);
     void release(std::uint32_t agent, std::size_t slot, StepResult&);
-    std::size_t allocate_cache(std::uint32_t agent, StepResult&);
+    std::size_t allocate_cache(std::uint32_t agent, std::uint64_t line, StepResult&);
     std::size_t allocate_directory(const Transaction&, StepResult&);
     std::size_t allocate_region(const Transaction&, StepResult&);
     void access(CacheLine&, const TraceRecord&, StepResult&);
+    std::vector<std::size_t> range_slots(std::uint32_t agent, std::uint64_t address, std::uint64_t size) const;
+    void software_access(const TraceRecord&, StepResult&);
+    void software_evict(std::uint32_t agent, std::size_t slot, StepResult&);
+    void software_handoff(const TraceRecord&, StepResult&);
 };
 
 } // namespace dgc

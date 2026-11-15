@@ -13,6 +13,12 @@ SIM_ARGS ?=
 # not contain spaces.
 SIM_CONFIG ?= configs/default.yml
 SIM_TRACE ?= workloads/tests/producer-consumer-v1.trace
+# SIM_DEBUG=1 builds with VCS debug access and Verdi's database, for waves and
+# make view. The regression (scripts/rtl_test.py) builds with SIM_DEBUG=0, which
+# compiles faster, under build/vcs-nodebug/, so neither flavor reuses the other's
+# simv.
+SIM_DEBUG ?= 1
+SIM_BUILD_ROOT := $(if $(filter 0,$(SIM_DEBUG)),build/vcs-nodebug,build/vcs)
 
 SIM_SRC_DIR := tb/sim/$(TEST)
 SIM_FILELIST := $(SIM_SRC_DIR)/$(TEST).f
@@ -21,14 +27,15 @@ SIM_TOP := $(TEST)_tb
 SIM_EXTRA_TOPS := $(shell cat $(SIM_SRC_DIR)/extra-tops 2>/dev/null)
 SIM_DPI_SRCS := $(wildcard $(SIM_SRC_DIR)/*.cc)
 SIM_SOURCES := $(shell sed -e 's/\#.*//' $(SIM_FILELIST) 2>/dev/null)
-SIM_BUILD_DIR := build/vcs/$(TEST)
+SIM_BUILD_DIR := $(SIM_BUILD_ROOT)/$(TEST)
 SIM_PRE_SOURCES :=
 SIM_EXTRA_DEPS :=
 SIM_PLUSARGS :=
 
 # Model-linked tests:
-# - build in build/vcs/<TEST>/<config-stem>-<sha8>/, keyed by SIM_CONFIG's
-#   content, so switching or editing the config recompiles;
+# - build in build/vcs/<TEST>/<config-stem>-<sha8>/ (build/vcs-nodebug/ with
+#   SIM_DEBUG=0), keyed by SIM_CONFIG's content, so switching or editing the
+#   config recompiles;
 # - compile the generated dgc_cfg_pkg.sv first, then <TEST>.f;
 # - link the model library (MODEL_SOURCES) and the adapter tb/dpi/dgc_dpi.cc
 #   as DPI-C sources, then check the generated vc_hdrs.h prototypes against
@@ -37,7 +44,7 @@ SIM_PLUSARGS :=
 ifneq ($(wildcard $(SIM_SRC_DIR)/uses-model),)
 # Empty if SIM_CONFIG is missing; the package rule below then names the file.
 SIM_CONFIG_KEY := $(shell { sha256sum < '$(SIM_CONFIG)'; } 2>/dev/null | cut -c1-8)
-SIM_BUILD_DIR := build/vcs/$(TEST)/$(basename $(notdir $(SIM_CONFIG)))-$(SIM_CONFIG_KEY)
+SIM_BUILD_DIR := $(SIM_BUILD_ROOT)/$(TEST)/$(basename $(notdir $(SIM_CONFIG)))-$(SIM_CONFIG_KEY)
 SIM_CFG_PKG := $(SIM_BUILD_DIR)/dgc_cfg_pkg.sv
 SIM_PRE_SOURCES := $(SIM_CFG_PKG)
 # VCS compiles C sources inside its own build directory: use absolute paths.
@@ -83,8 +90,11 @@ WAVE_DEFINE :=
 WAVE_FILE := waves.vcd
 endif
 
+# $fsdbDumpvars needs what -debug_access and -kdb link in, so SIM_DEBUG=0 leaves
+# out the FSDB define too (make sim refuses WAVES=1 there).
+VCS_DEBUG_FLAGS := $(if $(filter 0,$(SIM_DEBUG)),,-debug_access+all -kdb $(WAVE_DEFINE))
 VCS_FLAGS := -full64 -sverilog -assert svaext -timescale=1ns/1ps \
-  -debug_access+all -kdb $(addprefix -top ,$(SIM_TOP) $(SIM_EXTRA_TOPS)) $(WAVE_DEFINE) \
+  $(VCS_DEBUG_FLAGS) $(addprefix -top ,$(SIM_TOP) $(SIM_EXTRA_TOPS)) \
   -CFLAGS "-std=c++17 -Wall -Wextra -I$(ROOT)/model/include"
 
 # SIM_ARGS come first: simv uses the first matching plusarg, so SIM_ARGS can
@@ -116,11 +126,28 @@ $(SIMV): $(SIM_FILELIST) $(SIM_SOURCES) $(SIM_DPI_SRCS) $(SIM_EXTRA_DEPS) \
 	$(if $(SIM_DPI_HDR_CHECK),$(SIM_DPI_HDR_CHECK) || { rm -f $(SIMV); exit 1; })
 	@touch $@
 
+# One regression or make sim at a time (AGENTS.md "Concurrent agents"): sim and
+# line-rtl-test take scripts/rtl_test.py's two locks, per user in /tmp and per
+# checkout in build/, without waiting, then rerun themselves inside them with
+# SIM_LOCKED=1, before anything compiles. make -n only prints, so it skips them.
+# The tests set SIM_LOCKS to files of their own.
+SIM_LOCKS ?= /tmp/dgc-rtl-test-$(shell id -u).lock build/.rtl-test.lock
+SIM_LOCK_HELD := 75
+.PHONY: sim line-rtl-test
+ifeq ($(SIM_LOCKED)$(findstring n,$(firstword -$(MAKEFLAGS))),)
+sim line-rtl-test:
+	@mkdir -p build
+	@flock -n -E $(SIM_LOCK_HELD) $(word 1,$(SIM_LOCKS)) flock -n -E $(SIM_LOCK_HELD) $(word 2,$(SIM_LOCKS)) \
+	  $(MAKE) --no-print-directory $@ SIM_LOCKED=1 || { status=$$?; \
+	  test $$status -ne $(SIM_LOCK_HELD) || echo "$@: not running: a regression or make sim holds $(SIM_LOCKS)" >&2; \
+	  exit $$status; }
+else
 # A run passes only if the testbench prints the PASS token; simv's exit status
 # alone does not distinguish every failure mode.
 # simv.path records which build made the run, for view: model-linked tests
 # share runs/<TEST>/ across configs.
 sim: $(SIMV)
+	@test "$(SIM_DEBUG)$(WAVES)" != 01 || { echo "WAVES=1 needs SIM_DEBUG=1" >&2; exit 1; }
 	@rm -rf $(SIM_RUN_DIR) && mkdir -p $(SIM_RUN_DIR)
 	@echo '$(abspath $(SIMV))' > $(SIM_RUN_DIR)/simv.path
 	cd $(SIM_RUN_DIR) && $(abspath $(SIMV)) $(SIM_RUN_FLAGS) -l sim.log
@@ -133,23 +160,35 @@ sim: $(SIMV)
 # eviction test trace covers releases and directory replacement. Each run
 # replaces runs/line_trace/, so a failure stops the loop with its log intact.
 LINE_RTL_CASES := configs/default.yml:workloads/tests/producer-consumer-v1.trace \
-  configs/line-evict.yml:workloads/tests/line-evict-v1.trace \
+  configs/line/line-evict.yml:workloads/tests/line-evict-v1.trace \
   configs/default.yml:workloads/tests/line-boundary-v1.trace
 
-.PHONY: line-rtl-test
 line-rtl-test:
 	@set -e; for c in $(LINE_RTL_CASES); do \
 	  $(MAKE) --no-print-directory sim TEST=line_trace WAVES=0 SEED=$(SEED) \
 	    SIM_CONFIG=$${c%%:*} SIM_TRACE=$${c#*:}; \
 	done
 
+endif
+
 # Full RTL regression: flow checks, the line, region and dual test traces and
 # the tiny presets on several configs, several seeds each; see scripts/rtl_test.py.
-# Logs and summary.json go to runs/rtl-test/.
+# Logs and summary.json go to runs/rtl-test/, or for a subset (a tier other than
+# full, a mode, seeds or a filter) to runs/rtl-test-subset/ or RTL_TEST_OUT.
+# RTL_TEST_JOBS is the most jobs at once: auto (8, fewer on a busy machine) or 1-8.
+# RTL_TEST_CASE_JOBS (1-8, at most RTL_TEST_JOBS) is the most simulations at once.
+RTL_TEST_TIER ?= full
+RTL_TEST_MODE ?=
+RTL_TEST_SEEDS ?=
 RTL_TEST_FILTER ?=
+RTL_TEST_JOBS ?= auto
+RTL_TEST_CASE_JOBS ?= 2
+RTL_TEST_OUT ?=
 .PHONY: rtl-test
 rtl-test:
-	@$(PYTHON) scripts/rtl_test.py $(if $(RTL_TEST_FILTER),--filter '$(RTL_TEST_FILTER)')
+	@$(PYTHON) scripts/rtl_test.py -j $(RTL_TEST_JOBS) --case-jobs $(RTL_TEST_CASE_JOBS) --tier $(RTL_TEST_TIER) \
+	  $(if $(RTL_TEST_MODE),--mode $(RTL_TEST_MODE)) $(if $(RTL_TEST_SEEDS),--seeds $(RTL_TEST_SEEDS)) \
+	  $(if $(RTL_TEST_FILTER),--filter '$(RTL_TEST_FILTER)') $(if $(RTL_TEST_OUT),--out '$(RTL_TEST_OUT)')
 
 view:
 	@test -f $(SIM_RUN_DIR)/$(WAVE_FILE) || { echo "No $(SIM_RUN_DIR)/$(WAVE_FILE); run make sim TEST=$(TEST) first" >&2; exit 1; }

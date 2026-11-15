@@ -1,0 +1,14 @@
+# Software handoff over three lines. Use configs/software/software-default.yml. The
+# accelerator's clean copy of A 0x2000 goes stale when the CPU writes A; the
+# CPU also reads B 0x2040; C 0x2080 is never touched. The HANDOFF flushes only
+# dirty A, keeps the CPU's copies valid, and invalidates the accelerator's A.
+# Also valid in hardware modes, where the HANDOFF does nothing.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 1 READ 0x2000 8 0x0 -
+1 0 WRITE 0x2000 8 0x1122334455667788 -
+2 0 READ 0x2040 8 0x0 -
+3 0 HANDOFF 0x2000 192 - 1
+4 1 READ 0x2000 8 0x1122334455667788 -
+5 0 READ 0x2000 8 0x1122334455667788 -

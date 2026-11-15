@@ -12,6 +12,13 @@ its largest magnitude (a power-iteration step), writes it as the next x, and
 hands x over. The accelerator is the SpMV offload target; the CPU keeps the
 scalar reduction and normalization.
 
+With more agents the CPUs write the arrays in contiguous blocks of elements, one
+block each, and hand them to every accelerator. The accelerators take contiguous
+blocks of rows, gather x and write their rows of y, and hand y to every CPU. Every
+CPU reads all of y (each computes the same scale), and each writes its block of
+the next x. A line shared by two blocks goes from one writer to the other by a
+HANDOFF before the second writes it.
+
 Values are real float64 arithmetic, not random: each y[i] sums values[e] * x[col]
 in CSR order (Python floats do no fused multiply-add, so the result is the same
 on every machine), computed from the bytes the accelerator read.
@@ -21,7 +28,7 @@ import math
 import struct
 
 import realdata
-from dgtrace import GenerationError, rng_stream
+from dgtrace import GenerationError, block_owner, block_range, require_accelerators, rng_stream
 
 VERSION = 1
 DESCRIPTION = ("Synthetic SpMV access pattern on a real sparse matrix: the CPU builds CSR "
@@ -31,7 +38,6 @@ PARAMS = ("rows", "iterations")
 CHOICE_STREAM = 1  # random stream for the starting vector, separate from write values
 DATASET = "west0479"
 
-CPU, ACC = 0, 1
 INDEX_BYTES, REAL_BYTES = 4, 8
 
 
@@ -55,35 +61,53 @@ def run(b, layout, csr, x0, iterations):
     xs = layout.alloc("x", b.round_to_lines(REAL_BYTES * n))
     ys = layout.alloc("y", b.round_to_lines(REAL_BYTES * n))
 
+    cpus, accels = b.cpus, b.accels
+
+    def write_element(array_base, index, count, size, value):
+        """The CPU that owns element `index` of `count` writes it."""
+        cpu = cpus[block_owner(index, count, len(cpus))]
+        b.acquire(cpu, array_base + size * index)
+        b.write(cpu, array_base + size * index, size, value)
+
     for i, p in enumerate(row_ptr):
-        b.write(CPU, rp + INDEX_BYTES * i, INDEX_BYTES, p)
+        write_element(rp, i, n + 1, INDEX_BYTES, p)
     for e, (c, v) in enumerate(zip(col_idx, values)):
-        b.write(CPU, ci + INDEX_BYTES * e, INDEX_BYTES, c)
-        b.write(CPU, va + REAL_BYTES * e, REAL_BYTES, real_to_bits(v))
+        write_element(ci, e, nnz, INDEX_BYTES, c)
+        write_element(va, e, nnz, REAL_BYTES, real_to_bits(v))
     x = x0
     for iteration in range(iterations):
         for i, xi in enumerate(x):
-            b.write(CPU, xs + REAL_BYTES * i, REAL_BYTES, real_to_bits(xi))
+            write_element(xs, i, n, REAL_BYTES, real_to_bits(xi))
         for base, count, size in ((rp, n + 1, INDEX_BYTES), (ci, nnz, INDEX_BYTES),
                                   (va, nnz, REAL_BYTES), (xs, n, REAL_BYTES)):
             if iteration == 0 or base == xs:  # the matrix is handed over once
-                b.handoff(CPU, ACC, base, b.round_to_lines(count * size))
+                for cpu in cpus:
+                    for acc in accels:
+                        b.handoff(cpu, acc, base, b.round_to_lines(count * size))
 
-        start = b.read(ACC, rp, INDEX_BYTES)
-        for i in range(n):
-            end = b.read(ACC, rp + INDEX_BYTES * (i + 1), INDEX_BYTES)
-            total = 0.0
-            for e in range(start, end):
-                c = b.read(ACC, ci + INDEX_BYTES * e, INDEX_BYTES)
-                v = bits_to_real(b.read(ACC, va + REAL_BYTES * e, REAL_BYTES))
-                total += v * bits_to_real(b.read(ACC, xs + REAL_BYTES * c, REAL_BYTES))
-            if not math.isfinite(total):
-                raise GenerationError("y overflowed float64")
-            b.write(ACC, ys + REAL_BYTES * i, REAL_BYTES, real_to_bits(total))
-            start = end
-        b.handoff(ACC, CPU, ys, b.round_to_lines(REAL_BYTES * n))
+        for part, acc in enumerate(accels):
+            rows = block_range(part, n, len(accels))
+            if not rows:
+                continue
+            start = b.read(acc, rp + INDEX_BYTES * rows.start, INDEX_BYTES)
+            for i in rows:
+                end = b.read(acc, rp + INDEX_BYTES * (i + 1), INDEX_BYTES)
+                total = 0.0
+                for e in range(start, end):
+                    c = b.read(acc, ci + INDEX_BYTES * e, INDEX_BYTES)
+                    v = bits_to_real(b.read(acc, va + REAL_BYTES * e, REAL_BYTES))
+                    total += v * bits_to_real(b.read(acc, xs + REAL_BYTES * c, REAL_BYTES))
+                if not math.isfinite(total):
+                    raise GenerationError("y overflowed float64")
+                b.acquire(acc, ys + REAL_BYTES * i)
+                b.write(acc, ys + REAL_BYTES * i, REAL_BYTES, real_to_bits(total))
+                start = end
+        for acc in accels:
+            for cpu in cpus:
+                b.handoff(acc, cpu, ys, b.round_to_lines(REAL_BYTES * n))
 
-        y = [bits_to_real(b.read(CPU, ys + REAL_BYTES * i, REAL_BYTES)) for i in range(n)]
+        for cpu in cpus:
+            y = [bits_to_real(b.read(cpu, ys + REAL_BYTES * i, REAL_BYTES)) for i in range(n)]
         if iteration + 1 < iterations:
             scale = max(abs(v) for v in y)
             if scale == 0.0:
@@ -92,6 +116,7 @@ def run(b, layout, csr, x0, iterations):
 
 
 def generate(b, layout, p, seed):
+    require_accelerators(b, "spmv")
     for key in PARAMS:
         if p[key] < 1:
             raise GenerationError(f"{key} must be at least 1")

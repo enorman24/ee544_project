@@ -1,4 +1,4 @@
-# Needs configs/workloads-small.yml (1 MiB, 64 cache lines, 32 region entries).
+# Needs configs/workloads/workloads-small.yml (1 MiB, 64 cache lines, 32 region entries).
 # 64 slots of 4 lines (256 lines, 4x one cache) in batches of 8.
 # separate_control 0 puts head and tail in the same regions as the first
 # slots; 1 moves them to their own region.

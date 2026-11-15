@@ -1,0 +1,20 @@
+# Dual-mode 2-way conflict evictions. Use configs/dual/dual-sets-rr.yml and
+# dual-sets-plru.yml: the two policies choose different victims. Seq 0-8 are
+# region-sets-conflict-v1.trace (a cache set and region-table set 1); seq 9-12
+# split lines 0x1080, 0x1280 and 0x1780, which share line-table set 2.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1100 8 0x0 -
+2 0 READ 0x1000 8 0x0 -
+3 0 READ 0x1200 8 0x0 -
+4 0 READ 0x1000 8 0x0 -
+5 1 READ 0x1300 8 0x0 -
+6 0 READ 0x1540 8 0x0 -
+7 1 READ 0x1340 8 0x0 -
+8 1 READ 0x1740 8 0x0 -
+9 1 READ 0x1080 8 0x0 -
+10 1 READ 0x1280 8 0x0 -
+11 0 READ 0x1080 8 0x0 -
+12 0 READ 0x1780 8 0x0 -

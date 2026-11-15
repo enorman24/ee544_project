@@ -1,0 +1,25 @@
+# Deep-tree line-mode configuration (configuration format v1), 4 agents. Agents 0
+# and 1 are CPUs with 8-line caches (one set), agents 2 and 3 accelerators with
+# 16-line caches (two sets), all 8-way; a 16-entry 16-way line table and an
+# 8-entry 8-way region table, one set each; 2-line regions; tree_plru. Gives the
+# replacement trees 7 and 15 nodes, which no 4-way config reaches (for
+# make rtl-test; no test trace).
+mode: line
+memory_bytes: 65536
+line_bytes: 64
+region_lines: 2
+agent_count: 4
+cpu_agents: 2
+cpu_cache_lines: 8
+accel_cache_lines: 16
+cache_ways: 8
+directory_line_entries: 16
+directory_line_ways: 16
+directory_region_entries: 8
+directory_region_ways: 8
+replacement: tree_plru
+read_grant: shared
+dirty_transfer: memory
+upgrade_grant: data
+clean_eviction: notify
+seed: 0

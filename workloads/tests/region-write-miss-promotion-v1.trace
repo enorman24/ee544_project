@@ -1,4 +1,4 @@
-# Region-mode write-miss promotion test trace. Use configs/region-default.yml.
+# Region-mode write-miss promotion test trace. Use configs/region/region-default.yml.
 # Lines 0x1000, 0x1040 and 0x1080 are all in region 0x1000.
 # The walkthrough is in workloads/tests/README.md.
 DGTRACE 1

@@ -1,5 +1,5 @@
 # Exclusive-read, a write that hits, then the other agent's read. Use
-# configs/line-exclusive.yml, region-exclusive.yml or dual-exclusive.yml. Line A
+# configs/line/line-exclusive.yml, region-exclusive.yml or dual-exclusive.yml. Line A
 # is 0x1000. The walkthrough is in workloads/tests/README.md.
 DGTRACE 1
 # seq agent op address size value peer

@@ -1,0 +1,12 @@
+# Software cache evictions. Use configs/software/software-evict.yml (2 cache slots).
+# The CPU writes A 0x1000 and B 0x1040, then reads C 0x1080 (dirty A is
+# written to memory), A (dirty B is written), and B (clean C is dropped).
+# The reads of A and B return the values their evictions wrote.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1122334455667788 -
+1 0 WRITE 0x1040 8 0x0102030405060708 -
+2 0 READ 0x1080 8 0x0 -
+3 0 READ 0x1000 8 0x1122334455667788 -
+4 0 READ 0x1040 8 0x0102030405060708 -

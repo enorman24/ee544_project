@@ -1,0 +1,22 @@
+# Software eviction test configuration (configuration format v1): line-evict.yml
+# with mode software, for workloads/tests/software-evict-v1.trace. Two cache
+# slots per agent force dirty and clean evictions.
+mode: software
+memory_bytes: 65536
+line_bytes: 64
+region_lines: 4
+agent_count: 2
+cpu_agents: 1
+cpu_cache_lines: 2
+accel_cache_lines: 2
+cache_ways: 2
+directory_line_entries: 2
+directory_line_ways: 2
+directory_region_entries: 4
+directory_region_ways: 4
+replacement: round_robin
+read_grant: shared
+dirty_transfer: memory
+upgrade_grant: data
+clean_eviction: notify
+seed: 0

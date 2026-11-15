@@ -1,0 +1,23 @@
+# Line-mode forwarding configuration (configuration format v1): default.yml
+# with only dirty_transfer changed to forward, so a holder sends a dirty
+# target line straight to the requester in FwdData. Use it for forward-v1
+# and forward-scope-v1 in the model and the RTL.
+mode: line
+memory_bytes: 65536
+line_bytes: 64
+region_lines: 4
+agent_count: 2
+cpu_agents: 1
+cpu_cache_lines: 8
+accel_cache_lines: 8
+cache_ways: 8
+directory_line_entries: 16
+directory_line_ways: 16
+directory_region_entries: 4
+directory_region_ways: 4
+replacement: round_robin
+read_grant: shared
+dirty_transfer: forward
+upgrade_grant: data
+clean_eviction: notify
+seed: 0

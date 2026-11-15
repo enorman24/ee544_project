@@ -1,5 +1,6 @@
 // Shared widths, enums and per-channel message structs for the line and region RTL.
-// Line size comes from the generated dgc_cfg_pkg, which must be compiled first.
+// Line size and agent count come from the generated dgc_cfg_pkg, which must be
+// compiled first.
 // Fields a message doesn't use are driven to zero.
 //
 // Conventions:
@@ -22,7 +23,10 @@ package dgc_pkg;
   parameter int LINE_BYTES = int'(dgc_cfg_pkg::CFG_LINE_BYTES);
   parameter int DATA_W = 8 * LINE_BYTES;
   parameter int OFFSET_W = $clog2(LINE_BYTES);  // low address bits that must be zero
-  parameter int AGENTS = 2;   // protocol: CPU 0 and accelerator 1
+  // agent_count, 2 to 16. AGENT_W is 1 for 2 agents and 4 for 9 to 16; with a
+  // count that is not a power of two, agent IDs at or above AGENTS are unused,
+  // so range checks compare with AGENTS.
+  parameter int AGENTS = int'(dgc_cfg_pkg::CFG_AGENT_COUNT);
   parameter int AGENT_W = $clog2(AGENTS);
   parameter int ID_W = 32;    // protocol: 32-bit per-requester transaction IDs
   parameter int SEQ_W = 32;   // trace seq (uint32 in the model)
@@ -43,7 +47,8 @@ package dgc_pkg;
     GET_S = 3'd0,
     GET_M = 3'd1,
     PUT_S = 3'd2,
-    PUT_M = 3'd3
+    PUT_M = 3'd3,
+    UPGRADE = 3'd4
   } req_op_e;
   typedef enum logic [2:0] {
     GRANT_S = 3'd0,
@@ -94,6 +99,12 @@ package dgc_pkg;
   parameter bit DUAL_MODE = dgc_cfg_pkg::CFG_MODE == dgc_cfg_pkg::CFG_MODE_DUAL;
   // A GetS that finds its entry U or absent gets GrantM (clean M, MESI's E state).
   parameter bit READ_GRANT_EXCLUSIVE = dgc_cfg_pkg::CFG_READ_GRANT_EXCLUSIVE;
+  // A holder sends a demand's dirty target line straight to the requester in
+  // FwdData, which takes the grant's place (protocol "Direct forwarding").
+  parameter bit DIRTY_TRANSFER_FORWARD = dgc_cfg_pkg::CFG_DIRTY_TRANSFER_FORWARD;
+  // A write to an S line sends Upgrade and gets GrantM without data (protocol
+  // "Upgrades without data").
+  parameter bit UPGRADE_PERMISSION = dgc_cfg_pkg::CFG_UPGRADE_GRANT_PERMISSION;
   parameter longint unsigned UNIT_LINES = REGION_MODE ? dgc_cfg_pkg::CFG_REGION_LINES : 64'd1;
   parameter longint unsigned UNIT_BYTES = dgc_cfg_pkg::CFG_LINE_BYTES * UNIT_LINES;
   parameter longint unsigned DIRECTORY_ENTRIES = REGION_MODE ?
@@ -109,6 +120,78 @@ package dgc_pkg;
   // by no line entry.
   typedef logic [PRESENCE_W-1:0] region_presence_t;
 
+  // Lines in an agent's cache: agents below cpu_agents are CPUs, the rest
+  // accelerators (dgc::cache_lines in the model). 64-bit, like the config;
+  // dgc_line_top checks that each size fits an int.
+  function automatic longint unsigned cache_lines_of(int agent);
+    return (agent < int'(dgc_cfg_pkg::CFG_CPU_AGENTS)) ? dgc_cfg_pkg::CFG_CPU_CACHE_LINES :
+        dgc_cfg_pkg::CFG_ACCEL_CACHE_LINES;
+  endfunction
+
+  // The largest cache in use. accel_cache_lines counts only if some agent is an
+  // accelerator.
+  function automatic longint unsigned max_cache_lines();
+    longint unsigned lines = 0;
+    for (int a = 0; a < AGENTS; a++) begin
+      if (cache_lines_of(a) > lines) begin
+        lines = cache_lines_of(a);
+      end
+    end
+    return lines;
+  endfunction
+  parameter longint unsigned MAX_CACHE_LINES = max_cache_lines();
+
+  // ---- Sets and replacement (protocol "Capacity and replacement") ----
+  // A table of N slots and W ways has N / W sets; slot s * W + w is way w of set
+  // s, and a unit goes in set (unit number) mod sets. Each table keeps both
+  // policies' state per set, but only the configured policy's state changes.
+  parameter bit TREE_PLRU = dgc_cfg_pkg::CFG_REPLACEMENT_TREE_PLRU;
+  parameter int CACHE_WAYS = int'(dgc_cfg_pkg::CFG_CACHE_WAYS);
+  // The one directory table: the line table, or the region table in region mode.
+  parameter int DIRECTORY_WAYS = int'(REGION_MODE ? dgc_cfg_pkg::CFG_DIRECTORY_REGION_WAYS :
+                                                    dgc_cfg_pkg::CFG_DIRECTORY_LINE_WAYS);
+  // Dual mode's region table; 1 outside dual, where the table is a placeholder.
+  parameter int REGION_TABLE_WAYS = DUAL_MODE ? int'(dgc_cfg_pkg::CFG_DIRECTORY_REGION_WAYS) : 1;
+
+  // tree_plru: W - 1 node bits per set of W ways (W a power of two), as a binary
+  // heap: node 0 is the root, node n's children are 2n + 1 (the lower-numbered
+  // half of the ways) and 2n + 2, and way w is leaf W - 1 + w. A node bit of 0
+  // points to the victim in the lower half. The functions take any table's
+  // bits, zero-extended to the widest table's.
+  function automatic int max_ways();
+    int ways = CACHE_WAYS;
+    if (DIRECTORY_WAYS > ways) ways = DIRECTORY_WAYS;
+    if (REGION_TABLE_WAYS > ways) ways = REGION_TABLE_WAYS;
+    return ways;
+  endfunction
+  parameter int PLRU_NODES = (max_ways() > 1) ? max_ways() - 1 : 1;
+  parameter int PLRU_LEVELS = $clog2(max_ways());  // depth of the widest tree
+  typedef logic [PLRU_NODES-1:0] plru_tree_t;
+
+  // The way the bits point to in a set of ways ways.
+  function automatic int plru_victim(plru_tree_t tree, int ways);
+    int node = 0;
+    for (int level = 0; level < PLRU_LEVELS; level++) begin
+      if (node < ways - 1) begin
+        node = 2 * node + 1 + int'(tree[node]);
+      end
+    end
+    return node - (ways - 1);
+  endfunction
+
+  // The bits after touching way: each node on its path points away from it.
+  function automatic plru_tree_t plru_touch(plru_tree_t tree, int ways, int way);
+    int node = ways - 1 + way;
+    for (int level = 0; level < PLRU_LEVELS; level++) begin
+      if (node != 0) begin
+        // An odd node is its parent's lower child, so the parent points up.
+        tree[(node-1)/2] = node % 2 == 1;
+        node = (node - 1) / 2;
+      end
+    end
+    return tree;
+  endfunction
+
   function automatic addr_t unit_of(addr_t address);
     return address & ~addr_t'(UNIT_BYTES - 64'd1);
   endfunction
@@ -117,11 +200,17 @@ package dgc_pkg;
     return (scope == SCOPE_REGION) ? unit_of(line) == base : line == base;
   endfunction
 
+  // The base of a probe's scope, from its address: a demand probe carries its
+  // target line, a replacement probe the victim's base.
+  function automatic addr_t probe_base(addr_t addr, scope_e scope);
+    return (scope == SCOPE_REGION) ? unit_of(addr) : addr;
+  endfunction
+
   // ---- Protocol channels ----
   // Commit and CommitAck each have one message type, so their structs carry
   // no opcode.
 
-  // cache -> dir: GetS, GetM, PutS, PutM. data only for PutM.
+  // cache -> dir: GetS, GetM, PutS, PutM, Upgrade. data only for PutM.
   typedef struct packed {
     req_op_e op;
     agent_t requester;
@@ -131,8 +220,10 @@ package dgc_pkg;
     logic last_line;  // releases: no other valid line of this unit remains
   } req_t;
 
-  // dir -> cache: GrantS, GrantM, ReleaseAck. data only for grants. scope is
-  // configured LINE/REGION; line always names the individual target line.
+  // dir -> cache: GrantS, GrantM, ReleaseAck. scope is configured LINE/REGION;
+  // line always names the individual target line. has_data is 1 on GrantS and
+  // on a GrantM that carries data, and 0 on ReleaseAck and on the GrantM that
+  // answers an Upgrade; data is zero when has_data is 0.
   typedef struct packed {
     grant_op_e op;
     agent_t requester;
@@ -140,19 +231,27 @@ package dgc_pkg;
     scope_e scope;
     addr_t line;
     line_data_t data;
+    logic has_data;
   } grant_t;
 
   // dir -> cache: ProbeS, ProbeI. The target cache is the channel's array index.
+  // addr is the target line of a demand's probe and the victim's unit base of a
+  // replacement probe; probe_base gives the scope's base either way. forward
+  // asks the holder to send a dirty target line to requester in FwdData; it is
+  // set on every demand probe under DIRTY_TRANSFER_FORWARD, never on a
+  // replacement probe, whose scope cannot cover the target.
   typedef struct packed {
     probe_op_e op;
     agent_t requester;
     id_t id;
     scope_e scope;
-    addr_t base;
+    addr_t addr;
+    logic forward;
   } probe_t;
 
   // cache -> dir: ProbeData, ProbeDone. addr is the dirty line for ProbeData
-  // and the probe base for ProbeDone; data only for ProbeData.
+  // and the probe base for ProbeDone; data only for ProbeData. forwarded, on
+  // ProbeDone only: this probe's target line went to the requester in FwdData.
   typedef struct packed {
     presp_op_e op;
     agent_t requester;
@@ -161,7 +260,21 @@ package dgc_pkg;
     scope_e scope;
     addr_t addr;
     line_data_t data;
+    logic forwarded;
   } presp_t;
+
+  // cache -> cache: FwdData, one message type, so no opcode. The holder
+  // (responder) sends the demand's dirty target line to requester; dgc_line_top
+  // routes it there. dirty is 1 when the line stays dirty at the requester (a
+  // ProbeI, for a GetM) and 0 when the holder also writes it back (a ProbeS).
+  typedef struct packed {
+    agent_t requester;
+    id_t id;
+    agent_t responder;
+    addr_t line;
+    line_data_t data;
+    logic dirty;
+  } fwd_t;
 
   // cache -> dir: Commit.
   typedef struct packed {
@@ -213,29 +326,61 @@ package dgc_pkg;
 
   // ---- Measurement events (not protocol messages) ----
   // One-cycle pulses, true in the cycle of the accepted handshake or state
-  // change they count. dgc_line_counters turns them into diagnostics_v3
-  // counters. A probe carries no cause, so a cache's probe
-  // invalidation takes its cause from dir_ev_t.cause in the same cycle.
+  // change they count. dgc_line_counters turns them, and the accepted messages
+  // on the directory's channels and the caches' FwdData outputs, into
+  // diagnostics_v4 counters. A message
+  // carries no cause, so each message and each probe invalidation takes its
+  // cause from dir_ev_t.cause in the same cycle.
 
-  // Why the directory is probing. Split replacement is a line-table victim
-  // evicted to make room for a split (dual mode only).
+  // The cause of the active transaction's messages (docs/metrics.md, Traffic),
+  // with the C++ model's dgc::Cause values. Split replacement is a line-table
+  // victim evicted to make room for a split (dual mode only). The model's fifth
+  // cause, software, has no hardware messages.
   typedef enum logic [1:0] {
     CAUSE_COHERENCE = 2'd0,
-    CAUSE_DIRECTORY_REPLACEMENT = 2'd1,
-    CAUSE_SPLIT_REPLACEMENT = 2'd2
+    CAUSE_CACHE_REPLACEMENT = 2'd1,
+    CAUSE_DIRECTORY_REPLACEMENT = 2'd2,
+    CAUSE_SPLIT_REPLACEMENT = 2'd3
   } cause_e;
+  parameter int CAUSES = 4;
+
+  // The protocol's messages, in the result's traffic_by_opcode order
+  // (docs/metrics.md).
+  typedef enum logic [4:0] {
+    MSG_GET_S = 5'd0,
+    MSG_GET_M = 5'd1,
+    MSG_UPGRADE = 5'd2,
+    MSG_PUT_S = 5'd3,
+    MSG_PUT_M = 5'd4,
+    MSG_GRANT_S = 5'd5,
+    MSG_GRANT_M = 5'd6,
+    MSG_RELEASE_ACK = 5'd7,
+    MSG_PROBE_S = 5'd8,
+    MSG_PROBE_I = 5'd9,
+    MSG_PROBE_DATA = 5'd10,
+    MSG_PROBE_DONE = 5'd11,
+    MSG_FWD_DATA = 5'd12,
+    MSG_COMMIT = 5'd13,
+    MSG_COMMIT_ACK = 5'd14,
+    MSG_MEM_READ = 5'd15,
+    MSG_MEM_WRITE = 5'd16,
+    MSG_MEM_DATA = 5'd17,
+    MSG_MEM_ACK = 5'd18
+  } msg_e;
+  parameter int MSGS = 19;
 
   typedef struct packed {
     logic op_read, op_write, op_handoff;           // op_done accepted
     logic read_hit, write_hit, data_miss, perm_miss;  // op_req accepted
     logic downgrade;      // a ProbeS turned an M line into S
-    logic inval_probe;    // a ProbeI invalidated a valid line
+    logic inval_probe;    // a ProbeI invalidated a valid line (a forwarded one too)
     addr_t affected_line;  // line changed by the probe, for collateral counts
     logic inval_release;  // a ReleaseAck invalidated the victim
+    logic empty_probe;    // a ProbeDone after a scan that matched no valid line
   } cache_ev_t;
 
   typedef struct packed {
-    logic demand_lookup;   // GetS or GetM accepted
+    logic demand_lookup;   // GetS, GetM or Upgrade accepted
     logic release_lookup;  // PutS or PutM accepted
     logic mem_read;        // MemRead accepted
     logic mem_write;       // MemWrite accepted
@@ -250,8 +395,7 @@ package dgc_pkg;
     logic region_evicted;
     logic split;              // dual: a line entry created by a split, at Commit
     logic presence_transfer;  // dual: a split whose target was present at the owner
-    // Probes remove a replaced entry; otherwise they serve the demand.
-    cause_e cause;
+    cause_e cause;       // of every message accepted this cycle
     addr_t target_line;  // original demand target, not the unit/probe base
   } dir_ev_t;
 

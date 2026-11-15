@@ -1,4 +1,4 @@
-# Dual-mode split on read of the owner's dirty line. Use configs/dual-default.yml.
+# Dual-mode split on read of the owner's dirty line. Use configs/dual/dual-default.yml.
 # Region 0x1000 uses lines 0x1000 and 0x1040.
 # The walkthrough is in workloads/tests/README.md.
 DGTRACE 1

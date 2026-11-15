@@ -11,9 +11,12 @@ configuration through scripts/run_model.py. Runs that fail keep their
 failure.json under the work directory and stay out of every table.
 
 Capacities follow docs/metrics.md (tracking_bits) and the plan decisions 2-3:
-the budget B is the tracking_bits of line mode at L = factor * cache_lines_per_agent.
-Region mode gets the largest E within B. Dual mode gets the largest L and the
-largest E that each fit in B/2. Inactive capacity fields keep the base value.
+the budget B is the tracking_bits of line mode at L = factor * cpu_cache_lines.
+Region mode gets the largest whole number of sets within B. Dual mode gets the
+largest whole number of sets for each table within B/2. A base table whose ways
+equal its entries stays fully associative (one set, ways = entries); any other
+table keeps its ways. Inactive capacity fields keep the base value. The base
+config must have two agents with one cache size, which the factor assumes.
 
 Outputs: <work-root>/<name>/ holds traces, configurations, and every run's saved
 inputs; <results-root>/<name>/ holds raw.csv (counters and run details per run),
@@ -37,15 +40,20 @@ import time
 
 import yaml
 
+import rtl_test
+
 ROOT = Path(__file__).resolve().parents[1]
 GENERATE = ROOT / "workloads/generators/generate.py"
 PRESETS = ROOT / "workloads/generators/presets"
 RUN_MODEL = ROOT / "scripts/run_model.py"
 
 ADDRESS_BITS = 32
-AGENTS = 2
-CONFIG_FIELDS = ("mode", "memory_bytes", "line_bytes", "region_lines", "cache_lines_per_agent",
-                 "directory_line_entries", "directory_region_entries", "read_grant", "seed")
+AGENTS = 2  # the budget factor assumes two agents with one cache size
+CONFIG_FIELDS = ("mode", "memory_bytes", "line_bytes", "region_lines", "agent_count", "cpu_agents",
+                 "cpu_cache_lines", "accel_cache_lines", "cache_ways", "directory_line_entries",
+                 "directory_line_ways", "directory_region_entries", "directory_region_ways",
+                 "replacement", "read_grant", "dirty_transfer", "upgrade_grant", "clean_eviction",
+                 "seed")
 EXPERIMENT_KEYS = {"base_config", "workloads", "seeds", "modes", "read_grants", "budgets",
                    "full_check_every"}
 MODES = ("line", "region", "dual")
@@ -79,73 +87,114 @@ TRACE_STAT_HEADLINE = (
 
 # -- storage budget (docs/metrics.md, Configured metadata storage) ------------
 
-def pointer_bits(entries):
+def pointer_bits(n):
     """p(n) = ceil(log2(n)), with p(1) = 0."""
-    return (entries - 1).bit_length()
+    return (n - 1).bit_length()
 
 
 def log2_exact(n):
     return n.bit_length() - 1
 
 
-def line_table_bits(config, entries):
-    tag = ADDRESS_BITS - log2_exact(config["line_bytes"])
-    return entries * (1 + tag + 2 + AGENTS) + pointer_bits(entries)
+def unit_tag_bits(config, kind):
+    """T_L or T_R: address bits above the line or region offset."""
+    unit_bytes = config["line_bytes"] * (config["region_lines"] if kind == "region" else 1)
+    return ADDRESS_BITS - log2_exact(unit_bytes)
 
 
-def region_table_bits(config, entries, mode):
-    """Slot bits differ: region mode keeps state and permissions, dual keeps owner and presence."""
-    tag = ADDRESS_BITS - log2_exact(config["line_bytes"] * config["region_lines"])
-    if mode == "region":
-        slot = 1 + tag + 2 + AGENTS
-    else:
-        slot = 1 + tag + pointer_bits(AGENTS) + config["region_lines"]
-    return entries * slot + pointer_bits(entries)
+def other_bits(config, kind):
+    """Bits of one entry besides its tag: valid, then state and permissions or owner and presence."""
+    agents = config["agent_count"]
+    if kind == "dual_region":
+        return 1 + pointer_bits(agents) + config["region_lines"]
+    return 1 + 2 + agents
+
+
+def stored_tag_bits(unit_tag, sets):
+    """T' = T - floor(log2 S): the set index supplies the low bits of the unit number."""
+    tag = unit_tag - log2_exact(sets)
+    if tag < 0:
+        raise ValueError(f"{sets} sets leave no tag bits of a {unit_tag}-bit unit number")
+    return tag
+
+
+def directory_tables(config):
+    """The active directory tables of a flat configuration, with their storage layout."""
+    mode = config["mode"]
+    kinds = {"line": (("line", "line"),), "region": (("region", "region"),),
+             "dual": (("line", "line"), ("region", "dual_region"))}
+    if mode not in kinds:
+        raise ValueError(f"no tracking_bits formula for mode {mode}")
+    tables = []
+    for table, kind in kinds[mode]:
+        entries, ways = config[f"directory_{table}_entries"], config[f"directory_{table}_ways"]
+        if ways < 1 or entries % ways:
+            raise ValueError(f"directory_{table}_entries {entries} is not a multiple of ways {ways}")
+        sets = entries // ways
+        unit = unit_tag_bits(config, table)
+        tables.append({"name": table, "entries": entries, "ways": ways, "sets": sets,
+                       "tag_bits": stored_tag_bits(unit, sets),
+                       "other_bits": other_bits(config, kind)})
+    return tables
 
 
 def tracking_bits(config):
-    """Provisioned tracking bits of the active tables only."""
-    mode = config["mode"]
-    if mode == "line":
-        return line_table_bits(config, config["directory_line_entries"])
-    if mode == "region":
-        return region_table_bits(config, config["directory_region_entries"], "region")
-    if mode == "dual":
-        return (line_table_bits(config, config["directory_line_entries"])
-                + region_table_bits(config, config["directory_region_entries"], "dual"))
-    raise ValueError(f"no tracking_bits formula for mode {mode}")
+    """Provisioned tracking bits of the active tables: entries times entry bits, nothing else.
+
+    Software mode has no directory, so it has none.
+    """
+    if config["mode"] == "software":
+        return 0
+    return sum(t["entries"] * (t["tag_bits"] + t["other_bits"]) for t in directory_tables(config))
 
 
-def largest_entries(table_bits, budget, parts=1):
-    """Largest n whose table, one of `parts` equal shares, fits: parts * bits(n) <= budget."""
-    low, high = 0, budget  # a table of n entries costs at least n bits
-    while low < high:
-        middle = (low + high + 1) // 2
-        if parts * table_bits(middle) <= budget:
-            low = middle
-        else:
-            high = middle - 1
-    if low < 1:
-        raise ValueError(f"budget {budget} bits is too small for one entry")
-    return low
+def largest_table(unit_tag, other, ways, budget):
+    """Return (entries, ways) of the largest table whose bits fit in `budget`.
+
+    ways None means fully associative: one set, so the full tag, and any entry count.
+    Otherwise the table has the given ways and the most whole sets that fit. Cost is not
+    monotonic in sets (the tag shrinks by a bit at each power of two), so the search
+    runs down from the largest conceivable count rather than bisecting.
+    """
+    if ways is None:
+        entries = budget // (unit_tag + other)
+        if entries < 1:
+            raise ValueError(f"budget {budget} bits is too small for one entry")
+        return entries, entries
+    for sets in range(budget // (ways * other), 0, -1):
+        if unit_tag - log2_exact(sets) >= 0 and sets * ways * (
+                other + unit_tag - log2_exact(sets)) <= budget:
+            return sets * ways, ways
+    raise ValueError(f"budget {budget} bits is too small for one set of {ways} entries")
 
 
 def budget_capacities(base, mode, line_entries):
-    """Return (budget bits, config) for `mode` within line mode's tracking_bits at L = line_entries."""
-    budget = line_table_bits(base, line_entries)
+    """Return (budget bits, config) for `mode` within line mode's tracking_bits at L = line_entries.
+
+    Selection rules (fully associative tables, whole sets): docs/metrics.md, storage budgets.
+    """
+    if mode not in MODES:
+        raise ValueError(f"mode {mode} is not compared")
+    ways = {t: None if base[f"directory_{t}_ways"] == base[f"directory_{t}_entries"]
+            else base[f"directory_{t}_ways"] for t in ("line", "region")}
+    if ways["line"] is not None and line_entries % ways["line"]:
+        raise ValueError(f"{line_entries} line entries is not a multiple of {ways['line']} ways")
+    line_sets = 1 if ways["line"] is None else line_entries // ways["line"]
+    budget = line_entries * (other_bits(base, "line") + stored_tag_bits(
+        unit_tag_bits(base, "line"), line_sets))
     config = dict(base, mode=mode)
     if mode == "line":
         config["directory_line_entries"] = line_entries
-    elif mode == "region":
-        config["directory_region_entries"] = largest_entries(
-            lambda n: region_table_bits(base, n, "region"), budget)
-    elif mode == "dual":
-        config["directory_line_entries"] = largest_entries(
-            lambda n: line_table_bits(base, n), budget, parts=2)
-        config["directory_region_entries"] = largest_entries(
-            lambda n: region_table_bits(base, n, "dual"), budget, parts=2)
+        config["directory_line_ways"] = ways["line"] or line_entries
     else:
-        raise ValueError(f"mode {mode} is not compared")
+        # Dual mode gives each table half of the budget.
+        tables = ((("region", "region", budget),) if mode == "region" else
+                  (("line", "line", budget // 2), ("region", "dual_region", budget // 2)))
+        for table, kind, share in tables:
+            entries, table_ways = largest_table(
+                unit_tag_bits(base, table), other_bits(base, kind), ways[table], share)
+            config[f"directory_{table}_entries"] = entries
+            config[f"directory_{table}_ways"] = table_ways
     return budget, config
 
 
@@ -155,6 +204,8 @@ def read_flat_config(path):
     config = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
     if not isinstance(config, dict) or set(config) != set(CONFIG_FIELDS):
         raise ValueError(f"{path}: expected exactly the fields {CONFIG_FIELDS}")
+    if config["agent_count"] != AGENTS or config["cpu_cache_lines"] != config["accel_cache_lines"]:
+        raise ValueError(f"{path}: expected {AGENTS} agents and equal cache sizes")
     return config
 
 
@@ -199,7 +250,7 @@ def expand(experiment, base):
                 for grant in experiment["read_grants"]:
                     for mode in experiment["modes"]:
                         budget, config = budget_capacities(
-                            base, mode, factor * base["cache_lines_per_agent"])
+                            base, mode, factor * base["cpu_cache_lines"])
                         config.update(read_grant=grant, seed=seed)
                         runs.append({
                             "run_id": f"{workload}.s{seed}.{label}.{grant}.{mode}",
@@ -278,13 +329,14 @@ def run_experiment(experiment, base, base_config_path, args, work):
 
 # -- aggregation -------------------------------------------------------------
 
-def flatten_counters(counters):
+def flatten_counters(counters, prefix=""):
+    """Counter names with nested objects joined by dots, e.g. traffic_by_link.cache_to_directory.messages."""
     flat = {}
     for name, value in counters.items():
         if isinstance(value, dict):
-            flat.update({f"{name}.{cause}": count for cause, count in value.items()})
+            flat.update(flatten_counters(value, f"{prefix}{name}."))
         else:
-            flat[name] = value
+            flat[f"{prefix}{name}"] = value
     return flat
 
 
@@ -485,8 +537,13 @@ def main(argv=None):
     parser.add_argument("--work-root", default="runs/compare")
     parser.add_argument("--results-root", default="results")
     args = parser.parse_args(argv)
-    if args.jobs < 1:
-        parser.error("--jobs must be at least 1")
+    # Each job runs one single-threaded generator or model process: at most 8 of
+    # them, on the same 8 CPUs as the RTL regression, so the two together stay
+    # within the lab machine's 8 cores (AGENTS.md "Concurrent agents").
+    if not 1 <= args.jobs <= rtl_test.MAX_JOBS:
+        parser.error(f"--jobs takes 1 to {rtl_test.MAX_JOBS}")
+    if rtl_test.pin_process() is None:
+        parser.error(f"could not pin to {rtl_test.MAX_JOBS} CPUs")
     argv = sys.argv[1:] if argv is None else argv
     command = shlex.join(["python", "scripts/compare_modes.py", *argv])
 

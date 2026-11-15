@@ -36,6 +36,11 @@ package dgc_dpi_pkg;
     input longint unsigned line,
     input int unsigned     invalidate,
     input int unsigned     scope);
+  import "DPI-C" dgc_fwd_data = function int c_dpi_dgc_fwd_data(
+    input int unsigned     holder,
+    input int unsigned     requester,
+    input longint unsigned line,
+    input int unsigned     dirty);
   import "DPI-C" dgc_cache_slot = function int c_dpi_dgc_cache_slot(
     input int unsigned                           agent,
     input int unsigned                           slot,
@@ -44,16 +49,21 @@ package dgc_dpi_pkg;
     input longint unsigned                       line,
     input bit              [dgc_pkg::DATA_W-1:0] data,
     input int unsigned                           nbytes);
-  import "DPI-C" dgc_cache_pointer = function int c_dpi_dgc_cache_pointer(
+  import "DPI-C" dgc_cache_replacement = function int c_dpi_dgc_cache_replacement(
     input int unsigned agent,
-    input int unsigned next);
+    input int unsigned set,
+    input int unsigned word,
+    input int unsigned bits);
   import "DPI-C" dgc_dir_entry = function int c_dpi_dgc_dir_entry(
     input int unsigned     slot,
     input int unsigned     valid,
     input longint unsigned line,
     input int unsigned     state,
     input int unsigned     mask);
-  import "DPI-C" dgc_dir_pointer = function int c_dpi_dgc_dir_pointer(input int unsigned next);
+  import "DPI-C" dgc_dir_replacement = function int c_dpi_dgc_dir_replacement(
+    input int unsigned set,
+    input int unsigned word,
+    input int unsigned bits);
   import "DPI-C" dgc_region_entry = function int c_dpi_dgc_region_entry(
     input int unsigned     slot,
     input int unsigned     valid,
@@ -63,8 +73,10 @@ package dgc_dpi_pkg;
     input int unsigned slot,
     input int unsigned word,
     input int unsigned bits);
-  import "DPI-C" dgc_region_pointer = function int c_dpi_dgc_region_pointer(
-    input int unsigned next);
+  import "DPI-C" dgc_region_replacement = function int c_dpi_dgc_region_replacement(
+    input int unsigned set,
+    input int unsigned word,
+    input int unsigned bits);
   import "DPI-C" dgc_complete = function int c_dpi_dgc_complete(
     input int unsigned     seq,
     input longint unsigned rdata);

@@ -5,8 +5,8 @@ usage: generate.py --preset FILE.yml --config RUN.yml --seed N --out-root DIR
 
 The preset (full YAML, Python-only) names the pattern and every parameter; no
 defaults are hidden. From the flat run configuration the trace uses only
-line_bytes and memory_bytes, never mode or capacity fields; region_lines feeds
-only the manifest's trace_statistics. PyYAML is more lenient than the flat-subset C++ parser
+line_bytes, memory_bytes, agent_count and cpu_agents (the agents' roles), never
+mode or capacity fields; region_lines feeds only the manifest's trace_statistics. PyYAML is more lenient than the flat-subset C++ parser
 (it accepts hex, `_` separators, duplicate keys, and inline comments), so
 the C++ parser stays authoritative: replay rejects such a config even when
 generation succeeded. Output goes to a new directory under --out-root, which is
@@ -97,6 +97,16 @@ def geometry(config):
     return geo
 
 
+def agents_of(config):
+    """(agent_count, cpu_agents): agents 0..cpu_agents-1 are CPUs, the rest accelerators."""
+    agent_count, cpu_agents = config.get("agent_count"), config.get("cpu_agents")
+    if not is_int(agent_count) or not 2 <= agent_count <= 16:
+        raise GenerationError("configuration agent_count must be an integer from 2 to 16")
+    if not is_int(cpu_agents) or not 1 <= cpu_agents <= agent_count:
+        raise GenerationError("configuration cpu_agents must be an integer from 1 to agent_count")
+    return agent_count, cpu_agents
+
+
 def region_lines_of(config):
     """Only the trace statistics use region_lines; the trace never depends on it."""
     region_lines = config.get("region_lines")
@@ -112,9 +122,11 @@ def build(preset, config, seed, preset_name):
     module = check_preset(preset)
     geo = geometry(config)
     region_lines = region_lines_of(config)
+    agent_count, cpu_agents = agents_of(config)
     params = {k: preset[k] for k in module.PARAMS}
     b = TraceBuilder(geo["line_bytes"], geo["memory_bytes"], preset["max_records"],
-                     rng_stream(seed, VALUE_STREAM))
+                     rng_stream(seed, VALUE_STREAM),
+                     agent_count, cpu_agents)
     layout = Layout(geo["memory_bytes"], preset["buffer_align"])
     input_data = module.generate(b, layout, params, seed)  # real-data patterns return details
     pattern = preset["pattern"]
@@ -133,10 +145,11 @@ def build(preset, config, seed, preset_name):
         "parameters": {k: preset[k] for k in COMMON[1:]} | params,
         "seed": seed,
         "geometry": geo,
+        "agents": {"agent_count": agent_count, "cpu_agents": cpu_agents},
         "buffers": layout.buffers,
         "record_counts": dict(b.counts),
         "records": len(b.records),
-        "trace_statistics": b.statistics(region_lines),
+        "trace_statistics": b.statistics(region_lines) | b.agent_statistics(region_lines),
     }
     if input_data is not None:
         fields["input_data"] = input_data

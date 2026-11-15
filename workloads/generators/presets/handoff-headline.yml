@@ -1,0 +1,12 @@
+# Needs configs/workloads/workloads-headline.yml (4 CPUs with 4096-line caches, 1 accelerator
+# with 16384 lines). The input is 24576 lines (1.5x the accelerator cache), written
+# in 6144-line slices by the four CPUs (1.5x each CPU cache); the 4096-line output
+# is read by every CPU.
+pattern: handoff
+max_records: 4000000
+buffer_align: 4096
+in_bytes: 1572864
+out_bytes: 262144
+iterations: 2
+buffers: 2
+access_bytes: 8

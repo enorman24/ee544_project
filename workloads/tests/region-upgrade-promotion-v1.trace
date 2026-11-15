@@ -1,4 +1,4 @@
-# Region-mode upgrade promotion test trace. Use configs/region-default.yml.
+# Region-mode upgrade promotion test trace. Use configs/region/region-default.yml.
 # Lines 0x1000 and 0x1040 are both in region 0x1000.
 # The walkthrough is in workloads/tests/README.md.
 DGTRACE 1

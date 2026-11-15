@@ -2,18 +2,18 @@
 
 This pattern stresses the protocol, the model and the RTL; it does not imitate
 an application and is not for comparing modes. Each of `ops` operations picks
-a random agent, a random line, an operation and an access size. `hot_lines`
-lines, chosen at random across the pool, receive `hot_percent`% of the
+a random agent (any of the configuration's agents, whatever its role), a random
+line, an operation and an access size. `hot_lines` lines, chosen at random across the pool, receive `hot_percent`% of the
 accesses; the rest go to the other lines. `write_percent`% of operations
 write, split evenly between a plain write and a read-modify-write. The size
 comes from ACCESS_SIZES at a random aligned offset in the line. Before an
-agent touches a line the other agent wrote last, the writer hands that line
+agent touches a line another agent wrote last, the writer hands that line
 over with a single-line HANDOFF, so data sharing is legal but unpredictable.
 
 Seeds pick every choice, so one preset gives a different trace per seed.
 """
 
-from dgtrace import ACCESS_SIZES, AGENT_COUNT, GenerationError, rng_stream
+from dgtrace import ACCESS_SIZES, GenerationError, rng_stream
 
 VERSION = 1
 DESCRIPTION = ("Constrained-random stress test: random agent, line, operation and size "
@@ -37,7 +37,7 @@ def generate(b, layout, p, seed):
     cold = [i for i in range(p["lines"]) if i not in hot]
 
     for _ in range(p["ops"]):
-        agent = choose.randrange(AGENT_COUNT)
+        agent = choose.randrange(b.agent_count)
         index = choose.choice(hot if choose.randrange(100) < p["hot_percent"] else cold)
         is_write = choose.randrange(100) < p["write_percent"]
         is_rmw = is_write and choose.randrange(2) == 1

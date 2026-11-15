@@ -5,12 +5,14 @@
 #include "dgc/scoreboard.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <fstream>
 #include <limits>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <utility>
 #include <vector>
@@ -76,11 +78,130 @@ struct ProbeReport {
     }
 };
 
+struct ForwardReport {
+    unsigned holder{};
+    unsigned requester{};
+    std::uint64_t line{};
+    bool dirty{};
+    bool operator==(const ForwardReport& o) const {
+        return holder == o.holder && requester == o.requester && line == o.line && dirty == o.dirty;
+    }
+};
+
+// One set's replacement words, as dgc_cache_replacement documents them.
+using SetReport = std::vector<std::optional<std::uint32_t>>;
+
+// The counters the RTL reports, by result-JSON name: the diagnostics_v3 set, the
+// diagnostics_v4 scalars, and each traffic_by_opcode entry's message count. The
+// byte counts and traffic_by_link follow from those (with_traffic_bytes).
+const std::set<std::string>& reported_counters() {
+    static const auto names = [] {
+        std::set<std::string> found;
+        for (const auto& c : counter_values(Counters{})) found.insert(c.first);
+        const std::string opcode = "traffic_by_opcode.", messages = ".messages";
+        for (const auto& c : v4_counter_values(V4Counters{})) {
+            const auto& name = c.first;
+            const bool message_count = name.compare(0, opcode.size(), opcode) == 0 &&
+                name.size() > messages.size() &&
+                name.compare(name.size() - messages.size(), messages.size(), messages) == 0;
+            if (message_count || name.compare(0, 8, "traffic_") != 0) found.insert(name);
+        }
+        return found;
+    }();
+    return names;
+}
+
+// Each opcode's link class and whether it carries a line, in Opcode order, as
+// docs/metrics.md (Traffic) defines them. A GrantM carries data except the one
+// that answers an Upgrade, which with_traffic_bytes subtracts. The derived
+// counts are compared with the model's every record, so this table cannot
+// drift from Metrics unnoticed.
+struct OpcodeTraffic {
+    Link link;
+    bool data;
+};
+constexpr std::array<OpcodeTraffic, opcode_count> opcode_traffic{{
+    {Link::CacheToDirectory, false},  // GetS
+    {Link::CacheToDirectory, false},  // GetM
+    {Link::CacheToDirectory, false},  // Upgrade
+    {Link::CacheToDirectory, false},  // PutS
+    {Link::CacheToDirectory, true},   // PutM
+    {Link::DirectoryToCache, true},   // GrantS
+    {Link::DirectoryToCache, true},   // GrantM
+    {Link::DirectoryToCache, false},  // ReleaseAck
+    {Link::DirectoryToCache, false},  // ProbeS
+    {Link::DirectoryToCache, false},  // ProbeI
+    {Link::CacheToDirectory, true},   // ProbeData
+    {Link::CacheToDirectory, false},  // ProbeDone
+    {Link::CacheToCache, true},       // FwdData
+    {Link::CacheToDirectory, false},  // Commit
+    {Link::DirectoryToCache, false},  // CommitAck
+    {Link::DirectoryToMemory, false}, // MemRead
+    {Link::DirectoryToMemory, true},  // MemWrite
+    {Link::MemoryToDirectory, true},  // MemData
+    {Link::MemoryToDirectory, false}, // MemAck
+}};
+
+// The reference header of docs/metrics.md: 5-bit opcode, 32-bit ID, source and
+// destination of ceil(log2(A + 2)) bits each, 32-bit address and 1-bit scope,
+// rounded up to whole bytes.
+std::uint64_t header_bytes(const Config& config) {
+    std::uint64_t endpoint_bits = 0;
+    while ((std::uint64_t{1} << endpoint_bits) < config.agent_count + std::uint64_t{2}) ++endpoint_bits;
+    return (5 + 32 + 2 * endpoint_bits + 32 + 1 + 7) / 8;
+}
+
+// The reported counters plus the byte counts and link totals derived from the
+// message counts. Every Upgrade is coherence, so each permission-only grant is
+// a GrantM.coherence message without a line. at prefixes an error.
+std::map<std::string, std::uint64_t> with_traffic_bytes(const Config& config,
+                                                        std::map<std::string, std::uint64_t> counts,
+                                                        const std::string& at) {
+    const auto header = header_bytes(config);
+    const auto permission_only = counts.at("permission_only_grants");
+    const auto grant_m = std::string("traffic_by_opcode.GrantM.coherence");
+    const auto grant_m_messages = counts.at(grant_m + ".messages");
+    if (permission_only > grant_m_messages)
+        throw Failure(at + "counter permission_only_grants " + std::to_string(permission_only) + " exceeds " +
+                      grant_m + ".messages " + std::to_string(grant_m_messages));
+    std::array<TrafficCounts, link_count> links{};
+    for (std::size_t op = 0; op < opcode_count; ++op)
+        for (std::size_t cause = 0; cause < traffic_cause_count; ++cause) {
+            const auto path = std::string("traffic_by_opcode.") + opcode_names[op] + "." + traffic_cause_names[cause];
+            const auto messages = counts.at(path + ".messages");
+            const auto with_line = path == grant_m ? messages - permission_only : messages;
+            const auto payload = opcode_traffic[op].data ? with_line * config.line_bytes : 0;
+            counts[path + ".control_bytes"] = messages * header;
+            counts[path + ".payload_bytes"] = payload;
+            counts[path + ".logical_bytes"] = messages * header + payload;
+            auto& link = links[static_cast<std::size_t>(opcode_traffic[op].link)];
+            link.messages += messages;
+            link.control_bytes += messages * header;
+            link.payload_bytes += payload;
+            link.logical_bytes += messages * header + payload;
+        }
+    for (std::size_t l = 0; l < link_count; ++l) {
+        const auto path = std::string("traffic_by_link.") + link_names[l];
+        counts[path + ".messages"] = links[l].messages;
+        counts[path + ".control_bytes"] = links[l].control_bytes;
+        counts[path + ".payload_bytes"] = links[l].payload_bytes;
+        counts[path + ".logical_bytes"] = links[l].logical_bytes;
+    }
+    return counts;
+}
+
 std::string describe(const std::vector<ProbeReport>& probes, std::size_t k) {
     if (k >= probes.size()) return "none";
     const auto& p = probes[k];
     return std::string(p.invalidate ? "ProbeI" : "ProbeS") + " cache " + std::to_string(p.agent) + " line " +
            hex(p.line);
+}
+
+std::string describe(const std::vector<ForwardReport>& forwards, std::size_t k) {
+    if (k >= forwards.size()) return "none";
+    const auto& f = forwards[k];
+    return "cache " + std::to_string(f.holder) + " to cache " + std::to_string(f.requester) + " line " +
+           hex(f.line) + (f.dirty ? " dirty" : " clean");
 }
 
 struct Run {
@@ -94,29 +215,45 @@ struct Run {
 
     // Reports for record `next`, cleared when it completes.
     std::vector<std::vector<std::optional<SlotReport>>> slots;
-    std::vector<std::optional<std::uint64_t>> cache_next;
+    std::vector<std::vector<SetReport>> cache_sets; // Per agent, per set.
     std::vector<std::optional<EntryReport>> entries;
-    std::optional<std::uint64_t> dir_next;
+    std::vector<SetReport> dir_sets;
     std::vector<std::optional<RegionReport>> regions; // Dual mode only; empty otherwise.
-    std::optional<std::uint64_t> region_next;
+    std::vector<SetReport> region_sets; // Dual mode only; empty otherwise.
     std::vector<std::pair<std::uint64_t, Bytes>> mem_writes;
     std::vector<ProbeReport> probes; // In acceptance order.
+    std::vector<ForwardReport> forwards; // In acceptance order.
     std::map<std::string, std::uint64_t> counters; // Cumulative through record `next`.
 
     Run(const Config& c, std::vector<TraceRecord> r)
-        : config(c), records(std::move(r)), model(config), board(config) { clear_reports(); }
+        : config(c), records(std::move(r)), model(config), board(config), metrics(config) { clear_reports(); }
+
+    // Dual mode's directory table is its line table; its region table is separate.
+    std::uint64_t directory_ways() const {
+        return config.mode == Mode::Region ? config.directory_region_ways : config.directory_line_ways;
+    }
+
+    // Empty reports for each set of a table of `slots` slots and `ways` ways.
+    std::vector<SetReport> set_reports(std::uint64_t slots, std::uint64_t ways) const {
+        const auto words = config.replacement == Replacement::RoundRobin ? 1 : (ways + 31) / 32;
+        return std::vector<SetReport>(slots / ways, SetReport(words));
+    }
 
     void clear_reports() {
-        slots.assign(agent_count, std::vector<std::optional<SlotReport>>(config.cache_lines_per_agent));
-        cache_next.assign(agent_count, std::nullopt);
-        // Dual mode's directory table is its line table; its region table is separate.
+        slots.clear();
+        cache_sets.clear();
+        for (std::uint32_t a = 0; a < config.agent_count; ++a) {
+            slots.emplace_back(cache_lines(config, a));
+            cache_sets.push_back(set_reports(cache_lines(config, a), config.cache_ways));
+        }
         entries.assign(config.mode == Mode::Region ? config.directory_region_entries :
                        config.directory_line_entries, std::nullopt);
-        dir_next.reset();
+        dir_sets = set_reports(entries.size(), directory_ways());
         regions.assign(config.mode == Mode::Dual ? config.directory_region_entries : 0, std::nullopt);
-        region_next.reset();
+        region_sets = set_reports(regions.size(), config.directory_region_ways);
         mem_writes.clear();
         probes.clear();
+        forwards.clear();
         counters.clear();
     }
 
@@ -170,6 +307,57 @@ std::string first_byte_difference(const Bytes& rtl, const Bytes& model) {
     return {};
 }
 
+// Records one replacement word of set `set` of a table (`table` names it in
+// messages). Tree bits at or above node ways - 1 must be 0.
+void report_replacement(Run& r, std::vector<SetReport>& sets, std::uint64_t ways, const std::string& table,
+                        unsigned set, unsigned word, unsigned bits) {
+    r.require_pending();
+    const auto where = table + " set " + std::to_string(set);
+    if (set >= sets.size()) throw Failure(where + " out of range");
+    auto& words = sets[set];
+    const auto at = where + " replacement word " + std::to_string(word);
+    if (word >= words.size()) throw Failure(at + " out of range");
+    if (r.config.replacement == Replacement::TreePlru) {
+        const auto nodes = ways - 1;
+        // Node bits that fall in this word; any bit above them must be 0.
+        const auto used = nodes > 32 * std::uint64_t{word} ? nodes - 32 * std::uint64_t{word} : 0;
+        if (used < 32 && (bits >> used) != 0)
+            throw Failure(at + ": bits " + hex(bits) + " set at or above tree node " + std::to_string(nodes));
+    }
+    if (words[word]) throw Failure(at + " reported twice for seq " + std::to_string(r.next));
+    words[word] = bits;
+}
+
+void require_reported(const std::vector<SetReport>& sets, const std::string& table, const std::string& at) {
+    for (std::size_t s = 0; s < sets.size(); ++s)
+        for (std::size_t w = 0; w < sets[s].size(); ++w)
+            if (!sets[s][w])
+                throw Failure(at + table + " set " + std::to_string(s) + " replacement word " + std::to_string(w) +
+                              " not reported");
+}
+
+// The round_robin pointer, or each tree node, of every set.
+void compare_replacement(const Run& r, const std::vector<SetReport>& sets, const ReplacementState& model,
+                         std::uint64_t ways, const std::string& where) {
+    for (std::size_t s = 0; s < sets.size(); ++s) {
+        const auto set = where + "set " + std::to_string(s) + " ";
+        if (r.config.replacement == Replacement::RoundRobin) {
+            if (*sets[s][0] != model.next_way[s])
+                throw Failure(set + "pointer: rtl " + std::to_string(*sets[s][0]) + " model " +
+                              std::to_string(model.next_way[s]));
+            continue;
+        }
+        const auto nodes = static_cast<std::size_t>(ways - 1);
+        for (std::size_t n = 0; n < nodes; ++n) {
+            const bool rtl = (*sets[s][n / 32] >> (n % 32)) & 1u;
+            const bool expected = model.tree[s * nodes + n];
+            if (rtl != expected)
+                throw Failure(set + "tree node " + std::to_string(n) + ": rtl " + std::to_string(rtl) + " model " +
+                              std::to_string(expected));
+        }
+    }
+}
+
 void compare(Run& r, const TraceRecord& record, const StepResult& step, const ModelSnapshot& snap) {
     const std::string at = "seq " + std::to_string(record.seq) + " ";
     const auto& c = r.config;
@@ -194,7 +382,20 @@ void compare(Run& r, const TraceRecord& record, const StepResult& step, const Mo
                           (model_probes[k].scope == 1 ? "region" : "line"));
     }
 
-    for (std::uint32_t a = 0; a < agent_count; ++a) {
+    // Forwards next: a dirty line that went through memory instead of FwdData,
+    // or the reverse, can leave the same stable state. The model's event has
+    // no dirty flag: a forward answers a GetM (dirty) exactly when the record
+    // is a WRITE, and a GetS (clean) otherwise.
+    std::vector<ForwardReport> model_forwards;
+    for (const auto& e : step.events)
+        if (e.kind == EventKind::FwdData)
+            model_forwards.push_back({e.agent, e.transaction->requester, e.line, record.op == Op::Write});
+    for (std::size_t k = 0; k < std::max(r.forwards.size(), model_forwards.size()); ++k)
+        if (k >= r.forwards.size() || k >= model_forwards.size() || !(r.forwards[k] == model_forwards[k]))
+            throw Failure(at + "FwdData " + std::to_string(k) + ": rtl " + describe(r.forwards, k) + " model " +
+                          describe(model_forwards, k));
+
+    for (std::uint32_t a = 0; a < c.agent_count; ++a) {
         const auto& cache = snap.caches[a];
         for (std::size_t s = 0; s < cache.slots.size(); ++s) {
             const auto& m = cache.slots[s];
@@ -211,9 +412,8 @@ void compare(Run& r, const TraceRecord& record, const StepResult& step, const Mo
             const auto diff = first_byte_difference(x.data, m.data);
             if (!diff.empty()) throw Failure(where + "data " + diff);
         }
-        if (*r.cache_next[a] != cache.next_slot)
-            throw Failure(at + "cache " + std::to_string(a) + " pointer: rtl " +
-                          std::to_string(*r.cache_next[a]) + " model " + std::to_string(cache.next_slot));
+        compare_replacement(r, r.cache_sets[a], cache.replacement, c.cache_ways,
+                            at + "cache " + std::to_string(a) + " ");
     }
 
     for (std::size_t s = 0; s < snap.directory.size(); ++s) {
@@ -229,9 +429,7 @@ void compare(Run& r, const TraceRecord& record, const StepResult& step, const Mo
             throw Failure(where + "state: rtl " + dir_state(x.state) + " model " + dir_state(state));
         if (x.mask != m.mask) throw Failure(where + "mask: rtl " + hex(x.mask) + " model " + hex(m.mask));
     }
-    if (*r.dir_next != snap.directory_next_slot)
-        throw Failure(at + "directory pointer: rtl " + std::to_string(*r.dir_next) + " model " +
-                      std::to_string(snap.directory_next_slot));
+    compare_replacement(r, r.dir_sets, snap.directory_replacement, r.directory_ways(), at + "directory ");
 
     if (c.mode == Mode::Dual) {
         for (std::size_t s = 0; s < snap.dual_regions.size(); ++s) {
@@ -253,9 +451,8 @@ void compare(Run& r, const TraceRecord& record, const StepResult& step, const Mo
                                   std::to_string(rtl) + " model " + std::to_string(m.presence[i]));
             }
         }
-        if (*r.region_next != snap.dual_region_next_slot)
-            throw Failure(at + "region pointer: rtl " + std::to_string(*r.region_next) + " model " +
-                          std::to_string(snap.dual_region_next_slot));
+        compare_replacement(r, r.region_sets, snap.dual_region_replacement, c.directory_region_ways,
+                            at + "region ");
     }
 
     // MemWrite order is observable: each probe's dirty lines are streamed in
@@ -278,9 +475,14 @@ void compare(Run& r, const TraceRecord& record, const StepResult& step, const Mo
         if (!diff.empty()) throw Failure(at + "memory line " + hex(w.first) + " data " + diff);
     }
 
-    // Cumulative counters through this record.
-    for (const auto& m : counter_values(r.metrics.counters())) {
-        const auto rtl = r.counters.at(m.first);
+    // Cumulative counters through this record: every diagnostics_v4 counter,
+    // the byte counts and link totals derived from the RTL's message counts.
+    const auto rtl_counts = with_traffic_bytes(c, r.counters, at);
+    auto model_counts = counter_values(r.metrics.counters());
+    const auto v4 = v4_counter_values(r.metrics.v4_counters());
+    model_counts.insert(model_counts.end(), v4.begin(), v4.end());
+    for (const auto& m : model_counts) {
+        const auto rtl = rtl_counts.at(m.first);
         if (rtl != m.second)
             throw Failure(at + "counter " + m.first + ": rtl " + std::to_string(rtl) + " model " +
                           std::to_string(m.second));
@@ -298,8 +500,7 @@ int dgc_open(const char* config_path, const char* trace_path, unsigned int* reco
     return guarded("dgc_open", [&] {
         if (!config_path || !trace_path || !record_count) throw Failure("null argument");
         const auto config = parse_file(config_path, [](std::istream& in) { return parse_config(in); });
-        if (config.mode == Mode::Software)
-            throw InputError("DPI adapter supports only line, region and dual modes");
+        validate_rtl_subset(config);
         auto records = parse_file(trace_path, [&](std::istream& in) { return parse_trace(in, config); });
         if (records.size() > std::numeric_limits<unsigned int>::max()) throw InputError("trace too long");
         const auto count = static_cast<unsigned int>(records.size());
@@ -318,10 +519,18 @@ int dgc_config_field(const char* name, unsigned long long* value) {
         const std::map<std::string, std::uint64_t> fields{
             {"mode", static_cast<std::uint64_t>(c.mode)},
             {"memory_bytes", c.memory_bytes}, {"line_bytes", c.line_bytes},
-            {"region_lines", c.region_lines}, {"cache_lines_per_agent", c.cache_lines_per_agent},
+            {"region_lines", c.region_lines}, {"agent_count", c.agent_count},
+            {"cpu_agents", c.cpu_agents}, {"cpu_cache_lines", c.cpu_cache_lines},
+            {"accel_cache_lines", c.accel_cache_lines}, {"cache_ways", c.cache_ways},
             {"directory_line_entries", c.directory_line_entries},
+            {"directory_line_ways", c.directory_line_ways},
             {"directory_region_entries", c.directory_region_entries},
-            {"read_grant", static_cast<std::uint64_t>(c.read_grant)}, {"seed", c.seed}};
+            {"directory_region_ways", c.directory_region_ways},
+            {"replacement", static_cast<std::uint64_t>(c.replacement)},
+            {"read_grant", static_cast<std::uint64_t>(c.read_grant)},
+            {"dirty_transfer", static_cast<std::uint64_t>(c.dirty_transfer)},
+            {"upgrade_grant", static_cast<std::uint64_t>(c.upgrade_grant)},
+            {"clean_eviction", static_cast<std::uint64_t>(c.clean_eviction)}, {"seed", c.seed}};
         const auto found = fields.find(name);
         if (found == fields.end()) throw Failure(std::string("unknown config field ") + name);
         *value = found->second;
@@ -364,7 +573,7 @@ int dgc_probe(unsigned int agent, unsigned long long line, unsigned int invalida
     return guarded("dgc_probe", [&] {
         auto& r = current();
         r.require_pending();
-        if (agent >= agent_count) throw Failure("probe to agent " + std::to_string(agent) + " out of range");
+        if (agent >= r.config.agent_count) throw Failure("probe to agent " + std::to_string(agent) + " out of range");
         if (line % r.config.line_bytes != 0 || line >= r.config.memory_bytes)
             throw Failure("probe line " + hex(line) + " is not an aligned line address in memory");
         if (invalidate > 1) throw Failure("probe invalidate " + std::to_string(invalidate) + " is not 0 or 1");
@@ -376,13 +585,27 @@ int dgc_probe(unsigned int agent, unsigned long long line, unsigned int invalida
     });
 }
 
+int dgc_fwd_data(unsigned int holder, unsigned int requester, unsigned long long line, unsigned int dirty) {
+    return guarded("dgc_fwd_data", [&] {
+        auto& r = current();
+        r.require_pending();
+        if (holder >= r.config.agent_count || requester >= r.config.agent_count || holder == requester)
+            throw Failure("FwdData from agent " + std::to_string(holder) + " to agent " +
+                          std::to_string(requester) + " out of range");
+        if (line % r.config.line_bytes != 0 || line >= r.config.memory_bytes)
+            throw Failure("FwdData line " + hex(line) + " is not an aligned line address in memory");
+        if (dirty > 1) throw Failure("FwdData dirty " + std::to_string(dirty) + " is not 0 or 1");
+        r.forwards.push_back({holder, requester, line, dirty == 1});
+    });
+}
+
 int dgc_cache_slot(unsigned int agent, unsigned int slot, unsigned int state, unsigned int dirty,
                    unsigned long long line, const dgc_word_t* data, unsigned int nbytes) {
     return guarded("dgc_cache_slot", [&] {
         auto& r = current();
         r.require_pending();
         const auto where = "cache " + std::to_string(agent) + " slot " + std::to_string(slot);
-        if (agent >= agent_count || slot >= r.config.cache_lines_per_agent)
+        if (agent >= r.config.agent_count || slot >= cache_lines(r.config, agent))
             throw Failure(where + " out of range");
         if (state > static_cast<unsigned>(CacheState::M) || dirty > 1)
             throw Failure(where + ": invalid state " + std::to_string(state) + " or dirty " +
@@ -393,15 +616,12 @@ int dgc_cache_slot(unsigned int agent, unsigned int slot, unsigned int state, un
     });
 }
 
-int dgc_cache_pointer(unsigned int agent, unsigned int next) {
-    return guarded("dgc_cache_pointer", [&] {
+int dgc_cache_replacement(unsigned int agent, unsigned int set, unsigned int word, unsigned int bits) {
+    return guarded("dgc_cache_replacement", [&] {
         auto& r = current();
-        r.require_pending();
-        if (agent >= agent_count) throw Failure("agent " + std::to_string(agent) + " out of range");
-        if (r.cache_next[agent])
-            throw Failure("cache " + std::to_string(agent) + " pointer reported twice for seq " +
-                          std::to_string(r.next));
-        r.cache_next[agent] = next;
+        if (agent >= r.config.agent_count) throw Failure("agent " + std::to_string(agent) + " out of range");
+        report_replacement(r, r.cache_sets[agent], r.config.cache_ways, "cache " + std::to_string(agent), set,
+                           word, bits);
     });
 }
 
@@ -413,7 +633,7 @@ int dgc_dir_entry(unsigned int slot, unsigned int valid, unsigned long long line
         const auto where = "directory slot " + std::to_string(slot);
         if (slot >= r.entries.size()) throw Failure(where + " out of range");
         if (valid > 1 || state > static_cast<unsigned>(DirectoryState::M) ||
-            mask >= (1u << agent_count))
+            mask >= (1u << r.config.agent_count))
             throw Failure(where + ": invalid valid " + std::to_string(valid) + ", state " +
                           std::to_string(state) + " or mask " + hex(mask));
         if (r.entries[slot]) throw Failure(where + " reported twice for seq " + std::to_string(r.next));
@@ -421,12 +641,10 @@ int dgc_dir_entry(unsigned int slot, unsigned int valid, unsigned long long line
     });
 }
 
-int dgc_dir_pointer(unsigned int next) {
-    return guarded("dgc_dir_pointer", [&] {
+int dgc_dir_replacement(unsigned int set, unsigned int word, unsigned int bits) {
+    return guarded("dgc_dir_replacement", [&] {
         auto& r = current();
-        r.require_pending();
-        if (r.dir_next) throw Failure("directory pointer reported twice for seq " + std::to_string(r.next));
-        r.dir_next = next;
+        report_replacement(r, r.dir_sets, r.directory_ways(), "directory", set, word, bits);
     });
 }
 
@@ -436,7 +654,7 @@ int dgc_region_entry(unsigned int slot, unsigned int valid, unsigned long long b
         r.require_pending();
         const auto where = "region slot " + std::to_string(slot);
         if (slot >= r.regions.size()) throw Failure(where + " out of range");
-        if (valid > 1 || owner >= agent_count)
+        if (valid > 1 || owner >= r.config.agent_count)
             throw Failure(where + ": invalid valid " + std::to_string(valid) + " or owner " +
                           std::to_string(owner));
         if (r.regions[slot]) throw Failure(where + " reported twice for seq " + std::to_string(r.next));
@@ -463,14 +681,11 @@ int dgc_region_presence(unsigned int slot, unsigned int word, unsigned int bits)
     });
 }
 
-int dgc_region_pointer(unsigned int next) {
-    return guarded("dgc_region_pointer", [&] {
+int dgc_region_replacement(unsigned int set, unsigned int word, unsigned int bits) {
+    return guarded("dgc_region_replacement", [&] {
         auto& r = current();
-        r.require_pending();
-        if (r.regions.empty()) throw Failure("region pointer reported outside dual mode");
-        if (r.region_next)
-            throw Failure("region pointer reported twice for seq " + std::to_string(r.next));
-        r.region_next = next;
+        if (r.regions.empty()) throw Failure("region replacement reported outside dual mode");
+        report_replacement(r, r.region_sets, r.config.directory_region_ways, "region", set, word, bits);
     });
 }
 
@@ -481,16 +696,16 @@ int dgc_complete(unsigned int seq, unsigned long long rdata) {
         if (seq != r.next)
             throw Failure("expected seq " + std::to_string(r.next) + ", got " + std::to_string(seq));
         const std::string at = "seq " + std::to_string(seq) + " ";
-        for (std::uint32_t a = 0; a < agent_count; ++a) {
+        for (std::uint32_t a = 0; a < r.config.agent_count; ++a) {
             for (std::size_t s = 0; s < r.slots[a].size(); ++s)
                 if (!r.slots[a][s])
                     throw Failure(at + "cache " + std::to_string(a) + " slot " + std::to_string(s) +
                                   " not reported");
-            if (!r.cache_next[a]) throw Failure(at + "cache " + std::to_string(a) + " pointer not reported");
+            require_reported(r.cache_sets[a], "cache " + std::to_string(a), at);
         }
         for (std::size_t s = 0; s < r.entries.size(); ++s)
             if (!r.entries[s]) throw Failure(at + "directory slot " + std::to_string(s) + " not reported");
-        if (!r.dir_next) throw Failure(at + "directory pointer not reported");
+        require_reported(r.dir_sets, "directory", at);
         for (std::size_t s = 0; s < r.regions.size(); ++s) {
             if (!r.regions[s]) throw Failure(at + "region slot " + std::to_string(s) + " not reported");
             for (std::size_t w = 0; w < r.regions[s]->presence.size(); ++w)
@@ -498,9 +713,9 @@ int dgc_complete(unsigned int seq, unsigned long long rdata) {
                     throw Failure(at + "region slot " + std::to_string(s) + " presence word " +
                                   std::to_string(w) + " not reported");
         }
-        if (!r.regions.empty() && !r.region_next) throw Failure(at + "region pointer not reported");
-        for (const auto& m : counter_values(Counters{}))
-            if (!r.counters.count(m.first)) throw Failure(at + "counter " + m.first + " not reported");
+        require_reported(r.region_sets, "region", at);
+        for (const auto& name : reported_counters())
+            if (!r.counters.count(name)) throw Failure(at + "counter " + name + " not reported");
 
         const auto& record = r.records[r.next];
         StepResult step;
@@ -532,9 +747,7 @@ int dgc_counter(const char* name, unsigned long long value) {
         auto& r = current();
         r.require_pending();
         if (!name) throw Failure("null argument");
-        bool known = false;
-        for (const auto& c : counter_values(Counters{})) known = known || c.first == name;
-        if (!known) throw Failure(std::string("unknown counter ") + name);
+        if (!reported_counters().count(name)) throw Failure(std::string("unknown counter ") + name);
         if (!r.counters.emplace(name, value).second)
             throw Failure(std::string("counter ") + name + " reported twice for seq " + std::to_string(r.next));
     });
@@ -550,7 +763,8 @@ int dgc_finish(unsigned long long fairness_bound_cycles, unsigned long long watc
                           " records complete");
         // Every record, counters included, has been compared, and
         // require_pending refuses reports once every record is complete.
-        const ReplayResult result{r.metrics.counters(), r.records.size(), r.model.snapshot()};
+        const ReplayResult result{r.metrics.counters(), r.metrics.v4_counters(), r.records.size(),
+                                  r.model.snapshot()};
         const RtlRun rtl{fairness_bound_cycles, watchdog_cycles, simulation_seed};
         std::ostringstream json;
         write_result_json(json, r.config, result, &rtl);

@@ -1,4 +1,4 @@
-# Needs configs/workloads-small.yml. 256 weight lines (4x one cache) stream
+# Needs configs/workloads/workloads-small.yml. 256 weight lines (4x one cache) stream
 # every step; the KV cache grows from 16 to 32 four-line entries.
 pattern: llm_decode
 max_records: 1000000

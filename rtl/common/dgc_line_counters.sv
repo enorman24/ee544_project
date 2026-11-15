@@ -1,22 +1,50 @@
-// Shared diagnostic counters (docs/metrics.md, diagnostics_v3), counted from
-// the shared controllers' measurement events at
-// accepted handshakes. Names follow the result JSON; the testbench reports
+// Shared diagnostic counters (docs/metrics.md, diagnostics_v4), counted from
+// the shared controllers' measurement events and the messages accepted on the
+// directory's channels and on the caches' FwdData outputs, which cross no
+// directory port. Names follow the result JSON; the testbench reports
 // them through DPI after every record and they must equal the model's.
 // Each table counts under its own names, so line and region mode (one table)
 // leave the other table's counters 0. The split counters and split_replacement
-// members stay 0 outside dual mode.
+// members stay 0 outside dual mode. messages_q counts every message by opcode
+// and cause; the DPI derives the byte counts and link totals from it.
 //
-// A probe message carries no cause. Under global serialization the directory
-// sends one probe at a time and the cache invalidates before its ProbeDone,
-// so dir_ev.cause in the same cycle gives an invalidation's cause. Not a
-// protocol mechanism: only a measurement pairing.
+// A message carries no cause. Under global serialization one transaction is
+// active, so dir_ev.cause in the same cycle gives the cause of every message
+// accepted then, and of a probe's invalidations, which the cache makes before
+// its ProbeDone. Not a protocol mechanism: only a measurement pairing.
 module dgc_line_counters
   import dgc_pkg::*;
 (
-  input logic      clk_i,
-  input logic      rst_ni,
-  input cache_ev_t cache_ev_i[AGENTS],
-  input dir_ev_t   dir_ev_i
+  input logic                   clk_i,
+  input logic                   rst_ni,
+  input cache_ev_t              cache_ev_i      [AGENTS],
+  input dir_ev_t                dir_ev_i,
+  // The directory's channels, observed for message counts.
+  input logic      [AGENTS-1:0] req_valid_i,
+  input logic      [AGENTS-1:0] req_ready_i,
+  input req_t                   req_i           [AGENTS],
+  input logic      [AGENTS-1:0] grant_valid_i,
+  input logic      [AGENTS-1:0] grant_ready_i,
+  input grant_t                 grant_i         [AGENTS],
+  input logic      [AGENTS-1:0] probe_valid_i,
+  input logic      [AGENTS-1:0] probe_ready_i,
+  input probe_t                 probe_i         [AGENTS],
+  input logic      [AGENTS-1:0] presp_valid_i,
+  input logic      [AGENTS-1:0] presp_ready_i,
+  input presp_t                 presp_i         [AGENTS],
+  // Each cache's FwdData output; the message has one type, so no payload.
+  input logic      [AGENTS-1:0] fwd_valid_i,
+  input logic      [AGENTS-1:0] fwd_ready_i,
+  input logic      [AGENTS-1:0] commit_valid_i,
+  input logic      [AGENTS-1:0] commit_ready_i,
+  input logic      [AGENTS-1:0] cack_valid_i,
+  input logic      [AGENTS-1:0] cack_ready_i,
+  input logic                   mem_req_valid_i,
+  input logic                   mem_req_ready_i,
+  input mem_req_t               mem_req_i,
+  input logic                   mem_resp_valid_i,
+  input logic                   mem_resp_ready_i,
+  input mem_resp_t              mem_resp_i
 );
   typedef struct packed {
     logic [63:0] read_ops;
@@ -47,9 +75,13 @@ module dgc_line_counters
     logic [63:0] peak_region_entries_live;
     logic [63:0] split_line_allocations;
     logic [63:0] split_owner_transfers;
+    logic [63:0] forwarded_lines;
+    logic [63:0] permission_only_grants;
+    logic [63:0] empty_probe_targets;
   } counters_t;
 
   counters_t cnt_d, cnt_q;
+  logic [63:0] messages_d[MSGS][CAUSES], messages_q[MSGS][CAUSES];
   logic [63:0] line_entries_live_d, line_entries_live_q;
   logic [63:0] region_entries_live_d, region_entries_live_q;
 
@@ -85,14 +117,14 @@ module dgc_line_counters
       cnt_d.cache_permission_misses += cache_ev_i[a].perm_miss;
       cnt_d.downgraded_lines += cache_ev_i[a].downgrade;
       cnt_d.invalidated_cache_replacement += cache_ev_i[a].inval_release;
+      cnt_d.empty_probe_targets += cache_ev_i[a].empty_probe;
+      cnt_d.forwarded_lines += fwd_valid_i[a] && fwd_ready_i[a];
+      // The GrantM that answers an Upgrade carries no data.
+      cnt_d.permission_only_grants += grant_valid_i[a] && grant_ready_i[a] &&
+                                      grant_i[a].op == GRANT_M && !grant_i[a].has_data;
+      // A release sends no probe, so its arm never counts.
       unique case (dir_ev_i.cause)
-        CAUSE_DIRECTORY_REPLACEMENT: begin
-          cnt_d.invalidated_directory_replacement += cache_ev_i[a].inval_probe;
-        end
-        CAUSE_SPLIT_REPLACEMENT: begin
-          cnt_d.invalidated_split_replacement += cache_ev_i[a].inval_probe;
-        end
-        default: begin
+        CAUSE_COHERENCE: begin
           cnt_d.invalidated_coherence += cache_ev_i[a].inval_probe;
           // Only region mode probes beyond the demand's line; dual probes per line.
           if (REGION_MODE && cache_ev_i[a].affected_line != dir_ev_i.target_line) begin
@@ -100,6 +132,16 @@ module dgc_line_counters
             cnt_d.collateral_downgraded_lines += cache_ev_i[a].downgrade;
           end
         end
+        CAUSE_CACHE_REPLACEMENT: begin
+          cnt_d.invalidated_cache_replacement += cache_ev_i[a].inval_probe;
+        end
+        CAUSE_DIRECTORY_REPLACEMENT: begin
+          cnt_d.invalidated_directory_replacement += cache_ev_i[a].inval_probe;
+        end
+        CAUSE_SPLIT_REPLACEMENT: begin
+          cnt_d.invalidated_split_replacement += cache_ev_i[a].inval_probe;
+        end
+        default: ;
       endcase
     end
     cnt_d.directory_demand_lookups += dir_ev_i.demand_lookup;
@@ -108,23 +150,86 @@ module dgc_line_counters
     cnt_d.memory_line_writes += dir_ev_i.mem_write;
     cnt_d.dirty_writeback_cache_replacement += dir_ev_i.wb_put;
     unique case (dir_ev_i.cause)
+      CAUSE_COHERENCE: cnt_d.dirty_writeback_coherence += dir_ev_i.wb_probe;
+      CAUSE_CACHE_REPLACEMENT: cnt_d.dirty_writeback_cache_replacement += dir_ev_i.wb_probe;
       CAUSE_DIRECTORY_REPLACEMENT: begin
         cnt_d.dirty_writeback_directory_replacement += dir_ev_i.wb_probe;
       end
-      CAUSE_SPLIT_REPLACEMENT: begin
-        cnt_d.dirty_writeback_split_replacement += dir_ev_i.wb_probe;
-      end
-      default: cnt_d.dirty_writeback_coherence += dir_ev_i.wb_probe;
+      CAUSE_SPLIT_REPLACEMENT: cnt_d.dirty_writeback_split_replacement += dir_ev_i.wb_probe;
+      default: ;
     endcase
+  end
+
+  // Messages by opcode and cause, one per accepted handshake.
+  always_comb begin
+    messages_d = messages_q;
+    for (int a = 0; a < AGENTS; a++) begin
+      if (req_valid_i[a] && req_ready_i[a]) begin
+        unique case (req_i[a].op)
+          GET_S: messages_d[MSG_GET_S][dir_ev_i.cause] += 64'd1;
+          GET_M: messages_d[MSG_GET_M][dir_ev_i.cause] += 64'd1;
+          PUT_S: messages_d[MSG_PUT_S][dir_ev_i.cause] += 64'd1;
+          PUT_M: messages_d[MSG_PUT_M][dir_ev_i.cause] += 64'd1;
+          UPGRADE: messages_d[MSG_UPGRADE][dir_ev_i.cause] += 64'd1;
+          default: ;
+        endcase
+      end
+      if (grant_valid_i[a] && grant_ready_i[a]) begin
+        unique case (grant_i[a].op)
+          GRANT_S: messages_d[MSG_GRANT_S][dir_ev_i.cause] += 64'd1;
+          GRANT_M: messages_d[MSG_GRANT_M][dir_ev_i.cause] += 64'd1;
+          RELEASE_ACK: messages_d[MSG_RELEASE_ACK][dir_ev_i.cause] += 64'd1;
+          default: ;
+        endcase
+      end
+      if (probe_valid_i[a] && probe_ready_i[a]) begin
+        unique case (probe_i[a].op)
+          PROBE_S: messages_d[MSG_PROBE_S][dir_ev_i.cause] += 64'd1;
+          PROBE_I: messages_d[MSG_PROBE_I][dir_ev_i.cause] += 64'd1;
+          default: ;
+        endcase
+      end
+      if (presp_valid_i[a] && presp_ready_i[a]) begin
+        unique case (presp_i[a].op)
+          PROBE_DATA: messages_d[MSG_PROBE_DATA][dir_ev_i.cause] += 64'd1;
+          PROBE_DONE: messages_d[MSG_PROBE_DONE][dir_ev_i.cause] += 64'd1;
+          default: ;
+        endcase
+      end
+      // Only a demand's own probe forwards, so the cause is always coherence.
+      if (fwd_valid_i[a] && fwd_ready_i[a]) messages_d[MSG_FWD_DATA][dir_ev_i.cause] += 64'd1;
+      if (commit_valid_i[a] && commit_ready_i[a]) messages_d[MSG_COMMIT][dir_ev_i.cause] += 64'd1;
+      if (cack_valid_i[a] && cack_ready_i[a]) messages_d[MSG_COMMIT_ACK][dir_ev_i.cause] += 64'd1;
+    end
+    if (mem_req_valid_i && mem_req_ready_i) begin
+      unique case (mem_req_i.op)
+        MEM_READ: messages_d[MSG_MEM_READ][dir_ev_i.cause] += 64'd1;
+        MEM_WRITE: messages_d[MSG_MEM_WRITE][dir_ev_i.cause] += 64'd1;
+        default: ;
+      endcase
+    end
+    if (mem_resp_valid_i && mem_resp_ready_i) begin
+      unique case (mem_resp_i.op)
+        MEM_DATA: messages_d[MSG_MEM_DATA][dir_ev_i.cause] += 64'd1;
+        MEM_ACK: messages_d[MSG_MEM_ACK][dir_ev_i.cause] += 64'd1;
+        default: ;
+      endcase
+    end
   end
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       cnt_q <= '0;
+      for (int m = 0; m < MSGS; m++) begin
+        for (int c = 0; c < CAUSES; c++) begin
+          messages_q[m][c] <= '0;
+        end
+      end
       line_entries_live_q <= '0;
       region_entries_live_q <= '0;
     end else begin
       cnt_q <= cnt_d;
+      messages_q <= messages_d;
       line_entries_live_q <= line_entries_live_d;
       region_entries_live_q <= region_entries_live_d;
     end

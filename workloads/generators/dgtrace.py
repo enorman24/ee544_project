@@ -8,7 +8,6 @@ memory bounds, and the handoff rules described below.
 
 import random
 
-AGENT_COUNT = 2  # fixed by the protocol: CPU 0, accelerator 1
 ACCESS_SIZES = (1, 2, 4, 8)
 
 
@@ -28,6 +27,28 @@ def rng_stream(seed, index):
 
 def is_pow2(n):
     return n > 0 and n & (n - 1) == 0
+
+
+def block_owner(index, count, parts):
+    """Which of `parts` agents owns element `index` of `count` when each owns one
+    contiguous, nearly equal block (agent 0 first)."""
+    return index * parts // count
+
+
+def block_range(part, count, parts):
+    """The elements 0..count-1 that `block_owner` gives to agent `part`."""
+    return range(-(-part * count // parts), -(-(part + 1) * count // parts))
+
+
+def require_accelerators(b, pattern):
+    if not b.accels:
+        raise GenerationError(f"pattern {pattern} needs an accelerator, but cpu_agents "
+                              f"{len(b.cpus)} equals agent_count")
+
+
+def indexed_name(name, index, count):
+    """Buffer name for member `index` of `count`; a lone member keeps the plain name."""
+    return name if count == 1 else f"{name}{index}"
 
 
 class Layout:
@@ -59,10 +80,15 @@ class TraceBuilder:
 
     Patterns call read/write/handoff; values come from the builder so patterns
     never handle data. Shadow memory starts at zero, matching
-    `initial_memory: zero`.
+    `initial_memory: zero`. Agents 0..cpu_agents-1 are CPUs and the rest
+    accelerators, as in the run configuration; patterns choose what each does.
     """
 
-    def __init__(self, line_bytes, memory_bytes, max_records, value_rng):
+    def __init__(self, line_bytes, memory_bytes, max_records, value_rng,
+                 agent_count=2, cpu_agents=1):
+        self.agent_count = agent_count
+        self.cpus = tuple(range(cpu_agents))
+        self.accels = tuple(range(cpu_agents, agent_count))
         self.line_bytes = line_bytes
         self.memory_bytes = memory_bytes
         self.max_records = max_records
@@ -74,15 +100,15 @@ class TraceBuilder:
         self.write_gen = {}          # line address -> count of writes to it
         self.synced = {}             # (agent, line) -> write_gen seen via HANDOFF
         self.unpublished = set()     # (agent, line) written, no HANDOFF by that agent since
-        self.touched = [set() for _ in range(AGENT_COUNT)]  # lines each agent READs or WRITEs
+        self.touched = [set() for _ in range(agent_count)]  # lines each agent READs or WRITEs
 
     # Check operations before adding them to the trace.
     def _line(self, addr):
         return addr - addr % self.line_bytes
 
     def _check_agent(self, agent):
-        if not 0 <= agent < AGENT_COUNT:
-            raise GenerationError(f"agent {agent} outside 0..{AGENT_COUNT - 1}")
+        if not 0 <= agent < self.agent_count:
+            raise GenerationError(f"agent {agent} outside 0..{self.agent_count - 1}")
 
     def _check_access(self, agent, addr, size):
         self._check_agent(agent)
@@ -113,6 +139,31 @@ class TraceBuilder:
     def round_to_lines(self, nbytes):
         """`nbytes` rounded up to whole lines, the size of a HANDOFF covering them."""
         return -(-nbytes // self.line_bytes) * self.line_bytes
+
+    def partition(self, base, nbytes, parts):
+        """Split `nbytes` at `base` into `parts` (start, length) slices of whole lines.
+
+        Slice i belongs to agent i of a group. Lengths differ by at most one
+        line, longer slices first; a slice is empty (length 0) when there are
+        fewer lines than parts.
+        """
+        lines, extra = divmod(nbytes // self.line_bytes, parts)
+        slices, start = [], base
+        for i in range(parts):
+            length = (lines + (i < extra)) * self.line_bytes
+            slices.append((start, length))
+            start += length
+        return slices
+
+    def acquire(self, agent, addr):
+        """Before `agent` touches the line of `addr`: if another agent wrote it last
+        and has not handed that write over to `agent`, hand it over now, as a lock
+        release/acquire would."""
+        line = self._line(addr)
+        writer = self.last_writer.get(line)
+        if writer is not None and writer != agent and \
+                self.synced.get((agent, line)) != self.write_gen[line]:
+            self.handoff(writer, agent, line, self.line_bytes)
 
     # -- shadow memory ---------------------------------------------------
     def peek(self, addr, size):
@@ -183,34 +234,73 @@ class TraceBuilder:
                 self.synced[(consumer, line)] = self.write_gen[line]
         self._emit("HANDOFF", f"{producer} HANDOFF 0x{addr:x} {size} - {consumer}")
 
+    def agents_of_line(self):
+        """Map from each touched line to the set of agents that touched it."""
+        agents_of_line = {}
+        for agent, lines in enumerate(self.touched):
+            for line in lines:
+                agents_of_line.setdefault(line, set()).add(agent)
+        return agents_of_line
+
     def statistics(self, region_lines):
         """Footprint of the READ and WRITE records (HANDOFFs excluded).
 
         Regions group `region_lines` consecutive lines, so the region fields
         depend on that run-configuration value, which the trace itself does not.
-        "Shared region, no shared line" is where region mode false-invalidates:
-        both agents use the region but never the same line.
+        "Both" means two or more agents. "Shared region, no shared line" is where
+        region mode false-invalidates: several agents use the region but no line
+        in it is used by more than one.
         """
-        both_lines = self.touched[0] & self.touched[1]
-        lines_per_region = {}
-        for line in self.touched[0] | self.touched[1]:
-            region = line // (self.line_bytes * region_lines)
+        region_bytes = self.line_bytes * region_lines
+        agents_of_line = self.agents_of_line()
+        lines_per_region, agents_of_region, regions_with_shared_line = {}, {}, set()
+        for line, agents in agents_of_line.items():
+            region = line // region_bytes
             lines_per_region[region] = lines_per_region.get(region, 0) + 1
-        regions = [{line // (self.line_bytes * region_lines) for line in lines}
-                   for lines in self.touched]
-        regions_both = regions[0] & regions[1]
-        regions_with_shared_line = {line // (self.line_bytes * region_lines) for line in both_lines}
-        total_lines = sum(lines_per_region.values())
+            agents_of_region.setdefault(region, set()).update(agents)
+            if len(agents) > 1:
+                regions_with_shared_line.add(region)
+        regions_both = {r for r, agents in agents_of_region.items() if len(agents) > 1}
+        total_lines = len(agents_of_line)
         return {
             "region_lines": region_lines,
             "lines_touched": total_lines,
             "lines_touched_by_agent": [len(t) for t in self.touched],
-            "lines_touched_by_both": len(both_lines),
+            "lines_touched_by_both": sum(len(a) > 1 for a in agents_of_line.values()),
             "regions_touched": len(lines_per_region),
             "regions_touched_by_both": len(regions_both),
             "regions_touched_by_both_without_shared_line": len(regions_both - regions_with_shared_line),
             "mean_lines_per_region": total_lines / len(lines_per_region) if lines_per_region else 0.0,
             "max_lines_per_region": max(lines_per_region.values(), default=0),
+        }
+
+    def agent_statistics(self, region_lines):
+        """How many agents touch each line and region, for runs with more than two agents.
+
+        The `*_by_agent_count` lists have `agent_count` entries; entry i is the
+        number of lines (regions) touched by exactly i + 1 agents.
+        """
+        region_bytes = self.line_bytes * region_lines
+        agents_of_line, agents_of_region = self.agents_of_line(), {}
+        for line, agents in agents_of_line.items():
+            agents_of_region.setdefault(line // region_bytes, set()).update(agents)
+
+        def by_count(groups):
+            counts = [0] * self.agent_count
+            for agents in groups.values():
+                counts[len(agents) - 1] += 1
+            return counts
+
+        lines_by_count, regions_by_count = by_count(agents_of_line), by_count(agents_of_region)
+        return {
+            "agent_count": self.agent_count,
+            "cpu_agents": len(self.cpus),
+            "regions_touched_by_agent": [
+                len({line // region_bytes for line in lines}) for lines in self.touched],
+            "lines_touched_by_agent_count": lines_by_count,
+            "regions_touched_by_agent_count": regions_by_count,
+            "lines_touched_by_more_than_one_agent": sum(lines_by_count[1:]),
+            "regions_touched_by_more_than_one_agent": sum(regions_by_count[1:]),
         }
 
     def render(self, comments):

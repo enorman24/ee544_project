@@ -2,6 +2,7 @@
 // Parses both complete inputs, replays them through the model in the
 // configuration's mode with the byte scoreboard, and prints one success JSON
 // object only after every record passes. Diagnostics go to stderr: exit 2 for usage, 1 for any other failure.
+#include "dgc/coherence_model.hpp"
 #include "dgc/result.hpp"
 
 #include <fstream>

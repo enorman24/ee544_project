@@ -15,12 +15,21 @@ level's reads more sequential), writes it as the next frontier, and hands it
 back. The search ends when a level discovers nothing; the accelerator then hands
 over the level array and the CPU reads it as the result.
 
+With more agents the CPUs write the arrays in contiguous blocks of elements,
+and CPU 0 seeds the search. The accelerators take contiguous blocks of each
+frontier in turn; each has its own `discovered` queue, which every one of them
+hands to the CPU that handles the level (level number mod the number of CPUs).
+That CPU reads all the queues, sorts their union into the next frontier and
+hands it to every accelerator. Level-array lines are handed from one accelerator
+to another whenever the second reads or writes a line the first wrote last,
+which is how neighbors' marks become visible; CPU 0 reads the final levels.
+
 Queues are word 0 = entry count, then 4-byte vertex ids. A level is stored as
 depth + 1, so zero (unwritten memory) means unvisited and no clearing is needed.
 """
 
 import realdata
-from dgtrace import GenerationError
+from dgtrace import GenerationError, block_owner, block_range, indexed_name, require_accelerators
 
 VERSION = 1
 DESCRIPTION = ("Synthetic BFS access pattern on a real graph: the accelerator expands each "
@@ -29,7 +38,6 @@ DESCRIPTION = ("Synthetic BFS access pattern on a real graph: the accelerator ex
 PARAMS = ("vertices",)
 DATASET = "ca-GrQc"
 
-CPU, ACC = 0, 1
 WORD = 4
 
 
@@ -43,51 +51,75 @@ def run(b, layout, graph):
     ci = layout.alloc("col_idx", b.round_to_lines(WORD * edges))
     level = layout.alloc("level", b.round_to_lines(WORD * n))
     frontier = layout.alloc("frontier", b.round_to_lines(WORD * (n + 1)))
-    discovered = layout.alloc("discovered", b.round_to_lines(WORD * (n + 1)))
+    cpus, accels = b.cpus, b.accels
+    discovered = [layout.alloc(indexed_name("discovered", j, len(accels)),
+                               b.round_to_lines(WORD * (n + 1))) for j in range(len(accels))]
+
+    def write_to(agent, array_base, index, value):
+        b.acquire(agent, array_base + WORD * index)
+        b.write(agent, array_base + WORD * index, WORD, value)
+
+    def write_element(array_base, index, count, value):
+        """The CPU that owns element `index` of `count` writes it."""
+        write_to(cpus[block_owner(index, count, len(cpus))], array_base, index, value)
+
+    def hand_to_accelerators(base, nbytes):
+        for cpu in cpus:
+            for acc in accels:
+                b.handoff(cpu, acc, base, nbytes)
 
     for i, p in enumerate(row_ptr):
-        b.write(CPU, rp + WORD * i, WORD, p)
+        write_element(rp, i, n + 1, p)
     for e, c in enumerate(col_idx):
-        b.write(CPU, ci + WORD * e, WORD, c)
-    b.write(CPU, level, WORD, 1)                    # vertex 0 at depth 0
-    b.write(CPU, frontier, WORD, 1)
-    b.write(CPU, frontier + WORD, WORD, 0)
-    b.handoff(CPU, ACC, rp, b.round_to_lines(WORD * (n + 1)))
-    b.handoff(CPU, ACC, ci, b.round_to_lines(WORD * edges))
-    b.handoff(CPU, ACC, level, b.line_bytes)        # only the first line was written
-    b.handoff(CPU, ACC, frontier, b.line_bytes)
+        write_element(ci, e, edges, c)
+    write_to(cpus[0], level, 0, 1)                  # vertex 0 at depth 0
+    write_to(cpus[0], frontier, 0, 1)
+    write_to(cpus[0], frontier, 1, 0)
+    hand_to_accelerators(rp, b.round_to_lines(WORD * (n + 1)))
+    hand_to_accelerators(ci, b.round_to_lines(WORD * edges))
+    hand_to_accelerators(level, b.line_bytes)       # only the first line was written
+    hand_to_accelerators(frontier, b.line_bytes)
 
     depth = 0
     while True:
-        count = b.read(ACC, frontier, WORD)
-        found = 0
-        for k in range(count):
-            v = b.read(ACC, frontier + WORD * (1 + k), WORD)
-            start = b.read(ACC, rp + WORD * v, WORD)
-            end = b.read(ACC, rp + WORD * (v + 1), WORD)
-            for e in range(start, end):
-                u = b.read(ACC, ci + WORD * e, WORD)
-                if b.read(ACC, level + WORD * u, WORD) == 0:
-                    b.write(ACC, level + WORD * u, WORD, depth + 2)
-                    b.write(ACC, discovered + WORD * (1 + found), WORD, u)
-                    found += 1
-        b.write(ACC, discovered, WORD, found)
-        b.handoff(ACC, CPU, discovered, b.round_to_lines(WORD * (1 + found)))
+        handler = cpus[depth % len(cpus)]
+        counts = []
+        for j, acc in enumerate(accels):
+            count = b.read(acc, frontier, WORD)
+            found = 0
+            for k in block_range(j, count, len(accels)):
+                v = b.read(acc, frontier + WORD * (1 + k), WORD)
+                start = b.read(acc, rp + WORD * v, WORD)
+                end = b.read(acc, rp + WORD * (v + 1), WORD)
+                for e in range(start, end):
+                    u = b.read(acc, ci + WORD * e, WORD)
+                    b.acquire(acc, level + WORD * u)
+                    if b.read(acc, level + WORD * u, WORD) == 0:
+                        write_to(acc, level, u, depth + 2)
+                        write_to(acc, discovered[j], 1 + found, u)
+                        found += 1
+            write_to(acc, discovered[j], 0, found)
+            b.handoff(acc, handler, discovered[j], b.round_to_lines(WORD * (1 + found)))
+            counts.append(found)
 
-        if b.read(CPU, discovered, WORD) == 0:
+        if sum(b.read(handler, d, WORD) for d in discovered) == 0:
             break
-        queue = sorted(b.read(CPU, discovered + WORD * (1 + k), WORD) for k in range(found))
-        b.write(CPU, frontier, WORD, found)
+        queue = sorted(b.read(handler, d + WORD * (1 + k), WORD)
+                       for d, found in zip(discovered, counts) for k in range(found))
+        write_to(handler, frontier, 0, len(queue))
         for k, u in enumerate(queue):
-            b.write(CPU, frontier + WORD * (1 + k), WORD, u)
-        b.handoff(CPU, ACC, frontier, b.round_to_lines(WORD * (1 + found)))
+            write_to(handler, frontier, 1 + k, u)
+        for acc in accels:
+            b.handoff(handler, acc, frontier, b.round_to_lines(WORD * (1 + len(queue))))
         depth += 1
 
-    b.handoff(ACC, CPU, level, b.round_to_lines(WORD * n))
-    return [b.read(CPU, level + WORD * v, WORD) - 1 for v in range(n)]
+    for acc in accels:
+        b.handoff(acc, cpus[0], level, b.round_to_lines(WORD * n))
+    return [b.read(cpus[0], level + WORD * v, WORD) - 1 for v in range(n)]
 
 
 def generate(b, layout, p, seed):
+    require_accelerators(b, "bfs")
     if p["vertices"] < 2:
         raise GenerationError("vertices must be at least 2")
     graph, details = realdata.load_graph(DATASET, p["vertices"])

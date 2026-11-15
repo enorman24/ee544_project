@@ -6,6 +6,11 @@ The CPU writes `data_bytes` once and hands it to the accelerator. Then for
 that pass's reads, the CPU rewrites one element of each of `updates`
 seeded-random lines and hands each updated line to the accelerator.
 
+With more agents, every agent (CPU or accelerator) reads in every pass, taking
+turns in agent order. The CPUs write the data in slices (nearly equal runs of
+lines) and hand each slice to every other agent. CPU j mod (number of CPUs)
+writes the j-th updated line of a pass and hands it to every other agent.
+
 Simplifications: the agents' reads never overlap in time, as in every v1
 trace, and an update writes one element of a line, not the whole line.
 """
@@ -17,9 +22,6 @@ DESCRIPTION = ("Synthetic read sharing: the CPU writes a buffer once, then both 
                "read all of it for several passes, with occasional CPU line updates.")
 PARAMS = ("data_bytes", "passes", "chunk_ops", "update_every", "updates", "access_bytes")
 CHOICE_STREAM = 1  # random stream for updated lines, separate from write values
-
-CPU, ACC = 0, 1
-AGENTS = (CPU, ACC)
 
 
 def generate(b, layout, p, seed):
@@ -38,17 +40,31 @@ def generate(b, layout, p, seed):
     base = layout.alloc("data", p["data_bytes"])
     choose = rng_stream(seed, CHOICE_STREAM)
 
-    for a in range(base, base + p["data_bytes"], size):
-        b.write(CPU, a, size)
-    b.handoff(CPU, ACC, base, p["data_bytes"])
+    agents = range(b.agent_count)
+    cpus = b.cpus
+
+    def hand_to_others(writer, addr, nbytes):
+        for agent in agents:
+            if agent != writer:
+                b.handoff(writer, agent, addr, nbytes)
+
+    slices = b.partition(base, p["data_bytes"], len(cpus))
+    for cpu, (start, length) in zip(cpus, slices):
+        for a in range(start, start + length, size):
+            b.write(cpu, a, size)
+    for cpu, (start, length) in zip(cpus, slices):
+        if length:
+            hand_to_others(cpu, start, length)
 
     for number in range(p["passes"]):
         if p["update_every"] > 0 and number > 0 and number % p["update_every"] == 0:
-            for line_index in choose.sample(range(data_lines), p["updates"]):
+            for j, line_index in enumerate(choose.sample(range(data_lines), p["updates"])):
+                cpu = cpus[j % len(cpus)]
                 addr = base + line_index * line + choose.randrange(line // size) * size
-                b.write(CPU, addr, size)
-                b.handoff(CPU, ACC, base + line_index * line, line)
-        streams = {a: iter(range(base, base + p["data_bytes"], size)) for a in AGENTS}
+                b.acquire(cpu, addr)
+                b.write(cpu, addr, size)
+                hand_to_others(cpu, base + line_index * line, line)
+        streams = {a: iter(range(base, base + p["data_bytes"], size)) for a in agents}
         while streams:
             for agent in list(streams):
                 for _ in range(p["chunk_ops"]):
