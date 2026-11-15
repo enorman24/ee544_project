@@ -74,6 +74,7 @@ class TraceBuilder:
         self.write_gen = {}          # line address -> count of writes to it
         self.synced = {}             # (agent, line) -> write_gen seen via HANDOFF
         self.unpublished = set()     # (agent, line) written, no HANDOFF by that agent since
+        self.touched = [set() for _ in range(AGENT_COUNT)]  # lines each agent READs or WRITEs
 
     # Check operations before adding them to the trace.
     def _line(self, addr):
@@ -109,6 +110,10 @@ class TraceBuilder:
                 f"seq {len(self.records)}: agent {agent} {op} line 0x{line:x} last written by "
                 f"agent {writer} without a covering HANDOFF {writer}->{agent} since that write")
 
+    def round_to_lines(self, nbytes):
+        """`nbytes` rounded up to whole lines, the size of a HANDOFF covering them."""
+        return -(-nbytes // self.line_bytes) * self.line_bytes
+
     # -- shadow memory ---------------------------------------------------
     def peek(self, addr, size):
         return sum(self.memory.get(addr + i, 0) << (8 * i) for i in range(size))
@@ -120,21 +125,34 @@ class TraceBuilder:
     def read(self, agent, addr, size):
         self._check_access(agent, addr, size)
         self._check_synced(agent, addr, "reads")
-        self._emit("READ", f"{agent} READ 0x{addr:x} {size} 0x{self.peek(addr, size):x} -")
+        self.touched[agent].add(self._line(addr))
+        value = self.peek(addr, size)
+        self._emit("READ", f"{agent} READ 0x{addr:x} {size} 0x{value:x} -")
+        return value
 
-    def write(self, agent, addr, size):
+    def write(self, agent, addr, size, value=None):
+        """Write `value` (an unsigned integer that fits `size`), or a random value.
+
+        Random values differ from the bytes they replace, so a copy stale by one
+        write never matches. A caller-chosen value (real data, such as a CSR
+        index or a computed sum) may equal the old bytes, which weakens that
+        guarantee for that write only.
+        """
         self._check_access(agent, addr, size)
         self._check_synced(agent, addr, "writes")
         mask = (1 << (8 * size)) - 1
-        old = self.peek(addr, size)
-        value = self.rng.getrandbits(64) & mask
-        # Differ from the bytes being replaced, so a copy stale by one write
-        # never matches. Older values can recur (1/2^(8*size) per write).
-        while value == old:
+        if value is None:
+            old = self.peek(addr, size)
+            # Older values can recur (1/2^(8*size) per write).
             value = self.rng.getrandbits(64) & mask
+            while value == old:
+                value = self.rng.getrandbits(64) & mask
+        elif not 0 <= value <= mask:
+            raise GenerationError(f"value {value} does not fit {size} bytes")
         for i in range(size):
             self.memory[addr + i] = (value >> (8 * i)) & 0xFF
         line = self._line(addr)
+        self.touched[agent].add(line)
         self.last_writer[line] = agent
         self.write_gen[line] = self.write_gen.get(line, 0) + 1
         self.unpublished.add((agent, line))
@@ -164,6 +182,36 @@ class TraceBuilder:
             if self.last_writer.get(line) == producer:
                 self.synced[(consumer, line)] = self.write_gen[line]
         self._emit("HANDOFF", f"{producer} HANDOFF 0x{addr:x} {size} - {consumer}")
+
+    def statistics(self, region_lines):
+        """Footprint of the READ and WRITE records (HANDOFFs excluded).
+
+        Regions group `region_lines` consecutive lines, so the region fields
+        depend on that run-configuration value, which the trace itself does not.
+        "Shared region, no shared line" is where region mode false-invalidates:
+        both agents use the region but never the same line.
+        """
+        both_lines = self.touched[0] & self.touched[1]
+        lines_per_region = {}
+        for line in self.touched[0] | self.touched[1]:
+            region = line // (self.line_bytes * region_lines)
+            lines_per_region[region] = lines_per_region.get(region, 0) + 1
+        regions = [{line // (self.line_bytes * region_lines) for line in lines}
+                   for lines in self.touched]
+        regions_both = regions[0] & regions[1]
+        regions_with_shared_line = {line // (self.line_bytes * region_lines) for line in both_lines}
+        total_lines = sum(lines_per_region.values())
+        return {
+            "region_lines": region_lines,
+            "lines_touched": total_lines,
+            "lines_touched_by_agent": [len(t) for t in self.touched],
+            "lines_touched_by_both": len(both_lines),
+            "regions_touched": len(lines_per_region),
+            "regions_touched_by_both": len(regions_both),
+            "regions_touched_by_both_without_shared_line": len(regions_both - regions_with_shared_line),
+            "mean_lines_per_region": total_lines / len(lines_per_region) if lines_per_region else 0.0,
+            "max_lines_per_region": max(lines_per_region.values(), default=0),
+        }
 
     def render(self, comments):
         head = "".join(f"# {c}\n" for c in comments)

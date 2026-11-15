@@ -24,7 +24,7 @@ const std::string sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456
 const std::string config_text =
     "mode: line\nmemory_bytes: 65536\nline_bytes: 64\nregion_lines: 4\n"
     "cache_lines_per_agent: 8\ndirectory_line_entries: 16\n"
-    "directory_region_entries: 4\nseed: 0\n";
+    "directory_region_entries: 4\nread_grant: shared\nseed: 0\n";
 
 std::string changed(std::string text, const std::string& key, const std::string& value) {
     const auto begin = text.find(key + ": ");
@@ -77,6 +77,7 @@ const std::string expected_output =
     "  localparam longint unsigned CFG_CACHE_LINES_PER_AGENT = 64'd8;\n"
     "  localparam longint unsigned CFG_DIRECTORY_LINE_ENTRIES = 64'd16;\n"
     "  localparam longint unsigned CFG_DIRECTORY_REGION_ENTRIES = 64'd4;\n"
+    "  localparam bit CFG_READ_GRANT_EXCLUSIVE = 1'b0;\n"
     "  localparam int unsigned CFG_SEED = 32'd0;\n"
     "endpackage\n";
 
@@ -100,6 +101,12 @@ void modes() {
     // Enum literals follow the C++ enum.
     CHECK(static_cast<int>(dgc::Mode::Line) == 0 && static_cast<int>(dgc::Mode::Region) == 1);
     CHECK(static_cast<int>(dgc::Mode::Dual) == 2 && static_cast<int>(dgc::Mode::Software) == 3);
+}
+
+void read_grant() {
+    CHECK(contains(package(config_text), "localparam bit CFG_READ_GRANT_EXCLUSIVE = 1'b0;\n"));
+    CHECK(contains(package(changed(config_text, "read_grant", "exclusive")),
+                   "localparam bit CFG_READ_GRANT_EXCLUSIVE = 1'b1;\n"));
 }
 
 void wide_values() {
@@ -174,7 +181,8 @@ void output_errors() {
 
 int main(int argc, char** argv) {
     const std::vector<std::pair<std::string, std::function<void()>>> tests{
-        {"expected-output", default_output}, {"modes", modes}, {"wide", wide_values},
+        {"expected-output", default_output}, {"modes", modes}, {"read-grant", read_grant},
+        {"wide", wide_values},
         {"usage", usage_errors}, {"input", input_errors}, {"output", output_errors}};
     unsigned ran = 0;
     for (const auto& test : tests) {

@@ -1,0 +1,13 @@
+# Dual-mode exclusive-read configuration (configuration format v1):
+# dual-default.yml with only read_grant changed. A GetS that finds a line entry
+# in U (a split on a line the owner does not hold) gets GrantM (decision 0006);
+# dual region entries are always M and unchanged.
+mode: dual
+memory_bytes: 65536
+line_bytes: 64
+region_lines: 4
+cache_lines_per_agent: 8
+directory_line_entries: 16
+directory_region_entries: 4
+read_grant: exclusive
+seed: 0

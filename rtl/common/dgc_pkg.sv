@@ -87,12 +87,27 @@ package dgc_pkg;
   } dir_state_e;
 
   // Configuration arithmetic stays 64-bit until a checked controller width is used.
+  // REGION_MODE means the one directory table and the probe/grant scope are
+  // regions. Dual mode leaves it 0: its line table, the unit, and every probe and
+  // grant are per line, and a separate region table sits beside the line table.
   parameter bit REGION_MODE = dgc_cfg_pkg::CFG_MODE == dgc_cfg_pkg::CFG_MODE_REGION;
+  parameter bit DUAL_MODE = dgc_cfg_pkg::CFG_MODE == dgc_cfg_pkg::CFG_MODE_DUAL;
+  // A GetS that finds its entry U or absent gets GrantM (clean M, MESI's E state).
+  parameter bit READ_GRANT_EXCLUSIVE = dgc_cfg_pkg::CFG_READ_GRANT_EXCLUSIVE;
   parameter longint unsigned UNIT_LINES = REGION_MODE ? dgc_cfg_pkg::CFG_REGION_LINES : 64'd1;
   parameter longint unsigned UNIT_BYTES = dgc_cfg_pkg::CFG_LINE_BYTES * UNIT_LINES;
   parameter longint unsigned DIRECTORY_ENTRIES = REGION_MODE ?
       dgc_cfg_pkg::CFG_DIRECTORY_REGION_ENTRIES : dgc_cfg_pkg::CFG_DIRECTORY_LINE_ENTRIES;
   parameter scope_e TRACKING_SCOPE = REGION_MODE ? SCOPE_REGION : SCOPE_LINE;
+
+  // Dual mode's region table (E entries, R presence bits each). Outside dual
+  // there is no region table; PRESENCE_W stays 1 so the type is never empty.
+  parameter longint unsigned REGION_TABLE_ENTRIES =
+      DUAL_MODE ? dgc_cfg_pkg::CFG_DIRECTORY_REGION_ENTRIES : 64'd0;
+  parameter int PRESENCE_W = DUAL_MODE ? int'(dgc_cfg_pkg::CFG_REGION_LINES) : 1;
+  // Bit i: the owner holds line i of the region (address order) in M, tracked
+  // by no line entry.
+  typedef logic [PRESENCE_W-1:0] region_presence_t;
 
   function automatic addr_t unit_of(addr_t address);
     return address & ~addr_t'(UNIT_BYTES - 64'd1);
@@ -198,9 +213,17 @@ package dgc_pkg;
 
   // ---- Measurement events (not protocol messages) ----
   // One-cycle pulses, true in the cycle of the accepted handshake or state
-  // change they count. dgc_line_counters turns them into diagnostics_v2
+  // change they count. dgc_line_counters turns them into diagnostics_v3
   // counters. A probe carries no cause, so a cache's probe
-  // invalidation takes its cause from dir_ev_t.replacement in the same cycle.
+  // invalidation takes its cause from dir_ev_t.cause in the same cycle.
+
+  // Why the directory is probing. Split replacement is a line-table victim
+  // evicted to make room for a split (dual mode only).
+  typedef enum logic [1:0] {
+    CAUSE_COHERENCE = 2'd0,
+    CAUSE_DIRECTORY_REPLACEMENT = 2'd1,
+    CAUSE_SPLIT_REPLACEMENT = 2'd2
+  } cause_e;
 
   typedef struct packed {
     logic op_read, op_write, op_handoff;           // op_done accepted
@@ -216,13 +239,19 @@ package dgc_pkg;
     logic release_lookup;  // PutS or PutM accepted
     logic mem_read;        // MemRead accepted
     logic mem_write;       // MemWrite accepted
-    logic wb_probe;        // ProbeData accepted; cause from replacement
+    logic wb_probe;        // ProbeData accepted; cause from cause
     logic wb_put;          // PutM accepted (cause cache_replacement)
-    logic entry_allocated;  // invalid slot allocated, or a victim slot reused
-    logic entry_freed;      // final registered holder released
-    logic entry_evicted;    // valid victim reused; paired with entry_allocated
-    // Probes remove a replaced directory entry; otherwise they serve the demand.
-    logic replacement;
+    // Per table; line and region mode drive the pulses of their one table.
+    logic line_allocated;  // invalid slot allocated, or a victim slot reused
+    logic line_freed;      // final registered holder released
+    logic line_evicted;    // valid victim reused; paired with line_allocated
+    logic region_allocated;
+    logic region_freed;
+    logic region_evicted;
+    logic split;              // dual: a line entry created by a split, at Commit
+    logic presence_transfer;  // dual: a split whose target was present at the owner
+    // Probes remove a replaced entry; otherwise they serve the demand.
+    cause_e cause;
     addr_t target_line;  // original demand target, not the unit/probe base
   } dir_ev_t;
 

@@ -1,0 +1,13 @@
+# bulk_shared-small with interleave_lines 0: each agent's private array is
+# contiguous, so no region holds both agents' private lines. Needs
+# configs/workloads-small.yml.
+pattern: bulk_shared
+max_records: 1000000
+buffer_align: 4096
+private_bytes: 32768
+interleave_lines: 0
+shared_lines: 16
+shared_every: 64
+chunk_ops: 256
+passes: 4
+access_bytes: 8

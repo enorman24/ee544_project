@@ -28,11 +28,17 @@ HANDOFF_COUNTERS = {
     "cache_write_hits": 0, "cache_data_misses": 3, "cache_permission_misses": 1,
     "directory_demand_lookups": 4, "directory_release_lookups": 0,
     "memory_line_reads": 4, "memory_line_writes": 2, "downgraded_lines": 2,
-    "invalidated_lines": {"coherence": 1, "cache_replacement": 0, "directory_replacement": 0},
-    "dirty_writeback_lines": {"coherence": 2, "cache_replacement": 0, "directory_replacement": 0},
+    "invalidated_lines": {"coherence": 1, "cache_replacement": 0, "directory_replacement": 0,
+                          "split_replacement": 0},
+    "dirty_writeback_lines": {"coherence": 2, "cache_replacement": 0, "directory_replacement": 0,
+                              "split_replacement": 0},
     "false_invalidated_lines": 0, "collateral_downgraded_lines": 0,
-    "directory_evictions": 0, "peak_entries_live": 1,
+    "line_directory_evictions": 0, "region_directory_evictions": 0,
+    "peak_line_entries_live": 1, "peak_region_entries_live": 0,
+    "split_line_allocations": 0, "split_owner_transfers": 0,
 }
+# The same trace in region mode uses only the region table.
+REGION_COUNTERS = dict(HANDOFF_COUNTERS, peak_line_entries_live=0, peak_region_entries_live=1)
 
 
 def sha256(path):
@@ -57,8 +63,10 @@ class RunnerTest(unittest.TestCase):
         return path
 
     def run_model(self, config=CONFIG, trace=TRACE, binary=RUNNER, build_info=BUILD_INFO,
-                  manifest=None):
+                  manifest=None, full_check_every=None):
         extra = () if manifest is None else ("--trace-manifest", manifest)
+        if full_check_every is not None:
+            extra += ("--full-check-every", full_check_every)
         return python("run_model.py", "--binary", binary, "--build-info", build_info,
                       "--config", config, "--trace", trace, "--output-root", self.out, *extra)
 
@@ -157,11 +165,12 @@ class RunnerTest(unittest.TestCase):
         path, result = self.succeed()
         self.assertEqual(result["schema_version"], 1)
         self.assertEqual((result["status"], result["backend"], result["mode"]), ("success", "model", "line"))
-        self.assertEqual(result["measurement_scope"], "diagnostics_v2")
+        self.assertEqual(result["measurement_scope"], "diagnostics_v3")
         self.assertEqual(result["completed_records"], 7)
         self.assertEqual(result["counters"], HANDOFF_COUNTERS)
-        self.assertEqual(len(result["configuration"]), 8)
+        self.assertEqual(len(result["configuration"]), 9)
         self.assertEqual(result["configuration"]["cache_lines_per_agent"], 8)
+        self.assertEqual(result["configuration"]["read_grant"], "shared")
         text = path.read_text()
         for word in ("latency", "cycle"):
             self.assertNotIn(word, text)
@@ -183,6 +192,25 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(provenance["invocation"]["runner_argv"][0], str(run / "model_runner"))
         self.assertTrue((run / "stdout.log").exists() and (run / "stderr.log").exists())
         self.assertEqual(run.stat().st_mode & 0o777, 0o700)
+
+    def test_full_check_interval(self):
+        _, default = self.succeed()
+        self.assertEqual(default["provenance"]["full_check_every"], 1)
+        self.assertEqual(default["provenance"]["invocation"]["runner_argv"][-2:], ["--full-check-every", "1"])
+        _, sparse = self.succeed(full_check_every="1000")
+        self.assertEqual(sparse["provenance"]["full_check_every"], 1000)
+        self.assertEqual(sparse["counters"], default["counters"])
+        wrong = self.write("wrong.trace", "\n".join(TRACE.read_text().splitlines()[:-1] +
+                                                    ["6 0 READ 0x1000 8 0x1 -"]) + "\n")
+        _, failure = self.reject("read expectation", trace=wrong, full_check_every="1000")
+        self.assertEqual(failure["provenance"]["full_check_every"], 1000)
+        for bad in ("0", "-1", "x"):
+            process = self.run_model(full_check_every=bad)
+            self.assertEqual(process.returncode, 2, bad)
+            raw = subprocess.run([str(RUNNER), "--config", str(CONFIG), "--trace", str(TRACE),
+                                  "--full-check-every", bad], capture_output=True, text=True)
+            self.assertEqual(raw.returncode, 2, bad)
+            self.assertEqual(raw.stdout, "")
 
     def test_trace_bytes_identify_runs(self):
         lf = TRACE.read_bytes()
@@ -210,8 +238,21 @@ class RunnerTest(unittest.TestCase):
         _, result = self.succeed(config=region)
         self.assertEqual(result["mode"], "region")
         self.assertEqual(result["configuration"]["mode"], "region")
-        self.assertEqual(result["measurement_scope"], "diagnostics_v2")
-        self.assertEqual(result["counters"], HANDOFF_COUNTERS)
+        self.assertEqual(result["measurement_scope"], "diagnostics_v3")
+        self.assertEqual(result["counters"], REGION_COUNTERS)
+
+    def test_dual_result(self):
+        dual = self.write("dual.yml", CONFIG.read_text().replace("mode: line", "mode: dual"))
+        _, result = self.succeed(config=dual)
+        self.assertEqual(result["mode"], "dual")
+        self.assertEqual(result["configuration"]["mode"], "dual")
+
+    def test_exclusive_read_grant_result(self):
+        exclusive = self.write("exclusive.yml",
+                               CONFIG.read_text().replace("read_grant: shared", "read_grant: exclusive"))
+        _, result = self.succeed(config=exclusive)
+        self.assertEqual(result["configuration"]["read_grant"], "exclusive")
+        self.assertEqual(len(result["configuration"]), 9)
 
     def test_rejected_runs_leave_no_result(self):
         rows = TRACE.read_text().splitlines()
@@ -222,8 +263,8 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(failure["stage"], "execute")
         self.assertIn("read expectation", (run / "stderr.log").read_text())
         self.assertEqual((run / "input.trace").read_bytes(), wrong.read_bytes())
-        unsupported = self.write("dual.yml", CONFIG.read_text().replace("mode: line", "mode: dual"))
-        self.reject("line and region modes", config=unsupported)
+        unsupported = self.write("software.yml", CONFIG.read_text().replace("mode: line", "mode: software"))
+        self.reject("line, region, and dual modes", config=unsupported)
         run, failure = self.reject("capture", config=self.temp / "missing.yml")
         self.assertEqual(failure["stage"], "capture")
         self.reject("capture", trace=self.temp / "missing.trace")
@@ -266,7 +307,11 @@ class RunnerTest(unittest.TestCase):
         binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
         self.reject("configuration.mode", binary=binary, build_info=info)
         result = json.loads(good)
-        result["mode"] = result["configuration"]["mode"] = "dual"
+        result["configuration"]["read_grant"] = "sometimes"
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("configuration.read_grant", binary=binary, build_info=info)
+        result = json.loads(good)
+        result["mode"] = result["configuration"]["mode"] = "software"
         binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
         self.reject("mode", binary=binary, build_info=info)
 

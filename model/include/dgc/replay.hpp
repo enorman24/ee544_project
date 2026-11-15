@@ -14,6 +14,9 @@ struct ReplayResult {
 // sequence order) before executing anything, then runs a fresh core, byte
 // scoreboard and counter collector. Returns only when all records complete and
 // pass; InputError/ModelError otherwise, with no partial result.
-ReplayResult replay(const Config&, const std::vector<TraceRecord>&);
+// The scoreboard's full check (invariants plus all of memory) runs every
+// full_check_every records and on the last one; the records in between check only
+// the lines they touched. 1, the default, is the full check after every record.
+ReplayResult replay(const Config&, const std::vector<TraceRecord>&, std::uint64_t full_check_every = 1);
 
 } // namespace dgc

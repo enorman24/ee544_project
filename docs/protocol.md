@@ -1,17 +1,17 @@
 # Coherence protocol v1 specification
 
 Status: **line mode and region-only mode accepted and implemented in the C++
-model and RTL**. Dual and software rules remain proposed.
-Accepted: every rule that applies to line- or region-granularity tracking
-in Scope and ordering, States and data authority, Cache behavior, Logical
-interfaces and backpressure, Demand transitions, Capacity and replacement, and
-Reset, errors, and verification. Still proposed: sentences specific to dual
-mode (COARSE/SPLIT records and markers), Dual-grain split, and Software
-baseline and explicit handoff (HANDOFF is a no-op in hardware modes, which is
-accepted). See [0002](decisions/0002-line-mode-acceptance.md) and
-[0004](decisions/0004-region-mode-acceptance.md) for the acceptances and
-[0001](decisions/0001-initial-protocol.md) for the design rationale.
-These are project choices, not a reproduction of a paper's protocol.
+model and RTL; dual-grain mode accepted and implemented in the model and RTL**.
+Software rules remain proposed. Accepted: every section except Software baseline and explicit
+handoff (HANDOFF is a no-op in hardware modes, which is accepted). See
+[0002](decisions/0002-line-mode-acceptance.md),
+[0004](decisions/0004-region-mode-acceptance.md), and
+[0005](decisions/0005-dual-mode-acceptance.md), and the exclusive read grant
+in [0006](decisions/0006-exclusive-read-grant.md) for the acceptances and
+[0001](decisions/0001-initial-protocol.md) for the original design rationale.
+These are project choices, not a reproduction of a paper's protocol; dual mode
+adapts the split of Zebchuk, Falsafi, and Moshovos's dual-grain directory
+(MICRO 2013).
 The RTL is checked against the model after every trace record
 (`make sim TEST=line_trace`).
 
@@ -53,14 +53,14 @@ M has exactly one bit and U has none. An invalid slot is distinct from valid U.
 
 Directory permissions may conservatively name agents without resident data.
 Every valid cached copy must be covered, but every registered agent need not
-hold every line. A coarse entry has no per-line resident/dirty bitmap. Memory
+hold every line. A region-mode entry has no per-line resident/dirty bitmap. Memory
 holds the newest bytes unless a cache holds a dirty line; at most one dirty
 holder exists. An M owner with no copy of a particular line leaves memory as
 that line's authority. Never read old memory before completing owner probes.
 
-Dual regions have COARSE records with region permissions or SPLIT markers whose
-permissions reside in line entries. SPLIT markers have no active MSI state/mask.
-No active coarse and line permissions may overlap for the same region.
+A dual region entry has one owner and a presence bit per line instead of a
+state and mask; registration in dual mode is exact. See
+[Dual-grain mode](#dual-grain-mode).
 
 ## Cache behavior
 
@@ -74,7 +74,7 @@ No active coarse and line permissions may overlap for the same region.
 
 Partial writes preserve other bytes. All demand grants contain a full line,
 including upgrades. No silent S-to-M promotion is allowed; the one exception is
-upgrade promotion when a coarse GrantM is installed (see
+upgrade promotion when a region-mode GrantM is installed (see
 [Demand transitions](#demand-transitions)). An upgrade preserves
 its S data until the grant. A clean M line can be evicted with PutS.
 
@@ -88,8 +88,8 @@ in region" bit, set when the releasing cache holds no valid line of that region
 other than the victim. On a set bit the directory removes the agent from the
 mask and frees the entry when its mask becomes empty; on a clear bit the entry
 is unchanged. Line mode is the R = 1 case, where the bit is always set. Dual
-coarse releases are still proposed: they retain conservative region
-permissions after writing any dirty data. An empty cache still acknowledges probes.
+mode ignores the bit and uses presence bits instead (see
+[Dual-grain mode](#dual-grain-mode)). An empty cache still acknowledges probes.
 
 ## Logical interfaces and backpressure
 
@@ -109,7 +109,8 @@ plus ID; the directory retains the requester for its single active transaction.
 Dependent messages echo the ID. Probe responses include responder ID; they are
 matched to that active transaction, never to the responder's own ID counter.
 Addresses are aligned byte addresses. Probe scope is LINE
-or REGION. Data payloads are exactly B bytes; no partial writebacks.
+or REGION; dual mode uses only LINE. Data payloads are exactly B bytes; no
+partial writebacks.
 
 | Message | Direction and content |
 | --- | --- |
@@ -142,12 +143,15 @@ Hits complete locally; releases complete at ReleaseAck without Commit messages.
 
 ## Demand transitions
 
-Apply this table to the tracked unit, a line or a region. Dirty transfers pass
-through memory; no direct cache-to-cache forwarding is used in version 1.
+Apply this table to the tracked unit, a line or a region. In dual mode it
+applies to line entries; region entries follow
+[Dual-grain mode](#dual-grain-mode). Dirty transfers pass through memory; no
+direct cache-to-cache forwarding is used in version 1.
 
 | Before | Request | Action before grant | State after commit |
 | --- | --- | --- | --- |
-| U / absent | GetS from a | Read target from memory; GrantS | S, {a} |
+| U / absent | GetS from a, `read_grant: shared` | Read target from memory; GrantS | S, {a} |
+| U / absent | GetS from a, `read_grant: exclusive` | Read target from memory; GrantM | M, {a} |
 | U / absent | GetM from a | Read target from memory; GrantM | M, {a} |
 | S, Q | GetS from a | Read target from memory; GrantS | S, Q union {a} |
 | S, Q | GetM from a | ProbeI Q except a; read target; GrantM | M, {a} |
@@ -159,11 +163,16 @@ An M owner requests its own unit only when the target line is absent; present
 M lines hit locally. Its prior dirty eviction must have completed before a new
 request. Coarse probes affect every cached line in the region. ProbeS writes
 all dirty matching lines and makes them S. ProbeI writes dirty matching lines
-and invalidates all matching copies. When upgrading a coarse S unit (a GetM from
+and invalidates all matching copies. When upgrading a region-mode S unit (a GetM from
 an agent in its mask, whether the target line is S or absent), the
 requester also promotes its other resident S lines in that region to M, clean,
 at grant installation. Region permission does not fetch the whole
 region; every subsequent missing line still requires a directory request.
+With `read_grant: exclusive`, a reader that finds no registered agent gets a
+writable copy, installed M and clean; a later store sets dirty with no request.
+This is MESI's E state ([0006](decisions/0006-exclusive-read-grant.md)): M is
+a permission and the dirty bit is separate, so clean M is E. The cost is a
+probe when the other agent first reads the line.
 In region mode a valid entry always has a nonempty mask, so "U / absent"
 means absent.
 
@@ -173,51 +182,64 @@ in logical demand lookups is not guaranteed and must be measured.
 
 ## Capacity and replacement
 
-Line mode uses L slots; region mode uses E slots; dual uses both. Dual retains
-one region slot per tracked region, including every SPLIT marker. Line slots
-are used only for split regions. Software uses neither table.
+Line mode uses L slots; region mode uses E slots; dual uses both, region slots
+for owned regions and line slots for lines split from them. Software uses
+neither table.
 
 Each directory table follows the cache allocation policy with its own pointer.
-Permission changes, freeing an entry, and changing COARSE to SPLIT do not move
-the pointer. Before
-reusing a directory slot, ProbeI every registered holder and finish all dirty
-writebacks and probe completions. Valid U entries require no probes. This is
-inclusive replacement: no cached permission survives removal of its tracking.
+Permission or presence changes and freeing an entry do not move the pointer.
+Before reusing a directory slot, ProbeI every registered holder and finish all
+dirty writebacks and probe completions. Valid U entries require no probes. A
+dual region entry's victim probes are one LINE-scope ProbeI to the owner per
+present line, in address order; line entries of that region are unaffected.
+This is inclusive replacement: no cached permission survives removal of its
+tracking.
 
-Evicting a split line leaves its marker. A later miss allocates a line entry,
-never a new coarse entry under that marker. Evicting a SPLIT marker first evicts
-all surviving child lines in address order. Even an empty marker persists until
-selected for replacement. A region can start a new coarse lifetime after its
-entire marker is evicted; this is not merging live line entries.
+## Dual-grain mode
 
-## Dual-grain split
+A region entry tracks lines private to one agent, its owner; a line another
+agent uses gets its own line entry. A region entry holds a valid bit, the region
+tag, the owner, and a presence bit per line. A set bit means the owner holds
+that line in M and no line entry tracks it. Present lines always have M
+permission, like MESI's exclusive state for private data, so a region entry has
+no S state, no upgrades, and no promotion. Line entries are as in line mode.
 
-A new region starts COARSE. A GetS or GetM triggers a split when its region mask
-contains any agent other than the requester. Both reads and writes qualify,
-including an existing sharer's request when another sharer is registered.
-Local hits and releases do not trigger splits. Conservative masks may trigger
-a split even if the other agent holds no data; do not label that active sharing.
+Each line is tracked by at most one of a line entry or a set presence bit. A
+region entry and line entries for other lines of the same region may coexist.
+Registration is exact in both tables: every cached copy is registered, and
+every registered agent holds the line.
 
-1. Freeze the parent and snapshot its state/mask. Global serialization prevents
-   demands from observing the transition.
-2. If L < R, count a capacity fallback and execute this demand at coarse
-   granularity, retaining COARSE. Later qualifying demands attempt again.
-3. Otherwise reserve R slots, evicting other line entries as necessary and
-   completing their probes/writebacks. Exclude reserved slots from subsequent
-   victim selection. The parent stays COARSE while slots are reserved.
-4. Initialize all R child entries with the inherited state/mask, even for absent
-   cache lines. These are conservative registrations, requiring no data movement.
-5. Atomically publish the children and change the parent to SPLIT with no coarse
-   permissions. Process the triggering request using its target line entry.
+A demand from agent a looks up both tables (in the same cycle in RTL); a line
+entry for the target takes precedence:
 
-No merging is supported. Successful expansion initially allocates all R lines;
-subsequent evictions can make the children sparse. Dirty cache data remains
-where it is until the ordinary line transition requires it. An inherited owner
-without data returns an empty ProbeDone, so memory supplies the target.
+| Found | Action before grant | After commit |
+| --- | --- | --- |
+| Line entry | The line-mode transition in [Demand transitions](#demand-transitions) | As that table says |
+| Region entry owned by a | Read target from memory; GrantM | Target's presence bit set |
+| Region entry owned by b != a | Split (below) | — |
+| Neither | Allocate a region slot; read target from memory; GrantM | Owner a, only the target present |
 
-Count the retained marker, temporary state/mask snapshot, and reservation bitmap
-in storage. Reservations consume real capacity. Split-driven victim traffic is
-measured separately from the triggering access's coherence conflict.
+A split happens on a GetS or GetM from a non-owner for a line no line entry
+tracks, for reads and writes alike. Hits and releases never split.
+
+1. Allocate a line entry for the target with ordinary line-table replacement.
+   A victim's probes and writebacks have cause `split_replacement`.
+2. If the owner's presence bit for the target is set, clear it and start the
+   line entry as M, {owner}. Otherwise start it in U.
+3. Apply the line-mode transition for the request. The owner's other lines are
+   untouched.
+4. If no presence bit remains, free the region entry.
+
+As with any demand, the new entry, the cleared bit, and a freed region entry are
+published at Commit.
+
+A release of a line that a line entry tracks follows the line rule. Otherwise
+the release must come from the owner for a present line: clear its presence bit
+after writing any PutM data, and free the region entry when no bit remains. A
+release that matches neither is an error.
+
+There is no merging. A line entry is freed when its mask empties, and the
+owner's next miss on that line sets its presence bit again.
 
 ## Software baseline and explicit handoff
 
@@ -264,11 +286,11 @@ Safety checks must cover:
 - All cached copies are covered by directory permissions in hardware modes.
 - In line and region modes, every agent in a valid entry's mask holds at least
   one line of that tracked unit.
+- In dual mode, no line is tracked by both a line entry and a presence bit,
+  every valid region entry has a set presence bit, and registration is exact.
 - At most one dirty holder exists; no accepted dirty payload is discarded.
 - Exactly one completion per accepted request and one completion per required
   probe target precede each dependent grant.
-- Partially expanded regions expose no conflicting permissions; live plus
-  reserved slots never exceed capacity.
 - Ready/valid payloads remain stable while stalled.
 
 Check stable metadata at transaction boundaries; transient assertions include
@@ -283,9 +305,9 @@ from the eventual RTL before claiming bounded progress.
 
 Directed cases include private hits/misses, sharing, dirty transfers, clean/dirty
 cache and directory eviction, same-region/different-line accesses, boundaries,
-split inheritance and dirty data, L < R fallback, split-driven replacement,
-marker eviction/reaccess, stalls, cold reset/abort, and valid/invalid software
-handoffs. Start with the [worked test trace](../workloads/tests/README.md).
+splits of present and absent lines, line-entry precedence, split-driven
+replacement, region replacement with surviving line entries, stalls, cold
+reset/abort, and valid/invalid software handoffs. Start with the [worked test trace](../workloads/tests/README.md).
 
 ## Planned evolution
 

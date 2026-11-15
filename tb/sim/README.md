@@ -88,7 +88,8 @@ must equal the SV encodings. It also checks each `dgc_pkg` width and struct
 width against a hand-computed value for 64-byte lines. A field comparison only catches a swapped or truncated
 value when the config tells those fields apart. Run it with
 `SIM_CONFIG=tb/sim/pkg_check/wide.yml` too: every numeric field there is
-distinct, and `directory_region_entries` needs 64 bits. `CFG_SHA256` is the hash of
+distinct, `directory_region_entries` needs 64 bits, and `read_grant` is
+`exclusive` so its package bit is checked set. `CFG_SHA256` is the hash of
 `SIM_CONFIG`, copied in from Make, and only its length is checked. It is not a
 hash of the `+config=` file, so result provenance must hash that file itself.
 
@@ -118,8 +119,7 @@ make line-rtl-test                               # the three line test traces, e
 make rtl-test                                    # every RTL test; see below
 ```
 
-`make rtl-test` (`scripts/rtl_test.py`) is the full RTL regression, 113 cases
-in about two minutes:
+`make rtl-test` (`scripts/rtl_test.py`) is the full RTL regression, 374 cases:
 - smoke;
 - pkg_check on three configs;
 - dpi_check;
@@ -131,11 +131,32 @@ in about two minutes:
 - the four tiny synthetic presets, generated with `default.yml`
   seed 0, replayed on `default.yml`, the small-capacity
   `line-pressure.yml`, `region-default.yml` and `region-evict.yml` with
-  seeds 1-3 (48 cases).
+  seeds 1-3 (48 cases);
+- 12 dual-mode replays with seeds 1-3 (36 cases): the nine dual test traces
+  and the three line test traces, each with the config named in
+  [the test traces](../../workloads/tests/README.md#dual-mode). These also
+  compare the result counters with the hand values kept in `rtl_test.py`;
+- the four tiny presets on `dual-default.yml`, `dual-small-l.yml` and
+  `dual-small-e.yml` with seeds 1-3 (36 cases);
+- the tiny `sparse_gather`, `flag_queue` and `read_shared` presets on
+  `default.yml`, `region-default.yml` and `dual-default.yml` (27 cases), and
+  the constrained-random `random` stress preset on `line-evict.yml`,
+  `region-evict.yml`, `region-one-slot.yml`, `dual-small-l.yml`,
+  `dual-small-e.yml`, `dual-one-slot.yml`, and the exclusive-read
+  `line-evict-exclusive.yml`, `region-evict-exclusive.yml` and
+  `dual-small-l-exclusive.yml` (27 cases), all with seeds 1-3;
+- the exclusive read grant ([0006](../../docs/decisions/0006-exclusive-read-grant.md)),
+  on `line-exclusive.yml`, `region-exclusive.yml` and `dual-exclusive.yml`:
+  the six `exclusive-*` test traces on their configs, with seeds 1-3 (14
+  config pairs, 42 cases), which also compare the result counters with the hand
+  values in `rtl_test.py`; then every other directed trace (24, including the
+  line, region and dual ones) and the seven non-random tiny presets on each of the
+  three configs, with seed 1 only (72 and 21 cases), checked against the model
+  alone. These replays use one seed to keep the run time down.
 
-Region case names include the config, as in
-`directed/line-evict-v1/region-evict/seed1`, and `RTL_TEST_FILTER=region`
-selects exactly the region cases.
+Region and dual case names include the config, as in
+`directed/line-evict-v1/region-evict/seed1`. `RTL_TEST_FILTER=dual` selects
+the dual cases; `region` also matches `dual-region-evict`.
 
 It prints PASS or FAIL per case and keeps going after a failure.
 `RTL_TEST_FILTER=<text>` runs only the matching cases. Each case's logs and

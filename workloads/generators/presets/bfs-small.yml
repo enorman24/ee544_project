@@ -1,0 +1,6 @@
+# Needs configs/workloads-small.yml (1 MiB, 64 cache lines) and `make workload-fetch`.
+# The first 1024 vertices of a BFS from the highest-degree vertex of ca-GrQc.
+pattern: bfs
+max_records: 1000000
+buffer_align: 4096
+vertices: 1024

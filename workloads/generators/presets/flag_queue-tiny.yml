@@ -1,0 +1,12 @@
+# Fits configs/default.yml (64 KiB, 8 cache lines per agent, 4-line regions).
+# 8 one-line slots in batches of 2. separate_control 0 puts head and tail in
+# the same regions as the first slots; 1 moves them to their own region.
+pattern: flag_queue
+max_records: 10000
+buffer_align: 4096
+slots: 8
+slot_bytes: 64
+messages: 32
+batch: 2
+separate_control: 0
+access_bytes: 8

@@ -7,4 +7,5 @@ region_lines: 4
 cache_lines_per_agent: 64
 directory_line_entries: 128
 directory_region_entries: 32
+read_grant: shared
 seed: 0

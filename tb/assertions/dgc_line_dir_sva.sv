@@ -23,7 +23,7 @@
 //   memory with the same line and data before the next payload, grant or
 //   ReleaseAck;
 // - MemRead reads the active transaction's line;
-// - the proposed entry is published exactly at Commit acceptance: the entry
+// - the proposed line entry is published exactly at Commit acceptance: the entry
 //   doesn't change from MemRead until then, and equals the proposal after.
 module dgc_line_dir_sva
   import dgc_pkg::*;
@@ -56,11 +56,12 @@ module dgc_line_dir_sva
   input logic              mem_resp_ready_o,
   input mem_resp_t         mem_resp_i,
   // The active transaction and its directory entry (bound from tx_q and the
-  // arrays).
+  // arrays). A region-routed transaction (dual mode) has no line entry.
   input logic              tx_valid_i,
   input agent_t            tx_requester_i,
   input id_t               tx_id_i,
   input addr_t             tx_line_i,
+  input logic              tx_region_routed_i,
   input dir_state_e        tx_new_state_i,
   input logic [AGENTS-1:0] tx_new_mask_i,
   input dir_state_e        entry_state_i,
@@ -300,10 +301,12 @@ module dgc_line_dir_sva
   // state". The entry is final once MemRead is accepted (probes, writebacks
   // and allocation are done), so it must not change until Commit, and must
   // equal the proposal right after.
-  PublishNotEarly_A: assert property (await_commit_q && !(|(commit_valid_i & commit_ready_o)) |=>
-      $stable(entry_state_i) && $stable(entry_mask_i))
+  // A region-routed transaction publishes a presence bit instead, which the
+  // DPI comparison checks after the record.
+  PublishNotEarly_A: assert property (await_commit_q && !(|(commit_valid_i & commit_ready_o)) &&
+      !tx_region_routed_i |=> $stable(entry_state_i) && $stable(entry_mask_i))
     else $fatal(1, "directory entry for 0x%h changed before Commit", $sampled(tx_line_i));
-  PublishAtCommit_A: assert property (|(commit_valid_i & commit_ready_o) |=>
+  PublishAtCommit_A: assert property (|(commit_valid_i & commit_ready_o) && !tx_region_routed_i |=>
       entry_state_i == $past(tx_new_state_i) && entry_mask_i == $past(tx_new_mask_i))
     else $fatal(1, "directory entry for 0x%h not published at Commit: state %0d mask %b",
                 $sampled(tx_line_i), $sampled(entry_state_i), $sampled(entry_mask_i));

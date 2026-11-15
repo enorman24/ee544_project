@@ -13,13 +13,37 @@ include model/model.mk
 include tb/sim/vcs.mk
 include workloads/workloads.mk
 include mk/verible.mk
+include mk/cacti.mk
 
-.PHONY: help venv check dirs clean
+.PHONY: help setup venv check dirs clean compare
+
+# One-time setup of a fresh checkout: the Python environment, CACTI, and the
+# real input data for the spmv and bfs presets.
+setup: venv cacti workload-fetch
+
+# Mode comparison on the model (plan: docs/plans/2026-11-13-mode-comparison.md).
+# Results go to $(COMPARE_RESULTS_ROOT)/<experiment name>/.
+COMPARE_EXPERIMENT ?= configs/experiments/mode-compare.yml
+COMPARE_JOBS ?= 4
+COMPARE_WORK_ROOT ?= runs/compare
+COMPARE_RESULTS_ROOT ?= results
+
+compare: export DGC_COMPARE_EXPERIMENT = $(COMPARE_EXPERIMENT)
+compare: export DGC_COMPARE_WORK_ROOT = $(COMPARE_WORK_ROOT)
+compare: export DGC_COMPARE_RESULTS_ROOT = $(COMPARE_RESULTS_ROOT)
+compare: export DGC_MODEL_RUNNER = $(MODEL_RUNNER)
+compare: export DGC_MODEL_BUILD_INFO = $(MODEL_RUNNER_INFO)
+compare: $(MODEL_RUNNER_INFO) | $(VENV)/.installed
+	$(PYTHON) scripts/compare_modes.py --experiment "$$DGC_COMPARE_EXPERIMENT" \
+	  --binary "$$DGC_MODEL_RUNNER" --build-info "$$DGC_MODEL_BUILD_INFO" --jobs $(COMPARE_JOBS) \
+	  --work-root "$$DGC_COMPARE_WORK_ROOT" --results-root "$$DGC_COMPARE_RESULTS_ROOT"
 
 help:
 	@printf '%s\n' 'Available commands:'
 	@printf '  %-24s  %s\n' \
+	  'make setup'             'Set up a fresh checkout: venv, cacti, workload-fetch' \
 	  'make venv'              'Create .venv and install dependencies' \
+	  'make cacti'             'Clone and build CACTI 7 under build/tools/' \
 	  'make check'             'Check Markdown links' \
 	  'make model-build'       'Build model tests and runner' \
 	  'make model-test'        'Run all model and workload tests' \
@@ -31,9 +55,11 @@ help:
 	  'make model-dpi-test'    'Test DPI adapter (no VCS)' \
 	  'make model-runner-test' 'Test runner and saved run details' \
 	  'make model-run'         'Replay MODEL_TRACE with MODEL_CONFIG' \
+	  'make workload-fetch'    'Download input data for the spmv and bfs presets' \
 	  'make workload-gen'      'Generate WORKLOAD_PRESET with WORKLOAD_CONFIG/SEED' \
-	  'make workload-run'      'Generate and replay a workload' \
+	  'make workload-run'      'Generate and replay a workload (WORKLOAD_FULL_CHECK_EVERY=N)' \
 	  'make workload-test'     'Test generators (WORKLOAD_SLOW=1 adds small presets)' \
+	  'make compare'           'Compare modes on the model (COMPARE_EXPERIMENT=, COMPARE_JOBS=)' \
 	  'make dirs'              'Create build/ and runs/' \
 	  'make env'               'Show tool paths and license server' \
 	  'make sim-build'         'Compile TEST with VCS' \

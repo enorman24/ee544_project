@@ -21,22 +21,25 @@ import sys
 import tempfile
 
 PROVENANCE_VERSION = 1
-CAUSES = ["coherence", "cache_replacement", "directory_replacement"]
+CAUSES = ["coherence", "cache_replacement", "directory_replacement", "split_replacement"]
 CONFIG_FIELDS = {
     "mode": str, "memory_bytes": int, "line_bytes": int, "region_lines": int,
     "cache_lines_per_agent": int, "directory_line_entries": int,
-    "directory_region_entries": int, "seed": int,
+    "directory_region_entries": int, "read_grant": str, "seed": int,
 }
 COUNTERS = [
     "read_ops", "write_ops", "handoff_ops", "cache_read_hits", "cache_write_hits",
     "cache_data_misses", "cache_permission_misses", "directory_demand_lookups",
     "directory_release_lookups", "memory_line_reads", "memory_line_writes",
     "downgraded_lines", "invalidated_lines", "dirty_writeback_lines",
-    "false_invalidated_lines", "collateral_downgraded_lines", "directory_evictions", "peak_entries_live",
+    "false_invalidated_lines", "collateral_downgraded_lines",
+    "line_directory_evictions", "region_directory_evictions",
+    "peak_line_entries_live", "peak_region_entries_live",
+    "split_line_allocations", "split_owner_transfers",
 ]
 RESULT_FIELDS = {
     "schema_version": 1, "status": "success", "backend": "model",
-    "measurement_scope": "diagnostics_v2",
+    "measurement_scope": "diagnostics_v3",
 }
 
 
@@ -86,8 +89,10 @@ def check_result(result):
     for key, kind in CONFIG_FIELDS.items():
         if (kind is int and not count(config[key])) or (kind is str and type(config[key]) is not str):
             raise RunFailure("result", f"configuration.{key}: wrong type")
-    if result["mode"] not in ("line", "region"):
-        raise RunFailure("result", "mode: expected line or region")
+    if config["read_grant"] not in ("shared", "exclusive"):
+        raise RunFailure("result", "configuration.read_grant: expected shared or exclusive")
+    if result["mode"] not in ("line", "region", "dual"):
+        raise RunFailure("result", "mode: expected line, region, or dual")
     if config["mode"] != result["mode"]:
         raise RunFailure("result", "configuration.mode differs from result mode")
     counters = result["counters"]
@@ -137,7 +142,8 @@ def execute(run_dir, args, provenance):
                          recorded_sha256=recorded, binary_sha256=sha256(binary))
     runner = run_dir / "model_runner"
     runner.chmod(0o700)
-    argv = [str(runner), "--config", str(run_dir / "config.yml"), "--trace", str(run_dir / "input.trace")]
+    argv = [str(runner), "--config", str(run_dir / "config.yml"), "--trace", str(run_dir / "input.trace"),
+            "--full-check-every", str(args.full_check_every)]
     provenance["invocation"]["runner_argv"] = argv
     try:
         process = subprocess.run(argv, capture_output=True, cwd=run_dir)
@@ -225,7 +231,11 @@ def main(argv=None):
     parser.add_argument("--trace", required=True)
     parser.add_argument("--output-root", required=True)
     parser.add_argument("--trace-manifest", help="generator manifest.json for --trace")
+    parser.add_argument("--full-check-every", type=int, default=1, metavar="N",
+                        help="full scoreboard check every N records (default 1: every record)")
     args = parser.parse_args(argv)
+    if args.full_check_every < 1:
+        parser.error("--full-check-every must be at least 1")
 
     started = utc_now()
     try:
@@ -245,6 +255,8 @@ def main(argv=None):
         "invocation": {"argv": [sys.executable] + sys.argv, "cwd": os.getcwd()},
         "python": {"version": platform.python_version(), "executable": sys.executable},
         "inputs": {},
+        # How strongly the replay was checked: 1 is the full check after every record.
+        "full_check_every": args.full_check_every,
         # Without --trace-manifest a trace has no recorded generator. The
         # configuration seed alone does not prove how the trace was produced.
         # With it, this becomes the checked generator manifest.

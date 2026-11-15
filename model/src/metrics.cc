@@ -8,6 +8,7 @@ std::uint64_t& by_cause(CauseCounts& counts, Cause cause) {
     case Cause::Coherence: return counts.coherence;
     case Cause::CacheReplacement: return counts.cache_replacement;
     case Cause::DirectoryReplacement: return counts.directory_replacement;
+    case Cause::SplitReplacement: return counts.split_replacement;
     }
     throw ModelError("metrics: invalid event cause");
 }
@@ -18,7 +19,8 @@ std::vector<std::pair<std::string, std::uint64_t>> counter_values(const Counters
 #define DGC_SCALAR_VALUE(name) {#name, c.name},
 #define DGC_CAUSED_VALUE(name) {#name ".coherence", c.name.coherence}, \
     {#name ".cache_replacement", c.name.cache_replacement}, \
-    {#name ".directory_replacement", c.name.directory_replacement},
+    {#name ".directory_replacement", c.name.directory_replacement}, \
+    {#name ".split_replacement", c.name.split_replacement},
     return {DGC_COUNTER_FIELDS(DGC_SCALAR_VALUE, DGC_CAUSED_VALUE)};
 #undef DGC_SCALAR_VALUE
 #undef DGC_CAUSED_VALUE
@@ -26,7 +28,8 @@ std::vector<std::pair<std::string, std::uint64_t>> counter_values(const Counters
 
 void Metrics::reset() {
     counters_ = Counters{};
-    entries_live_ = 0;
+    line_entries_live_ = 0;
+    region_entries_live_ = 0;
 }
 
 const Counters& Metrics::counters() const { return counters_; }
@@ -61,17 +64,25 @@ void Metrics::observe(const StepResult& result) {
                 ++c.false_invalidated_lines;
             break;
         case EventKind::DirtyWriteback: ++by_cause(c.dirty_writeback_lines, e.cause); break;
-        case EventKind::DirectoryAllocate:
-            ++entries_live_;
-            if (entries_live_ > c.peak_entries_live) c.peak_entries_live = entries_live_;
+        case EventKind::DirectoryAllocate: {
+            const bool line = e.table == DirectoryTable::Line;
+            auto& live = line ? line_entries_live_ : region_entries_live_;
+            auto& peak = line ? c.peak_line_entries_live : c.peak_region_entries_live;
+            if (++live > peak) peak = live;
             break;
+        }
         case EventKind::DirectoryEvict:
-            ++c.directory_evictions;
+            ++(e.table == DirectoryTable::Line ? c.line_directory_evictions
+                                               : c.region_directory_evictions);
             [[fallthrough]];
-        case EventKind::DirectoryFree:
-            if (entries_live_ == 0) throw ModelError("metrics: freeing an empty directory");
-            --entries_live_;
+        case EventKind::DirectoryFree: {
+            auto& live = e.table == DirectoryTable::Line ? line_entries_live_ : region_entries_live_;
+            if (live == 0) throw ModelError("metrics: freeing an empty directory");
+            --live;
             break;
+        }
+        case EventKind::Split: ++c.split_line_allocations; break;
+        case EventKind::PresenceTransfer: ++c.split_owner_transfers; break;
         default: break;
         }
     }

@@ -1,16 +1,18 @@
 # Metrics v1
 
 Status: the shared diagnostic counters and JSON result format are accepted and
-implemented in the line/region C++ model and RTL: operation totals, cache
+implemented in the C++ model and RTL for line, region, and dual modes: operation totals, cache
 hits, data and permission misses, demand and release lookups, memory line reads
 and writes, invalidations and dirty writebacks by cause, downgrades,
-false_invalidated_lines, collateral_downgraded_lines, directory_evictions, and
-peak occupancy of the active table. The RTL counters are compared with the
-model after every record (`make sim TEST=line_trace`). See
-[0004](decisions/0004-region-mode-acceptance.md) for the region acceptance.
+false_invalidated_lines, collateral_downgraded_lines, evictions and peak
+occupancy for each table, and the split counters. The RTL counters are compared
+with the model after every record (`make sim TEST=line_trace`). See
+[0004](decisions/0004-region-mode-acceptance.md) for the region acceptance and
+[0005](decisions/0005-dual-mode-acceptance.md) for dual mode, which runs in the
+model and RTL.
 tracking_bits is an accepted analytical calculation from the configuration
-(see below); it is not emitted by the model. Analysis scripts for it are not
-implemented.
+(see below); it is not emitted by the model. `scripts/compare_modes.py`
+computes it from each run's configuration.
 Remaining counters and reporting rules are proposed; see the
 [approved model plan](plans/2026-10-25-line-model.md) for the acceptance scope.
 The [trace walkthrough](../workloads/tests/README.md) gives expected values
@@ -28,20 +30,31 @@ Record the mode, whether the run used the model or RTL (`backend`), the exact
 trace SHA-256 hash, generator and seed, full configuration, command, tool
 versions, source revision, and local changes. Also save a hash of the source
 files: the Git commit alone misses uncommitted and untracked inputs.
-These run details are stored under `provenance` in model results.
+These run details are stored under `provenance` in model results, including
+`full_check_every`: how often the model replay ran its full scoreboard check
+(1 is every record; larger values are for comparison runs, see the
+[model README](../model/README.md#running-and-results)). Report it with any
+result produced above 1.
 Keep raw integer counters separate from calculated ratios and figures;
 see [results](../results/README.md) for what to keep for the report.
 
 ## Model result format v1
 
 `model_runner` prints a JSON object: `schema_version` 1, `status` `success`,
-`backend` `model`, `mode` `line` or `region`, `measurement_scope` `diagnostics_v2`,
-`completed_records`, `configuration` (all 8 effective fields, including the same
-mode), and `counters`: the shared integer counters listed above.
-`invalidated_lines` and `dirty_writeback_lines` remain nested by `coherence`,
-`cache_replacement`, and `directory_replacement`. No cycle or latency fields
-and no memory dump. `false_invalidated_lines` and `collateral_downgraded_lines`
-are reported as 0 in line mode; eviction and peak counts apply in both modes.
+`backend` `model`, `mode` `line`, `region`, or `dual`, `measurement_scope`
+`diagnostics_v3`, `completed_records`, `configuration` (all 9 effective fields,
+including the same mode), and `counters`: the shared integer counters listed
+above, one set for every mode. `invalidated_lines` and `dirty_writeback_lines`
+remain nested by `coherence`, `cache_replacement`, `directory_replacement`, and
+`split_replacement`. No cycle or latency fields and no memory dump.
+`false_invalidated_lines` and `collateral_downgraded_lines` are 0 in line mode,
+and in dual mode because it sends no REGION-scope probes. Each table reports
+`peak_line_entries_live`/`peak_region_entries_live` and
+`line_directory_evictions`/`region_directory_evictions`; an inactive table
+reports 0, and so do the split counters and `split_replacement` outside dual
+mode. `diagnostics_v3` replaced `diagnostics_v2`, which had one
+`peak_entries_live` and `directory_evictions` for the active table and no split
+fields.
 
 RTL results (decision 0003, the DPI adapter's `dgc_finish`) use
 the same object with `backend` `rtl`. After `counters` they add an `rtl` object:
@@ -84,12 +97,13 @@ it is never a plot input.
 | directory_demand_lookups | Once per accepted GetS/GetM, including one that triggers a split |
 | directory_release_lookups | Once per accepted PutS/PutM |
 | directory_line_probes / directory_region_probes | Once per associative tag search in the named table |
-| split_line_initializations | One per child slot initialized by a successful split |
 | replacement_slots_examined | One per candidate slot inspected by free/victim selection |
 
 Classify table probes by demand, release, or split/internal work. A dual demand
-may search its region record and then its target line; neither physical work nor
-split work is hidden by the logical demand count. Local cache hits cause no
+or release counts one line-table search, plus one region-table search when no
+line entry tracks the target. RTL searches both tables in the same cycle; count
+only searches whose result is used. Neither physical work nor split work is
+hidden by the logical demand count. Local cache hits cause no
 directory demand lookup. Direct updates of an already located entry are not
 extra tag probes. Slot iteration is counted separately, not as a tag search.
 No software access causes a directory lookup. Counter updates occur on accepted
@@ -121,9 +135,10 @@ local cache changes, and internal metadata writes are not network messages.
 
 Use causes `coherence`, `cache_replacement`, `directory_replacement`,
 `split_replacement`, and `software`. Each transfer has one primary cause;
-responses inherit their initiating transaction/probe's cause. Dirty writebacks
-caused by split slot reclamation are split_replacement, even though they use
-the ordinary eviction mechanism.
+responses inherit their initiating transaction/probe's cause. Traffic from a
+line-table victim evicted to make room for a split is split_replacement, even
+though it uses the ordinary eviction mechanism; region-table victims are
+directory_replacement.
 
 Count invalidated_lines.<cause> for each actual valid cache line changed to I,
 not for empty probes or an already invalid line. Coherence ProbeI differs from
@@ -144,24 +159,18 @@ invalidations. Preserve the trigger's address and reason to classify each event.
 
 | Counter | Definition |
 | --- | --- |
-| split_attempts | Qualifying demands at COARSE entries, before capacity decision |
-| split_completed | Atomic publications of full child entries and SPLIT marker |
-| split_capacity_fallbacks | Attempts handled coarsely because L < R |
-| split_reserved_slots_peak | Maximum simultaneous reserved child slots |
-| split_victim_entries | Line entries reclaimed to reserve child slots |
-| directory_evictions | Reused valid directory entries, by table and cause |
-| line_entries_live / region_entries_live | Current valid published entries, including empty-permission entries/markers |
-| line_slots_reserved | Current reserved, unpublished slots |
-| split_markers_live | Current SPLIT region records |
+| split_line_allocations | Line entries created by splits, counted at Commit |
+| split_owner_transfers | Splits whose target was present at the owner, so the owner was probed; the rest are first uses of an unshared line |
+| line_directory_evictions / region_directory_evictions | Reused valid directory entries in that table |
+| peak_line_entries_live / peak_region_entries_live | Maximum valid published entries in that table |
 
-Save peak occupancy for each table and the peak live-plus-reserved line count.
-Line and region modes have one active table, so they report one peak,
-`peak_entries_live`.
-A reservation that is published stops being reserved; do not double-count it as
-both reserved and live. Record coarse regions and SPLIT markers separately within
-region occupancy. A retained empty marker still costs a region slot. Expose
-latency spent splitting separately in RTL if the implementation supports that
-attribution; the functional model reports work counts only.
+Line mode uses only the line table and region mode only the region table.
+Each table has one eviction cause per mode, so per-table evictions also give
+the cause: line-table victims are `split_replacement` in dual mode and
+`directory_replacement` in line mode; region-table victims are
+`directory_replacement`. Expose latency spent
+splitting separately in RTL if the implementation supports that attribution;
+the functional model reports work counts only.
 
 ## Configured metadata storage
 
@@ -170,11 +179,9 @@ T_L = W - log2(B), T_R = W - log2(B * R), and p(n) = ceil(log2(n)), with p(1)=0.
 For fully associative tables storing full unit-address tags:
 
 - A line slot costs 1 valid + T_L tag + 2 state + A permission bits.
-- A region slot costs 1 valid + T_R tag + 1 COARSE/SPLIT bit + 2 state + A
-  permission bits. Region-only omits the COARSE/SPLIT bit.
+- A region-mode slot costs 1 valid + T_R tag + 2 state + A permission bits.
+- A dual region slot costs 1 valid + T_R tag + p(A) owner + R presence bits.
 - Each active table has a p(capacity)-bit round-robin pointer.
-- Dual split workspace reserves 2 state + A permission + L reservation-bitmap
-  + p(E) parent-slot-index + 1 active bits. It is one shared transition record.
 
 Thus provisioned tracking_bits are:
 
@@ -182,16 +189,13 @@ Thus provisioned tracking_bits are:
 line:   L * (1 + T_L + 2 + A) + p(L)
 region: E * (1 + T_R + 2 + A) + p(E)
 dual:   L * (1 + T_L + 2 + A) + p(L)
-      + E * (1 + T_R + 1 + 2 + A) + p(E)
-      + (2 + A + L + p(E) + 1)
+      + E * (1 + T_R + p(A) + R) + p(E)
 software: 0 hardware-directory tracking bits
 ```
 
-The dual sum includes retained marker capacity, inherited child capacity, and
-simultaneous transition metadata. The reservation bitmap covers all line slots.
-A region slot is charged its full provisioned width even when used as a marker.
+A split is an ordinary transaction, so dual mode adds no split workspace.
 
-These analytical formulas cover tracking state and split workspace only. Report
+These analytical formulas cover tracking state only. Report
 cache tags/state/dirty bits, common transaction control/IDs/acknowledgment masks,
 and data buffers as separate categories when implementations determine their
 sizes. Do not label tracking_bits as total controller area or synthesized area.
@@ -199,7 +203,7 @@ Cache data storage is A * cache_lines_per_agent * B * 8 bits; capacity compariso
 hold cache geometry fixed. Occupancy is not provisioned storage.
 
 For the example configuration, tracking_bits are 500 (line), 118 (region), and
-645 (dual). These unequal budgets are initial test examples, not evidence of savings.
+622 (dual). These unequal budgets are initial test examples, not evidence of savings.
 Equal-entry comparisons must show their resulting bit budgets; equal-budget
 sweeps must state an integer-capacity selection rule and actual achieved budgets.
 

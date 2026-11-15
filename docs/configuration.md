@@ -1,8 +1,8 @@
 # Configuration format v1
 
-Status: accepted and implemented for line and region modes in the model and
-RTL. The parser also accepts dual and software fields,
-but those modes' behavior remains proposed. See
+Status: accepted and implemented for line, region, and dual modes in the model
+and RTL ([0005](decisions/0005-dual-mode-acceptance.md) for dual). The parser
+also accepts software fields, but that mode's behavior remains proposed. See
 [0004](decisions/0004-region-mode-acceptance.md). The model and RTL use the same
 configuration format.
 The [example configuration](../configs/default.yml)
@@ -47,6 +47,7 @@ in this subset, which is what the model and RTL consume.
 | cache_lines_per_agent | Positive integer, identical for both agents |
 | directory_line_entries | Positive integer L; inactive in region/software modes |
 | directory_region_entries | Positive integer E; inactive in line/software modes |
+| read_grant | `shared` (a GetS that finds no entry gets GrantS) or `exclusive` (GrantM, like MESI's E state); see the [protocol](protocol.md#demand-transitions). Inactive in software mode |
 | seed | Integer 0 through 2^32 - 1 for reproducible randomized stimuli |
 
 The 2^31 cap keeps addresses and HANDOFF byte counts in 32 bits.
@@ -60,15 +61,16 @@ memory that starts at zero. Making one configurable, as concurrent scheduling
 would, adds it back as a field in the same change.
 
 Inactive capacity fields remain in the configuration but contribute zero storage
-in that mode. Do not instantiate inactive tables in area comparisons. L smaller
-than region_lines is legal and exercises split fallback. Every address and
+in that mode. Do not instantiate inactive tables in area comparisons. A dual
+split needs one line slot, so any positive L is legal. Every address and
 access endpoint must fit memory_bytes. Save the complete effective
 configuration with each run; never silently substitute for an invalid one.
 
 The example uses 64-byte lines, four lines per region, eight cache lines per
 agent, 16 line slots, four region slots, and 64 KiB of memory. These sizes are
 for initial testing, not an equal-storage comparison. To use the test trace in
-another supported model mode, change only `mode`; line and region modes can run.
+another supported model mode, change only `mode`; line, region, and dual modes
+can run.
 
 Record whether the run used the model or RTL, hashes of the source and trace,
 tool versions, and the command with the result (see [metrics](metrics.md#measurement-interval-and-run-details)).

@@ -1,4 +1,4 @@
-// Line/region RTL end to end against the C++ model. The trace is any hardware-mode
+// Line/region/dual RTL end to end against the C++ model. The trace is any hardware-mode
 // trace (default: the producer/consumer test trace); see tb/sim/README.md.
 //
 // - Time 0: dgc_open parses +config= and +trace= with the model's parsers, and
@@ -27,12 +27,16 @@ module line_trace_tb;
   localparam int FairnessBound = 8;
   // A probe processes at most K=min(cache slots, unit lines) matches. Budget
   // P=2*AGENTS probes for replacement plus demand, M=2+P*K memory operations
-  // for dirty release, target read and every match dirty. Each memory service
+  // for dirty release, target read and every match dirty. Dual mode adds a
+  // region replacement: one ProbeI per present line, at most min(R, cache slots)
+  // because the owner holds each in M (K is 1 there). Each memory service
   // costs at most 2*F+8 cycles; 2*K+4 covers scan/data and setup/done per probe.
   // The remaining 64 covers release/grant/commit and completion backpressure.
   localparam longint unsigned ProbeLines = (64'(CacheSlots) < UNIT_LINES) ?
       64'(CacheSlots) : UNIT_LINES;
-  localparam longint unsigned ProbeCount = 64'd2 * AGENTS;
+  localparam longint unsigned RegionProbes = !DUAL_MODE ? 64'd0 :
+      (64'(CacheSlots) < 64'(PRESENCE_W)) ? 64'(CacheSlots) : 64'(PRESENCE_W);
+  localparam longint unsigned ProbeCount = 64'd2 * AGENTS + RegionProbes;
   localparam longint unsigned MemoryOps = 64'd2 + ProbeCount * ProbeLines;
   localparam longint unsigned Watchdog = MemoryOps * (64'd2 * FairnessBound + 64'd8) +
       ProbeCount * (64'd2 * ProbeLines + 64'd4) + 64'd64;
@@ -147,6 +151,43 @@ module line_trace_tb;
     end
   end
 
+  // Dual mode's region table is reported the same way, from a generate block
+  // that exists only when there is one: outside dual the directory has no region
+  // table to name. Presence bit i is line i of the region.
+  bit region_report_done;
+  if (REGION_TABLE_ENTRIES > 0) begin : g_region_report
+    localparam int RegionSlots = int'(REGION_TABLE_ENTRIES);
+    localparam int PresenceWords = (PRESENCE_W + 31) / 32;
+
+    always @(posedge report_go) begin
+      for (int s = 0; s < RegionSlots; s++) begin
+        bit [32*PresenceWords-1:0] presence;
+        if ($isunknown(
+                {
+                  dut.u_dir.region_valid_q[s],
+                  dut.u_dir.region_base_q[s],
+                  dut.u_dir.region_owner_q[s],
+                  dut.u_dir.region_presence_q[s]
+                }
+            )) begin
+          $fatal(1, "region slot %0d holds X/Z", s);
+        end
+        presence = dut.u_dir.region_presence_q[s];
+        must(c_dpi_dgc_region_entry(
+             s, dut.u_dir.region_valid_q[s], dut.u_dir.region_base_q[s], dut.u_dir.region_owner_q[s]
+             ));
+        for (int w = 0; w < PresenceWords; w++) begin
+          must(c_dpi_dgc_region_presence(s, w, presence[32*w+:32]));
+        end
+      end
+      if ($isunknown(dut.u_dir.region_next_slot_q)) begin
+        $fatal(1, "region pointer is X/Z");
+      end
+      must(c_dpi_dgc_region_pointer(dut.u_dir.region_next_slot_q));
+      region_report_done = 1'b1;
+    end
+  end
+
   function automatic void report_counter(string name, logic [63:0] value);
     if ($isunknown(value)) begin
       $fatal(1, "counter %s is X/Z", name);
@@ -158,10 +199,12 @@ module line_trace_tb;
     foreach (report_done[a]) begin
       report_done[a] = 1'b0;
     end
+    region_report_done = (REGION_TABLE_ENTRIES == 0);
     report_go = 1'b1;
     foreach (report_done[a]) begin
       wait (report_done[a]);
     end
+    wait (region_report_done);
     report_go = 1'b0;
 
     for (int s = 0; s < DirEntries; s++) begin
@@ -205,15 +248,23 @@ module line_trace_tb;
                    dut.u_cnt.cnt_q.invalidated_cache_replacement);
     report_counter("invalidated_lines.directory_replacement",
                    dut.u_cnt.cnt_q.invalidated_directory_replacement);
+    report_counter("invalidated_lines.split_replacement",
+                   dut.u_cnt.cnt_q.invalidated_split_replacement);
     report_counter("dirty_writeback_lines.coherence", dut.u_cnt.cnt_q.dirty_writeback_coherence);
     report_counter("dirty_writeback_lines.cache_replacement",
                    dut.u_cnt.cnt_q.dirty_writeback_cache_replacement);
     report_counter("dirty_writeback_lines.directory_replacement",
                    dut.u_cnt.cnt_q.dirty_writeback_directory_replacement);
+    report_counter("dirty_writeback_lines.split_replacement",
+                   dut.u_cnt.cnt_q.dirty_writeback_split_replacement);
     report_counter("false_invalidated_lines", dut.u_cnt.cnt_q.false_invalidated_lines);
     report_counter("collateral_downgraded_lines", dut.u_cnt.cnt_q.collateral_downgraded_lines);
-    report_counter("directory_evictions", dut.u_cnt.cnt_q.directory_evictions);
-    report_counter("peak_entries_live", dut.u_cnt.cnt_q.peak_entries_live);
+    report_counter("line_directory_evictions", dut.u_cnt.cnt_q.line_directory_evictions);
+    report_counter("region_directory_evictions", dut.u_cnt.cnt_q.region_directory_evictions);
+    report_counter("peak_line_entries_live", dut.u_cnt.cnt_q.peak_line_entries_live);
+    report_counter("peak_region_entries_live", dut.u_cnt.cnt_q.peak_region_entries_live);
+    report_counter("split_line_allocations", dut.u_cnt.cnt_q.split_line_allocations);
+    report_counter("split_owner_transfers", dut.u_cnt.cnt_q.split_owner_transfers);
   endtask
 
   // At a completion boundary nothing may be in flight.
@@ -310,6 +361,7 @@ module line_trace_tb;
     expect_field("cache_lines_per_agent", dgc_cfg_pkg::CFG_CACHE_LINES_PER_AGENT);
     expect_field("directory_line_entries", dgc_cfg_pkg::CFG_DIRECTORY_LINE_ENTRIES);
     expect_field("directory_region_entries", dgc_cfg_pkg::CFG_DIRECTORY_REGION_ENTRIES);
+    expect_field("read_grant", dgc_cfg_pkg::CFG_READ_GRANT_EXCLUSIVE);
     expect_field("seed", dgc_cfg_pkg::CFG_SEED);
     if (config_errors != 0) begin
       $fatal(1, "dgc_cfg_pkg does not match +config=%s: rebuild for this config", config_path);

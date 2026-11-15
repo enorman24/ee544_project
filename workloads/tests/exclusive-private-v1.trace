@@ -1,0 +1,7 @@
+# Exclusive-read private read then write. Use configs/line-exclusive.yml,
+# region-exclusive.yml or dual-exclusive.yml. Line A is 0x1000.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 WRITE 0x1000 8 0x1111111111111111 -

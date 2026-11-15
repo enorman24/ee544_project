@@ -6,7 +6,8 @@
 //
 // Lifecycle:
 //   dgc_open -> per record i: report RTL state (dgc_cache_slot, dgc_cache_pointer,
-//   dgc_dir_entry, dgc_dir_pointer, dgc_counter for every counter, plus
+//   dgc_dir_entry, dgc_dir_pointer, in dual mode dgc_region_entry,
+//   dgc_region_presence and dgc_region_pointer, dgc_counter for every counter, plus
 //   dgc_mem_write for each accepted MemWrite and dgc_probe for each accepted
 //   probe of that record), then
 //   dgc_complete(i, rdata) -> after the last record: dgc_finish.
@@ -26,9 +27,12 @@
 //   so comparing cache contents alone would miss it;
 // - every cache slot: state and dirty always; line and data only when the
 //   model slot is valid (stale tags and data in an invalid slot are allowed);
-// - every active directory entry (L line slots or E region slots): valid
-//   always; tracked-unit base, state and mask only when valid;
-// - both cache pointers and the directory pointer;
+// - every active directory entry (L line slots, or E region slots in region
+//   mode): valid always; tracked-unit base, state and mask only when valid;
+// - in dual mode, every region entry (E slots): valid always; base, owner and
+//   the R-bit presence vector only when valid;
+// - both cache pointers, the directory pointer, and in dual mode the region
+//   pointer;
 // - memory: the lines written must be exactly the model's MemWrite lines for
 //   this record, in order, and each write's data must equal model memory.
 //   The serialized protocol writes each line at most once per record.
@@ -80,6 +84,16 @@ int dgc_cache_pointer(unsigned int agent, unsigned int next);
 int dgc_dir_entry(unsigned int slot, unsigned int valid, unsigned long long line,
                   unsigned int state, unsigned int mask);
 int dgc_dir_pointer(unsigned int next);
+// Dual mode only (the region table has E slots there and none elsewhere, so
+// these fail "out of range" in other modes). owner is an agent ID. Presence has
+// one bit per line of the region, R bits in ceil(R/32) words: word 0 holds
+// lines 0-31 in address order, bit i of word w is line 32w+i, and bits at or
+// above R must be 0. Every word of every slot must be reported, even for an
+// invalid entry, whose base, owner and presence are not compared.
+int dgc_region_entry(unsigned int slot, unsigned int valid, unsigned long long base,
+                     unsigned int owner);
+int dgc_region_presence(unsigned int slot, unsigned int word, unsigned int bits);
+int dgc_region_pointer(unsigned int next);
 
 // rdata: byte i is bits 8i+7..8i.
 int dgc_complete(unsigned int seq, unsigned long long rdata);

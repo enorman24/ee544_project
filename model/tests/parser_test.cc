@@ -23,7 +23,7 @@ void check(bool condition, const std::string& what) {
 const std::string config_text =
     "mode: line\nmemory_bytes: 65536\nline_bytes: 64\nregion_lines: 4\n"
     "cache_lines_per_agent: 8\ndirectory_line_entries: 16\n"
-    "directory_region_entries: 4\nseed: 0\n";
+    "directory_region_entries: 4\nread_grant: shared\nseed: 0\n";
 
 std::string changed(const std::string& key, const std::string& value) {
     auto text = config_text;
@@ -62,6 +62,7 @@ void handoff_parsing() {
     CHECK(cfg.memory_bytes == 65536 && cfg.line_bytes == 64 && cfg.region_lines == 4);
     CHECK(cfg.cache_lines_per_agent == 8 && cfg.directory_line_entries == 16);
     CHECK(cfg.directory_region_entries == 4 && cfg.seed == 0);
+    CHECK(cfg.read_grant == dgc::ReadGrant::Shared);
     std::ifstream input("workloads/tests/producer-consumer-v1.trace");
     CHECK(input.is_open());
     const auto rows = dgc::parse_trace(input, cfg);
@@ -87,6 +88,8 @@ void config_valid_forms() {
              {"line", dgc::Mode::Line}, {"region", dgc::Mode::Region},
              {"dual", dgc::Mode::Dual}, {"software", dgc::Mode::Software}})
         CHECK(config(changed("mode", pair.first)).mode == pair.second);
+    CHECK(config(changed("read_grant", "shared")).read_grant == dgc::ReadGrant::Shared);
+    CHECK(config(changed("read_grant", "exclusive")).read_grant == dgc::ReadGrant::Exclusive);
     CHECK(config(changed("memory_bytes", "2147483648")).memory_bytes == 2147483648ULL);
     CHECK(config(changed("directory_line_entries", "1")).directory_line_entries == 1);
     CHECK(config(changed("cache_lines_per_agent", "3")).cache_lines_per_agent == 3);
@@ -107,6 +110,11 @@ void config_lexical_rejections() {
     rejects([] { config(config_text + "unknown: 1\n"); }, "unknown");
     rejects([] { config(config_text + "seed: 0\n"); }, "duplicate");
     rejects([] { config(config_text.substr(0, config_text.find("seed:"))); }, "seed");
+    rejects([] {
+        auto text = config_text;
+        text.erase(text.find("read_grant: shared\n"), 19);
+        config(text);
+    }, "missing field read_grant");
     rejects([] { config(""); }, "missing");
     rejects([] { config(changed("mode", "1")); }, "mode");
     rejects([] { config(changed("line_bytes", "line")); }, "line_bytes");
@@ -116,7 +124,8 @@ void config_lexical_rejections() {
 
 void config_semantic_rejections() {
     const std::vector<std::pair<std::string, std::string>> cases{
-        {"mode", "other"}, {"seed", "4294967296"},
+        {"mode", "other"}, {"read_grant", "other"}, {"read_grant", "1"}, {"read_grant", "Exclusive"},
+        {"seed", "4294967296"},
         {"memory_bytes", "0"}, {"memory_bytes", "65535"}, {"memory_bytes", "4294967296"},
         {"memory_bytes", "128"}, {"line_bytes", "0"}, {"line_bytes", "4"},
         {"line_bytes", "24"}, {"line_bytes", "131072"}, {"region_lines", "0"},
@@ -128,6 +137,9 @@ void config_semantic_rejections() {
     auto cfg = config();
     cfg.mode = static_cast<dgc::Mode>(99);
     rejects([&] { dgc::validate_config(cfg); }, "mode");
+    cfg = config();
+    cfg.read_grant = static_cast<dgc::ReadGrant>(99);
+    rejects([&] { dgc::validate_config(cfg); }, "read_grant");
 }
 
 void encoding_and_line_endings() {
@@ -144,7 +156,7 @@ void encoding_and_line_endings() {
         rejects([&] { config(std::string(prefix) + config_text); }, "line 1");
     auto lone_cr = config_text;
     lone_cr.back() = '\r';
-    rejects([&] { config(lone_cr); }, "line 8");
+    rejects([&] { config(lone_cr); }, "line 9");
     rejects([] { trace("DGTRACE 1\r"); }, "line 1");
     rejects([] { trace(u8"# café\nDGTRACE 1\n"); }, "line 1");
 }

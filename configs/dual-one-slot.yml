@@ -1,0 +1,13 @@
+# Dual-mode one-slot configuration (configuration format v1). Replay
+# workloads/tests/dual-release-v1.trace: with one cache slot, the owner's next
+# miss releases its only line. Differs from dual-default.yml only in
+# cache_lines_per_agent.
+mode: dual
+memory_bytes: 65536
+line_bytes: 64
+region_lines: 4
+cache_lines_per_agent: 1
+directory_line_entries: 16
+directory_region_entries: 4
+read_grant: shared
+seed: 0

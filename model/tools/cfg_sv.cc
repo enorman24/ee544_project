@@ -65,6 +65,8 @@ void write_cfg_package(std::ostream& out, const Config& c, const std::string& sh
     u64(out, "CFG_CACHE_LINES_PER_AGENT", c.cache_lines_per_agent);
     u64(out, "CFG_DIRECTORY_LINE_ENTRIES", c.directory_line_entries);
     u64(out, "CFG_DIRECTORY_REGION_ENTRIES", c.directory_region_entries);
+    out << "  localparam bit CFG_READ_GRANT_EXCLUSIVE = 1'b"
+        << (c.read_grant == ReadGrant::Exclusive ? 1 : 0) << ";\n";
     u32(out, "CFG_SEED", c.seed);
     out << "endpackage\n";
 }

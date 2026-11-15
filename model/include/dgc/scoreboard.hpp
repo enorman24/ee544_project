@@ -8,14 +8,17 @@ namespace dgc {
 
 // Architectural byte history derived only from completed trace stores, never
 // from model state. observe() checks one completed record: completion metadata,
-// stable invariants, returned read bytes, the trace's literal READ expectation,
-// and then all architectural memory (dirty cache bytes over backing memory).
+// returned read bytes, the trace's literal READ expectation, and then
+// architectural memory (dirty cache bytes over backing memory).
+// With full_check (the default) it also validates the stable invariants and
+// compares all of memory. Without it, only the lines the record could have
+// changed are compared, so a corruption elsewhere waits for the next full check.
 // Mismatches throw ModelError; the run aborts and reset() is required for reuse.
 class ByteScoreboard {
 public:
     explicit ByteScoreboard(const Config&);
     void reset();
-    void observe(const TraceRecord&, const StepResult&, const ModelSnapshot&);
+    void observe(const TraceRecord&, const StepResult&, const ModelSnapshot&, bool full_check = true);
 
 private:
     Config config_;
@@ -25,7 +28,10 @@ private:
     std::map<std::uint64_t, Bytes> expected_;
 
     std::uint8_t expected(std::uint64_t address) const;
-    void compare_memory(const TraceRecord&, const ModelSnapshot&) const;
+    static std::map<std::uint64_t, const Bytes*> dirty_lines(const ModelSnapshot&);
+    void compare_line(const TraceRecord&, const ModelSnapshot&,
+                      const std::map<std::uint64_t, const Bytes*>& dirty, std::uint64_t line) const;
+    void compare_all_memory(const TraceRecord&, const ModelSnapshot&) const;
 };
 
 } // namespace dgc

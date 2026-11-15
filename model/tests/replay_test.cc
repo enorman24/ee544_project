@@ -22,7 +22,7 @@ void check(bool condition, const std::string& text) {
 #define CHECK(condition) check((condition), #condition)
 
 Config geometry(std::uint64_t cache = 2, std::uint64_t directory = 4) {
-    return {Mode::Line, 65536, 64, 4, cache, directory, 4, 0};
+    return {Mode::Line, 65536, 64, 4, cache, directory, 4, ReadGrant::Shared, 0};
 }
 TraceRecord read(std::uint32_t seq, std::uint32_t agent, std::uint64_t address = 0x1000,
                  std::uint64_t size = 8, std::optional<std::uint64_t> value = std::nullopt) {
@@ -76,10 +76,10 @@ struct Run {
     }
 };
 void corrupt(const ByteScoreboard& board, Step s, const std::function<void(Step&)>& change,
-             const std::string& context) {
+             const std::string& context, bool full_check = true) {
     auto copy = board;
     change(s);
-    rejects<ModelError>([&] { copy.observe(s.record, s.result, s.snapshot); }, context);
+    rejects<ModelError>([&] { copy.observe(s.record, s.result, s.snapshot, full_check); }, context);
 }
 
 void scoreboard_accepts_history() {
@@ -214,7 +214,8 @@ void metrics_mapping() {
     // read/write/handoff, hits, misses, demand/release, memory r/w, downgrades,
     // invalidations by cause, dirty writebacks by cause.
     CHECK((fields(metrics.counters()) ==
-           std::vector<std::uint64_t>{0, 1, 0, 1, 1, 1, 1, 2, 2, 1, 1, 1, 1, 1, 0, 1, 0, 1, 0, 0, 0, 0}));
+           std::vector<std::uint64_t>{0, 1, 0, 1, 1, 1, 1, 2, 2, 1, 1, 1, 1, 1, 0, 0, 1, 0, 1, 0,
+                                      0, 0, 0, 0, 0, 0, 0, 0}));
     metrics.reset();
     CHECK(fields(metrics.counters()) == std::vector<std::uint64_t>(counter_count, 0));
 }
@@ -246,7 +247,7 @@ void replay_handoff() {
 
 void region_trace_replay() {
     // Hand-derived counts from workloads/tests/README.md, independent of the
-    // implementation. Counter order is the shared diagnostics_v2 field order.
+    // implementation. Counter order is the shared diagnostics_v3 field order.
     struct Case {
         const char* trace;
         const char* config;
@@ -254,39 +255,39 @@ void region_trace_replay() {
     };
     const std::vector<Case> cases{
         {"region-read-sharing", "region-default",
-         {2, 0, 0, 0, 0, 2, 0, 2, 0, 2, 0, 0, {0, 0, 0}, {0, 0, 0}, 0, 0, 0, 1}},
+         {2, 0, 0, 0, 0, 2, 0, 2, 0, 2, 0, 0, {0, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 0, 1, 0, 0}},
         {"region-collateral-downgrade", "region-default",
-         {3, 1, 0, 0, 0, 4, 0, 4, 0, 4, 1, 2, {0, 0, 0}, {1, 0, 0}, 0, 2, 0, 1}},
+         {3, 1, 0, 0, 0, 4, 0, 4, 0, 4, 1, 2, {0, 0, 0, 0}, {1, 0, 0, 0}, 0, 2, 0, 0, 0, 1, 0, 0}},
         {"region-false-invalidation", "region-default",
-         {3, 1, 0, 0, 0, 3, 1, 4, 0, 4, 0, 0, {2, 0, 0}, {0, 0, 0}, 1, 0, 0, 1}},
+         {3, 1, 0, 0, 0, 3, 1, 4, 0, 4, 0, 0, {2, 0, 0, 0}, {0, 0, 0, 0}, 1, 0, 0, 0, 0, 1, 0, 0}},
         {"region-upgrade-promotion", "region-default",
-         {2, 2, 0, 0, 1, 2, 1, 3, 0, 3, 0, 0, {0, 0, 0}, {0, 0, 0}, 0, 0, 0, 1}},
+         {2, 2, 0, 0, 1, 2, 1, 3, 0, 3, 0, 0, {0, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 0, 1, 0, 0}},
         {"region-owner-miss", "region-default",
-         {1, 2, 0, 0, 1, 2, 0, 2, 0, 2, 0, 0, {0, 0, 0}, {0, 0, 0}, 0, 0, 0, 1}},
+         {1, 2, 0, 0, 1, 2, 0, 2, 0, 2, 0, 0, {0, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 0, 1, 0, 0}},
         {"region-release", "region-evict",
-         {5, 2, 0, 0, 0, 7, 0, 7, 3, 7, 0, 0, {2, 3, 0}, {0, 0, 0}, 2, 0, 0, 2}},
+         {5, 2, 0, 0, 0, 7, 0, 7, 3, 7, 0, 0, {2, 3, 0, 0}, {0, 0, 0, 0}, 2, 0, 0, 0, 0, 2, 0, 0}},
         {"region-table-evict", "region-evict",
-         {4, 1, 0, 0, 0, 5, 0, 5, 0, 5, 1, 0, {0, 0, 3}, {0, 0, 1}, 0, 0, 2, 2}},
+         {4, 1, 0, 0, 0, 5, 0, 5, 0, 5, 1, 0, {0, 0, 3, 0}, {0, 0, 1, 0}, 0, 0, 0, 2, 0, 2, 0, 0}},
         {"region-boundary", "region-default",
-         {2, 2, 0, 0, 0, 4, 0, 4, 0, 4, 2, 2, {0, 0, 0}, {2, 0, 0}, 0, 0, 0, 2}},
+         {2, 2, 0, 0, 0, 4, 0, 4, 0, 4, 2, 2, {0, 0, 0, 0}, {2, 0, 0, 0}, 0, 0, 0, 0, 0, 2, 0, 0}},
         {"producer-consumer", "region-default",
-         {3, 2, 2, 1, 0, 3, 1, 4, 0, 4, 2, 2, {1, 0, 0}, {2, 0, 0}, 0, 0, 0, 1}},
+         {3, 2, 2, 1, 0, 3, 1, 4, 0, 4, 2, 2, {1, 0, 0, 0}, {2, 0, 0, 0}, 0, 0, 0, 0, 0, 1, 0, 0}},
         {"line-evict", "region-evict",
-         {11, 4, 0, 1, 1, 13, 0, 13, 7, 13, 4, 4, {2, 7, 0}, {3, 1, 0}, 2, 3, 0, 1}},
+         {11, 4, 0, 1, 1, 13, 0, 13, 7, 13, 4, 4, {2, 7, 0, 0}, {3, 1, 0, 0}, 2, 3, 0, 0, 0, 1, 0, 0}},
         {"line-boundary", "region-default",
-         {9, 9, 2, 6, 6, 5, 1, 6, 0, 6, 3, 3, {1, 0, 0}, {3, 0, 0}, 0, 0, 0, 2}},
+         {9, 9, 2, 6, 6, 5, 1, 6, 0, 6, 3, 3, {1, 0, 0, 0}, {3, 0, 0, 0}, 0, 0, 0, 0, 0, 2, 0, 0}},
         {"region-last-dirty-release", "region-one-slot",
-         {3, 2, 0, 0, 0, 4, 1, 5, 1, 5, 2, 1, {1, 1, 0}, {1, 1, 0}, 1, 0, 0, 1}},
+         {3, 2, 0, 0, 0, 4, 1, 5, 1, 5, 2, 1, {1, 1, 0, 0}, {1, 1, 0, 0}, 1, 0, 0, 0, 0, 1, 0, 0}},
         {"region-write-miss-promotion", "region-default",
-         {3, 2, 0, 0, 1, 4, 0, 4, 0, 4, 2, 2, {1, 0, 0}, {2, 0, 0}, 1, 1, 0, 1}},
+         {3, 2, 0, 0, 1, 4, 0, 4, 0, 4, 2, 2, {1, 0, 0, 0}, {2, 0, 0, 0}, 1, 1, 0, 0, 0, 1, 0, 0}},
         {"region-reverse-dirty", "region-default",
-         {4, 4, 0, 0, 0, 7, 1, 8, 0, 8, 4, 4, {3, 0, 0}, {4, 0, 0}, 3, 4, 0, 1}},
+         {4, 4, 0, 0, 0, 7, 1, 8, 0, 8, 4, 4, {3, 0, 0, 0}, {4, 0, 0, 0}, 3, 4, 0, 0, 0, 1, 0, 0}},
         {"region-requester-victim", "region-one-entry",
-         {3, 2, 0, 0, 0, 5, 0, 5, 0, 5, 2, 0, {0, 0, 3}, {0, 0, 2}, 0, 0, 2, 1}},
+         {3, 2, 0, 0, 0, 5, 0, 5, 0, 5, 2, 0, {0, 0, 3, 0}, {0, 0, 2, 0}, 0, 0, 0, 2, 0, 1, 0, 0}},
         {"line-boundary", "region-r1-one-slot",
-         {9, 9, 2, 5, 6, 6, 1, 7, 2, 7, 3, 3, {1, 2, 2}, {3, 0, 0}, 0, 0, 2, 1}},
+         {9, 9, 2, 5, 6, 6, 1, 7, 2, 7, 3, 3, {1, 2, 2, 0}, {3, 0, 0, 0}, 0, 0, 0, 2, 0, 1, 0, 0}},
         {"line-evict", "region-r1-evict",
-         {11, 4, 0, 1, 0, 13, 1, 14, 3, 14, 4, 2, {1, 3, 6}, {2, 1, 1}, 0, 0, 5, 2}},
+         {11, 4, 0, 1, 0, 13, 1, 14, 3, 14, 4, 2, {1, 3, 6, 0}, {2, 1, 1, 0}, 0, 0, 0, 5, 0, 2, 0, 0}},
     };
     for (const auto& test : cases) {
         std::ifstream config_file(std::string("configs/") + test.config + ".yml");
@@ -305,6 +306,178 @@ void region_trace_replay() {
                   ": expected " + std::to_string(expected[i].second) +
                   ", got " + std::to_string(actual[i].second));
     }
+}
+
+void dual_trace_replay() {
+    // Hand-derived counts from workloads/tests/README.md (Dual mode), made before
+    // running the model. Counter order is the shared diagnostics_v3 field order.
+    struct Case {
+        const char* trace;
+        const char* config;
+        Counters expected;
+    };
+    const std::vector<Case> cases{
+        {"dual-private", "dual-default",
+         {3, 2, 0, 1, 2, 2, 0, 2, 0, 2, 0, 0, {0, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 0, 1, 0, 0}},
+        {"dual-split-read", "dual-default",
+         {1, 3, 0, 0, 1, 3, 0, 3, 0, 3, 1, 1, {0, 0, 0, 0}, {1, 0, 0, 0}, 0, 0, 0, 0, 1, 1, 1, 1}},
+        {"dual-split-write", "dual-default",
+         {1, 3, 0, 1, 0, 3, 0, 3, 0, 3, 1, 0, {1, 0, 0, 0}, {1, 0, 0, 0}, 0, 0, 0, 0, 1, 1, 1, 1}},
+        {"dual-split-absent", "dual-default",
+         {2, 2, 0, 1, 0, 2, 1, 3, 0, 3, 0, 0, {0, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 1, 1, 1, 0}},
+        {"dual-line-precedence", "dual-default",
+         {1, 3, 0, 0, 0, 4, 0, 4, 0, 4, 2, 1, {1, 0, 0, 0}, {2, 0, 0, 0}, 0, 0, 0, 0, 1, 1, 1, 1}},
+        {"dual-release", "dual-one-slot",
+         {2, 1, 0, 0, 0, 3, 0, 3, 1, 3, 1, 0, {0, 1, 0, 0}, {0, 1, 0, 0}, 0, 0, 0, 0, 0, 2, 0, 0}},
+        {"dual-split-empties", "dual-default",
+         {2, 2, 0, 0, 1, 3, 0, 3, 0, 3, 1, 1, {0, 0, 0, 0}, {1, 0, 0, 0}, 0, 0, 0, 0, 1, 1, 1, 1}},
+        {"dual-region-evict", "dual-small-e",
+         {4, 3, 0, 1, 0, 6, 0, 6, 0, 6, 3, 1, {0, 0, 3, 0}, {1, 0, 2, 0}, 0, 0, 0, 2, 1, 1, 1, 1}},
+        {"dual-split-victim", "dual-small-l",
+         {2, 3, 0, 0, 0, 5, 0, 5, 0, 5, 3, 1, {1, 0, 0, 1}, {2, 0, 0, 1}, 0, 0, 1, 0, 1, 1, 2, 2}},
+        {"producer-consumer", "dual-default",
+         {3, 2, 2, 1, 0, 3, 1, 4, 0, 4, 2, 2, {1, 0, 0, 0}, {2, 0, 0, 0}, 0, 0, 0, 0, 1, 1, 1, 1}},
+        {"line-evict", "dual-default",
+         {11, 4, 0, 5, 0, 9, 1, 10, 0, 10, 4, 4, {1, 0, 0, 0}, {4, 0, 0, 0}, 0, 0, 0, 0, 4, 1, 4, 3}},
+        {"line-boundary", "dual-default",
+         {9, 9, 2, 6, 6, 5, 1, 6, 0, 6, 3, 3, {1, 0, 0, 0}, {3, 0, 0, 0}, 0, 0, 0, 0, 2, 1, 2, 2}},
+    };
+    for (const auto& test : cases) {
+        std::ifstream config_file(std::string("configs/") + test.config + ".yml");
+        std::ifstream trace_file(std::string("workloads/tests/") + test.trace + "-v1.trace");
+        CHECK(config_file.is_open() && trace_file.is_open());
+        const auto config = parse_config(config_file);
+        const auto records = parse_trace(trace_file, config);
+        const auto result = replay(config, records); // Includes the byte scoreboard per record.
+        CHECK(result.completed_records == records.size());
+        const auto actual = counter_values(result.counters);
+        const auto expected = counter_values(test.expected);
+        CHECK(actual.size() == expected.size());
+        for (std::size_t i = 0; i < expected.size(); ++i)
+            check(actual[i] == expected[i], std::string(test.trace) + " on " + test.config + " " +
+                  expected[i].first +
+                  ": expected " + std::to_string(expected[i].second) +
+                  ", got " + std::to_string(actual[i].second));
+    }
+}
+
+// Hand-derived counts from workloads/tests/README.md (Exclusive read grant), made
+// before running the model. Counter order is the shared diagnostics_v3 field order.
+void exclusive_trace_replay() {
+    struct Case {
+        const char* trace;
+        const char* config;
+        Counters expected;
+    };
+    const std::vector<Case> cases{
+        {"exclusive-private", "line-exclusive",
+         {1, 1, 0, 0, 1, 1, 0, 1, 0, 1, 0, 0, {0, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 1, 0, 0, 0}},
+        {"exclusive-private", "region-exclusive",
+         {1, 1, 0, 0, 1, 1, 0, 1, 0, 1, 0, 0, {0, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 0, 1, 0, 0}},
+        {"exclusive-private", "dual-exclusive",
+         {1, 1, 0, 0, 1, 1, 0, 1, 0, 1, 0, 0, {0, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 0, 1, 0, 0}},
+        {"exclusive-read-read", "line-exclusive",
+         {2, 0, 0, 0, 0, 2, 0, 2, 0, 2, 0, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 1, 0, 0, 0}},
+        {"exclusive-read-read", "region-exclusive",
+         {2, 0, 0, 0, 0, 2, 0, 2, 0, 2, 0, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 0, 1, 0, 0}},
+        {"exclusive-read-read", "dual-exclusive",
+         {2, 0, 0, 0, 0, 2, 0, 2, 0, 2, 0, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 1, 1, 1, 1}},
+        {"exclusive-read-write", "line-exclusive",
+         {1, 1, 0, 0, 0, 2, 0, 2, 0, 2, 0, 0, {1, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 1, 0, 0, 0}},
+        {"exclusive-read-write", "region-exclusive",
+         {1, 1, 0, 0, 0, 2, 0, 2, 0, 2, 0, 0, {1, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 0, 1, 0, 0}},
+        {"exclusive-read-write", "dual-exclusive",
+         {1, 1, 0, 0, 0, 2, 0, 2, 0, 2, 0, 0, {1, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 1, 1, 1, 1}},
+        {"exclusive-read-write-read", "line-exclusive",
+         {2, 1, 0, 0, 1, 2, 0, 2, 0, 2, 1, 1, {0, 0, 0, 0}, {1, 0, 0, 0}, 0, 0, 0, 0, 1, 0, 0, 0}},
+        {"exclusive-read-write-read", "region-exclusive",
+         {2, 1, 0, 0, 1, 2, 0, 2, 0, 2, 1, 1, {0, 0, 0, 0}, {1, 0, 0, 0}, 0, 0, 0, 0, 0, 1, 0, 0}},
+        {"exclusive-read-write-read", "dual-exclusive",
+         {2, 1, 0, 0, 1, 2, 0, 2, 0, 2, 1, 1, {0, 0, 0, 0}, {1, 0, 0, 0}, 0, 0, 0, 0, 1, 1, 1, 1}},
+        {"exclusive-region-collateral", "region-exclusive",
+         {4, 0, 0, 1, 0, 3, 0, 3, 0, 3, 0, 2, {0, 0, 0, 0}, {0, 0, 0, 0}, 0, 2, 0, 0, 0, 1, 0, 0}},
+        {"exclusive-dual-split", "dual-exclusive",
+         {2, 2, 0, 1, 1, 2, 0, 2, 0, 2, 0, 0, {0, 0, 0, 0}, {0, 0, 0, 0}, 0, 0, 0, 0, 1, 1, 1, 0}},
+    };
+    for (const auto& test : cases) {
+        std::ifstream config_file(std::string("configs/") + test.config + ".yml");
+        std::ifstream trace_file(std::string("workloads/tests/") + test.trace + "-v1.trace");
+        CHECK(config_file.is_open() && trace_file.is_open());
+        const auto config = parse_config(config_file);
+        CHECK(config.read_grant == ReadGrant::Exclusive);
+        const auto records = parse_trace(trace_file, config);
+        const auto result = replay(config, records);
+        CHECK(result.completed_records == records.size());
+        const auto actual = counter_values(result.counters);
+        const auto expected = counter_values(test.expected);
+        CHECK(actual.size() == expected.size());
+        for (std::size_t i = 0; i < expected.size(); ++i)
+            check(actual[i] == expected[i], std::string(test.trace) + " on " + test.config + " " +
+                  expected[i].first + ": expected " + std::to_string(expected[i].second) +
+                  ", got " + std::to_string(actual[i].second));
+    }
+    // Every other hand-written trace must still replay with the byte scoreboard
+    // passing, each in its own mode with the exclusive grant.
+    const std::vector<std::pair<const char*, const char*>> others{
+        {"producer-consumer", "line-exclusive"}, {"line-evict", "line-exclusive"},
+        {"line-boundary", "line-exclusive"},
+        {"region-read-sharing", "region-exclusive"}, {"region-collateral-downgrade", "region-exclusive"},
+        {"region-false-invalidation", "region-exclusive"}, {"region-upgrade-promotion", "region-exclusive"},
+        {"region-owner-miss", "region-exclusive"}, {"region-release", "region-exclusive"},
+        {"region-table-evict", "region-exclusive"}, {"region-boundary", "region-exclusive"},
+        {"region-last-dirty-release", "region-exclusive"}, {"region-write-miss-promotion", "region-exclusive"},
+        {"region-reverse-dirty", "region-exclusive"}, {"region-requester-victim", "region-exclusive"},
+        {"dual-private", "dual-exclusive"}, {"dual-split-read", "dual-exclusive"},
+        {"dual-split-write", "dual-exclusive"}, {"dual-split-absent", "dual-exclusive"},
+        {"dual-line-precedence", "dual-exclusive"}, {"dual-release", "dual-exclusive"},
+        {"dual-split-empties", "dual-exclusive"}, {"dual-region-evict", "dual-exclusive"},
+        {"dual-split-victim", "dual-exclusive"}, {"producer-consumer", "dual-exclusive"},
+        {"line-evict", "dual-exclusive"}, {"line-boundary", "dual-exclusive"},
+    };
+    for (const auto& [trace, config_name] : others) {
+        std::ifstream config_file(std::string("configs/") + config_name + ".yml");
+        std::ifstream trace_file(std::string("workloads/tests/") + trace + "-v1.trace");
+        CHECK(config_file.is_open() && trace_file.is_open());
+        const auto config = parse_config(config_file);
+        const auto records = parse_trace(trace_file, config);
+        const auto result = replay(config, records);
+        check(result.completed_records == records.size(),
+              std::string(trace) + " on " + config_name + ": incomplete");
+    }
+}
+
+// Region-mode traces have no hand counts in dual mode. They must replay with the
+// byte scoreboard passing, and dual mode sends no REGION-scope probes.
+void region_traces_in_dual_mode() {
+    const std::vector<std::pair<const char*, const char*>> traces{
+        {"region-read-sharing", "region-default"},
+        {"region-collateral-downgrade", "region-default"},
+        {"region-false-invalidation", "region-default"},
+        {"region-upgrade-promotion", "region-default"},
+        {"region-owner-miss", "region-default"},
+        {"region-release", "region-evict"},
+        {"region-table-evict", "region-evict"},
+        {"region-boundary", "region-default"},
+        {"region-last-dirty-release", "region-one-slot"},
+        {"region-write-miss-promotion", "region-default"},
+        {"region-reverse-dirty", "region-default"},
+        {"region-requester-victim", "region-one-entry"},
+    };
+    // Each trace on dual-default, then on its own region geometry in dual mode.
+    for (const auto& [trace, region_config] : traces)
+        for (const char* config_name : {"dual-default", region_config}) {
+            std::ifstream config_file(std::string("configs/") + config_name + ".yml");
+            std::ifstream trace_file(std::string("workloads/tests/") + trace + "-v1.trace");
+            CHECK(config_file.is_open() && trace_file.is_open());
+            auto config = parse_config(config_file);
+            config.mode = Mode::Dual;
+            const auto records = parse_trace(trace_file, config);
+            const auto result = replay(config, records);
+            const std::string context = std::string(trace) + " on " + config_name + " in dual mode";
+            check(result.completed_records == records.size(), context + ": incomplete");
+            check(result.counters.false_invalidated_lines == 0, context + ": false invalidation");
+            check(result.counters.collateral_downgraded_lines == 0, context + ": collateral downgrade");
+        }
 }
 
 void replay_replacements() {
@@ -352,7 +525,7 @@ void replay_rejections() {
     rejects<InputError>([] { replay(geometry(), {write(0, 0, 1), read(1, 1, 0x1000, 1, 2),
                                                  read(2, 0, 0x1001, 8)}); }, "seq 2");
     auto unsupported = geometry();
-    unsupported.mode = Mode::Dual;
+    unsupported.mode = Mode::Software;
     rejects<InputError>([&] { replay(unsupported, {}); }, "line");
     auto invalid = geometry();
     invalid.line_bytes = 48;
@@ -368,7 +541,36 @@ void region_result_json() {
     std::ostringstream out;
     write_result_json(out, config, replay(config, {read(0, 0)}));
     CHECK(out.str().find("\"mode\": \"region\"") != std::string::npos);
-    CHECK(out.str().find("\"measurement_scope\": \"diagnostics_v2\"") != std::string::npos);
+    CHECK(out.str().find("\"measurement_scope\": \"diagnostics_v3\"") != std::string::npos);
+}
+
+// Table-specific counters follow the event's table, and the split counters and
+// split_replacement appear only in dual mode.
+void dual_metrics() {
+    Config config{Mode::Dual, 65536, 64, 4, 4, 1, 2, ReadGrant::Shared, 0};
+    // Agent 0's lines and agent 1's second region are private; agent 1's write to
+    // 0x1000 splits it (line entry, owner transfer); agent 0's read of 0x1140
+    // splits the other region, evicting that line entry as a split replacement.
+    const auto result = replay(config, {write(0, 0, 0x11), write(1, 0, 0x12, 0x1040),
+                                        write(2, 1, 0x22, 0x1100), write(3, 1, 0x23),
+                                        read(4, 0, 0x1140)});
+    const auto& c = result.counters;
+    CHECK(c.peak_region_entries_live == 2 && c.peak_line_entries_live == 1);
+    CHECK(c.line_directory_evictions == 1 && c.region_directory_evictions == 0);
+    CHECK(c.split_line_allocations == 2 && c.split_owner_transfers == 1);
+    CHECK(c.invalidated_lines.split_replacement == 1 && c.dirty_writeback_lines.split_replacement == 1);
+    CHECK(c.invalidated_lines.directory_replacement == 0 && c.dirty_writeback_lines.directory_replacement == 0);
+    CHECK(c.invalidated_lines.coherence == 1 && c.dirty_writeback_lines.coherence == 1);
+    CHECK(c.false_invalidated_lines == 0);
+    std::ostringstream out;
+    write_result_json(out, config, result);
+    CHECK(out.str().find("\"mode\": \"dual\"") != std::string::npos);
+    CHECK(out.str().find("\"split_replacement\": 1") != std::string::npos);
+    CHECK(out.str().find("\"split_owner_transfers\": 1\n") != std::string::npos);
+    // A line-mode run reports only the line table and no split activity.
+    const auto line = replay(geometry(), {write(0, 0, 1), read(1, 1)}).counters;
+    CHECK(line.peak_line_entries_live == 1 && line.peak_region_entries_live == 0);
+    CHECK(line.region_directory_evictions == 0 && line.split_line_allocations == 0);
 }
 
 void shared_metrics() {
@@ -382,20 +584,20 @@ void shared_metrics() {
     auto config = geometry(2, 1);
     // Two holders evicted together still cost one directory entry.
     auto c = replay(config, {read(0, 0), read(1, 1), read(2, 1, 0x1040)}).counters;
-    CHECK(json(config, c).find("\"directory_evictions\": 1") != std::string::npos);
-    CHECK(json(config, c).find("\"peak_entries_live\": 1") != std::string::npos);
+    CHECK(json(config, c).find("\"line_directory_evictions\": 1") != std::string::npos);
+    CHECK(json(config, c).find("\"peak_line_entries_live\": 1") != std::string::npos);
     // A release frees the old entry; allocating another is not an eviction.
     c = replay(geometry(1, 2), {write(0, 0, 1), read(1, 0, 0x1040)}).counters;
-    CHECK(json(config, c).find("\"directory_evictions\": 0") != std::string::npos);
-    CHECK(json(config, c).find("\"peak_entries_live\": 1") != std::string::npos);
+    CHECK(json(config, c).find("\"line_directory_evictions\": 0") != std::string::npos);
+    CHECK(json(config, c).find("\"peak_line_entries_live\": 1") != std::string::npos);
     Metrics metrics;
     CoherenceModel model(config);
     metrics.observe(model.apply(read(0, 0)));
     metrics.reset();
-    CHECK(json(config, metrics.counters()).find("\"peak_entries_live\": 0") != std::string::npos);
+    CHECK(json(config, metrics.counters()).find("\"peak_line_entries_live\": 0") != std::string::npos);
     model.reset();
     metrics.observe(model.apply(read(0, 0)));
-    CHECK(json(config, metrics.counters()).find("\"peak_entries_live\": 1") != std::string::npos);
+    CHECK(json(config, metrics.counters()).find("\"peak_line_entries_live\": 1") != std::string::npos);
 
     config.mode = Mode::Region;
     // Only one of the two downgraded lines is the target, even with a byte offset.
@@ -424,7 +626,7 @@ void result_json() {
         "  \"status\": \"success\",\n"
         "  \"backend\": \"model\",\n"
         "  \"mode\": \"line\",\n"
-        "  \"measurement_scope\": \"diagnostics_v2\",\n"
+        "  \"measurement_scope\": \"diagnostics_v3\",\n"
         "  \"completed_records\": 7,\n"
         "  \"configuration\": {\n"
         "    \"mode\": \"line\",\n"
@@ -434,6 +636,7 @@ void result_json() {
         "    \"cache_lines_per_agent\": 8,\n"
         "    \"directory_line_entries\": 16,\n"
         "    \"directory_region_entries\": 4,\n"
+        "    \"read_grant\": \"shared\",\n"
         "    \"seed\": 0\n"
         "  },\n"
         "  \"counters\": {\n"
@@ -452,17 +655,23 @@ void result_json() {
         "    \"invalidated_lines\": {\n"
         "      \"coherence\": 1,\n"
         "      \"cache_replacement\": 0,\n"
-        "      \"directory_replacement\": 0\n"
+        "      \"directory_replacement\": 0,\n"
+        "      \"split_replacement\": 0\n"
         "    },\n"
         "    \"dirty_writeback_lines\": {\n"
         "      \"coherence\": 2,\n"
         "      \"cache_replacement\": 0,\n"
-        "      \"directory_replacement\": 0\n"
+        "      \"directory_replacement\": 0,\n"
+        "      \"split_replacement\": 0\n"
         "    },\n"
         "    \"false_invalidated_lines\": 0,\n"
         "    \"collateral_downgraded_lines\": 0,\n"
-        "    \"directory_evictions\": 0,\n"
-        "    \"peak_entries_live\": 1\n"
+        "    \"line_directory_evictions\": 0,\n"
+        "    \"region_directory_evictions\": 0,\n"
+        "    \"peak_line_entries_live\": 1,\n"
+        "    \"peak_region_entries_live\": 0,\n"
+        "    \"split_line_allocations\": 0,\n"
+        "    \"split_owner_transfers\": 0\n"
         "  }\n"
         "}\n");
     // Full 64-bit counters and the seed are written as exact decimal integers.
@@ -705,7 +914,8 @@ void directed_transitions() {
         write(0, 0, 0xbbbbbbbbbbbbbbbbULL, L(2)),
         read(0, 1, L(1), 8, 0xaaaaaaaaaaaaaaaaULL), read(0, 0, L(2), 8, 0xbbbbbbbbbbbbbbbbULL)});
     CHECK((fields(run.counters) ==
-           std::vector<std::uint64_t>{7, 7, 0, 3, 2, 7, 2, 9, 0, 9, 3, 2, 3, 0, 0, 3, 0, 0, 0, 0, 0, 3}));
+           std::vector<std::uint64_t>{7, 7, 0, 3, 2, 7, 2, 9, 0, 9, 3, 2, 3, 0, 0, 0, 3, 0, 0, 0,
+                                      0, 0, 0, 0, 3, 0, 0, 0}));
     CHECK(count(run.steps[3], EventKind::ProbeI) == 1 && count(run.steps[3], EventKind::ProbeData) == 0);
     CHECK(first(run.steps[5], EventKind::ProbeS).agent == 0 && count(run.steps[5], EventKind::Downgrade) == 1);
     CHECK(count(run.steps[7], EventKind::ProbeData) == 1 && count(run.steps[7], EventKind::Invalidate) == 1);
@@ -727,7 +937,8 @@ void directed_evictions() {
         read(0, 0, L(0), 8, 0x0123456789abcdefULL), // dirty PutM of L1
         read(0, 1, L(1), 8, 0x5555555555555555ULL)});
     CHECK((fields(run.counters) ==
-           std::vector<std::uint64_t>{5, 2, 0, 0, 0, 6, 1, 7, 4, 7, 2, 1, 0, 4, 0, 1, 1, 0, 0, 0, 0, 2}));
+           std::vector<std::uint64_t>{5, 2, 0, 0, 0, 6, 1, 7, 4, 7, 2, 1, 0, 4, 0, 0, 1, 1, 0, 0,
+                                      0, 0, 0, 0, 2, 0, 0, 0}));
     CHECK(entry(run.states[2], L(0))->mask == 2 && entry(run.states[2], L(0))->state == DirectoryState::S);
     CHECK(entry(run.states[3], L(0)) == nullptr);
     CHECK(count(run.steps[2], EventKind::PutS) == 1 && count(run.steps[2], EventKind::MemWrite) == 0);
@@ -744,7 +955,8 @@ void directed_directory() {
         read(0, 1, L(1), 8, 0x7777777777777777ULL),   // dirty data survived replacement
         read(0, 0, L(2), 8, 0x9999999999999999ULL)});
     CHECK((fields(run.counters) ==
-           std::vector<std::uint64_t>{4, 2, 0, 0, 0, 6, 0, 6, 0, 6, 2, 0, 0, 0, 5, 0, 0, 2, 0, 0, 4, 1}));
+           std::vector<std::uint64_t>{4, 2, 0, 0, 0, 6, 0, 6, 0, 6, 2, 0, 0, 0, 5, 0, 0, 0, 2, 0,
+                                      0, 0, 4, 0, 1, 0, 0, 0}));
     // Victim probes name the victim line and carry the triggering demand's key.
     std::vector<std::uint32_t> holders;
     for (const auto& e : run.steps[2].events)
@@ -836,6 +1048,62 @@ void directed_eof() {
     CHECK(checked(config, parse_trace(trace_file, config)).counters.memory_line_reads == 4);
 }
 
+// Without a full check the scoreboard still checks completion, read data, and
+// the lines the record touched; anything else waits for the next full check.
+void scoreboard_touched_lines_only() {
+    // The last record is a read hit on 0x1000; line 0x2000 is cached but untouched.
+    Run run(geometry());
+    const auto last = run.until_last({write(0, 0, 0x11), write(1, 0, 0x22, 0x2000), read(2, 0, 0x1000, 8, 0x11)});
+    auto accepted = run.board;
+    accepted.observe(last.record, last.result, last.snapshot, false);
+
+    corrupt(run.board, last, [](Step& s) { s.result.read_bytes[0] ^= 1; }, "read data", false);
+    corrupt(run.board, last, [](Step& s) { s.result.seq = 9; }, "completion", false);
+    corrupt(run.board, last, [](Step& s) { cached(s.snapshot, 0).data[1] = 5; }, "architectural memory", false);
+
+    auto corrupt_untouched = [](Step& s) { cached(s.snapshot, 0, 0x2000).data[0] ^= 1; };
+    auto skipping = run.board;
+    auto unchecked = last;
+    corrupt_untouched(unchecked);
+    skipping.observe(unchecked.record, unchecked.result, unchecked.snapshot, false);
+    corrupt(run.board, last, corrupt_untouched, "architectural memory");
+
+    // The same holds for an invariant violation outside the record's lines.
+    Run shared(geometry());
+    const auto clean = shared.until_last({write(0, 0, 0x55), read(1, 1), write(2, 0, 0x66, 0x2000)});
+    auto clean_changed = clean;
+    cached(clean_changed.snapshot, 1).data[0] ^= 1;
+    auto still_accepted = shared.board;
+    still_accepted.observe(clean_changed.record, clean_changed.result, clean_changed.snapshot, false);
+    corrupt(shared.board, clean, [](Step& s) { cached(s.snapshot, 1).data[0] ^= 1; }, "invariant");
+
+    // A line named only by an event (an eviction victim) is still compared.
+    Run remote(geometry(1, 2));
+    const auto evicted = remote.until_last({write(0, 0, 0x1122334455667788ULL), read(1, 0, 0x1040)});
+    corrupt(remote.board, evicted, [](Step& s) { s.snapshot.memory.at(0x1000)[3] ^= 1; },
+            "architectural memory", false);
+}
+
+// replay() with a sparser full check gives the same result, and the last record
+// is always fully checked.
+void replay_full_check_interval() {
+    const std::vector<TraceRecord> records{write(0, 0, 0x1122334455667788ULL), read(1, 0, 0x1040),
+                                           read(2, 1, 0x1000, 8, 0x1122334455667788ULL),
+                                           write(3, 1, 0x99, 0x1040), read(4, 0, 0x1040, 8, 0x99)};
+    const auto every = replay(geometry(1, 4), records);
+    for (const std::uint64_t interval : {2, 3, 5, 1000}) {
+        const auto sparse = replay(geometry(1, 4), records, interval);
+        CHECK(fields(sparse.counters) == fields(every.counters));
+        CHECK(sparse.completed_records == every.completed_records);
+        CHECK(sparse.final_state.memory == every.final_state.memory);
+        CHECK(sparse.final_state.next_seq == every.final_state.next_seq);
+    }
+    rejects<InputError>([&] { replay(geometry(), records, 0); }, "full_check_every");
+    // A wrong literal is a per-record check at any interval.
+    rejects<ModelError>([] { replay(geometry(), {write(0, 0, 1), read(1, 1, 0x1000, 1, 2)}, 1000); },
+                        "read expectation");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -845,10 +1113,14 @@ int main(int argc, char** argv) {
         {"scoreboard-reads", scoreboard_reads},
         {"scoreboard-metadata", scoreboard_metadata},
         {"scoreboard-reset", scoreboard_reset},
+        {"scoreboard-touched-lines", scoreboard_touched_lines_only},
+        {"full-check-interval", replay_full_check_interval},
         {"metrics", metrics_mapping}, {"handoff", replay_handoff},
         {"replacements", replay_replacements}, {"boundaries", replay_boundaries},
-        {"rejections", replay_rejections}, {"json", result_json}, {"region-json", region_result_json}, {"shared-metrics", shared_metrics},
+        {"rejections", replay_rejections}, {"json", result_json}, {"region-json", region_result_json}, {"dual-metrics", dual_metrics}, {"shared-metrics", shared_metrics},
         {"region-traces", region_trace_replay},
+        {"dual-traces", [] { dual_trace_replay(); region_traces_in_dual_mode(); }},
+        {"exclusive-traces", exclusive_trace_replay},
         {"widths", directed_widths}, {"transitions", directed_transitions},
         {"evictions", directed_evictions}, {"directory", directed_directory},
         {"pointers", directed_pointers}, {"eof", directed_eof}};

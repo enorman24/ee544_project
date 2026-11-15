@@ -1,0 +1,12 @@
+# Needs configs/workloads-small.yml (1 MiB, 64 cache lines, 32 region entries).
+# 48 lines of data fit both 64-line caches at once. 8 passes; before every
+# 2nd pass after the first, the CPU rewrites 4 random lines and hands them over.
+pattern: read_shared
+max_records: 1000000
+buffer_align: 4096
+data_bytes: 3072
+passes: 8
+chunk_ops: 16
+update_every: 2
+updates: 4
+access_bytes: 8

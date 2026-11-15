@@ -1,0 +1,8 @@
+# Dual-mode owner release test trace. Use configs/dual-one-slot.yml (1 cache
+# slot per agent). Region A 0x1000 has line 0x1000; region B 0x1100 has line
+# 0x1100. The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 0 READ 0x1100 8 0x0 -
+2 1 READ 0x1000 8 0x1111111111111111 -

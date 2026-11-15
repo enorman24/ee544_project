@@ -1,0 +1,12 @@
+# flag_queue-small with separate_control 1: head and tail get their own
+# aligned allocation instead of sharing regions with the first slots. Needs
+# configs/workloads-small.yml.
+pattern: flag_queue
+max_records: 1000000
+buffer_align: 4096
+slots: 64
+slot_bytes: 256
+messages: 512
+batch: 8
+separate_control: 1
+access_bytes: 8

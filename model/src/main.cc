@@ -1,7 +1,7 @@
 // model_runner --config PATH --trace PATH
-// Parses both complete inputs, replays them through the line model with the
-// byte scoreboard, and prints one success JSON object only after every record
-// passes. Diagnostics go to stderr: exit 2 for usage, 1 for any other failure.
+// Parses both complete inputs, replays them through the model in the
+// configuration's mode with the byte scoreboard, and prints one success JSON
+// object only after every record passes. Diagnostics go to stderr: exit 2 for usage, 1 for any other failure.
 #include "dgc/result.hpp"
 
 #include <fstream>
@@ -11,7 +11,7 @@
 
 namespace {
 
-const char* const usage = "usage: model_runner --config PATH --trace PATH\n";
+const char* const usage = "usage: model_runner --config PATH --trace PATH [--full-check-every N]\n";
 
 template<class Parse> auto parse_file(const std::string& path, Parse parse) {
     std::ifstream input(path, std::ios::binary); // Parsers handle LF/CRLF themselves.
@@ -29,15 +29,30 @@ int main(int argc, char** argv) {
     std::map<std::string, std::string> paths;
     for (int i = 1; i < argc; i += 2) {
         const std::string option = argv[i];
-        if ((option != "--config" && option != "--trace") || i + 1 == argc ||
-            !paths.emplace(option, argv[i + 1]).second) {
+        if ((option != "--config" && option != "--trace" && option != "--full-check-every") ||
+            i + 1 == argc || !paths.emplace(option, argv[i + 1]).second) {
             std::cerr << "model_runner: invalid or duplicate argument '" << option << "'\n" << usage;
             return 2;
         }
     }
-    if (paths.size() != 2) {
+    if (paths.count("--config") == 0 || paths.count("--trace") == 0) {
         std::cerr << "model_runner: --config and --trace are required\n" << usage;
         return 2;
+    }
+    std::uint64_t full_check_every = 1;
+    if (paths.count("--full-check-every")) {
+        const auto& text = paths.at("--full-check-every");
+        std::size_t used = 0;
+        try {
+            if (text.empty() || text[0] < '0' || text[0] > '9') throw std::invalid_argument(text);
+            full_check_every = std::stoull(text, &used);
+        } catch (const std::exception&) {
+            used = 0;
+        }
+        if (used != text.size() || full_check_every == 0) {
+            std::cerr << "model_runner: --full-check-every needs a positive integer\n" << usage;
+            return 2;
+        }
     }
     const auto& config_path = paths.at("--config");
     const auto& trace_path = paths.at("--trace");
@@ -46,7 +61,7 @@ int main(int argc, char** argv) {
         const auto records = parse_file(trace_path, [&](std::istream& in) { return dgc::parse_trace(in, config); });
         dgc::ReplayResult result;
         try {
-            result = dgc::replay(config, records);
+            result = dgc::replay(config, records, full_check_every);
         } catch (const dgc::InputError& e) {
             throw dgc::InputError(trace_path + ": " + e.what());
         } catch (const dgc::ModelError& e) {

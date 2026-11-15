@@ -24,16 +24,17 @@ std::string object(const Members& members, const std::string& indent) {
 std::string causes(const CauseCounts& c) {
     return object({{"coherence", std::to_string(c.coherence)},
                    {"cache_replacement", std::to_string(c.cache_replacement)},
-                   {"directory_replacement", std::to_string(c.directory_replacement)}}, "    ");
+                   {"directory_replacement", std::to_string(c.directory_replacement)},
+                   {"split_replacement", std::to_string(c.split_replacement)}}, "    ");
 }
 
 } // namespace
 
 void write_result_json(std::ostream& out, const Config& config, const ReplayResult& result,
                        const RtlRun* rtl) {
-    if (config.mode != Mode::Line && config.mode != Mode::Region)
-        throw InputError("result JSON supports only line and region modes");
-    const auto mode = config.mode == Mode::Line ? "line" : "region";
+    if (config.mode == Mode::Software)
+        throw InputError("result JSON supports only line, region, and dual modes");
+    const auto mode = config.mode == Mode::Line ? "line" : config.mode == Mode::Region ? "region" : "dual";
     const auto& c = result.counters;
     const auto configuration = object({
         {"mode", word(mode)},
@@ -43,6 +44,7 @@ void write_result_json(std::ostream& out, const Config& config, const ReplayResu
         {"cache_lines_per_agent", std::to_string(config.cache_lines_per_agent)},
         {"directory_line_entries", std::to_string(config.directory_line_entries)},
         {"directory_region_entries", std::to_string(config.directory_region_entries)},
+        {"read_grant", word(config.read_grant == ReadGrant::Exclusive ? "exclusive" : "shared")},
         {"seed", std::to_string(config.seed)}}, "  ");
 #define DGC_SCALAR_JSON(name) {#name, std::to_string(c.name)},
 #define DGC_CAUSED_JSON(name) {#name, causes(c.name)},
@@ -53,7 +55,7 @@ void write_result_json(std::ostream& out, const Config& config, const ReplayResu
                      {"status", word("success")},
                      {"backend", word(rtl ? "rtl" : "model")},
                      {"mode", word(mode)},
-                     {"measurement_scope", word("diagnostics_v2")},
+                     {"measurement_scope", word("diagnostics_v3")},
                      {"completed_records", std::to_string(result.completed_records)},
                      {"configuration", configuration},
                      {"counters", counters}};

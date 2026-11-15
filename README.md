@@ -9,8 +9,8 @@ at the cost of false invalidations on small or irregular shared data. Many syste
 give up and manage coherence in software instead.
 
 This project asks whether one hardware directory that tracks both granularities
-gets some of the benefit of each. It starts a region as one coarse entry and splits
-it into line entries when another agent touches a line inside it. We compare four
+gets some of the benefit of each. It tracks a region as one coarse entry while one
+agent uses it, and gives a line its own entry when another agent touches it. We compare four
 configurations (line-only, region-only, dual-grain, and software-managed) on four
 synthetic workload patterns (GEMM, CPU-to-accelerator data passing, LLM decode, and
 bulk data with a few shared lines), measuring storage, false invalidations, latency,
@@ -50,7 +50,10 @@ SystemVerilog assertions (SVA) check message handling between completed operatio
 - **Region mode works in the model and the RTL:** directed traces match
   hand-calculated counters, with a byte scoreboard, and the RTL agrees with the
   model in `make rtl-test`.
-- **Dual and software modes remain proposed and unimplemented.** There are no
+- **Dual mode works in the model and the RTL:** directed traces match
+  hand-calculated counters, with a byte scoreboard and the dual invariants, and
+  the RTL agrees with the model in `make rtl-test`.
+- **Software mode remains proposed and unimplemented.** There are no
   cross-mode evaluation results yet.
 
 ## Where to start reading
@@ -78,12 +81,16 @@ From the repository root, with GNU Make and Python 3. `make help` lists every ta
 
 | Command | What it does |
 | --- | --- |
+| `make setup` | Set up a fresh checkout: runs `make venv`, `make cacti`, and `make workload-fetch` (needs network) |
 | `make venv` | Create `.venv/`; all repository Python runs from it |
+| `make cacti` | Clone CACTI 7 at a pinned commit and build it under `build/tools/cacti/` (needs network; `make clean` removes it) |
 | `make model-test` | Build and test the C++ model and generators (no VCS needed) |
 | `make model-only-test` | Run `model-test` with the VCS and Verdi paths hidden, to confirm the model doesn't depend on them |
 | `make model-run` | Replay the default trace and config; saves `result.json` under `runs/model/` |
-| `make workload-run WORKLOAD_PRESET=gemm-tiny` | Generate a synthetic trace and replay it in the model |
-| `make sim TEST=line_trace` | Run the line/region RTL against the model on one trace |
+| `make workload-fetch` | Download and verify the real input data (a matrix and a graph) for the `spmv` and `bfs` presets into `workloads/data/` |
+| `make workload-run WORKLOAD_PRESET=gemm-tiny` | Generate a synthetic trace and replay it in the model; `WORKLOAD_FULL_CHECK_EVERY=N` runs the full check every N records (default 1) |
+| `make compare` | Compare line, region, and dual modes on the model at equal tracking bits (`COMPARE_EXPERIMENT=`, `COMPARE_JOBS=`); writes `results/<experiment>/`, see [`configs/`](configs/README.md#experiments) |
+| `make sim TEST=line_trace` | Run the line/region/dual RTL against the model on one trace |
 | `make rtl-test` | Run the full RTL regression; logs go to `runs/rtl-test/` |
 | `make view TEST=line_trace` | Open the waveform in Verdi |
 | `make sv-lint`, `make sv-format-check` | Check SystemVerilog style with Verible |

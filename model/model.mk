@@ -90,6 +90,7 @@ model-test: model-build
 	$(MODEL_CFG_SV_TEST) $(MODEL_CFG_SV_TEST_FILTER)
 	$(MODEL_DPI_TEST_RUN)
 	$(PYTHON) scripts/test_model_runner.py
+	$(PYTHON) scripts/test_compare_modes.py
 	$(WORKLOAD_TEST)
 
 # The model must build and run without a simulator license. This hides the VCS

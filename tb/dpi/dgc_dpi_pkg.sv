@@ -54,6 +54,17 @@ package dgc_dpi_pkg;
     input int unsigned     state,
     input int unsigned     mask);
   import "DPI-C" dgc_dir_pointer = function int c_dpi_dgc_dir_pointer(input int unsigned next);
+  import "DPI-C" dgc_region_entry = function int c_dpi_dgc_region_entry(
+    input int unsigned     slot,
+    input int unsigned     valid,
+    input longint unsigned base,
+    input int unsigned     owner);
+  import "DPI-C" dgc_region_presence = function int c_dpi_dgc_region_presence(
+    input int unsigned slot,
+    input int unsigned word,
+    input int unsigned bits);
+  import "DPI-C" dgc_region_pointer = function int c_dpi_dgc_region_pointer(
+    input int unsigned next);
   import "DPI-C" dgc_complete = function int c_dpi_dgc_complete(
     input int unsigned     seq,
     input longint unsigned rdata);

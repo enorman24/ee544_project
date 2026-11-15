@@ -1,0 +1,14 @@
+# Fits configs/default.yml (64 KiB, 8 cache lines per agent, 4-line regions).
+# The 64-line table is 8x one cache and spans 16 regions, so lookups mostly
+# touch one line per region before it is evicted. Every 2nd step the CPU
+# rewrites 4 random table lines and hands each to the accelerator.
+pattern: sparse_gather
+max_records: 10000
+buffer_align: 4096
+table_bytes: 4096
+lookups_per_step: 16
+steps: 8
+update_every: 2
+updates: 4
+out_bytes: 128
+access_bytes: 8

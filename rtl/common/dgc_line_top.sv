@@ -1,6 +1,7 @@
-// Line/region DUT: the directory, AGENTS private caches and the counters. Memory
-// is outside, behind mem_req/mem_resp, and each cache takes trace operations on
-// op_req and answers on op_done.
+// Line/region/dual DUT: the directory, AGENTS private caches and the counters.
+// Memory is outside, behind mem_req/mem_resp, and each cache takes trace
+// operations on op_req and answers on op_done. In dual mode the cache is the
+// line-mode cache: every probe and grant is LINE scope.
 module dgc_line_top
   import dgc_pkg::*;
 (
@@ -22,8 +23,9 @@ module dgc_line_top
 `ifndef SYNTHESIS
   initial begin
     if (dgc_cfg_pkg::CFG_MODE != dgc_cfg_pkg::CFG_MODE_LINE &&
-        dgc_cfg_pkg::CFG_MODE != dgc_cfg_pkg::CFG_MODE_REGION) begin
-      $fatal(1, "dgc_line_top implements line and region modes; the config says %s",
+        dgc_cfg_pkg::CFG_MODE != dgc_cfg_pkg::CFG_MODE_REGION &&
+        dgc_cfg_pkg::CFG_MODE != dgc_cfg_pkg::CFG_MODE_DUAL) begin
+      $fatal(1, "dgc_line_top implements line, region and dual modes; the config says %s",
              dgc_cfg_pkg::CFG_MODE.name());
     end
   end
@@ -35,7 +37,8 @@ module dgc_line_top
   if (64'(LINE_BYTES) != dgc_cfg_pkg::CFG_LINE_BYTES ||
       64'(DATA_W) != 64'(8) * dgc_cfg_pkg::CFG_LINE_BYTES ||
       dgc_cfg_pkg::CFG_CACHE_LINES_PER_AGENT > 64'(32'h7FFF_FFFF) ||
-      DIRECTORY_ENTRIES > 64'(32'h7FFF_FFFF)) begin : g_width_check
+      DIRECTORY_ENTRIES > 64'(32'h7FFF_FFFF) ||
+      REGION_TABLE_ENTRIES > 64'(32'h7FFF_FFFF)) begin : g_width_check
     $fatal(1, "config line_bytes or a slot count is too large for the RTL widths");
   end
 

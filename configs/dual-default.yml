@@ -1,0 +1,12 @@
+# Dual-mode default configuration (configuration format v1): default.yml
+# with only mode changed. Use it for the dual-mode test traces and for
+# replaying the line and region test traces in dual mode.
+mode: dual
+memory_bytes: 65536
+line_bytes: 64
+region_lines: 4
+cache_lines_per_agent: 8
+directory_line_entries: 16
+directory_region_entries: 4
+read_grant: shared
+seed: 0

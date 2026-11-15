@@ -11,9 +11,9 @@ namespace {
 
 bool power_of_two(std::uint64_t n) { return n != 0 && (n & (n - 1)) == 0; }
 
-const std::array<std::string, 8> fields{
+const std::array<std::string, 9> fields{
     "mode", "memory_bytes", "line_bytes", "region_lines", "cache_lines_per_agent",
-    "directory_line_entries", "directory_region_entries", "seed"};
+    "directory_line_entries", "directory_region_entries", "read_grant", "seed"};
 
 struct Field {
     std::string value;
@@ -26,6 +26,10 @@ void validate_config(const Config& c) {
     switch (c.mode) {
     case Mode::Line: case Mode::Region: case Mode::Dual: case Mode::Software: break;
     default: throw InputError("mode: unsupported value");
+    }
+    switch (c.read_grant) {
+    case ReadGrant::Shared: case ReadGrant::Exclusive: break;
+    default: throw InputError("read_grant: unsupported value");
     }
     // At most 2^31, so addresses and HANDOFF byte counts both fit 32 bits.
     if (!power_of_two(c.memory_bytes) || c.memory_bytes > (std::uint64_t{1} << 31))
@@ -108,6 +112,10 @@ Config parse_config(std::istream& input) {
         else if (mode == "dual") c.mode = Mode::Dual;
         else if (mode == "software") c.mode = Mode::Software;
         else throw InputError("mode: expected line, region, dual, or software");
+        const auto& grant = values.at("read_grant").value;
+        if (grant == "shared") c.read_grant = ReadGrant::Shared;
+        else if (grant == "exclusive") c.read_grant = ReadGrant::Exclusive;
+        else throw InputError("read_grant: expected shared or exclusive");
         validate_config(c);
     } catch (const InputError& e) {
         const std::string message(e.what());

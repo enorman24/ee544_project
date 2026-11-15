@@ -58,6 +58,13 @@ struct EntryReport {
     unsigned mask{};
 };
 
+struct RegionReport {
+    unsigned valid{};
+    std::uint64_t base{};
+    unsigned owner{};
+    std::vector<std::optional<std::uint32_t>> presence; // 32 lines per word.
+};
+
 struct ProbeReport {
     unsigned agent{};
     std::uint64_t line{};
@@ -90,6 +97,8 @@ struct Run {
     std::vector<std::optional<std::uint64_t>> cache_next;
     std::vector<std::optional<EntryReport>> entries;
     std::optional<std::uint64_t> dir_next;
+    std::vector<std::optional<RegionReport>> regions; // Dual mode only; empty otherwise.
+    std::optional<std::uint64_t> region_next;
     std::vector<std::pair<std::uint64_t, Bytes>> mem_writes;
     std::vector<ProbeReport> probes; // In acceptance order.
     std::map<std::string, std::uint64_t> counters; // Cumulative through record `next`.
@@ -100,9 +109,12 @@ struct Run {
     void clear_reports() {
         slots.assign(agent_count, std::vector<std::optional<SlotReport>>(config.cache_lines_per_agent));
         cache_next.assign(agent_count, std::nullopt);
-        entries.assign(config.mode == Mode::Line ? config.directory_line_entries :
-                       config.directory_region_entries, std::nullopt);
+        // Dual mode's directory table is its line table; its region table is separate.
+        entries.assign(config.mode == Mode::Region ? config.directory_region_entries :
+                       config.directory_line_entries, std::nullopt);
         dir_next.reset();
+        regions.assign(config.mode == Mode::Dual ? config.directory_region_entries : 0, std::nullopt);
+        region_next.reset();
         mem_writes.clear();
         probes.clear();
         counters.clear();
@@ -221,6 +233,31 @@ void compare(Run& r, const TraceRecord& record, const StepResult& step, const Mo
         throw Failure(at + "directory pointer: rtl " + std::to_string(*r.dir_next) + " model " +
                       std::to_string(snap.directory_next_slot));
 
+    if (c.mode == Mode::Dual) {
+        for (std::size_t s = 0; s < snap.dual_regions.size(); ++s) {
+            const auto& m = snap.dual_regions[s];
+            const auto& x = *r.regions[s];
+            const auto where = at + "region slot " + std::to_string(s) + " ";
+            if (x.valid != unsigned{m.valid})
+                throw Failure(where + "valid: rtl " + std::to_string(x.valid) + " model " +
+                              std::to_string(m.valid));
+            if (!m.valid) continue; // Stale base, owner and presence are allowed.
+            if (x.base != m.base) throw Failure(where + "base: rtl " + hex(x.base) + " model " + hex(m.base));
+            if (x.owner != m.owner)
+                throw Failure(where + "owner: rtl " + std::to_string(x.owner) + " model " +
+                              std::to_string(m.owner));
+            for (std::size_t i = 0; i < m.presence.size(); ++i) {
+                const bool rtl = (*x.presence[i / 32] >> (i % 32)) & 1u;
+                if (rtl != m.presence[i])
+                    throw Failure(where + "presence line " + std::to_string(i) + ": rtl " +
+                                  std::to_string(rtl) + " model " + std::to_string(m.presence[i]));
+            }
+        }
+        if (*r.region_next != snap.dual_region_next_slot)
+            throw Failure(at + "region pointer: rtl " + std::to_string(*r.region_next) + " model " +
+                          std::to_string(snap.dual_region_next_slot));
+    }
+
     // MemWrite order is observable: each probe's dirty lines are streamed in
     // address order, after any cache replacement and before the demand grant.
     std::vector<std::uint64_t> model_writes;
@@ -261,8 +298,8 @@ int dgc_open(const char* config_path, const char* trace_path, unsigned int* reco
     return guarded("dgc_open", [&] {
         if (!config_path || !trace_path || !record_count) throw Failure("null argument");
         const auto config = parse_file(config_path, [](std::istream& in) { return parse_config(in); });
-        if (config.mode != Mode::Line && config.mode != Mode::Region)
-            throw InputError("DPI adapter supports only line and region modes");
+        if (config.mode == Mode::Software)
+            throw InputError("DPI adapter supports only line, region and dual modes");
         auto records = parse_file(trace_path, [&](std::istream& in) { return parse_trace(in, config); });
         if (records.size() > std::numeric_limits<unsigned int>::max()) throw InputError("trace too long");
         const auto count = static_cast<unsigned int>(records.size());
@@ -283,7 +320,8 @@ int dgc_config_field(const char* name, unsigned long long* value) {
             {"memory_bytes", c.memory_bytes}, {"line_bytes", c.line_bytes},
             {"region_lines", c.region_lines}, {"cache_lines_per_agent", c.cache_lines_per_agent},
             {"directory_line_entries", c.directory_line_entries},
-            {"directory_region_entries", c.directory_region_entries}, {"seed", c.seed}};
+            {"directory_region_entries", c.directory_region_entries},
+            {"read_grant", static_cast<std::uint64_t>(c.read_grant)}, {"seed", c.seed}};
         const auto found = fields.find(name);
         if (found == fields.end()) throw Failure(std::string("unknown config field ") + name);
         *value = found->second;
@@ -392,6 +430,50 @@ int dgc_dir_pointer(unsigned int next) {
     });
 }
 
+int dgc_region_entry(unsigned int slot, unsigned int valid, unsigned long long base, unsigned int owner) {
+    return guarded("dgc_region_entry", [&] {
+        auto& r = current();
+        r.require_pending();
+        const auto where = "region slot " + std::to_string(slot);
+        if (slot >= r.regions.size()) throw Failure(where + " out of range");
+        if (valid > 1 || owner >= agent_count)
+            throw Failure(where + ": invalid valid " + std::to_string(valid) + " or owner " +
+                          std::to_string(owner));
+        if (r.regions[slot]) throw Failure(where + " reported twice for seq " + std::to_string(r.next));
+        const auto words = (r.config.region_lines + 31) / 32;
+        r.regions[slot] = RegionReport{valid, base, owner, std::vector<std::optional<std::uint32_t>>(words)};
+    });
+}
+
+int dgc_region_presence(unsigned int slot, unsigned int word, unsigned int bits) {
+    return guarded("dgc_region_presence", [&] {
+        auto& r = current();
+        r.require_pending();
+        const auto where = "region slot " + std::to_string(slot) + " presence word " + std::to_string(word);
+        if (slot >= r.regions.size()) throw Failure("region slot " + std::to_string(slot) + " out of range");
+        if (!r.regions[slot])
+            throw Failure("region slot " + std::to_string(slot) + " presence reported before its entry");
+        auto& words = r.regions[slot]->presence;
+        if (word >= words.size()) throw Failure(where + " out of range");
+        const auto lines = r.config.region_lines;
+        if (word == words.size() - 1 && lines % 32 != 0 && (bits >> (lines % 32)) != 0)
+            throw Failure(where + ": bits " + hex(bits) + " set at or above line " + std::to_string(lines));
+        if (words[word]) throw Failure(where + " reported twice for seq " + std::to_string(r.next));
+        words[word] = bits;
+    });
+}
+
+int dgc_region_pointer(unsigned int next) {
+    return guarded("dgc_region_pointer", [&] {
+        auto& r = current();
+        r.require_pending();
+        if (r.regions.empty()) throw Failure("region pointer reported outside dual mode");
+        if (r.region_next)
+            throw Failure("region pointer reported twice for seq " + std::to_string(r.next));
+        r.region_next = next;
+    });
+}
+
 int dgc_complete(unsigned int seq, unsigned long long rdata) {
     return guarded("dgc_complete", [&] {
         auto& r = current();
@@ -409,6 +491,14 @@ int dgc_complete(unsigned int seq, unsigned long long rdata) {
         for (std::size_t s = 0; s < r.entries.size(); ++s)
             if (!r.entries[s]) throw Failure(at + "directory slot " + std::to_string(s) + " not reported");
         if (!r.dir_next) throw Failure(at + "directory pointer not reported");
+        for (std::size_t s = 0; s < r.regions.size(); ++s) {
+            if (!r.regions[s]) throw Failure(at + "region slot " + std::to_string(s) + " not reported");
+            for (std::size_t w = 0; w < r.regions[s]->presence.size(); ++w)
+                if (!r.regions[s]->presence[w])
+                    throw Failure(at + "region slot " + std::to_string(s) + " presence word " +
+                                  std::to_string(w) + " not reported");
+        }
+        if (!r.regions.empty() && !r.region_next) throw Failure(at + "region pointer not reported");
         for (const auto& m : counter_values(Counters{}))
             if (!r.counters.count(m.first)) throw Failure(at + "counter " + m.first + " not reported");
 

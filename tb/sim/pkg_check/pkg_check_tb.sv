@@ -61,7 +61,9 @@ module pkg_check_tb;
     expect_field("cache_lines_per_agent", dgc_cfg_pkg::CFG_CACHE_LINES_PER_AGENT);
     expect_field("directory_line_entries", dgc_cfg_pkg::CFG_DIRECTORY_LINE_ENTRIES);
     expect_field("directory_region_entries", dgc_cfg_pkg::CFG_DIRECTORY_REGION_ENTRIES);
+    expect_field("read_grant", dgc_cfg_pkg::CFG_READ_GRANT_EXCLUSIVE);
     expect_field("seed", dgc_cfg_pkg::CFG_SEED);
+    expect_eq("READ_GRANT_EXCLUSIVE", READ_GRANT_EXCLUSIVE, dgc_cfg_pkg::CFG_READ_GRANT_EXCLUSIVE);
     expect_eq("CFG_SHA256 length", dgc_cfg_pkg::CFG_SHA256.len(), 64);
     if (errors != 0) begin
       $fatal(1, "dgc_cfg_pkg does not match +config=%s: rebuild for this config", config_path);
@@ -91,6 +93,12 @@ module pkg_check_tb;
     expect_eq("$bits(cache_state_e)", $bits(cache_state_e), 3);
     expect_eq("$bits(dir_state_e)", $bits(dir_state_e), 3);
     expect_eq("$bits(scope_e)", $bits(scope_e), 1);
+    expect_eq("$bits(cause_e)", $bits(cause_e), 2);
+    expect_eq("DUAL_MODE", DUAL_MODE, dgc_cfg_pkg::CFG_MODE == dgc_cfg_pkg::CFG_MODE_DUAL);
+    expect_eq("REGION_TABLE_ENTRIES", REGION_TABLE_ENTRIES,
+              DUAL_MODE ? dgc_cfg_pkg::CFG_DIRECTORY_REGION_ENTRIES : 0);
+    expect_eq("$bits(region_presence_t)", $bits(region_presence_t),
+              DUAL_MODE ? dgc_cfg_pkg::CFG_REGION_LINES : 1);
     expect_eq("SCOPE_LINE", SCOPE_LINE, 0);
     expect_eq("SCOPE_REGION", SCOPE_REGION, 1);
 

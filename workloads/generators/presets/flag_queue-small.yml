@@ -1,0 +1,13 @@
+# Needs configs/workloads-small.yml (1 MiB, 64 cache lines, 32 region entries).
+# 64 slots of 4 lines (256 lines, 4x one cache) in batches of 8.
+# separate_control 0 puts head and tail in the same regions as the first
+# slots; 1 moves them to their own region.
+pattern: flag_queue
+max_records: 1000000
+buffer_align: 4096
+slots: 64
+slot_bytes: 256
+messages: 512
+batch: 8
+separate_control: 0
+access_bytes: 8

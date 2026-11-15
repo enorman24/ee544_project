@@ -1,0 +1,13 @@
+# Line-mode exclusive-read configuration (configuration format v1): default.yml
+# with only read_grant changed. A GetS that finds no entry gets GrantM (MESI's E
+# state; decision 0006). Use it for the exclusive-read test traces and for
+# replaying the line test traces and tiny presets with this grant.
+mode: line
+memory_bytes: 65536
+line_bytes: 64
+region_lines: 4
+cache_lines_per_agent: 8
+directory_line_entries: 16
+directory_region_entries: 4
+read_grant: exclusive
+seed: 0

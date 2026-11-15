@@ -24,7 +24,10 @@ sys.path.insert(0, str(HERE))
 
 import yaml  # noqa: E402
 
+import bfs  # noqa: E402
 import generate  # noqa: E402
+import realdata  # noqa: E402
+import spmv  # noqa: E402
 from dgtrace import GenerationError, Layout, TraceBuilder, rng_stream  # noqa: E402
 
 ROOT = HERE.parents[1]
@@ -34,9 +37,11 @@ SMALL_CONFIG = ROOT / "configs/workloads-small.yml"
 PRESETS = HERE / "presets"
 LINE = 64
 MEMORY = 65536
-PATTERNS = ("handoff", "bulk_shared", "gemm", "llm_decode")
+PATTERNS = ("handoff", "bulk_shared", "gemm", "llm_decode", "sparse_gather", "flag_queue",
+            "random", "read_shared")
 TINY = [f"{p}-tiny" for p in PATTERNS]
 SMALL = [f"{p}-small" for p in PATTERNS]
+SEED_CHOSEN_ADDRESSES = ("bulk_shared", "sparse_gather", "random", "read_shared")
 
 # Update together with the pattern's VERSION when output intentionally changes.
 EXPECTED_TRACE_HASHES = {
@@ -44,6 +49,10 @@ EXPECTED_TRACE_HASHES = {
     "bulk_shared-tiny": "f14b8db795db539d001553653c369484b55a3bd683375ce2c575b9bdc4b82e8c",
     "gemm-tiny": "9e5f83dfd36805b62b447ad38d6ac3dd6dc6957afb19b9bec974035286e70df6",
     "llm_decode-tiny": "c1191f137f8a44071070a64c1352e8de105cfe986ef3547d5496b369b6784ac7",
+    "sparse_gather-tiny": "13932bf904d5f43bd7641565313de683ef55c84c35374188c8f1d4297cb8e92f",
+    "flag_queue-tiny": "840cc16843f9ba7ea8473246a5645270291f443aa07900c874ff35bc744c1992",
+    "random-tiny": "fd734129591b671a6b3c868efd755b8031e677da54133b26d0afd5f57cffdadf",
+    "read_shared-tiny": "ba30976c6a2e31eb500f312b69949e312a44621e42aceb64d7bfe98573970c7d",
 }
 
 
@@ -244,12 +253,124 @@ class PresetTest(unittest.TestCase):
                     self.assertRaises(GenerationError):
                 build(name, **override)
 
+    def test_new_patterns_reject_bad_parameters(self):
+        cases = [("sparse_gather-tiny", o) for o in (
+            {"access_bytes": 3}, {"steps": 0}, {"lookups_per_step": 0}, {"update_every": 0},
+            {"table_bytes": 100}, {"out_bytes": 0}, {"updates": 65})]
+        cases += [("flag_queue-tiny", o) for o in (
+            {"separate_control": 2}, {"batch": 9}, {"batch": 0}, {"slots": 0},
+            {"messages": 0}, {"slot_bytes": 96}, {"access_bytes": 0})]
+        cases += [("random-tiny", o) for o in (
+            {"hot_lines": 0}, {"hot_lines": 24}, {"hot_percent": 101}, {"write_percent": 101},
+            {"ops": 0}, {"lines": 100000})]
+        cases += [("read_shared-tiny", o) for o in (
+            {"data_bytes": 100}, {"passes": 0}, {"chunk_ops": 0}, {"updates": 0},
+            {"updates": 13}, {"access_bytes": 16})]
+        for name, override in cases:
+            with self.subTest(name=name, override=override), \
+                    self.assertRaises(GenerationError):
+                build(name, **override)
+
+    def test_small_new_presets_fit_small_config(self):
+        for name in ("sparse_gather-small", "flag_queue-small", "random-small",
+                     "read_shared-small"):
+            with self.subTest(name=name):
+                build(name, cfg=SMALL_CONFIG)
+
+    def test_flag_queue_control_placement(self):
+        # separate_control 0: head, tail and ring share one allocation, so the
+        # first slots share a region with the control lines.
+        _, together = build("flag_queue-tiny", separate_control=0)
+        _, apart = build("flag_queue-tiny", separate_control=1)
+        self.assertEqual(set(together["buffers"]), {"control_and_ring"})
+        self.assertEqual(set(apart["buffers"]), {"control", "ring"})
+        self.assertGreaterEqual(apart["buffers"]["ring"]["base"] // (4 * LINE),
+                                1 + apart["buffers"]["control"]["base"] // (4 * LINE))
+
+    def test_random_hands_off_before_sharing(self):
+        # build() would raise on a missing handoff; also check sharing happens.
+        _, f = build("random-tiny")
+        self.assertGreater(f["record_counts"]["HANDOFF"], 0)
+        self.assertEqual(f["buffers"]["pool"]["bytes"], 24 * LINE)
+
+    def test_read_shared_counts_and_no_updates(self):
+        p = preset("read_shared-tiny")
+        elements = p["data_bytes"] // p["access_bytes"]
+        _, f = build("read_shared-tiny")
+        self.assertEqual(f["record_counts"]["READ"], 2 * p["passes"] * elements)
+        # Only pass 2 updates: 2 lines, one handoff each.
+        self.assertEqual(f["record_counts"]["HANDOFF"], 1 + p["updates"])
+        _, f = build("read_shared-tiny", update_every=0, updates=0)
+        self.assertEqual(f["record_counts"]["HANDOFF"], 1)
+        self.assertEqual(f["record_counts"]["WRITE"], elements)
+
     def test_bulk_rejects_bad_parameters(self):
         for override in ({"private_bytes": 96}, {"interleave_lines": 3}, {"shared_every": 0},
                          {"chunk_ops": 0}, {"shared_lines": 0}, {"access_bytes": 0},
                          {"access_bytes": 3}):
             with self.subTest(override=override), self.assertRaises(GenerationError):
                 build("bulk_shared-tiny", **override)
+
+
+class StatisticsTest(unittest.TestCase):
+    def hand_counted_builder(self):
+        # 64-byte lines. CPU: lines 0x000, 0x040, 0x100. Accelerator: 0x080, 0x100,
+        # 0x400 (0x108 repeats line 0x100). The HANDOFF covering 0x300 touches nothing.
+        b = builder()
+        b.write(0, 0x000, 8)
+        b.write(0, 0x040, 8)
+        b.write(0, 0x100, 8)
+        b.write(1, 0x080, 8)
+        b.handoff(0, 1, 0x100, 64)
+        b.read(1, 0x100, 8)
+        b.read(1, 0x108, 8)
+        b.rmw(1, 0x400, 8)
+        b.handoff(0, 1, 0x300, 64)
+        return b
+
+    def test_four_line_regions(self):
+        # Regions of 256 B: {0x000, 0x040, 0x080} is region 0, 0x100 region 1, 0x400
+        # region 4. Both agents use regions 0 and 1; only region 1 shares a line.
+        self.assertEqual(self.hand_counted_builder().statistics(4), {
+            "region_lines": 4, "lines_touched": 5, "lines_touched_by_agent": [3, 3],
+            "lines_touched_by_both": 1, "regions_touched": 3, "regions_touched_by_both": 2,
+            "regions_touched_by_both_without_shared_line": 1,
+            "mean_lines_per_region": 5 / 3, "max_lines_per_region": 3})
+
+    def test_one_line_regions(self):
+        # A region is one line, so regions follow lines and no region is falsely shared.
+        s = self.hand_counted_builder().statistics(1)
+        self.assertEqual((s["regions_touched"], s["regions_touched_by_both"],
+                          s["regions_touched_by_both_without_shared_line"],
+                          s["mean_lines_per_region"], s["max_lines_per_region"]),
+                         (5, 1, 0, 1.0, 1))
+
+    def test_empty_trace(self):
+        s = builder().statistics(4)
+        self.assertEqual((s["lines_touched"], s["regions_touched"], s["mean_lines_per_region"],
+                          s["max_lines_per_region"]), (0, 0, 0.0, 0))
+
+    def test_manifest_has_statistics_that_follow_region_lines(self):
+        data, f = build("bulk_shared-tiny")
+        self.assertEqual(f["trace_statistics"]["region_lines"], 4)
+        _, wide = generate.build(preset("bulk_shared-tiny"), config(TINY_CONFIG) | {"region_lines": 8},
+                                 0, "bulk_shared-tiny")
+        self.assertEqual(wide["trace_statistics"]["region_lines"], 8)
+        self.assertEqual(wide["trace_statistics"]["lines_touched"], f["trace_statistics"]["lines_touched"])
+        self.assertNotEqual(wide["trace_statistics"]["regions_touched"],
+                            f["trace_statistics"]["regions_touched"])
+        for bad in (0, 3, True, "4"):
+            with self.subTest(region_lines=bad), self.assertRaises(GenerationError):
+                generate.build(preset("bulk_shared-tiny"), config(TINY_CONFIG) | {"region_lines": bad},
+                               0, "x")
+
+    def test_comparison_variant_presets(self):
+        _, interleaved = build("bulk_shared-small", cfg=SMALL_CONFIG)
+        _, contiguous = build("bulk_shared-small-interleave0", cfg=SMALL_CONFIG)
+        self.assertLess(contiguous["trace_statistics"]["regions_touched_by_both_without_shared_line"],
+                        interleaved["trace_statistics"]["regions_touched_by_both_without_shared_line"])
+        _, separate = build("flag_queue-small-separate", cfg=SMALL_CONFIG)
+        self.assertEqual(set(separate["buffers"]), {"control", "ring"})
 
 
 class PatternTest(TempDir):
@@ -261,7 +382,7 @@ class PatternTest(TempDir):
                 b, _ = build(name, seed=2)
                 addrs = lambda d: [r.split()[1:5] for r in body(d)]
                 self.assertNotEqual(body(a), body(b))
-                if name.startswith("bulk_shared"):  # the only seed-chosen addresses
+                if name.split("-")[0] in SEED_CHOSEN_ADDRESSES:
                     self.assertNotEqual(addrs(a), addrs(b))
                 else:
                     self.assertEqual(addrs(a), addrs(b))
@@ -465,11 +586,13 @@ class PatternTest(TempDir):
             "directory_demand_lookups": 4, "directory_release_lookups": 0,
             "memory_line_reads": 4, "memory_line_writes": 2, "downgraded_lines": 2,
             "invalidated_lines": {"coherence": 0, "cache_replacement": 0,
-                                  "directory_replacement": 0},
+                                  "directory_replacement": 0, "split_replacement": 0},
             "dirty_writeback_lines": {"coherence": 2, "cache_replacement": 0,
-                                      "directory_replacement": 0},
+                                      "directory_replacement": 0, "split_replacement": 0},
             "false_invalidated_lines": 0, "collateral_downgraded_lines": 0,
-            "directory_evictions": 0, "peak_entries_live": 2,
+            "line_directory_evictions": 0, "region_directory_evictions": 0,
+            "peak_line_entries_live": 2, "peak_region_entries_live": 0,
+            "split_line_allocations": 0, "split_owner_transfers": 0,
         })
 
 
@@ -539,6 +662,233 @@ class CliTest(TempDir):
                            "--seed", 0, "--out-root", out)
         self.assertEqual(missing.returncode, 1)
         self.assertEqual(self.cli("--preset", "x").returncode, 2)
+
+
+REAL_PATTERNS = ("spmv", "bfs")
+# Update together with the pattern's VERSION when output intentionally changes.
+EXPECTED_REAL_TRACE_HASHES = {
+    "spmv-tiny": "4c303e0585fa96c91c4a9449d4139608835dc10fec22b76919633df5f67d8205",
+    "bfs-tiny": "e51d03c244c7da99405f1c3499104b0dd655a267a8226975bd97e3c15c989e8d",
+}
+DATA_PRESENT = all((realdata.DATA_DIR / d["file"]).exists() for d in realdata.DATASETS.values())
+NEEDS_DATA = unittest.skipUnless(DATA_PRESENT, "input data not downloaded; run `make workload-fetch`")
+
+MATRIX_MARKET = "%%MatrixMarket matrix coordinate real general\n% comment\n3 3 4\n"
+
+
+def bits(x):
+    return spmv.real_to_bits(x)
+
+
+def rows_of(data):
+    """(op, address, size, value) of each READ or WRITE record (HANDOFFs left out)."""
+    return [(op, int(addr, 16), int(size), int(value, 16))
+            for _, _, op, addr, size, value, _ in (r.split() for r in body(data)) if op != "HANDOFF"]
+
+
+def parsed(b):
+    """The same for a builder's records, with HANDOFFs left out."""
+    return rows_of(b.render([]))
+
+
+class RealDataParserTest(TempDir):
+    def test_matrix_market_and_leading_block(self):
+        rows, cols, entries = realdata.parse_matrix_market(
+            MATRIX_MARKET + "3 1 -1.0\n1 3 1.5\n1 1 2.0\n2 2 1e0\n")
+        self.assertEqual((rows, cols), (3, 3))
+        self.assertEqual(realdata.leading_block_csr(rows, cols, entries, 3),
+                         ([0, 2, 3, 4], [0, 2, 1, 0], [2.0, 1.5, 1.0, -1.0]))
+        self.assertEqual(realdata.leading_block_csr(rows, cols, entries, 2),
+                         ([0, 1, 2], [0, 1], [2.0, 1.0]))
+        for size in (0, 4):
+            with self.assertRaises(GenerationError):
+                realdata.leading_block_csr(rows, cols, entries, size)
+
+    def test_matrix_market_rejects_bad_files(self):
+        head = MATRIX_MARKET
+        for text in ["", "%%MatrixMarket matrix coordinate pattern general\n3 3 0\n",
+                     "%%MatrixMarket matrix coordinate real symmetric\n3 3 0\n",
+                     head + "1 1 1.0\n1 1 2.0\n1 2 1.0\n1 3 1.0\n",    # duplicate
+                     head + "1 1 1.0\n",                                 # count mismatch
+                     head + "1 1 1.0\n1 2 1.0\n1 3 1.0\n4 1 1.0\n",      # row out of range
+                     head + "0 1 1.0\n1 2 1.0\n1 3 1.0\n2 1 1.0\n",      # not 1-based
+                     head + "1 1 nan\n1 2 1.0\n1 3 1.0\n2 1 1.0\n",
+                     head + "1 1 1.0 junk\n1 2 1.0\n1 3 1.0\n2 1 1.0\n",
+                     head.replace("3 3 4", "3 3") + "1 1 1.0\n"]:
+            with self.subTest(text=text), self.assertRaises(GenerationError):
+                realdata.parse_matrix_market(text)
+
+    def test_edge_list_and_bfs_prefix(self):
+        # Original ids 10..14: edges 10-11, 10-12, 11-13, a self-loop, a repeat, and an
+        # edge listed in both directions; vertex 14 is isolated from the rest.
+        edges = realdata.parse_edge_list(
+            "# comment\n10\t11\n11\t10\n10\t12\n11\t13\n12\t12\n10\t11\n14\t14\n")
+        ids, adjacency = realdata.undirected_adjacency(edges)
+        self.assertEqual(ids, [10, 11, 12, 13, 14])
+        self.assertEqual(adjacency, [[1, 2], [0, 3], [0], [1], []])
+        # Highest degree (tie: lowest id) is vertex 0; BFS order 0, 1, 2, 3.
+        self.assertEqual(realdata.bfs_prefix_csr(adjacency, 4),
+                         ([0, 2, 4, 5, 6], [1, 2, 0, 3, 0, 1], [0, 1, 2, 3]))
+        # A prefix of 3 keeps only edges inside it.
+        self.assertEqual(realdata.bfs_prefix_csr(adjacency, 3)[:2], ([0, 2, 3, 4], [1, 2, 0, 0]))
+        for size in (0, 6, 5):  # 5: the component has only 4 vertices
+            with self.assertRaises(GenerationError):
+                realdata.bfs_prefix_csr(adjacency, size)
+
+    def test_edge_list_rejects_bad_lines(self):
+        for text in ["1 2\n", "1\t2\t3\n", "a\tb\n", "-1\t2\n", "1\t2 # c\n", "1234567890\t1\n"]:
+            with self.subTest(text=text), self.assertRaises(GenerationError):
+                realdata.parse_edge_list(text)
+
+    def test_missing_and_modified_input_files_fail_clearly(self):
+        with self.assertRaisesRegex(GenerationError, "make workload-fetch"):
+            realdata.read_text("west0479", self.temp)
+        (self.temp / realdata.DATASETS["west0479"]["file"]).write_bytes(b"not the pinned file")
+        with self.assertRaisesRegex(GenerationError, "not the pinned"):
+            realdata.read_text("west0479", self.temp)
+
+
+class SpmvTest(unittest.TestCase):
+    A = ([0, 2, 2, 4], [0, 2, 0, 1], [2.0, 1.5, -1.0, 4.0])  # row 1 is empty
+
+    def run_kernel(self, x0, iterations):
+        b = builder()
+        layout = Layout(MEMORY, 4096)
+        spmv.run(b, layout, self.A, x0, iterations)
+        return b, layout.buffers
+
+    def test_hand_checked_one_iteration(self):
+        b, buffers = self.run_kernel([1.0, 2.0, 4.0], 1)
+        # CPU writes 4 row_ptr + 4 col_idx + 4 values + 3 x; the accelerator reads 4 row_ptr
+        # and 3 reads for each of 4 nonzeros, writes 3 y; the CPU reads 3 y. Handoffs: 4 + y.
+        self.assertEqual(b.counts, {"READ": 4 + 12 + 3, "WRITE": 15 + 3, "HANDOFF": 5})
+        y = buffers["y"]["base"]
+        # y = [2*1 + 1.5*4, 0 (empty row), -1*1 + 4*2]
+        self.assertEqual(parsed(b)[-3:], [("READ", y + 8 * i, 8, bits(v))
+                                          for i, v in enumerate([8.0, 0.0, 7.0])])
+
+    def test_two_iterations_normalize_y_into_next_x(self):
+        b, buffers = self.run_kernel([1.0, 2.0, 4.0], 2)
+        x, y = buffers["x"]["base"], buffers["y"]["base"]
+        x_writes = [(op, a, s, v) for op, a, s, v in parsed(b)
+                    if op == "WRITE" and x <= a < x + 24]
+        self.assertEqual(x_writes[3:], [("WRITE", x + 8 * i, 8, bits(v))  # y / 8.0
+                                        for i, v in enumerate([1.0, 0.0, 0.875])])
+        # Second y = [2*1 + 1.5*0.875, 0, -1*1 + 4*0]
+        self.assertEqual(parsed(b)[-3:], [("READ", y + 8 * i, 8, bits(v))
+                                          for i, v in enumerate([3.3125, 0.0, -1.0])])
+        # The matrix is handed over once; x and y each iteration.
+        self.assertEqual(b.counts["HANDOFF"], 4 + 1 + 1 + 1)
+
+    def test_rejects_bad_inputs(self):
+        with self.assertRaises(GenerationError):
+            spmv.run(builder(), Layout(MEMORY, 4096), ([0, 0], [], []), [1.0], 1)
+        with self.assertRaises(GenerationError):  # y is all zeros, cannot normalize
+            spmv.run(builder(), Layout(MEMORY, 4096), ([0, 1], [0], [0.0]), [1.0], 2)
+        with self.assertRaises(GenerationError):  # float64 overflow
+            spmv.run(builder(), Layout(MEMORY, 4096), ([0, 1], [0], [1e308]), [1e308], 1)
+
+
+class BfsTest(unittest.TestCase):
+    # Edges 0-1, 0-2, 1-3: levels 0, 1, 1, 2.
+    G = ([0, 2, 4, 5, 6], [1, 2, 0, 3, 0, 1])
+
+    def test_hand_checked_levels_and_queues(self):
+        b = builder()
+        layout = Layout(MEMORY, 4096)
+        self.assertEqual(bfs.run(b, layout, self.G), [0, 1, 1, 2])
+        base = {name: layout.buffers[name]["base"] for name in layout.buffers}
+        writes = [(a, v) for op, a, _, v in parsed(b) if op == "WRITE"]
+        # Queue counts: each level finds 2, 1, then 0 vertices; the CPU seeds 1 and then
+        # copies 2 and 1 into the frontier.
+        self.assertEqual([v for a, v in writes if a == base["discovered"]], [2, 1, 0])
+        self.assertEqual([v for a, v in writes if a == base["frontier"]], [1, 2, 1])
+        # Levels are depth + 1: vertex 0 seeded by the CPU, then 1, 2 at depth 1 and 3 at depth 2.
+        level = base["level"]
+        self.assertEqual([(a - level, v) for a, v in writes if level <= a < level + 16],
+                         [(0, 1), (4, 2), (8, 2), (12, 3)])
+        # Handoffs: 4 setup, 3 discovered, 2 frontier, 1 level.
+        self.assertEqual(b.counts["HANDOFF"], 4 + 3 + 2 + 1)
+        # Reads: 3 levels x (1 count) + 4 frontier entries + 8 row_ptr + 6 col_idx + 6 levels
+        # on the accelerator; 3 discovered counts + 3 entries + 4 levels on the CPU.
+        self.assertEqual(b.counts["READ"], 3 + 4 + 8 + 6 + 6 + 3 + 3 + 4)
+
+    def test_rejects_bad_inputs(self):
+        with self.assertRaises(GenerationError):
+            bfs.run(builder(), Layout(MEMORY, 4096), ([0, 0], []))
+
+
+class RealPresetTest(TempDir):
+    @NEEDS_DATA
+    def test_tiny_traces_are_pinned_and_labeled_synthetic(self):
+        for name, digest in EXPECTED_REAL_TRACE_HASHES.items():
+            with self.subTest(name=name):
+                data, fields = build(name)
+                self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
+                self.assertIs(fields["synthetic"], True)
+                dataset = fields["input_data"]
+                self.assertEqual(dataset["sha256"], realdata.DATASETS[dataset["dataset"]]["sha256"])
+                self.assertIn("selection", dataset)
+                self.assertEqual(fields["generator_version"],
+                                 generate.PATTERNS[fields["pattern"]].VERSION)
+
+    @NEEDS_DATA
+    def test_seed_changes_only_the_starting_vector(self):
+        a, b_ = build("spmv-tiny", seed=1)[0], build("spmv-tiny", seed=2)[0]
+        self.assertNotEqual(body(a), body(b_))
+        self.assertEqual([r.split()[1:5] for r in body(a)], [r.split()[1:5] for r in body(b_)])
+        # BFS has no seeded choice: every value is computed from the graph.
+        self.assertEqual(body(build("bfs-tiny", seed=1)[0]), body(build("bfs-tiny", seed=2)[0]))
+
+    @NEEDS_DATA
+    def test_spmv_matches_a_direct_product_and_bfs_matches_a_queue_search(self):
+        csr, _ = realdata.load_matrix("west0479", 48)
+        row_ptr, col_idx, values = csr
+        data, _ = build("spmv-tiny", iterations=1)
+        stream = rng_stream(0, spmv.CHOICE_STREAM)
+        x0 = [1.0 + stream.randrange(1 << 20) / (1 << 20) for _ in range(48)]
+        y = []
+        for i in range(48):
+            total = 0.0
+            for e in range(row_ptr[i], row_ptr[i + 1]):
+                total += values[e] * x0[col_idx[e]]
+            y.append(total)
+        self.assertEqual([v for _, _, _, v in rows_of(data)[-48:]], [bits(v) for v in y])
+
+        (g_ptr, g_col), _ = realdata.load_graph("ca-GrQc", 96)
+        reference, queue = [-1] * 96, [0]
+        reference[0] = 0
+        for v in queue:
+            for u in g_col[g_ptr[v]:g_ptr[v + 1]]:
+                if reference[u] < 0:
+                    reference[u] = reference[v] + 1
+                    queue.append(u)
+        levels = [v - 1 for _, _, _, v in rows_of(build("bfs-tiny")[0])[-96:]]
+        self.assertEqual(levels, reference)
+
+    @NEEDS_DATA
+    def test_bad_sizes_are_rejected(self):
+        for name, override in [("spmv-tiny", {"rows": 0}), ("spmv-tiny", {"rows": 480}),
+                               ("spmv-tiny", {"iterations": 0}), ("bfs-tiny", {"vertices": 1}),
+                               ("bfs-tiny", {"vertices": 6000})]:
+            with self.subTest(name=name, override=override), self.assertRaises(GenerationError):
+                build(name, **override)
+
+    @NEEDS_DATA
+    def test_small_presets_fit_small_config(self):
+        for name in ("spmv-small", "bfs-small"):
+            with self.subTest(name=name):
+                build(name, cfg=SMALL_CONFIG)
+
+    @NEEDS_DATA
+    def test_tiny_presets_replay_in_line_mode(self):
+        for name in ("spmv-tiny", "bfs-tiny"):
+            with self.subTest(name=name):
+                data, f = build(name)
+                c = replay(self, TINY_CONFIG, data)
+                self.assertEqual((c["read_ops"], c["write_ops"], c["handoff_ops"]),
+                                 (f["record_counts"]["READ"], f["record_counts"]["WRITE"],
+                                  f["record_counts"]["HANDOFF"]))
 
 
 if __name__ == "__main__":

@@ -14,6 +14,9 @@ public:
 
 enum class Mode { Line, Region, Dual, Software };
 
+// What a GetS that finds its entry U or absent receives: GrantS or GrantM (MESI's E).
+enum class ReadGrant { Shared, Exclusive };
+
 // Fixed by the protocol, not configurable: two agents (CPU 0, accelerator 1).
 constexpr std::uint32_t agent_count = 2;
 
@@ -26,10 +29,11 @@ struct Config {
     std::uint64_t cache_lines_per_agent{};
     std::uint64_t directory_line_entries{};
     std::uint64_t directory_region_entries{};
+    ReadGrant read_grant{ReadGrant::Shared};
     std::uint32_t seed{};
 };
 
-// The parser accepts all four mode names; the model runs line and region modes.
+// The parser accepts all four mode names; the model runs line, region, and dual modes.
 // Throws InputError. Stream diagnostics include the physical source line.
 // parse_config validates what it returns. For a Config built in code, CoherenceModel's
 // constructor validates it; nothing downstream checks it again.

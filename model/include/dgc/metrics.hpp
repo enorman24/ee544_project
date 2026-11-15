@@ -7,10 +7,10 @@
 namespace dgc {
 
 struct CauseCounts {
-    std::uint64_t coherence{}, cache_replacement{}, directory_replacement{};
+    std::uint64_t coherence{}, cache_replacement{}, directory_replacement{}, split_replacement{};
 };
 
-// One definition of the diagnostics_v2 fields, preserving JSON order. The two
+// One definition of the diagnostics_v3 fields, preserving JSON order. The two
 // forms distinguish integers from the nested cause objects in result JSON.
 #define DGC_COUNTER_FIELDS(SCALAR, CAUSED) \
     SCALAR(read_ops) \
@@ -29,8 +29,12 @@ struct CauseCounts {
     CAUSED(dirty_writeback_lines) \
     SCALAR(false_invalidated_lines) \
     SCALAR(collateral_downgraded_lines) \
-    SCALAR(directory_evictions) \
-    SCALAR(peak_entries_live)
+    SCALAR(line_directory_evictions) \
+    SCALAR(region_directory_evictions) \
+    SCALAR(peak_line_entries_live) \
+    SCALAR(peak_region_entries_live) \
+    SCALAR(split_line_allocations) \
+    SCALAR(split_owner_transfers)
 
 // Each field has one increment source: an operation kind or logical event.
 struct Counters {
@@ -42,7 +46,7 @@ struct Counters {
 };
 
 #define DGC_SCALAR_SIZE(name) + 1
-#define DGC_CAUSED_SIZE(name) + 3
+#define DGC_CAUSED_SIZE(name) + 4
 constexpr std::size_t counter_count = 0 DGC_COUNTER_FIELDS(DGC_SCALAR_SIZE, DGC_CAUSED_SIZE);
 #undef DGC_SCALAR_SIZE
 #undef DGC_CAUSED_SIZE
@@ -62,7 +66,8 @@ public:
 
 private:
     Counters counters_;
-    std::uint64_t entries_live_{};
+    std::uint64_t line_entries_live_{};
+    std::uint64_t region_entries_live_{};
 };
 
 } // namespace dgc
