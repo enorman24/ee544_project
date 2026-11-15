@@ -1,12 +1,15 @@
 # Configuration format v1
 
-Status: accepted and implemented for line, region, and dual modes in the model
-and RTL ([0005](decisions/0005-dual-mode-acceptance.md) for dual). The parser
-also accepts software fields, but that mode's behavior remains proposed. See
-[0004](decisions/0004-region-mode-acceptance.md). The model and RTL use the same
-configuration format.
-The [example configuration](../configs/default.yml)
-accompanies the [protocol](protocol.md) and [trace format](trace-format.md).
+Status: accepted. Line, region, and dual modes are implemented in the model
+and RTL ([0004](decisions/0004-region-mode-acceptance.md),
+[0005](decisions/0005-dual-mode-acceptance.md)); software mode is implemented
+in the model only ([0007](decisions/0007-realism-pass.md) row 15). The fields
+from 0007 are accepted and parsed. The model runs every valid configuration:
+any agent count, cache sizes, ways and replacement, and every setting of
+`read_grant` and the three protocol options in every hardware mode (in software
+mode they are inactive). The RTL accepts the subset in [RTL subset](#rtl-subset). The model and RTL use the same configuration
+format. The [example configuration](../configs/default.yml) accompanies the
+[protocol](protocol.md) and [trace format](trace-format.md).
 
 ## Encoding: flat YAML subset
 
@@ -44,21 +47,51 @@ in this subset, which is what the model and RTL consume.
 | memory_bytes | Power of two, at most 2^31, divisible by region size |
 | line_bytes | Power of two, at least 8 and no larger than memory |
 | region_lines | Positive power of two; region bytes must fit memory |
-| cache_lines_per_agent | Positive integer, identical for both agents |
+| agent_count | A, 2 through 16. Trace agents are 0..A-1 |
+| cpu_agents | 1 through A. Agents 0..cpu_agents-1 are CPUs, the rest accelerators. Roles set only cache sizes and labels |
+| cpu_cache_lines | Positive integer: lines in each CPU cache |
+| accel_cache_lines | Positive integer: lines in each accelerator cache; unused when cpu_agents = A, but still validated |
+| cache_ways | Positive ways of every cache; `cpu_cache_lines` and `accel_cache_lines` must each be a multiple |
 | directory_line_entries | Positive integer L; inactive in region/software modes |
+| directory_line_ways | Positive ways of the line table; L must be a multiple |
 | directory_region_entries | Positive integer E; inactive in line/software modes |
+| directory_region_ways | Positive ways of the region table; E must be a multiple |
+| replacement | `round_robin` or `tree_plru`, for every cache and table; see the [protocol](protocol.md#capacity-and-replacement). `tree_plru` requires every ways field to be a power of two |
 | read_grant | `shared` (a GetS that finds no entry gets GrantS) or `exclusive` (GrantM, like MESI's E state); see the [protocol](protocol.md#demand-transitions). Inactive in software mode |
+| dirty_transfer | `memory`: dirty data reaches another cache through memory (probe writeback, then a memory read). `forward`: a holder whose target line is dirty sends it straight to the requester in FwdData, which replaces the grant; for a GetS the holder also writes the line to memory. See [direct forwarding](protocol.md#direct-forwarding). Inactive in software mode |
+| upgrade_grant | `data`: a write to an S line sends GetM and gets GrantM with a full line read from memory. `permission`: it sends Upgrade and gets GrantM without data, keeping its own bytes. See [upgrades without data](protocol.md#upgrades-without-data). Inactive in software mode |
+| clean_eviction | `notify`: every replacement sends PutS or PutM, so registration is exact. `silent`: a clean victim is dropped without a message (dirty victims still send PutM), so registration is covering and probes may find nothing. See [silent clean evictions](protocol.md#silent-clean-evictions). Inactive in software mode |
 | seed | Integer 0 through 2^32 - 1 for reproducible randomized stimuli |
 
-The 2^31 cap keeps addresses and HANDOFF byte counts in 32 bits.
+The 2^31 cap keeps addresses and HANDOFF byte counts in 32 bits. A table or
+cache with W ways and N entries has N / W sets; one set is fully associative.
+Software mode uses the cache fields and `replacement`; every directory field,
+`read_grant`, and the three protocol options are inactive there. Inactive fields are still
+validated.
+
+Values that reproduce the two-agent, fully associative behavior:
+`agent_count: 2`, `cpu_agents: 1`, equal `cpu_cache_lines` and
+`accel_cache_lines`, each ways field equal to its entries (so one set),
+`round_robin`, `memory`, `data`, and `notify`. Every file in
+[configs/](../configs/README.md) uses them except the ones listed there for
+more agents, sets, `tree_plru`, differing cache sizes, and each protocol option.
+
+### RTL subset
+
+The RTL configuration package generator (`dgc_cfg_sv`) and the DPI adapter
+(`dgc_open`) reject, naming the field, any configuration outside line, region
+and dual mode and `clean_eviction: notify`. Every `agent_count`, cache size, ways field, `replacement`
+value, `read_grant`, `dirty_transfer` and `upgrade_grant` setting runs, with
+each cache at its role's size. RTL tests use
+power-of-two set counts ([protocol](protocol.md#capacity-and-replacement)).
+`silent` and software mode stay model only.
 
 ## Fixed values
 
 These hold in every run, so they are constants in the code rather than fields
-(`dgc::agent_count` and `dgc_pkg`, and the protocol for the rest): two agents,
-32-bit byte addresses, globally serial scheduling, round-robin replacement, and
-memory that starts at zero. Making one configurable, as concurrent scheduling
-would, adds it back as a field in the same change.
+(`dgc_pkg`, and the protocol for the rest): 32-bit byte addresses, globally
+serial scheduling, and memory that starts at zero. Making one configurable, as
+concurrent scheduling would, adds it back as a field in the same change.
 
 Inactive capacity fields remain in the configuration but contribute zero storage
 in that mode. Do not instantiate inactive tables in area comparisons. A dual
@@ -66,11 +99,10 @@ split needs one line slot, so any positive L is legal. Every address and
 access endpoint must fit memory_bytes. Save the complete effective
 configuration with each run; never silently substitute for an invalid one.
 
-The example uses 64-byte lines, four lines per region, eight cache lines per
-agent, 16 line slots, four region slots, and 64 KiB of memory. These sizes are
-for initial testing, not an equal-storage comparison. To use the test trace in
-another supported model mode, change only `mode`; line, region, and dual modes
-can run.
+The example uses 64-byte lines, four lines per region, two agents with eight
+cache lines each, 16 line slots, four region slots, and 64 KiB of memory. These
+sizes are for initial testing, not an equal-storage comparison. To use the test
+trace in another model mode, change only `mode`; all four modes can run.
 
 Record whether the run used the model or RTL, hashes of the source and trace,
 tool versions, and the command with the result (see [metrics](metrics.md#measurement-interval-and-run-details)).

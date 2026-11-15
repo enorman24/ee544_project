@@ -1,9 +1,11 @@
 # Trace format v1
 
 Status: accepted and implemented. HANDOFF does nothing in hardware modes;
-its software-mode behavior remains proposed in the protocol. Generators, the
-model, and RTL use this format. One C++ parser reads traces for both the
-standalone model and the simulator; do not add a second RTL parser.
+its software-mode behavior is accepted in the protocol and runs in the model. The agent range
+0..A-1 is accepted ([0007](decisions/0007-realism-pass.md)) and runs in the
+model; the RTL runs only the [RTL subset](configuration.md#rtl-subset). Generators, the model, and RTL use this format. One
+C++ parser reads traces for both the standalone model and the simulator; do not
+add a second RTL parser.
 
 ## Encoding and fields
 
@@ -19,12 +21,17 @@ seq agent op address size value peer
 | Field | Rule |
 | --- | --- |
 | seq | Decimal integer, consecutive from 0, at most 2^32 - 1 |
-| agent | Decimal 0 (CPU-like) or 1 (accelerator-like) |
+| agent | Decimal agent ID, 0 through A-1 (A is the configuration's `agent_count`) |
 | op | Case-sensitive READ, WRITE, or HANDOFF |
 | address | Unsigned hexadecimal byte address, with 0x prefix |
 | size | Positive decimal byte count |
 | value | Unsigned 0x hexadecimal value or literal - as defined below |
-| peer | Decimal other-agent ID for HANDOFF; otherwise - |
+| peer | Decimal agent ID, 0 through A-1, for HANDOFF; otherwise - |
+
+The header stays `DGTRACE 1` at every agent count: a trace's agent IDs are
+checked against the run configuration before the run, and no trace written for
+two agents changes meaning. Whether an agent is a CPU or an accelerator comes
+from the configuration's `cpu_agents`, not from the trace.
 
 No numeric signs, separators, or suffixes. Decimal leading zeros remain decimal;
 hex digits may be either case. Reject overflow, unknown versions/operations,
