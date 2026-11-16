@@ -1,0 +1,28 @@
+# Mode comparison on the reach and coherence presets (workloads/generators/README.md),
+# with flag_queue and read_shared kept and handoff as a software-favoring control.
+# Full YAML, read only by scripts/compare_modes.py. Each budget is the tracking_bits
+# of line mode with L = factor * 128 cached lines (two 64-line caches), so x1 has one
+# line entry per cached line (in 4-way sets, so set conflicts can still replace
+# entries) and x0.125 one per eight.
+base_config: configs/workloads/workloads-small-plru.yml
+workloads:
+  - partitioned_reuse-small
+  - partitioned_reuse-small-mixed
+  - llm_serve_paged-small
+  - agentic_colocate-small
+  - taskq_steal-small
+  - embed_zipf-small
+  - flag_queue-small
+  - read_shared-small
+  - handoff-small
+seeds: [1, 2, 3]
+modes: [line, region, dual, software]
+read_grants: [exclusive]
+budgets:
+  x2: 2
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+  x0.125: 0.125
+sufficient_threshold: 0.05
+full_check_every: 1000

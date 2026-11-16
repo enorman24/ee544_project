@@ -14,9 +14,9 @@ workloads:
 seeds: [1, 2, 3]
 modes: [line, region, dual]
 read_grants: [exclusive, shared]
-# Each budget is the tracking_bits of line mode with L = factor * cpu_cache_lines.
-# full tracks every cached line (both agents); half is directory pressure.
+# Each budget is the tracking_bits of line mode with L = factor * (all agents' cached
+# lines), here 128: full tracks every cached line; half is directory pressure.
 budgets:
-  full: 2
-  half: 1
+  full: 1
+  half: 0.5
 full_check_every: 1000

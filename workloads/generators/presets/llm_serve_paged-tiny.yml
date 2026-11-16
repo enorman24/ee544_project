@@ -1,0 +1,18 @@
+# Fits configs/default.yml (64 KiB, 8 cache lines per agent, 4-line regions).
+# 2 sequences of 3 to 6 tokens in 2-line blocks from an 8-block pool; half
+# the sequences on the CPU, one migration every 4 steps.
+pattern: llm_serve_paged
+max_records: 10000
+buffer_align: 4096
+block_lines: 2
+pool_blocks: 8
+sequences: 2
+min_tokens: 3
+max_tokens: 6
+steps: 12
+cpu_percent: 50
+migrate_every: 4
+weight_lines: 8
+weight_lines_per_step: 2
+structure_handoffs: 1
+access_bytes: 8

@@ -1,0 +1,20 @@
+# Miss causes and bypass-eligible lookups in dual mode. Use
+# configs/dual/dual-small-l.yml (1 line entry, 4 region entries). Lines A
+# 0x1000, B 0x1040, C 0x1080 share one region. Splits evict the one line
+# entry, so lines come back as split-replacement misses; the region owner's
+# own misses are the lookups a region buffer could skip.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 0 READ 0x1040 8 0x0 -
+2 1 READ 0x1000 8 0x1111111111111111 -
+3 0 WRITE 0x1000 8 0x2222222222222222 -
+4 1 READ 0x1000 8 0x2222222222222222 -
+5 1 WRITE 0x1000 8 0x3333333333333333 -
+6 1 READ 0x1040 8 0x0 -
+7 1 READ 0x1000 8 0x3333333333333333 -
+8 1 READ 0x1080 8 0x0 -
+9 0 READ 0x1000 8 0x3333333333333333 -
+10 0 WRITE 0x1040 8 0x4444444444444444 -
+11 1 READ 0x1000 8 0x3333333333333333 -

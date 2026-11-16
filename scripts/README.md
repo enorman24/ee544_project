@@ -21,6 +21,10 @@ Model tools (standard library only; Make supplies the paths):
   the equal-budget selection by whole sets.
 - `test_compare_modes.py`: tests for storage bits, budget selection, expansion, and
   aggregation on a fake result set (no model run).
+- `plot_results.py`: figures from a comparison's `summary.csv` (`make plots
+  PLOT_RESULTS=results/<experiment>`): misses vs. budget, smallest sufficient budget,
+  miss causes, bypass-eligible share, and tracking bits, as PNG in `plots/` (`--svg`
+  adds SVG). Needs matplotlib. `test_plot_results.py` tests it on a fake summary.
 - `latency_estimate.py`: a modeled latency estimate from saved results'
   `diagnostics_v4` counters and a coefficient file
   (`configs/experiments/latency-coefficients.yml`), with a coefficient sweep

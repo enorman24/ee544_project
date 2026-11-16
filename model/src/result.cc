@@ -56,6 +56,27 @@ void add_v4_counters(Members& counters, const V4Counters& c) {
     counters.emplace_back("traffic_by_link", object(links, "    "));
 }
 
+std::string model_only(const ModelOnlyCounters& c) {
+    const auto& data = c.data_miss_causes;
+    const auto& permission = c.permission_miss_causes;
+    return object({{"data_miss_causes", object({
+                       {"cold", std::to_string(data.cold)},
+                       {"cache_replacement", std::to_string(data.cache_replacement)},
+                       {"coherence", std::to_string(data.coherence)},
+                       {"false_invalidation", std::to_string(data.false_invalidation)},
+                       {"directory_replacement", std::to_string(data.directory_replacement)},
+                       {"split_replacement", std::to_string(data.split_replacement)},
+                       {"software", std::to_string(data.software)}}, "    ")},
+                   {"permission_miss_causes", object({
+                       {"shared_grant", std::to_string(permission.shared_grant)},
+                       {"coherence", std::to_string(permission.coherence)},
+                       {"collateral_downgrade", std::to_string(permission.collateral_downgrade)},
+                       {"sharer_present", std::to_string(permission.sharer_present)},
+                       {"region_sharer", std::to_string(permission.region_sharer)}}, "    ")},
+                   {"bypass_eligible_lookups", std::to_string(c.bypass_eligible_lookups)},
+                   {"owner_region_lookups", std::to_string(c.owner_region_lookups)}}, "  ");
+}
+
 } // namespace
 
 void write_result_json(std::ostream& out, const Config& config, const ReplayResult& result,
@@ -97,6 +118,8 @@ void write_result_json(std::ostream& out, const Config& config, const ReplayResu
                      {"completed_records", std::to_string(result.completed_records)},
                      {"configuration", configuration},
                      {"counters", object(counters, "  ")}};
+    if (result.model_only_counters && !rtl)
+        fields.emplace_back("model_only_counters", model_only(*result.model_only_counters));
     if (rtl)
         fields.emplace_back("rtl", object({
             {"fairness_bound_cycles", std::to_string(rtl->fairness_bound_cycles)},

@@ -1,0 +1,20 @@
+# Needs configs/workloads/workloads-small.yml (1 MiB, 64 cache lines, 4-line regions).
+# 4 requests of 10 reused lines (46 accelerator lines with mask and outputs) and
+# a 256-line CPU index (4x one cache) scanned 4 lines per tool step. The CPU's
+# cache fills with index lines, so both caches hold about 110 lines: within the
+# 1x budget's 128 line entries, over the 0.5x budget's 64.
+pattern: agentic_colocate
+max_records: 1000000
+buffer_align: 4096
+requests: 4
+kv_lines: 10
+steps: 300
+mask_lines: 2
+tool_every: 10
+tool_steps: 6
+index_lines: 256
+scan_lines_per_step: 4
+result_lines: 2
+prompt_lines: 4
+structure_handoffs: 1
+access_bytes: 8

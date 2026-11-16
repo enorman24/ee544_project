@@ -18,8 +18,10 @@ struct RtlRun {
 // effective configuration and integer counters only.
 // No paths or memory contents; scripts/run_model.py adds input and build details
 // under "provenance". RTL runs include the progress bounds and random seed.
-// Takes a replay result, so the configuration is already validated. With rtl,
-// backend is "rtl" and an "rtl" object follows the counters.
+// Takes a replay result, so the configuration is already validated. A model
+// result with model-only counters has a "model_only_counters" object after the
+// counters. With rtl, backend is "rtl", an "rtl" object follows the counters,
+// and model-only counters are never written.
 void write_result_json(std::ostream&, const Config&, const ReplayResult&,
                        const RtlRun* rtl = nullptr);
 

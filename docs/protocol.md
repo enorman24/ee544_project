@@ -36,7 +36,7 @@ The other settings are `forward`, `permission`, and `silent`.
 
 ## Scope and ordering
 
-A trace-driven agents (`agent_count`, 2 through 16) have private write-back,
+Trace-driven agents (`agent_count`, 2 through 16) have private write-back,
 write-allocate caches. Agents 0 through `cpu_agents` - 1 are CPUs and the rest
 accelerators. A role sets only the agent's cache size (`cpu_cache_lines` or
 `accel_cache_lines`) and its label; the protocol treats every agent alike, and

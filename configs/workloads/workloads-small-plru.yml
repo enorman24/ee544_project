@@ -1,0 +1,26 @@
+# workloads-small.yml with tree_plru replacement (configuration format v1), the base
+# of configs/experiments/workloads-v2.yml. A round_robin cache evicts a reused line
+# whenever its pointer passes it; tree_plru keeps recently used lines. tree_plru
+# needs every ways field to be a power of two, and equal-budget tables are not, so
+# both directory tables are 4-way here: whole sets of 4 still fit every
+# workloads-v2 budget down to 1/8 of the cached lines, where dual mode's half
+# budget holds one 4-way line set.
+mode: line
+memory_bytes: 1048576
+line_bytes: 64
+region_lines: 4
+agent_count: 2
+cpu_agents: 1
+cpu_cache_lines: 64
+accel_cache_lines: 64
+cache_ways: 64
+directory_line_entries: 128
+directory_line_ways: 4
+directory_region_entries: 32
+directory_region_ways: 4
+replacement: tree_plru
+read_grant: shared
+dirty_transfer: memory
+upgrade_grant: data
+clean_eviction: notify
+seed: 0

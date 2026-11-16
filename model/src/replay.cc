@@ -27,7 +27,8 @@ ReplayResult replay(const Config& config, const std::vector<TraceRecord>& record
         board.observe(records[i], result, model.snapshot(), full_check);
         metrics.observe(result);
     }
-    return {metrics.counters(), metrics.v4_counters(), records.size(), model.snapshot()};
+    return {metrics.counters(), metrics.v4_counters(), records.size(), model.snapshot(),
+            metrics.model_only_counters()};
 }
 
 } // namespace dgc

@@ -45,6 +45,13 @@ struct TransactionKey {
     std::uint32_t id{};
 };
 
+struct DirectoryEntry {
+    bool valid{}; // Invalid and valid U are distinct.
+    std::uint64_t base{}; // Base address of the tracked unit, which is one line in line and dual modes.
+    DirectoryState state{DirectoryState::U};
+    std::uint32_t mask{};
+};
+
 struct Event {
     EventKind kind{};
     Cause cause{Cause::Coherence};
@@ -56,6 +63,16 @@ struct Event {
     DirectoryTable table{DirectoryTable::Line}; // Set on DirectoryAllocate/Free/Evict.
     bool empty_probe{}; // ProbeDone: the target held no valid line in the probe's scope.
     bool forwarded{}; // ProbeDone: the holder sent the target line in FwdData.
+    // GetS/GetM/Upgrade: what the demand lookup found. The requester's own cache
+    // victim is released first, which can change or free that entry; the lookup
+    // comes before any directory replacement, allocation or split. found_entry
+    // is the line- or region-mode entry for the target's unit (in dual mode, its
+    // line entry); found_region_owner is the owner of a dual region entry for the
+    // target's region, and found_region_present that entry's presence bit for
+    // the target.
+    std::optional<DirectoryEntry> found_entry{};
+    std::optional<std::uint32_t> found_region_owner{};
+    bool found_region_present{};
 };
 
 struct StepResult {
@@ -94,13 +111,6 @@ void plru_touch(std::vector<bool>& tree, std::size_t set, std::size_t ways, std:
 struct CacheSnapshot {
     std::vector<CacheLine> slots; // Slot set * cache_ways + way.
     ReplacementState replacement;
-};
-
-struct DirectoryEntry {
-    bool valid{}; // Invalid and valid U are distinct.
-    std::uint64_t base{}; // Base address of the tracked unit, which is one line in line and dual modes.
-    DirectoryState state{DirectoryState::U};
-    std::uint32_t mask{};
 };
 
 // Dual mode: a set presence bit means the owner holds that line in M and no

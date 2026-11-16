@@ -9,6 +9,9 @@ struct ReplayResult {
     V4Counters v4_counters;
     std::uint64_t completed_records{};
     ModelSnapshot final_state; // Stable state at EOF; caches are not drained.
+    // Set by replay(). Results built from an RTL run leave it absent, because
+    // the RTL does not count these, so its result JSON omits them.
+    std::optional<ModelOnlyCounters> model_only_counters{};
 };
 
 // Validates the configuration, supported mode and every record (including the

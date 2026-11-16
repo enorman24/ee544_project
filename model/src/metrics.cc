@@ -115,22 +115,139 @@ std::vector<std::pair<std::string, std::uint64_t>> v4_counter_values(const V4Cou
     return values;
 }
 
+std::vector<std::pair<std::string, std::uint64_t>> model_only_counter_values(const ModelOnlyCounters& c) {
+    const auto& data = c.data_miss_causes;
+    const auto& permission = c.permission_miss_causes;
+    return {{"data_miss_causes.cold", data.cold},
+            {"data_miss_causes.cache_replacement", data.cache_replacement},
+            {"data_miss_causes.coherence", data.coherence},
+            {"data_miss_causes.false_invalidation", data.false_invalidation},
+            {"data_miss_causes.directory_replacement", data.directory_replacement},
+            {"data_miss_causes.split_replacement", data.split_replacement},
+            {"data_miss_causes.software", data.software},
+            {"permission_miss_causes.shared_grant", permission.shared_grant},
+            {"permission_miss_causes.coherence", permission.coherence},
+            {"permission_miss_causes.collateral_downgrade", permission.collateral_downgrade},
+            {"permission_miss_causes.sharer_present", permission.sharer_present},
+            {"permission_miss_causes.region_sharer", permission.region_sharer},
+            {"bypass_eligible_lookups", c.bypass_eligible_lookups},
+            {"owner_region_lookups", c.owner_region_lookups}};
+}
+
 // The reference header: 5-bit opcode, 32-bit ID, source and destination of
 // ceil(log2(A + 2)) bits each (A agents, the directory and memory), 32-bit
 // address and 1-bit scope, rounded up to whole bytes.
 Metrics::Metrics(const Config& config)
-    : header_bytes_((5 + 32 + 2 * ceil_log2(config.agent_count + std::uint64_t{2}) + 32 + 1 + 7) / 8),
-      line_bytes_(config.line_bytes) {}
+    : mode_(config.mode),
+      read_grant_(config.read_grant),
+      header_bytes_((5 + 32 + 2 * ceil_log2(config.agent_count + std::uint64_t{2}) + 32 + 1 + 7) / 8),
+      line_bytes_(config.line_bytes),
+      line_changes_(config.agent_count) {}
 
 void Metrics::reset() {
     counters_ = Counters{};
     v4_ = V4Counters{};
+    model_only_ = ModelOnlyCounters{};
     line_entries_live_ = 0;
     region_entries_live_ = 0;
+    for (auto& changes : line_changes_) changes.clear();
 }
 
 const Counters& Metrics::counters() const { return counters_; }
 const V4Counters& Metrics::v4_counters() const { return v4_; }
+const ModelOnlyCounters& Metrics::model_only_counters() const { return model_only_; }
+
+// Whether the agent's cache holds the line: its latest change is a fill or a
+// downgrade, not a removal.
+bool Metrics::holds(std::uint32_t agent, std::uint64_t line) const {
+    const auto& changes = line_changes_.at(agent);
+    const auto found = changes.find(line);
+    if (found == changes.end()) return false;
+    switch (found->second) {
+    case LineChange::FilledM: case LineChange::FilledSharedGrant: case LineChange::FilledSharerPresent:
+    case LineChange::FilledRegionSharer: case LineChange::Downgraded: case LineChange::CollateralDowngraded:
+        return true;
+    default: return false;
+    }
+}
+
+// A miss takes its cause from the line's latest change in the requester's
+// cache, then records the fill as the agent's own S grant until the step's
+// demand event classifies it (see observe). A data miss follows a removal (or
+// none: cold); a permission miss follows an S fill or a downgrade, as the line
+// is still held.
+void Metrics::count_miss(const Event& e) {
+    auto& changes = line_changes_.at(e.agent);
+    const auto found = changes.find(e.line);
+    if (holds(e.agent, e.line) != (e.kind == EventKind::PermissionMiss))
+        throw ModelError("metrics: miss does not match the line's latest change");
+    auto& data = model_only_.data_miss_causes;
+    auto& permission = model_only_.permission_miss_causes;
+    if (found == changes.end()) {
+        ++data.cold;
+    } else {
+        switch (found->second) {
+        case LineChange::FilledM: throw ModelError("metrics: permission miss on a line filled in M");
+        case LineChange::FilledSharedGrant: ++permission.shared_grant; break;
+        case LineChange::FilledSharerPresent: ++permission.sharer_present; break;
+        case LineChange::FilledRegionSharer: ++permission.region_sharer; break;
+        case LineChange::Downgraded: ++permission.coherence; break;
+        case LineChange::CollateralDowngraded: ++permission.collateral_downgrade; break;
+        case LineChange::CacheReplacement: ++data.cache_replacement; break;
+        case LineChange::Coherence: ++data.coherence; break;
+        case LineChange::FalseInvalidation: ++data.false_invalidation; break;
+        case LineChange::DirectoryReplacement: ++data.directory_replacement; break;
+        case LineChange::SplitReplacement: ++data.split_replacement; break;
+        case LineChange::Software: ++data.software; break;
+        }
+    }
+    changes[e.line] = LineChange::FilledSharedGrant;
+}
+
+// Why a GetS granted S (docs/metrics.md, Miss causes). With read_grant: shared
+// every read gets S. With exclusive, a reader that finds no other agent
+// registered gets M, so S means another agent was registered: in the line
+// entry, as the owner of a present line that a dual split moves to a line
+// entry, or in the region entry. A region entry does not record lines, so the
+// other agents' caches tell whether one holds this line.
+Metrics::LineChange Metrics::shared_fill(const Event& e) const {
+    if (read_grant_ == ReadGrant::Shared) return LineChange::FilledSharedGrant;
+    const auto others = e.found_entry ? e.found_entry->mask & ~(std::uint32_t{1} << e.agent) : 0;
+    if (mode_ == Mode::Region && others != 0) {
+        for (std::uint32_t agent = 0; agent < line_changes_.size(); ++agent)
+            if (((others >> agent) & 1) && holds(agent, e.line)) return LineChange::FilledSharerPresent;
+        return LineChange::FilledRegionSharer;
+    }
+    const bool split_of_present = !e.found_entry && e.found_region_owner && *e.found_region_owner != e.agent &&
+                                  e.found_region_present;
+    // An S grant with no other agent registered: the requester alone was in a
+    // region-mode S entry, which grants S.
+    return others != 0 || split_of_present ? LineChange::FilledSharerPresent : LineChange::FilledSharedGrant;
+}
+
+// The requester's registration already allows the access and the lookup would
+// change no directory state, so a region permission buffer at the cache could
+// have skipped it. A dual owner's miss on a line whose presence bit is clear
+// sets the bit, which a later split uses, so it is not eligible. Line mode has
+// no region permission and software mode no lookups.
+bool Metrics::bypass_eligible(const Event& e) const {
+    const auto requester = std::uint32_t{1} << e.agent;
+    if (mode_ == Mode::Region) {
+        if (!e.found_entry) return false;
+        const auto& entry = *e.found_entry;
+        const bool owner = entry.state == DirectoryState::M && entry.mask == requester;
+        const bool sharer = entry.state == DirectoryState::S && (entry.mask & requester) != 0;
+        return owner || (e.kind == EventKind::GetS && sharer);
+    }
+    return owner_region(e) && e.found_region_present;
+}
+
+// A dual demand that takes the "Region entry owned by a" row, whatever the
+// target's presence bit says: what an owner bypass with conservative presence
+// could skip. An Upgrade always finds a line entry, so it never counts.
+bool Metrics::owner_region(const Event& e) const {
+    return mode_ == Mode::Dual && !e.found_entry && e.found_region_owner == e.agent;
+}
 
 void Metrics::observe(const StepResult& result) {
     auto& c = counters_;
@@ -152,23 +269,40 @@ void Metrics::observe(const StepResult& result) {
         switch (e.kind) {
         case EventKind::ReadHit: ++c.cache_read_hits; break;
         case EventKind::WriteHit: ++c.cache_write_hits; break;
-        case EventKind::DataMiss: ++c.cache_data_misses; break;
-        case EventKind::PermissionMiss: ++c.cache_permission_misses; break;
-        case EventKind::GetS: case EventKind::GetM: case EventKind::Upgrade: ++c.directory_demand_lookups; break;
+        case EventKind::DataMiss: ++c.cache_data_misses; count_miss(e); break;
+        case EventKind::PermissionMiss: ++c.cache_permission_misses; count_miss(e); break;
+        case EventKind::GetS: case EventKind::GetM: case EventKind::Upgrade:
+            ++c.directory_demand_lookups;
+            if (bypass_eligible(e)) ++model_only_.bypass_eligible_lookups;
+            if (owner_region(e)) ++model_only_.owner_region_lookups;
+            // A GetM or Upgrade always installs M. A GetS installs S unless a
+            // GrantM follows; a forwarded GetS gets S in FwdData.
+            line_changes_.at(e.agent)[e.line] = e.kind == EventKind::GetS ? shared_fill(e) : LineChange::FilledM;
+            break;
+        case EventKind::GrantM: line_changes_.at(e.agent)[e.line] = LineChange::FilledM; break;
         case EventKind::PutS: case EventKind::PutM: ++c.directory_release_lookups; break;
         case EventKind::MemRead: ++c.memory_line_reads; break;
         case EventKind::MemWrite: ++c.memory_line_writes; break;
-        case EventKind::Downgrade:
+        case EventKind::Downgrade: {
             ++c.downgraded_lines;
-            if (e.cause == Cause::Coherence && e.line != e.target_line)
-                ++c.collateral_downgraded_lines;
+            const bool collateral = e.cause == Cause::Coherence && e.line != e.target_line;
+            if (collateral) ++c.collateral_downgraded_lines;
+            line_changes_.at(e.agent)[e.line] = collateral ? LineChange::CollateralDowngraded : LineChange::Downgraded;
             break;
-        case EventKind::Invalidate:
+        }
+        case EventKind::Invalidate: {
             if (e.cause == Cause::Software) ++v4_.invalidated_lines_software;
             else ++by_cause(c.invalidated_lines, e.cause);
-            if (e.cause == Cause::Coherence && e.line != e.target_line)
-                ++c.false_invalidated_lines;
+            const bool false_invalidation = e.cause == Cause::Coherence && e.line != e.target_line;
+            if (false_invalidation) ++c.false_invalidated_lines;
+            line_changes_.at(e.agent)[e.line] = false_invalidation ? LineChange::FalseInvalidation
+                : e.cause == Cause::Coherence ? LineChange::Coherence
+                : e.cause == Cause::CacheReplacement ? LineChange::CacheReplacement
+                : e.cause == Cause::DirectoryReplacement ? LineChange::DirectoryReplacement
+                : e.cause == Cause::SplitReplacement ? LineChange::SplitReplacement
+                : LineChange::Software;
             break;
+        }
         case EventKind::DirtyWriteback:
             if (e.cause == Cause::Software) ++v4_.dirty_writeback_lines_software;
             else ++by_cause(c.dirty_writeback_lines, e.cause);

@@ -40,6 +40,13 @@ MEM_TOTAL = 62 * GIB
 BASE_COUNT = 849
 BASE_DIGEST = "f92af18bee588d6b518a7317d0cdfad6df1dcda9c63423322ee183d0cc83c09f"
 NEWER_CASES = ("options/directed/dual-upgrade-touch-v1/dual-sets-plru-options/seed1",)
+# Presets added after BASE_DIGEST. Each runs on the three SPARSE_CONFIGS at
+# seeds 1-3 (9), the three EXCLUSIVE_CONFIGS at seed 1 (3), and the three
+# options twins plus the three forward and three permission configs at seed 1
+# (9): 21 cases each.
+NEWER_PRESETS = ("partitioned_reuse-tiny", "llm_serve_paged-tiny", "agentic_colocate-tiny",
+                 "taskq_steal-tiny", "embed_zipf-tiny")
+NEWER_PRESET_CASES = 21 * len(NEWER_PRESETS)
 # The environment for running the real script: without these it exits before
 # clearing an output directory or taking a lock.
 NO_VCS_ENV = {name: value for name, value in os.environ.items()
@@ -794,9 +801,11 @@ class CasesTest(unittest.TestCase):
 
     def test_full_is_the_whole_regression_in_order(self):
         names = self.names(rt.select(self.all, "full"))
-        self.assertEqual(len(names), BASE_COUNT + len(NEWER_CASES))
+        newer_presets = [name for name in names if any(f"/{p}/" in name for p in NEWER_PRESETS)]
+        self.assertEqual(len(newer_presets), NEWER_PRESET_CASES)
+        self.assertEqual(len(names), BASE_COUNT + len(NEWER_CASES) + NEWER_PRESET_CASES)
         self.assertLessEqual(set(NEWER_CASES), set(names))
-        base = [name for name in names if name not in NEWER_CASES]
+        base = [name for name in names if name not in NEWER_CASES and name not in newer_presets]
         self.assertEqual(hashlib.sha256("\n".join(base).encode()).hexdigest(), BASE_DIGEST)
 
     def test_named_cases_exist(self):

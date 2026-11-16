@@ -1,0 +1,16 @@
+# Permission-miss causes with read_grant: exclusive. Use
+# configs/line/line-exclusive.yml, configs/region/region-exclusive.yml or
+# configs/dual/dual-exclusive.yml. Lines A 0x1000, B 0x1040, C 0x1080 share
+# one region. A read granted S because another agent had the line, then a
+# write (sharer_present); in region mode a read granted S because another
+# agent is in the region entry for a different line (region_sharer); a dual
+# owner's miss that sets its presence bit (not bypass-eligible).
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 1 READ 0x1000 8 0x0 -
+2 1 WRITE 0x1000 8 0x1111111111111111 -
+3 0 READ 0x1040 8 0x0 -
+4 0 WRITE 0x1040 8 0x2222222222222222 -
+5 0 READ 0x1080 8 0x0 -

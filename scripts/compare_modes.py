@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
-"""Compare line, region, and dual modes on synthetic workloads (model only).
+"""Compare line, region, dual, and software modes on synthetic workloads (model only).
 
 usage: compare_modes.py --experiment FILE.yml --binary RUNNER --build-info INFO.json
                         [--jobs N] [--work-root DIR] [--results-root DIR]
 
 The experiment file (full YAML, read only here; see configs/experiments/) is
 expanded into one flat run configuration per workload, seed, budget, read grant,
-and mode. Each (workload, seed) trace is generated once and replayed in every
-configuration through scripts/run_model.py. Runs that fail keep their
-failure.json under the work directory and stay out of every table.
+and directory mode, plus one software-mode run per workload and seed, which has
+no directory and no active read grant. Each (workload, seed) trace is generated
+once and replayed in every configuration through scripts/run_model.py. Runs that
+fail keep their failure.json under the work directory and stay out of every table.
 
-Capacities follow docs/metrics.md (tracking_bits) and the plan decisions 2-3:
-the budget B is the tracking_bits of line mode at L = factor * cpu_cache_lines.
-Region mode gets the largest whole number of sets within B. Dual mode gets the
-largest whole number of sets for each table within B/2. A base table whose ways
-equal its entries stays fully associative (one set, ways = entries); any other
-table keeps its ways. Inactive capacity fields keep the base value. The base
-config must have two agents with one cache size, which the factor assumes.
+Capacities follow docs/metrics.md (storage budgets): the budget B is the
+tracking_bits of line mode with L = factor * (all agents' cached lines), rounded
+down to whole sets. Region mode gets the largest whole number of sets within B.
+Dual mode gets the largest whole number of sets for each table within B/2. A base
+table whose ways equal its entries stays fully associative (one set, ways =
+entries); any other table keeps its ways. Inactive capacity fields keep the base
+value. A budget too small for one set of some table stops the experiment before
+any run.
 
 Outputs: <work-root>/<name>/ holds traces, configurations, and every run's saved
 inputs; <results-root>/<name>/ holds raw.csv (counters and run details per run),
@@ -27,6 +29,7 @@ import argparse
 import concurrent.futures
 import csv
 import datetime
+from fractions import Fraction
 import hashlib
 import json
 from pathlib import Path
@@ -48,7 +51,6 @@ PRESETS = ROOT / "workloads/generators/presets"
 RUN_MODEL = ROOT / "scripts/run_model.py"
 
 ADDRESS_BITS = 32
-AGENTS = 2  # the budget factor assumes two agents with one cache size
 CONFIG_FIELDS = ("mode", "memory_bytes", "line_bytes", "region_lines", "agent_count", "cpu_agents",
                  "cpu_cache_lines", "accel_cache_lines", "cache_ways", "directory_line_entries",
                  "directory_line_ways", "directory_region_entries", "directory_region_ways",
@@ -56,9 +58,26 @@ CONFIG_FIELDS = ("mode", "memory_bytes", "line_bytes", "region_lines", "agent_co
                  "seed")
 EXPERIMENT_KEYS = {"base_config", "workloads", "seeds", "modes", "read_grants", "budgets",
                    "full_check_every"}
-MODES = ("line", "region", "dual")
+OPTIONAL_EXPERIMENT_KEYS = {"sufficient_threshold": 0.05}
+MODES = ("line", "region", "dual")  # the modes with a directory, so a storage budget
+SOFTWARE = "software"
 READ_GRANTS = ("shared", "exclusive")
-CAUSES = ("coherence", "cache_replacement", "directory_replacement", "split_replacement")
+# random is a stress test without the handoffs software mode needs (decision 0007 row 15).
+NO_SOFTWARE_PATTERNS = ("random",)
+CAUSES = ("coherence", "cache_replacement", "directory_replacement", "split_replacement",
+          "software")
+DATA_MISS_CAUSES = ("cold", "cache_replacement", "coherence", "false_invalidation",
+                    "directory_replacement", "split_replacement", "software")
+PERMISSION_MISS_CAUSES = ("shared_grant", "coherence", "collateral_downgrade", "sharer_present",
+                          "region_sharer")
+# Coherence-caused misses (docs/metrics.md, comparison summaries): every cause but
+# cold, the agent's own replacement, and its own shared grant.
+COHERENCE_CAUSED = (
+    *(f"data_miss_causes.{c}" for c in ("coherence", "false_invalidation",
+                                         "directory_replacement", "split_replacement", "software")),
+    *(f"permission_miss_causes.{c}" for c in ("coherence", "collateral_downgrade", "sharer_present",
+                                               "region_sharer")),
+)
 
 # Derived numbers per 1,000 READ and WRITE records (plan decision 11). A name
 # ending in .total sums the counter's causes (or both tables' evictions).
@@ -70,14 +89,30 @@ PER_1K = (
     "memory_line_reads", "memory_line_writes", "cache_permission_misses",
     "line_directory_evictions", "region_directory_evictions", "directory_evictions.total",
     "split_line_allocations", "split_owner_transfers",
+    "handoff_ops", "cache_data_misses",
+    *(f"data_miss_causes.{c}" for c in DATA_MISS_CAUSES),
+    *(f"permission_miss_causes.{c}" for c in PERMISSION_MISS_CAUSES),
+    "coherence_caused_misses", "bypass_eligible_lookups", "owner_region_lookups",
 )
+# Ratios of one run, not per 1,000 records; bypass_eligible_share and
+# owner_region_share are those lookups over directory_demand_lookups.
 PEAKS = ("peak_line_over_capacity", "peak_region_over_capacity")
+SHARES = ("bypass_eligible_share", "owner_region_share")
 # Headline columns of summary.md: (heading, per-1,000 metric)
 HEADLINE = (
     ("demand lookups", "directory_demand_lookups"), ("invalidated", "invalidated_lines.total"),
     ("false inval.", "false_invalidated_lines"), ("downgrades", "downgraded_lines"),
     ("dirty writebacks", "dirty_writeback_lines.total"), ("mem reads", "memory_line_reads"),
     ("mem writes", "memory_line_writes"), ("dir. evictions", "directory_evictions.total"),
+    ("coherence-caused misses", "coherence_caused_misses"),
+    ("bypass-eligible (upper bound)", "bypass_eligible_lookups"),
+    ("owner-region (dual)", "owner_region_lookups"),
+)
+# Software mode against line mode in summary.md: (heading, per-1,000 metric)
+SOFTWARE_VERSUS_LINE = (
+    ("data misses only", "cache_data_misses"), ("coherence-caused misses", "coherence_caused_misses"),
+    ("invalidated", "invalidated_lines.total"), ("dirty writebacks", "dirty_writeback_lines.total"),
+    ("mem reads", "memory_line_reads"), ("mem writes", "memory_line_writes"),
 )
 TRACE_STAT_HEADLINE = (
     "lines_touched", "lines_touched_by_both", "regions_touched", "regions_touched_by_both",
@@ -168,6 +203,28 @@ def largest_table(unit_tag, other, ways, budget):
     raise ValueError(f"budget {budget} bits is too small for one set of {ways} entries")
 
 
+def cached_lines(config):
+    """Lines in all agents' caches together: what a line table must track to cover them."""
+    accelerators = config["agent_count"] - config["cpu_agents"]
+    return config["cpu_agents"] * config["cpu_cache_lines"] + accelerators * config["accel_cache_lines"]
+
+
+def budget_line_entries(base, factor):
+    """L for a budget factor: factor * cached lines, rounded down to whole sets of the line table.
+
+    The factor goes through its decimal text, so 0.29 * 100 is 29, not 28.999999999999996.
+    """
+    exact = Fraction(str(factor)) * cached_lines(base)
+    ways = base["directory_line_ways"]
+    if ways == base["directory_line_entries"]:  # fully associative: any whole number of entries
+        ways = 1
+    sets = int(exact / ways)
+    if sets < 1:
+        raise ValueError(f"budget factor {factor} gives {float(exact):g} line entries, "
+                         f"less than one set of {ways}")
+    return sets * ways
+
+
 def budget_capacities(base, mode, line_entries):
     """Return (budget bits, config) for `mode` within line mode's tracking_bits at L = line_entries.
 
@@ -204,15 +261,19 @@ def read_flat_config(path):
     config = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
     if not isinstance(config, dict) or set(config) != set(CONFIG_FIELDS):
         raise ValueError(f"{path}: expected exactly the fields {CONFIG_FIELDS}")
-    if config["agent_count"] != AGENTS or config["cpu_cache_lines"] != config["accel_cache_lines"]:
-        raise ValueError(f"{path}: expected {AGENTS} agents and equal cache sizes")
     return config
 
 
 def load_experiment(path):
     experiment = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
-    if not isinstance(experiment, dict) or set(experiment) != EXPERIMENT_KEYS:
-        raise ValueError(f"{path}: keys must be exactly {sorted(EXPERIMENT_KEYS)}")
+    if not isinstance(experiment, dict) or not EXPERIMENT_KEYS <= set(experiment) <= (
+            EXPERIMENT_KEYS | set(OPTIONAL_EXPERIMENT_KEYS)):
+        raise ValueError(f"{path}: keys must be {sorted(EXPERIMENT_KEYS)}, optionally "
+                         f"{sorted(OPTIONAL_EXPERIMENT_KEYS)}")
+    experiment = OPTIONAL_EXPERIMENT_KEYS | experiment
+
+    def positive_number(value):
+        return type(value) in (int, float) and value > 0
 
     def integers(key):
         values = experiment[key]
@@ -226,7 +287,7 @@ def load_experiment(path):
             raise ValueError(f"{path}: {key} must be a nonempty list from {allowed}")
 
     integers("seeds")
-    choices("modes", MODES)
+    choices("modes", MODES + (SOFTWARE,))
     choices("read_grants", READ_GRANTS)
     workloads = experiment["workloads"]
     if not isinstance(workloads, list) or not workloads or not all(
@@ -234,36 +295,67 @@ def load_experiment(path):
         raise ValueError(f"{path}: workloads must be preset names under {PRESETS}")
     budgets = experiment["budgets"]
     if not isinstance(budgets, dict) or not budgets or not all(
-            isinstance(k, str) and type(v) is int and v > 0 for k, v in budgets.items()):
-        raise ValueError(f"{path}: budgets must map labels to positive integer factors")
+            isinstance(k, str) and positive_number(v) for k, v in budgets.items()):
+        raise ValueError(f"{path}: budgets must map labels to positive factors")
     if type(experiment["full_check_every"]) is not int or experiment["full_check_every"] < 1:
         raise ValueError(f"{path}: full_check_every must be a positive integer")
+    threshold = experiment["sufficient_threshold"]
+    if type(threshold) not in (int, float) or threshold < 0:
+        raise ValueError(f"{path}: sufficient_threshold must be a nonnegative number")
     return experiment
 
 
+def has_software_trace(workload):
+    """Whether the preset's traces carry the handoffs software mode needs to stay correct."""
+    preset = yaml.safe_load((PRESETS / f"{workload}.yml").read_text(encoding="utf-8"))
+    return preset["pattern"] not in NO_SOFTWARE_PATTERNS
+
+
 def expand(experiment, base):
-    """One entry per run, in the order workload, seed, budget, read grant, mode."""
+    """One entry per run, in the order workload, seed, budget, read grant, mode.
+
+    Each (workload, seed) ends with its software run, if the experiment has software
+    mode and the workload a software trace: no budget or read grant applies there, so
+    those fields are blank, and its inactive fields keep the base values.
+    """
+    hardware_modes = [m for m in experiment["modes"] if m != SOFTWARE]
     runs = []
     for workload in experiment["workloads"]:
+        software = SOFTWARE in experiment["modes"] and has_software_trace(workload)
         for seed in experiment["seeds"]:
             for label, factor in experiment["budgets"].items():
+                line_entries = budget_line_entries(base, factor)
                 for grant in experiment["read_grants"]:
-                    for mode in experiment["modes"]:
-                        budget, config = budget_capacities(
-                            base, mode, factor * base["cpu_cache_lines"])
+                    for mode in hardware_modes:
+                        try:
+                            budget, config = budget_capacities(base, mode, line_entries)
+                        except ValueError as error:
+                            raise ValueError(f"budget {label} in {mode} mode: {error}") from None
                         config.update(read_grant=grant, seed=seed)
                         runs.append({
                             "run_id": f"{workload}.s{seed}.{label}.{grant}.{mode}",
                             "workload": workload, "seed": seed, "mode": mode,
-                            "read_grant": grant, "budget": label, "budget_bits": budget,
+                            "read_grant": grant, "budget": label, "budget_factor": factor,
+                            "budget_bits": budget,
                             "config": {field: config[field] for field in CONFIG_FIELDS},
                         })
+            if software:
+                config = dict(base, mode=SOFTWARE, seed=seed)
+                runs.append({
+                    "run_id": f"{workload}.s{seed}.{SOFTWARE}", "workload": workload,
+                    "seed": seed, "mode": SOFTWARE, "read_grant": "", "budget": "",
+                    "budget_factor": "", "budget_bits": 0,
+                    "config": {field: config[field] for field in CONFIG_FIELDS},
+                })
     return runs
 
 
 def flat_config_text(run):
-    lines = [f"# {run['run_id']}: expanded by scripts/compare_modes.py; budget {run['budget']} "
-             f"= {run['budget_bits']} tracking bits (line mode)."]
+    if run["mode"] == SOFTWARE:
+        note = "software mode, no directory: no budget, inactive fields from the base config."
+    else:
+        note = f"budget {run['budget']} = {run['budget_bits']} tracking bits (line mode)."
+    lines = [f"# {run['run_id']}: expanded by scripts/compare_modes.py; {note}"]
     lines += [f"{field}: {run['config'][field]}" for field in CONFIG_FIELDS]
     return "\n".join(lines) + "\n"
 
@@ -308,8 +400,7 @@ def run_one(run, trace, args, full_check_every, work):
     return outcome
 
 
-def run_experiment(experiment, base, base_config_path, args, work):
-    runs = expand(experiment, base)
+def run_experiment(experiment, runs, base_config_path, args, work):
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         pairs = [(w, s) for w in experiment["workloads"] for s in experiment["seeds"]]
         traces = dict(zip(pairs, pool.map(
@@ -346,21 +437,27 @@ def display_path(path):
 
 
 def raw_row(outcome):
-    """One raw.csv row: run description, counters as the model reported them, trace statistics."""
+    """One raw.csv row: run description, counters as the model reported them, trace statistics.
+
+    Blank fields are inactive: L or E for a table the mode lacks, and the budget and
+    read grant of a software run.
+    """
     run, result, manifest = outcome["run"], outcome["result"], outcome["trace"]["manifest"]
     config = result["configuration"]
+    mode = config["mode"]
     row = {
         "workload": run["workload"], "pattern": manifest["pattern"],
         "preset_sha256": manifest["preset"]["sha256"], "seed": run["seed"],
-        "mode": config["mode"], "read_grant": config["read_grant"], "budget": run["budget"],
-        "budget_bits": run["budget_bits"],
-        "L": "" if config["mode"] == "region" else config["directory_line_entries"],
-        "E": "" if config["mode"] == "line" else config["directory_region_entries"],
+        "mode": mode, "read_grant": run["read_grant"], "budget": run["budget"],
+        "budget_factor": run["budget_factor"], "budget_bits": run["budget_bits"],
+        "L": config["directory_line_entries"] if mode in ("line", "dual") else "",
+        "E": config["directory_region_entries"] if mode in ("region", "dual") else "",
         "tracking_bits": tracking_bits(config), "completed_records": result["completed_records"],
         "backend": result["backend"], "full_check_every": result["provenance"]["full_check_every"],
         "trace_sha256": manifest["trace"]["sha256"],
     }
     row.update(flatten_counters(result["counters"]))
+    row.update(flatten_counters(result["model_only_counters"]))
     for name, value in manifest["trace_statistics"].items():
         if isinstance(value, list):
             row.update({f"trace_{name}_agent{i}": v for i, v in enumerate(value)})
@@ -377,6 +474,7 @@ def derived(row):
         "invalidated_lines.total": sum(row[f"invalidated_lines.{c}"] for c in CAUSES),
         "dirty_writeback_lines.total": sum(row[f"dirty_writeback_lines.{c}"] for c in CAUSES),
         "directory_evictions.total": row["line_directory_evictions"] + row["region_directory_evictions"],
+        "coherence_caused_misses": sum(row[c] for c in COHERENCE_CAUSED),
     }
     numbers = {}
     for name in PER_1K:
@@ -386,6 +484,9 @@ def derived(row):
         row["peak_line_entries_live"] / row["L"] if row["L"] != "" else None)
     numbers["peak_region_over_capacity"] = (
         row["peak_region_entries_live"] / row["E"] if row["E"] != "" else None)
+    lookups = row["directory_demand_lookups"]
+    numbers["bypass_eligible_share"] = row["bypass_eligible_lookups"] / lookups if lookups else None
+    numbers["owner_region_share"] = row["owner_region_lookups"] / lookups if lookups else None
     return numbers
 
 
@@ -396,8 +497,14 @@ def spread(values):
     return {"median": statistics.median(values), "min": min(values), "max": max(values)}
 
 
-def summarize(rows):
-    """Median, min, and max over seeds per (workload, mode, grant, budget), plus ratios to line mode."""
+def summarize(rows, threshold=OPTIONAL_EXPERIMENT_KEYS["sufficient_threshold"], budgets=None, seeds=None):
+    """Median, min, and max over seeds per (workload, mode, grant, budget), plus ratios to line
+    mode and the smallest sufficient budget.
+
+    A software group has a blank grant and budget, so it has no line-mode counterpart and
+    blank ratios; summary.md compares it with line mode at each budget. budgets (label to
+    factor) and seeds (a count) are the experiment's, for mark_smallest_sufficient.
+    """
     groups = {}
     for row in rows:
         groups.setdefault((row["workload"], row["mode"], row["read_grant"], row["budget"]),
@@ -406,8 +513,9 @@ def summarize(rows):
     for key, members in groups.items():
         numbers = [derived(row) for row in members]
         entry = {"workload": key[0], "mode": key[1], "read_grant": key[2], "budget": key[3],
-                 "seeds": len(members), "tracking_bits": members[0]["tracking_bits"]}
-        for name in PEAKS + tuple(f"{n}_per_1k" for n in PER_1K):
+                 "budget_factor": members[0]["budget_factor"], "seeds": len(members),
+                 "tracking_bits": members[0]["tracking_bits"]}
+        for name in PEAKS + SHARES + tuple(f"{n}_per_1k" for n in PER_1K):
             for stat, value in spread([n[name] for n in numbers]).items():
                 entry[f"{name}_{stat}"] = value
         summary[key] = entry
@@ -419,7 +527,51 @@ def summarize(rows):
             column = f"{name}_per_1k"
             entry[f"{column}_ratio_to_line"] = ratio(
                 entry[f"{column}_median"], line[f"{column}_median"] if line else None)
+    mark_smallest_sufficient(summary.values(), threshold, budgets, seeds)
     return list(summary.values())
+
+
+def mark_smallest_sufficient(entries, threshold, budgets=None, seeds=None):
+    """Set smallest_sufficient_budget on every entry of each (workload, mode, grant) sweep.
+
+    Sufficient: the median coherence-caused misses per 1,000 records are at most
+    (1 + threshold) times those at the sweep's largest budget, so a smaller budget with
+    fewer misses passes too. The result is the smallest budget from which every larger
+    budget is sufficient too, so one lucky small budget below an insufficient one does not
+    count (docs/metrics.md, comparison summaries).
+    A sweep that lacks a budget (all its runs failed) or has a budget with fewer than
+    `seeds` seeds has no answer: a blank, with smallest_sufficient_incomplete naming those
+    budgets. Without budgets, each sweep's own budgets are expected; seeds defaults to the
+    most seeds of any entry. Software entries have no budget and get a blank.
+    """
+    if seeds is None:
+        seeds = max((e["seeds"] for e in entries if e["mode"] != SOFTWARE), default=0)
+    sweeps = {}
+    for entry in entries:
+        entry["smallest_sufficient_budget"] = ""
+        entry["smallest_sufficient_incomplete"] = ""
+        if entry["mode"] != SOFTWARE:
+            sweeps.setdefault((entry["workload"], entry["mode"], entry["read_grant"]),
+                              []).append(entry)
+    for sweep in sweeps.values():
+        found = {e["budget"]: e["seeds"] for e in sweep}
+        expected = budgets or {e["budget"]: e["budget_factor"] for e in sweep}
+        incomplete = [f"{label} missing" if label not in found else f"{label}: {found[label]} of {seeds} seeds"
+                      for label in sorted(expected, key=expected.get, reverse=True)
+                      if found.get(label, 0) < seeds]
+        if incomplete:
+            for entry in sweep:
+                entry["smallest_sufficient_incomplete"] = "; ".join(incomplete)
+            continue
+        sweep.sort(key=lambda e: e["budget_factor"], reverse=True)
+        limit = (1 + threshold) * sweep[0]["coherence_caused_misses_per_1k_median"]
+        smallest = sweep[0]
+        for entry in sweep[1:]:
+            if entry["coherence_caused_misses_per_1k_median"] > limit:
+                break
+            smallest = entry
+        for entry in sweep:
+            entry["smallest_sufficient_budget"] = smallest["budget"]
 
 
 def ratio(value, line_value):
@@ -445,7 +597,12 @@ def write_csv(path, rows):
             writer.writerow([fmt(row[c]) for c in columns])
 
 
-def summary_markdown(experiment_name, command, rows, summary, failures):
+def table(heads, rows):
+    return (["| " + " | ".join(heads) + " |", "|" + " --- |" * len(heads)]
+            + ["| " + " | ".join(str(c) for c in cells) + " |" for cells in rows] + [""])
+
+
+def summary_markdown(experiment_name, command, rows, summary, failures, threshold, no_software):
     text = [
         f"# Mode comparison: {experiment_name}", "",
         "Synthetic workloads, model only (`backend: model`); not application executions. "
@@ -453,11 +610,27 @@ def summary_markdown(experiment_name, command, rows, summary, failures):
         "provisioned storage of the active tables "
         "([metrics](../../docs/metrics.md#configured-metadata-storage)). "
         "Min, max, and ratios to line mode are in summary.csv.", "",
-        f"Command: `{command}`", "",
+        "Coherence-caused misses are every miss cause except cold, the agent's own cache "
+        "replacement, and its own shared grant. Bypass-eligible lookups are an upper bound "
+        "on the lookups a region permission buffer could skip, not lookups saved. Owner-region "
+        "lookups are dual lookups that find the requester's own region entry, whatever its "
+        "presence bit: what an owner bypass with conservative presence could skip. The "
+        "smallest sufficient budget is the smallest budget from which every larger one keeps "
+        f"coherence-caused misses within {threshold * 100:g}% of the mode's largest budget "
+        "([comparison summaries](../../docs/metrics.md#comparison-summaries)).", "",
     ]
+    if any(e["mode"] == SOFTWARE for e in summary) or no_software:
+        text += ["Software mode has no directory, so it runs once per workload and seed, with no "
+                 "budget and no read grant (`-` below)."
+                 + (f" No software column for {', '.join(no_software)}: no software trace."
+                    if no_software else ""), ""]
+    text += [f"Command: `{command}`", ""]
     heads = ["grant", "budget", "mode", "L / E", "tracking bits"] + [h for h, _ in HEADLINE]
+    cause_heads = (["grant", "budget", "mode"] + [f"data: {c.replace('_', ' ')}" for c in DATA_MISS_CAUSES]
+                   + [f"perm.: {c.replace('_', ' ')}" for c in PERMISSION_MISS_CAUSES])
     raw_by_key = {(r["workload"], r["mode"], r["read_grant"], r["budget"]): r for r in rows}
     for workload in dict.fromkeys(e["workload"] for e in summary):
+        entries = [e for e in summary if e["workload"] == workload]
         stats = {}
         for row in rows:
             if row["workload"] == workload:
@@ -467,20 +640,77 @@ def summary_markdown(experiment_name, command, rows, summary, failures):
             for name in TRACE_STAT_HEADLINE)
         text += [f"## {workload}", "",
                  f"Trace statistics (median over seeds, {next(iter(stats.values()))['trace_region_lines']}-line "
-                 f"regions): {medians}.", "",
-                 "| " + " | ".join(heads) + " |", "|" + " --- |" * len(heads)]
-        for entry in (e for e in summary if e["workload"] == workload):
+                 f"regions): {medians}.", ""]
+        headline, causes = [], []
+        for entry in entries:
             sample = raw_by_key[(workload, entry["mode"], entry["read_grant"], entry["budget"])]
-            cells = [entry["read_grant"], entry["budget"], entry["mode"],
-                     f"{sample['L'] or '-'} / {sample['E'] or '-'}", entry["tracking_bits"]]
-            cells += [fmt(entry[f"{metric}_per_1k_median"]) for _, metric in HEADLINE]
-            text.append("| " + " | ".join(str(c) for c in cells) + " |")
-        text.append("")
+            run = [entry["read_grant"] or "-", entry["budget"] or "-", entry["mode"]]
+            headline.append(run + [f"{sample['L'] or '-'} / {sample['E'] or '-'}", entry["tracking_bits"]]
+                            + [fmt(entry[f"{metric}_per_1k_median"]) for _, metric in HEADLINE])
+            causes.append(run + [fmt(entry[f"{kind}_miss_causes.{c}_per_1k_median"])
+                                 for kind, names in (("data", DATA_MISS_CAUSES),
+                                                     ("permission", PERMISSION_MISS_CAUSES))
+                                 for c in names])
+        text += table(heads, headline)
+        text += smallest_sufficient_lines(entries)
+        text += ["Miss causes:", ""] + table(cause_heads, causes)
+        software = next((e for e in entries if e["mode"] == SOFTWARE), None)
+        if software:
+            text += software_lines(software, [e for e in entries if e["mode"] == "line"])
     if failures:
         text += ["## Failed runs (excluded from the tables)", ""]
         text += [f"- {f['run_id']}: {f['stage']}: {f['message']} ({f['path']})" for f in failures]
         text.append("")
     return "\n".join(text)
+
+
+def smallest_sufficient_lines(entries):
+    """One row per read grant: each mode's smallest sufficient budget, with both medians and,
+    for the other modes, line mode's median at its largest budget."""
+    sweeps = {}
+    for entry in entries:
+        if entry["mode"] != SOFTWARE:
+            sweeps.setdefault(entry["read_grant"], {}).setdefault(entry["mode"], []).append(entry)
+    if not sweeps:
+        return []
+    modes = list(dict.fromkeys(e["mode"] for e in entries if e["mode"] != SOFTWARE))
+    cells = []
+    for grant, by_mode in sweeps.items():
+        largest = {mode: max(sweep, key=lambda e: e["budget_factor"]) for mode, sweep in by_mode.items()}
+        row = [grant]
+        for mode in modes:
+            if mode not in by_mode:
+                row.append("no answer (no runs)")
+                continue
+            sweep, top = by_mode[mode], largest[mode]
+            if sweep[0]["smallest_sufficient_incomplete"]:
+                row.append(f"no answer ({sweep[0]['smallest_sufficient_incomplete']})")
+                continue
+            chosen = next(e for e in sweep if e["budget"] == top["smallest_sufficient_budget"])
+            cell = (f"{chosen['budget']} ({fmt(chosen['coherence_caused_misses_per_1k_median'])}; "
+                    f"{top['budget']}: {fmt(top['coherence_caused_misses_per_1k_median'])}")
+            if mode != "line" and "line" in largest and not largest["line"]["smallest_sufficient_incomplete"]:
+                cell += f" vs line {fmt(largest['line']['coherence_caused_misses_per_1k_median'])}"
+            row.append(cell + ")")
+        cells.append(row)
+    return (["Smallest sufficient budget (coherence-caused misses there; at the mode's largest budget, "
+             "and line mode's there). A mode's sufficient budget says where its own misses stop "
+             "falling, not that it beats line mode: compare the misses.", ""]
+            + table(["grant"] + modes, cells))
+
+
+def software_lines(software, line_entries):
+    """Software's own maintenance counts, then software over line mode at each grant and budget."""
+    own = ", ".join(f"{name} {fmt(software[f'{metric}_per_1k_median'])}" for name, metric in (
+        ("handoffs", "handoff_ops"), ("HANDOFF invalidations", "invalidated_lines.software"),
+        ("HANDOFF flushes", "dirty_writeback_lines.software")))
+    cells = [[line["read_grant"], line["budget"]]
+             + [fmt(ratio(software[f"{metric}_per_1k_median"], line[f"{metric}_per_1k_median"]))
+                for _, metric in SOFTWARE_VERSUS_LINE] for line in line_entries]
+    return ([f"Software per 1,000 records: {own}. Software over line mode (blank where line "
+             "mode's median is 0). Software has no permission misses, so the data-miss ratio "
+             "leaves out line mode's permission misses:", ""]
+            + table(["line grant", "line budget"] + [h for h, _ in SOFTWARE_VERSUS_LINE], cells))
 
 
 def git_state():
@@ -501,13 +731,17 @@ def write_results(results_dir, experiment_path, experiment, outcomes, command, a
     successes = [o for o in outcomes if "result" in o]
     failures = [o["failure"] for o in outcomes if "failure" in o]
     rows = [raw_row(o) for o in successes]
-    summary = summarize(rows)
+    threshold = experiment["sufficient_threshold"]
+    summary = summarize(rows, threshold, experiment["budgets"], len(experiment["seeds"]))
+    no_software = ([w for w in experiment["workloads"] if not has_software_trace(w)]
+                   if SOFTWARE in experiment["modes"] else [])
     name = results_dir.name
     if rows:
         write_csv(results_dir / "raw.csv", rows)
         write_csv(results_dir / "summary.csv", summary)
         (results_dir / "summary.md").write_text(
-            summary_markdown(name, command, rows, summary, failures), encoding="utf-8")
+            summary_markdown(name, command, rows, summary, failures, threshold, no_software),
+            encoding="utf-8")
     shutil.copyfile(experiment_path, results_dir / "experiment.yml")
     build_info = Path(args.build_info).read_bytes()
     details = {
@@ -550,6 +784,7 @@ def main(argv=None):
     experiment = load_experiment(args.experiment)
     base_config_path = ROOT / experiment["base_config"]
     base = read_flat_config(base_config_path)
+    runs = expand(experiment, base)  # before anything is deleted: a budget may be too small
     name = Path(args.experiment).stem
     work = Path(args.work_root).resolve() / name
     shutil.rmtree(work, ignore_errors=True)  # generated output only; runs are never reused
@@ -559,7 +794,7 @@ def main(argv=None):
 
     started = datetime.datetime.now(datetime.timezone.utc)
     clock = time.monotonic()
-    outcomes = run_experiment(experiment, base, base_config_path, args, work)
+    outcomes = run_experiment(experiment, runs, base_config_path, args, work)
     timing = {"started": started.isoformat(timespec="seconds"), "wall": time.monotonic() - clock}
     completed, failures = write_results(Path(args.results_root) / name, Path(args.experiment),
                                         experiment, outcomes, command, args, timing)

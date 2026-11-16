@@ -3,6 +3,7 @@
 #include "dgc/coherence_model.hpp"
 
 #include <array>
+#include <unordered_map>
 #include <utility>
 
 namespace dgc {
@@ -104,6 +105,26 @@ struct V4Counters {
 // and traffic_by_opcode.GetS.coherence.messages.
 std::vector<std::pair<std::string, std::uint64_t>> v4_counter_values(const V4Counters&);
 
+// Counters that only the model keeps, outside counter_values() and
+// v4_counter_values(), so the DPI never compares them with the RTL. Every cache
+// miss has exactly one cause (docs/metrics.md, Model-only counters).
+struct DataMissCauses {
+    std::uint64_t cold{}, cache_replacement{}, coherence{}, false_invalidation{}, directory_replacement{},
+        split_replacement{}, software{};
+};
+struct PermissionMissCauses {
+    std::uint64_t shared_grant{}, coherence{}, collateral_downgrade{}, sharer_present{}, region_sharer{};
+};
+struct ModelOnlyCounters {
+    DataMissCauses data_miss_causes;
+    PermissionMissCauses permission_miss_causes;
+    std::uint64_t bypass_eligible_lookups{};
+    std::uint64_t owner_region_lookups{};
+};
+
+// Flat result-JSON paths, such as data_miss_causes.cold, in result-JSON order.
+std::vector<std::pair<std::string, std::uint64_t>> model_only_counter_values(const ModelOnlyCounters&);
+
 // Accumulates counters from completed steps; kept outside the protocol core.
 // The configuration's agent count sets the message header size.
 class Metrics {
@@ -113,14 +134,34 @@ public:
     void observe(const StepResult&);
     const Counters& counters() const;
     const V4Counters& v4_counters() const;
+    const ModelOnlyCounters& model_only_counters() const;
 
 private:
+    // The latest change to a line in one agent's cache: filled by the agent's
+    // own miss (in M, or in S for one of the reasons named by the permission-miss
+    // causes), downgraded to S (on the target or collaterally), or removed,
+    // named by the removal's cause.
+    enum class LineChange {
+        FilledM, FilledSharedGrant, FilledSharerPresent, FilledRegionSharer, Downgraded, CollateralDowngraded,
+        CacheReplacement, Coherence, FalseInvalidation, DirectoryReplacement, SplitReplacement, Software
+    };
+    bool holds(std::uint32_t agent, std::uint64_t line) const;
+    void count_miss(const Event&);
+    LineChange shared_fill(const Event&) const;
+    bool bypass_eligible(const Event&) const;
+    bool owner_region(const Event&) const;
+
+    Mode mode_;
+    ReadGrant read_grant_;
     std::uint64_t header_bytes_;
     std::uint64_t line_bytes_;
     Counters counters_;
     V4Counters v4_;
+    ModelOnlyCounters model_only_;
     std::uint64_t line_entries_live_{};
     std::uint64_t region_entries_live_{};
+    // Per agent, by line address; a line the agent never held has no entry.
+    std::vector<std::unordered_map<std::uint64_t, LineChange>> line_changes_;
 };
 
 } // namespace dgc

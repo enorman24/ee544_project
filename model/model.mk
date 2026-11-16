@@ -91,6 +91,7 @@ model-test: model-build
 	$(MODEL_DPI_TEST_RUN)
 	$(PYTHON) scripts/test_model_runner.py
 	$(PYTHON) scripts/test_compare_modes.py
+	$(PYTHON) scripts/test_plot_results.py
 	$(PYTHON) scripts/test_rtl_test.py
 	$(PYTHON) scripts/test_latency_estimate.py
 	$(PYTHON) scripts/test_cacti_estimate.py

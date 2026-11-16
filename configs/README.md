@@ -15,6 +15,7 @@ exercise cache releases and directory replacement. The same tiny preset traces,
 generated with `default.yml`, are also replayed on `region-default.yml` and
 `region-evict.yml`.
 [workloads-small.yml](workloads/workloads-small.yml) is for the generated small presets.
+[workloads-small-plru.yml](workloads/workloads-small-plru.yml) is the same with `tree_plru` and 4-way directory tables, the base of `workloads-v2.yml`.
 [workloads-headline.yml](workloads/workloads-headline.yml) is for the generated headline presets:
 5 agents (4 CPUs with 4096-line caches, 1 accelerator with 16384 lines), 8-way caches,
 16-way tables, `tree_plru`, regions of 16 lines, 16 MiB of memory. It runs in the model only.
@@ -41,7 +42,7 @@ are `default.yml` and `line-evict.yml` in software mode, for the
 [software test traces](../workloads/tests/README.md#software-mode). They run in
 the model only.
 
-Every config but `workloads-headline.yml`, the fifteen listed next, the six 4-agent
+Every config but `workloads-headline.yml`, `workloads-small-plru.yml`, the fifteen listed next, the six 4-agent
 configs after them, and the fourteen protocol-option configs below has two agents (one CPU and one accelerator)
 with equal cache sizes, each ways field equal to its entries (one set, fully associative),
 `round_robin`, `memory`, `data`, and `notify`: the values that reproduce the
@@ -119,7 +120,8 @@ and [dual-sets-plru-perm.yml](dual/dual-sets-plru-perm.yml) (`dual-sets-plru.yml
 for [dual-upgrade-touch-v1](../workloads/tests/README.md#a-dual-upgrades-region-entry-touch)).
 Both run in the model and the RTL.
 
-Every config sets `read_grant`. The ones above use `shared`. Six configs change
+Every config sets `read_grant`. The ones above use `shared`, except
+`workloads-headline.yml` (`exclusive`). Six configs change
 only that field to `exclusive`, for the exclusive read grant
 ([0006](../docs/decisions/0006-exclusive-read-grant.md)):
 
@@ -138,26 +140,39 @@ only that field to `exclusive`, for the exclusive read grant
 `experiments/` holds multi-run definitions in full YAML. Only
 [scripts/compare_modes.py](../scripts/compare_modes.py) reads them (`make compare`);
 it expands each into flat run configurations under `runs/compare/<name>/configs/`,
-so these files are not run configurations. Keys: `base_config` (geometry and the
-capacity values that inactive tables keep), `workloads` (preset names), `seeds`,
-`modes`, `read_grants`, `budgets`, and `full_check_every` (how often the model runs
-its full check; saved in each result). A budget is the `tracking_bits` of line mode
-with L = factor * `cpu_cache_lines`. Region mode gets the largest E within
-that budget; dual mode gets the largest L and the largest E that each fit in half of
-it. The experiments' base configs are fully associative (each ways field equals its
-entries); `compare_modes` keeps the ways of a set-associative base
-([metrics](../docs/metrics.md#configured-metadata-storage)). The base
-config must have two agents with equal cache sizes. The achieved bits are saved with
-every run.
+so these files are not run configurations. Keys: `base_config` (geometry, agents,
+and the capacity values that inactive tables keep), `workloads` (preset names),
+`seeds`, `modes` (`line`, `region`, `dual`, `software`), `read_grants`, `budgets`
+(labels mapped to positive factors), `full_check_every` (how often the model runs
+its full check; saved in each result), and optionally `sufficient_threshold` (default
+0.05). A factor sizes line mode's table from all agents' cached lines and sets the
+budget every directory mode gets; software mode runs once per workload and seed,
+without a budget or read grant ([storage budgets](../docs/metrics.md#storage-budgets),
+[comparison summaries](../docs/metrics.md#comparison-summaries)). The base config may
+have any agent count and cache sizes; `compare_modes` keeps the ways of a
+set-associative base table. The achieved bits are saved with every run.
 
 - [mode-compare.yml](experiments/mode-compare.yml): the nine `-small` workloads on
   [workloads-small.yml](workloads/workloads-small.yml), three modes, both read grants, budgets
-  `full` (L = 128, every cached line) and `half` (L = 64), seeds 1 to 3: 324 runs.
-  Two of the workloads are variants of `bulk_shared-small` (`interleave_lines` 0)
-  and `flag_queue-small` (`separate_control` 1).
+  `full` (factor 1: L = 128, every cached line) and `half` (factor 0.5: L = 64), seeds
+  1 to 3: 324 runs. Two of the workloads are variants of `bulk_shared-small`
+  (`interleave_lines` 0) and `flag_queue-small` (`separate_control` 1).
 - [mode-compare-tiny.yml](experiments/mode-compare-tiny.yml): the seven tiny
   presets on [default.yml](default.yml), one seed: 84 runs, for a quick end-to-end
   check.
+- [workloads-v2.yml](experiments/workloads-v2.yml): the six reach and coherence
+  `-small` presets ([generators](../workloads/generators/README.md#reach-and-coherence-patterns)),
+  `flag_queue-small`, `read_shared-small`, and `handoff-small` as a control that
+  favors software, on [workloads-small-plru.yml](workloads/workloads-small-plru.yml);
+  line, region, dual and software modes, the exclusive read grant, budget factors 2,
+  1, 0.5, 0.25 and 0.125 (`x2` to `x0.125`), seeds 1 to 3: 432 runs. The six new
+  presets hand over whole structures (`structure_handoffs: 1`); the other three
+  hand over exactly the lines another agent wrote, as an ideal software would.
+- [agents4-tiny.yml](experiments/agents4-tiny.yml): the five reach and coherence
+  tiny presets on four agents with unequal caches
+  ([line-sets-a4.yml](line/line-sets-a4.yml): 2 CPUs with 8 lines and 2 accelerators
+  with 16, so 48 cached lines), four modes, the exclusive grant, factors 2 to 0.25,
+  seeds 1 to 3: 195 runs. At 0.125 dual mode would not fit one 4-way line set.
 - [latency-coefficients.yml](experiments/latency-coefficients.yml): the coefficient sets
   `make latency-estimate` applies to saved results (`LATENCY_COEFFICIENTS=`).
 

@@ -41,9 +41,12 @@ LINE = 64
 MEMORY = 65536
 PATTERNS = ("handoff", "bulk_shared", "gemm", "llm_decode", "sparse_gather", "flag_queue",
             "random", "read_shared")
-TINY = [f"{p}-tiny" for p in PATTERNS]
-SMALL = [f"{p}-small" for p in PATTERNS]
-SEED_CHOSEN_ADDRESSES = ("bulk_shared", "sparse_gather", "random", "read_shared")
+# Patterns sized against directory reach and coherence; they have no headline presets.
+REACH_PATTERNS = ("partitioned_reuse", "llm_serve_paged", "agentic_colocate", "taskq_steal",
+                  "embed_zipf")
+TINY = [f"{p}-tiny" for p in PATTERNS + REACH_PATTERNS]
+SMALL = [f"{p}-small" for p in PATTERNS + REACH_PATTERNS]
+SEED_CHOSEN_ADDRESSES = ("bulk_shared", "sparse_gather", "random", "read_shared") + REACH_PATTERNS
 
 # Update together with the pattern's VERSION when output intentionally changes.
 EXPECTED_TRACE_HASHES = {
@@ -55,6 +58,11 @@ EXPECTED_TRACE_HASHES = {
     "flag_queue-tiny": "840cc16843f9ba7ea8473246a5645270291f443aa07900c874ff35bc744c1992",
     "random-tiny": "fd734129591b671a6b3c868efd755b8031e677da54133b26d0afd5f57cffdadf",
     "read_shared-tiny": "ba30976c6a2e31eb500f312b69949e312a44621e42aceb64d7bfe98573970c7d",
+    "partitioned_reuse-tiny": "5bb26d9b1d0a9ad5234150c1e10509903346426f10087f68d3a857103bb29ecc",
+    "llm_serve_paged-tiny": "121699f8a11fdf0d6862a41d92995fd76e766dbbe7031011981a3124a7adb1c2",
+    "agentic_colocate-tiny": "87c58c8b48bbe3659d32aa7ab0c9fc3a74c341e988f4952f30b1dc0c69f5c4cc",
+    "taskq_steal-tiny": "8454be0d04421f7dfa5eebced6871317fd47b18adc8ce294cd85afcc1154b649",
+    "embed_zipf-tiny": "fa736ca645e2a3fe278e0e7efcdc5b2a2eff79e8cfe8befaf7461d3aaedba7cd",
 }
 
 
@@ -125,6 +133,20 @@ class LayoutTest(unittest.TestCase):
             layout.alloc("huge", MEMORY)
         with self.assertRaises(GenerationError):
             Layout(MEMORY, 3000)
+
+    def test_packed_shift(self):
+        # The first buffer takes the seeded shift; each later one starts in the
+        # next aligned block at the offset where the previous one ended, so the
+        # buffers' line offsets run on without a gap and no two share a block.
+        layout = Layout(MEMORY, 4096)
+        self.assertEqual(layout.packed_shift(192), 192)
+        a = layout.alloc("a", 6400, layout.packed_shift(192))
+        self.assertEqual(a, 192)
+        end_a = a + 6400
+        self.assertEqual(layout.packed_shift(192), end_a % 4096)
+        b = layout.alloc("b", 64, layout.packed_shift(192))
+        self.assertEqual(b % 4096, end_a % 4096)
+        self.assertEqual(b // 4096, (end_a - 1) // 4096 + 1)
 
 
 class GuardTest(unittest.TestCase):
@@ -216,6 +238,28 @@ class CheckerTest(unittest.TestCase):
         b.handoff(1, 0, 0x80, 64)
         b.handoff(0, 1, 0x40, 128)
 
+    def test_acquire_range_hands_the_whole_range_from_each_unseen_writer(self):
+        b = TraceBuilder(LINE, MEMORY, 1000, random.Random(0), 3, 1)
+        b.acquire_range(2, 0x000, 256)      # nothing written yet
+        b.write(0, 0x000, 8)
+        b.write(1, 0x0c0, 8)
+        b.acquire_range(2, 0x000, 256)      # HANDOFF 0 -> 2, then 1 -> 2, each of all 4 lines
+        b.acquire_range(2, 0x000, 256)      # already seen
+        b.read(2, 0x000, 8)
+        b.write(2, 0x040, 8)
+        b.acquire_range(0, 0x000, 256)      # 1 and 2 wrote lines 0 has not seen
+        b.acquire_range(0, 0x000, 256)      # already seen
+        self.assertEqual(ops(b.render([])), [
+            (0, "WRITE", 0x000, 8), (1, "WRITE", 0x0c0, 8), (0, "HANDOFF", 0, 256, 2),
+            (1, "HANDOFF", 0, 256, 2), (2, "READ", 0x000, 8), (2, "WRITE", 0x040, 8),
+            (1, "HANDOFF", 0, 256, 0), (2, "HANDOFF", 0, 256, 0)])
+
+    def test_alloc_shift_moves_the_base_past_the_boundary(self):
+        layout = Layout(MEMORY, 4096)
+        self.assertEqual(layout.alloc("a", 64, shift=128), 128)
+        self.assertEqual(layout.alloc("b", 64), 4096)
+        self.assertEqual(layout.buffers["a"], {"base": 128, "bytes": 64})
+
 
 class PresetTest(unittest.TestCase):
     def test_rejects_bad_presets_and_configs(self):
@@ -273,9 +317,45 @@ class PresetTest(unittest.TestCase):
                     self.assertRaises(GenerationError):
                 build(name, **override)
 
+    def test_reach_patterns_reject_bad_parameters(self):
+        cases = [("partitioned_reuse-tiny", o) for o in (
+            {"cpu_shard_bytes": 100}, {"accel_shard_bytes": 0}, {"passes": 0}, {"chunk_lines": 0}, {"shared_lines": 0},
+            {"shared_updates": 3}, {"shared_with_shards": 2}, {"structure_handoffs": 2},
+            {"access_bytes": 3})]
+        cases += [("llm_serve_paged-tiny", o) for o in (
+            {"block_lines": 0}, {"pool_blocks": 5}, {"min_tokens": 1}, {"max_tokens": 2},
+            {"cpu_percent": 101}, {"weight_lines_per_step": 9}, {"structure_handoffs": 2})]
+        cases += [("agentic_colocate-tiny", o) for o in (
+            {"requests": 0}, {"tool_every": 0}, {"result_lines": 3},
+            {"scan_lines_per_step": 9}, {"structure_handoffs": 2})]
+        cases += [("taskq_steal-tiny", o) for o in (
+            {"slots": 0}, {"max_payload_lines": 0}, {"accel_claim_percent": 101},
+            {"separate_control": 2}, {"structure_handoffs": 2})]
+        cases += [("embed_zipf-tiny", o) for o in (
+            {"table_lines": 0}, {"gathers_per_step": 0}, {"out_bytes": 32},
+            {"structure_handoffs": 2})]
+        for name, override in cases:
+            with self.subTest(name=name, override=override), \
+                    self.assertRaises(GenerationError):
+                build(name, **override)
+
+    def test_handoff_scope_changes_only_handoffs(self):
+        # Hardware modes ignore HANDOFF, so both scopes must give them the same accesses;
+        # the structure scope covers at least as many bytes.
+        for name in [f"{p}-tiny" for p in REACH_PATTERNS] + [f"{p}-small" for p in REACH_PATTERNS]:
+            cfg = SMALL_CONFIG if name.endswith("-small") else TINY_CONFIG
+            with self.subTest(name=name):
+                exact, _ = build(name, seed=3, cfg=cfg, structure_handoffs=0)
+                whole, _ = build(name, seed=3, cfg=cfg, structure_handoffs=1)
+                self.assertEqual([r.split()[1:] for r in body(exact) if "HANDOFF" not in r],
+                                 [r.split()[1:] for r in body(whole) if "HANDOFF" not in r])
+                covered = [sum(r[3] for r in ops(d) if r[1] == "HANDOFF") for d in (exact, whole)]
+                self.assertLessEqual(covered[0], covered[1])
+
     def test_small_new_presets_fit_small_config(self):
         for name in ("sparse_gather-small", "flag_queue-small", "random-small",
-                     "read_shared-small"):
+                     "read_shared-small", "partitioned_reuse-small-mixed",
+                     *(f"{p}-small" for p in REACH_PATTERNS)):
             with self.subTest(name=name):
                 build(name, cfg=SMALL_CONFIG)
 
@@ -570,6 +650,16 @@ class PatternTest(TempDir):
                 c = replay(self, SOFTWARE_CONFIG, data)
                 self.assertEqual(c["handoff_ops"], f["record_counts"]["HANDOFF"])
                 self.assertEqual(c["directory_demand_lookups"], 0)
+
+    def test_both_handoff_scopes_replay_in_software_mode_at_several_seeds(self):
+        # Seeds change the structure of these traces, so check several, in both scopes.
+        for name in (f"{p}-tiny" for p in REACH_PATTERNS):
+            for seed in (1, 2, 3):
+                for scope in (0, 1):
+                    with self.subTest(name=name, seed=seed, scope=scope):
+                        data, f = build(name, seed=seed, structure_handoffs=scope)
+                        c = replay(self, SOFTWARE_CONFIG, data)
+                        self.assertEqual(c["handoff_ops"], f["record_counts"]["HANDOFF"])
 
     @unittest.skipUnless(os.environ.get("DGC_WORKLOAD_SLOW") == "1",
                          "small-preset replay takes minutes; set WORKLOAD_SLOW=1")
@@ -921,6 +1011,12 @@ EXPECTED_SMALL_TRACE_HASHES = {
     "random-small": "8059bc7385ac2669624144042c05cc5b68e18d18ceedaa16606770c9cacb8c40",
     "read_shared-small": "38978d88b7a3e5c0fbfa022ec3d13e1f2072ddd045f57a5c1dbe4175cc740c92",
     "sparse_gather-small": "18de9432d7fc0743fae9906e75b881a4da2fba18563321b060082f55be04b616",
+    "partitioned_reuse-small": "4f107f965dddf964a24ecc4af5716589d765599c03024d3589642874ac420cff",
+    "partitioned_reuse-small-mixed": "1037332f6229db27ea592128aa893c7d81a30847d5854892c554602025baae0a",
+    "llm_serve_paged-small": "c28d72ad8a9681b7975641b3805877937f45725303c8120e169d1f1ae5809e0e",
+    "agentic_colocate-small": "1d29aa6ed8929f498b2b143fc7171944a43000371ca0c8bdcbe8cf4e1c852075",
+    "taskq_steal-small": "9ba17ac2dbd0f41ca5845867104f6c78aabd6ace90b54abd99cc66c137a766bc",
+    "embed_zipf-small": "bdcfe0735d50669dedc36d3ce8115385284a00a4ba0b3a64ab316c3c393b7027",
 }
 EXPECTED_REAL_SMALL_TRACE_HASHES = {
     "bfs-small": "504244e1181733da7602062f2170bd6e4dbd2abe4f9c5adf792e5edb1f2f0f18",

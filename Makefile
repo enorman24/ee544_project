@@ -15,7 +15,7 @@ include workloads/workloads.mk
 include mk/verible.mk
 include mk/cacti.mk
 
-.PHONY: help setup venv check dirs clean compare estimate-test latency-estimate cacti-estimate quick
+.PHONY: help setup venv check dirs clean compare plots estimate-test latency-estimate cacti-estimate quick
 
 # One-time setup of a fresh checkout: the Python environment, CACTI, and the
 # real input data for the spmv and bfs presets.
@@ -37,6 +37,14 @@ compare: $(MODEL_RUNNER_INFO) | $(VENV)/.installed
 	$(PYTHON) scripts/compare_modes.py --experiment "$$DGC_COMPARE_EXPERIMENT" \
 	  --binary "$$DGC_MODEL_RUNNER" --build-info "$$DGC_MODEL_BUILD_INFO" --jobs $(COMPARE_JOBS) \
 	  --work-root "$$DGC_COMPARE_WORK_ROOT" --results-root "$$DGC_COMPARE_RESULTS_ROOT"
+
+# Figures from a comparison's summary.csv (scripts/plot_results.py), written to
+# $(PLOT_RESULTS)/plots/.
+PLOT_RESULTS ?=
+
+plots: | $(VENV)/.installed
+	test -n "$(PLOT_RESULTS)" || { echo 'set PLOT_RESULTS=results/<experiment>'; exit 1; }
+	$(PYTHON) scripts/plot_results.py $(PLOT_RESULTS)
 
 # Estimates from saved model results (docs/metrics.md): RESULTS is one or more
 # result.json files, e.g. RESULTS="runs/model/<run>/result.json".
@@ -77,6 +85,7 @@ help:
 	  'make workload-run'      'Generate and replay a workload (WORKLOAD_FULL_CHECK_EVERY=N)' \
 	  'make workload-test'     'Test generators (WORKLOAD_SLOW=1 adds small presets)' \
 	  'make compare'           'Compare modes on the model (COMPARE_EXPERIMENT=, COMPARE_JOBS=)' \
+	  'make plots'             'Plot a comparison (PLOT_RESULTS=results/<experiment>)' \
 	  'make latency-estimate'  'Modeled latency from RESULTS="result.json ..." (LATENCY_COEFFICIENTS=)' \
 	  'make cacti-estimate'    'CACTI area and energy from RESULTS="result.json ..." (CACTI_TECH_NM=)' \
 	  'make estimate-test'     'Test the latency and CACTI estimate scripts' \

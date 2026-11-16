@@ -32,11 +32,12 @@ Scoreboard corruption tests edit copies of a real step's result/snapshot (no
 model hooks) and target state the stable invariants cannot see, such as dirty
 bytes or memory-only lines. `make model-replay-test MODEL_REPLAY_TEST_FILTER=handoff`
 runs one group; groups are `scoreboard-history`, `scoreboard-memory`,
-`scoreboard-reads`, `scoreboard-metadata`, `scoreboard-reset`, `metrics`,
+`scoreboard-reads`, `scoreboard-metadata`, `scoreboard-reset`,
+`scoreboard-touched-lines`, `full-check-interval`, `metrics`,
 `handoff`, `replacements`, `boundaries`, `rejections`, `json`, `region-json`,
 `dual-metrics`, `shared-metrics`, `region-traces`, `dual-traces`,
 `exclusive-traces`, `sets-traces`, `traffic-traces`, `option-traces`,
-`software-traces`, and the
+`software-traces`, `miss-cause-traces`, `miss-cause-sums`, and the
 directed groups `widths`, `transitions`, `evictions`, `directory`, `pointers`,
 and `eof`. The directed groups run every record through `check_order`, which
 checks the logical event order in `docs/protocol.md` (each probe and writeback
@@ -45,7 +46,7 @@ the set the transition table requires given the state before the record. These c
 protocol requires of RTL; they do not check RTL timing. They also check that only GetS/GetM/PutS/PutM consume requester IDs,
 consecutively.
 
-`region-traces` replays all eight region test traces and all three existing line
+`region-traces` replays all twelve region test traces and all three existing line
 traces on their region configs. Every shared counter is compared with the
 independent hand values in [the trace walkthrough](../../workloads/tests/README.md#region-counters),
 and the byte scoreboard checks every record.
@@ -93,6 +94,19 @@ dual configs, comparing every counter with the hand values in
 replays every region test trace in dual mode on `dual-default.yml` and on its
 own region geometry, checking only that the byte scoreboard passes and that
 false invalidations and collateral downgrades are 0.
+
+`miss-cause-traces` replays the traces under
+[Miss causes and bypass-eligible lookups](../../workloads/tests/README.md#miss-causes-and-bypass-eligible-lookups),
+comparing every model-only counter and the listed shared counters with the hand
+values. `miss-cause-sums` replays every test trace on every config in
+`configs/` and its mode directories and checks that the causes sum to the
+misses (and to the demand lookups in hardware modes), that no cause exceeds its
+invalidation or downgrade counter, that bypass-eligible lookups are 0 in
+line and software mode and in dual mode with `clean_eviction: notify`, and
+that `sharer_present` and `region_sharer` are 0 with `read_grant: shared` and
+`region_sharer` outside region mode, and that owner-region lookups are 0
+outside dual mode and at least the dual bypass-eligible lookups. Pairs the model rejects are skipped
+unless the metrics layer raised the error.
 
 `poison_test.cc` is a separate binary because it replaces global
 `operator new` to fail exactly one chosen allocation, then disarms itself so

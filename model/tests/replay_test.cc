@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <dirent.h>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -869,17 +870,39 @@ void result_json() {
         "        \"logical_bytes\": 316\n"
         "      }\n"
         "    }\n"
+        "  },\n"
+        "  \"model_only_counters\": {\n"
+        "    \"data_miss_causes\": {\n"
+        "      \"cold\": 2,\n"
+        "      \"cache_replacement\": 0,\n"
+        "      \"coherence\": 1,\n"
+        "      \"false_invalidation\": 0,\n"
+        "      \"directory_replacement\": 0,\n"
+        "      \"split_replacement\": 0,\n"
+        "      \"software\": 0\n"
+        "    },\n"
+        "    \"permission_miss_causes\": {\n"
+        "      \"shared_grant\": 1,\n"
+        "      \"coherence\": 0,\n"
+        "      \"collateral_downgrade\": 0,\n"
+        "      \"sharer_present\": 0,\n"
+        "      \"region_sharer\": 0\n"
+        "    },\n"
+        "    \"bypass_eligible_lookups\": 0,\n"
+        "    \"owner_region_lookups\": 0\n"
         "  }\n"
         "}\n";
     const auto text = out.str();
     CHECK(text.compare(0, start.size(), start) == 0);
     CHECK(text.size() > end.size() && text.compare(text.size() - end.size(), end.size(), end) == 0);
-    // An RTL result is the same object with backend rtl and an rtl object
-    // after the counters.
+    // An RTL result is the same object with backend rtl, without the
+    // model-only counters, and with an rtl object after the counters.
     const RtlRun rtl{1, 2, 3};
     std::ostringstream rtl_out;
     write_result_json(rtl_out, config, replayed, &rtl);
     auto rtl_expected = text;
+    const auto model_only = rtl_expected.find(",\n  \"model_only_counters\"");
+    rtl_expected.erase(model_only, rtl_expected.rfind("\n}") - model_only);
     const std::string backend = "\"backend\": \"model\"";
     rtl_expected.replace(rtl_expected.find(backend), backend.size(), "\"backend\": \"rtl\"");
     rtl_expected.replace(rtl_expected.rfind("\n}"), 2,
@@ -2004,6 +2027,204 @@ void replay_full_check_interval() {
 
 } // namespace
 
+// Hand-derived counts from workloads/tests/README.md (Miss causes and
+// bypass-eligible lookups), made before running the model. Every model-only
+// counter is checked, 0 unless listed; listed shared counters are checked too.
+void miss_cause_trace_replay() {
+    struct Row {
+        const char* path;
+        std::uint64_t value;
+    };
+    struct Case {
+        const char* trace;
+        const char* config;
+        std::vector<Row> rows;
+    };
+    const std::vector<Case> cases{
+        {"miss-causes-line", "line-evict", {
+            {"cache_data_misses", 8}, {"cache_permission_misses", 2}, {"directory_demand_lookups", 10},
+            {"invalidated_lines.coherence", 1}, {"invalidated_lines.cache_replacement", 1},
+            {"invalidated_lines.directory_replacement", 3},
+            {"data_miss_causes.cold", 4}, {"data_miss_causes.coherence", 1},
+            {"data_miss_causes.directory_replacement", 2}, {"data_miss_causes.cache_replacement", 1},
+            {"permission_miss_causes.shared_grant", 1}, {"permission_miss_causes.coherence", 1}}},
+        {"miss-causes-region", "region-one-entry", {
+            {"cache_data_misses", 10}, {"cache_permission_misses", 2}, {"directory_demand_lookups", 12},
+            {"downgraded_lines", 8}, {"collateral_downgraded_lines", 7},
+            {"invalidated_lines.coherence", 4}, {"false_invalidated_lines", 3},
+            {"invalidated_lines.directory_replacement", 4}, {"region_directory_evictions", 2},
+            {"data_miss_causes.cold", 6}, {"data_miss_causes.false_invalidation", 1},
+            {"data_miss_causes.coherence", 1}, {"data_miss_causes.directory_replacement", 2},
+            {"permission_miss_causes.collateral_downgrade", 1}, {"permission_miss_causes.shared_grant", 1},
+            {"bypass_eligible_lookups", 4}}},
+        {"miss-causes-dual", "dual-small-l", {
+            {"cache_data_misses", 10}, {"cache_permission_misses", 2}, {"directory_demand_lookups", 12},
+            {"invalidated_lines.coherence", 2}, {"invalidated_lines.split_replacement", 5},
+            {"split_line_allocations", 4}, {"split_owner_transfers", 3}, {"line_directory_evictions", 3},
+            {"data_miss_causes.cold", 5}, {"data_miss_causes.coherence", 2},
+            {"data_miss_causes.split_replacement", 3},
+            {"permission_miss_causes.coherence", 1}, {"permission_miss_causes.shared_grant", 1},
+            {"owner_region_lookups", 3}}},
+        {"miss-causes-exclusive", "line-exclusive", {
+            {"write_ops", 2}, {"cache_write_hits", 1}, {"cache_data_misses", 4}, {"cache_permission_misses", 1},
+            {"directory_demand_lookups", 5}, {"downgraded_lines", 1}, {"invalidated_lines.coherence", 1},
+            {"data_miss_causes.cold", 4}, {"permission_miss_causes.sharer_present", 1}}},
+        {"miss-causes-exclusive", "region-exclusive", {
+            {"write_ops", 2}, {"cache_write_hits", 0}, {"cache_data_misses", 4}, {"cache_permission_misses", 2},
+            {"directory_demand_lookups", 6}, {"downgraded_lines", 2}, {"collateral_downgraded_lines", 1},
+            {"invalidated_lines.coherence", 2}, {"false_invalidated_lines", 1},
+            {"data_miss_causes.cold", 4}, {"permission_miss_causes.sharer_present", 1},
+            {"permission_miss_causes.region_sharer", 1}, {"bypass_eligible_lookups", 1}}},
+        {"miss-causes-exclusive", "dual-exclusive", {
+            {"write_ops", 2}, {"cache_write_hits", 1}, {"cache_data_misses", 4}, {"cache_permission_misses", 1},
+            {"directory_demand_lookups", 5}, {"downgraded_lines", 1}, {"invalidated_lines.coherence", 1},
+            {"split_line_allocations", 1}, {"split_owner_transfers", 1},
+            {"data_miss_causes.cold", 4}, {"permission_miss_causes.sharer_present", 1},
+            {"owner_region_lookups", 1}}},
+        {"miss-causes-region-exclusive", "region-evict-exclusive", {
+            {"read_ops", 6}, {"write_ops", 1}, {"cache_data_misses", 6}, {"cache_permission_misses", 1},
+            {"directory_demand_lookups", 7}, {"directory_release_lookups", 2},
+            {"downgraded_lines", 1}, {"collateral_downgraded_lines", 1}, {"invalidated_lines.coherence", 1},
+            {"invalidated_lines.cache_replacement", 2}, {"false_invalidated_lines", 1},
+            {"data_miss_causes.cold", 6}, {"permission_miss_causes.shared_grant", 1},
+            {"bypass_eligible_lookups", 2}}},
+        {"producer-consumer", "default", {
+            {"data_miss_causes.cold", 2}, {"data_miss_causes.coherence", 1},
+            {"permission_miss_causes.shared_grant", 1}}},
+        {"producer-consumer", "region-default", {
+            {"data_miss_causes.cold", 2}, {"data_miss_causes.coherence", 1},
+            {"permission_miss_causes.shared_grant", 1}}},
+        {"producer-consumer", "dual-default", {
+            {"data_miss_causes.cold", 2}, {"data_miss_causes.coherence", 1},
+            {"permission_miss_causes.shared_grant", 1}}},
+        {"producer-consumer", "software-default", {
+            {"data_miss_causes.cold", 2}, {"data_miss_causes.software", 1}}},
+        {"software-evict", "software-evict", {
+            {"data_miss_causes.cold", 3}, {"data_miss_causes.cache_replacement", 2}}},
+        {"dual-region-evict", "dual-small-e", {
+            {"data_miss_causes.cold", 5}, {"data_miss_causes.directory_replacement", 1},
+            {"owner_region_lookups", 2}}},
+        {"upgrade", "line-permission", {
+            {"data_miss_causes.cold", 3}, {"data_miss_causes.coherence", 1},
+            {"permission_miss_causes.shared_grant", 2}}},
+        {"upgrade", "region-permission", {
+            {"data_miss_causes.cold", 3}, {"data_miss_causes.coherence", 1},
+            {"permission_miss_causes.shared_grant", 1}, {"bypass_eligible_lookups", 1}}},
+        {"upgrade", "dual-permission", {
+            {"data_miss_causes.cold", 3}, {"data_miss_causes.coherence", 1},
+            {"permission_miss_causes.coherence", 1}, {"owner_region_lookups", 1}}},
+        {"silent-then-write", "line-silent-perm", {
+            {"data_miss_causes.cold", 4}, {"data_miss_causes.cache_replacement", 1}}},
+        {"silent-then-write", "region-silent-perm", {
+            {"data_miss_causes.cold", 4}, {"data_miss_causes.cache_replacement", 1}}},
+        {"silent-then-write", "dual-silent-perm", {
+            {"data_miss_causes.cold", 4}, {"data_miss_causes.cache_replacement", 1},
+            {"bypass_eligible_lookups", 1}, {"owner_region_lookups", 1}}},
+    };
+    for (const auto& test : cases) {
+        std::ifstream config_file(config_path(test.config));
+        std::ifstream trace_file(std::string("workloads/tests/") + test.trace + "-v1.trace");
+        CHECK(config_file.is_open() && trace_file.is_open());
+        const auto config = parse_config(config_file);
+        const auto result = replay(config, parse_trace(trace_file, config));
+        const std::string context = std::string(test.trace) + " on " + test.config;
+        std::map<std::string, std::uint64_t> expected;
+        for (const auto& row : test.rows) expected[row.path] = row.value;
+        std::size_t listed = 0;
+        const auto compare = [&](const std::string& path, std::uint64_t value, bool unlisted_zero) {
+            const auto found = expected.find(path);
+            if (found == expected.end() && !unlisted_zero) return;
+            const auto want = found == expected.end() ? 0 : found->second;
+            listed += found != expected.end();
+            check(value == want, context + " " + path + ": expected " + std::to_string(want) + ", got " +
+                  std::to_string(value));
+        };
+        CHECK(result.model_only_counters.has_value());
+        for (const auto& [path, value] : model_only_counter_values(*result.model_only_counters))
+            compare(path, value, true);
+        for (const auto& [path, value] : counter_values(result.counters)) compare(path, value, false);
+        check(listed == expected.size(), context + ": a listed row is not a result path");
+    }
+}
+
+// Every miss has exactly one cause, on every test trace and every run
+// configuration. Pairs the model rejects (an agent count the trace does not
+// fit, software-mode traces without handoffs, the negative tests) are skipped,
+// unless the metrics layer raised the error.
+void miss_cause_sums() {
+    const auto files = [](const std::string& directory, const std::string& suffix) {
+        std::vector<std::string> found;
+        DIR* dir = opendir(directory.c_str());
+        check(dir != nullptr, "cannot list " + directory);
+        while (const dirent* entry = readdir(dir)) {
+            const std::string name = entry->d_name;
+            if (name.size() > suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0)
+                found.push_back(directory + "/" + name);
+        }
+        closedir(dir);
+        std::sort(found.begin(), found.end());
+        return found;
+    };
+    std::vector<std::string> configs{"configs/default.yml"};
+    for (const auto* mode : {"line", "region", "dual", "software"}) {
+        const auto more = files(std::string("configs/") + mode, ".yml");
+        configs.insert(configs.end(), more.begin(), more.end());
+    }
+    std::size_t passed = 0, skipped = 0;
+    for (const auto& trace_path : files("workloads/tests", ".trace")) {
+        for (const auto& config_path : configs) {
+            std::ifstream config_file(config_path), trace_file(trace_path);
+            const auto config = parse_config(config_file);
+            const std::string context = trace_path + " on " + config_path;
+            ReplayResult result;
+            try {
+                result = replay(config, parse_trace(trace_file, config));
+            } catch (const std::exception& e) {
+                check(std::string(e.what()).find("metrics:") == std::string::npos, context + ": " + e.what());
+                ++skipped;
+                continue;
+            }
+            ++passed;
+            const auto& c = result.counters;
+            const auto& m = *result.model_only_counters;
+            const auto& data = m.data_miss_causes;
+            const auto& permission = m.permission_miss_causes;
+            const auto data_sum = data.cold + data.cache_replacement + data.coherence + data.false_invalidation +
+                                  data.directory_replacement + data.split_replacement + data.software;
+            const auto permission_sum = permission.shared_grant + permission.coherence + permission.collateral_downgrade +
+                                        permission.sharer_present + permission.region_sharer;
+            const bool software = config.mode == Mode::Software;
+            check(data_sum == c.cache_data_misses, context + ": data-miss causes");
+            check(permission_sum == c.cache_permission_misses, context + ": permission-miss causes");
+            check(software || data_sum + permission_sum == c.directory_demand_lookups, context + ": lookups");
+            // A removal or downgrade explains at most one later miss.
+            check(data.coherence + data.false_invalidation <= c.invalidated_lines.coherence &&
+                  data.false_invalidation <= c.false_invalidated_lines &&
+                  data.cache_replacement <= c.invalidated_lines.cache_replacement &&
+                  data.directory_replacement <= c.invalidated_lines.directory_replacement &&
+                  data.split_replacement <= c.invalidated_lines.split_replacement &&
+                  data.software <= result.v4_counters.invalidated_lines_software &&
+                  permission.coherence + permission.collateral_downgrade <= c.downgraded_lines &&
+                  permission.collateral_downgrade <= c.collateral_downgraded_lines,
+                  context + ": more misses than removals");
+            check(m.bypass_eligible_lookups <= c.directory_demand_lookups, context + ": bypass bound");
+            if (config.mode == Mode::Line || software) check(m.bypass_eligible_lookups == 0, context + ": bypass");
+            // A set dual presence bit is exact under notify, so the owner hits.
+            if (config.mode == Mode::Dual && config.clean_eviction == CleanEviction::Notify)
+                check(m.bypass_eligible_lookups == 0, context + ": dual bypass under notify");
+            // A shared grant gives every reader S; only region mode has region sharers.
+            if (config.read_grant == ReadGrant::Shared)
+                check(permission.sharer_present + permission.region_sharer == 0, context + ": shared-grant causes");
+            if (config.mode != Mode::Region) check(permission.region_sharer == 0, context + ": region sharers");
+            // A dual bypass-eligible lookup is an owner-region lookup with its bit set.
+            check(config.mode == Mode::Dual ? m.bypass_eligible_lookups <= m.owner_region_lookups
+                                            : m.owner_region_lookups == 0,
+                  context + ": owner-region lookups");
+        }
+    }
+    check(passed > 2000, "too few runs passed: " + std::to_string(passed) + ", skipped " + std::to_string(skipped));
+}
+
 int main(int argc, char** argv) {
     const std::vector<std::pair<std::string, std::function<void()>>> tests{
         {"scoreboard-history", scoreboard_accepts_history},
@@ -2022,7 +2243,8 @@ int main(int argc, char** argv) {
         {"widths", directed_widths}, {"transitions", directed_transitions},
         {"evictions", directed_evictions}, {"directory", directed_directory},
         {"pointers", directed_pointers}, {"eof", directed_eof}, {"sets-traces", sets_trace_replay},
-        {"option-traces", option_trace_replay}, {"software-traces", software_trace_replay}};
+        {"option-traces", option_trace_replay}, {"software-traces", software_trace_replay},
+        {"miss-cause-traces", miss_cause_trace_replay}, {"miss-cause-sums", miss_cause_sums}};
     unsigned ran = 0;
     for (const auto& test : tests) {
         if (argc == 2 && test.first != argv[1]) continue;

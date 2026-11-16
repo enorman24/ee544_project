@@ -521,6 +521,7 @@ StepResult CoherenceModel::apply(const TraceRecord& r, bool validate_state) {
                 const auto tx = request(r.agent, line,
                                         upgrade ? EventKind::Upgrade : writing ? EventKind::GetM : EventKind::GetS,
                                         Cause::Coherence, result);
+                const auto demand = result.events.size() - 1;
                 // Dual mode looks up both tables. A demand touches the entry it
                 // finds in each table, even a region entry that a line entry
                 // overrides; allocations touch their new entries.
@@ -533,6 +534,13 @@ StepResult CoherenceModel::apply(const TraceRecord& r, bool validate_state) {
                 if (region_found)
                     touch(state_.dual_region_replacement, config_.replacement, region_index,
                           static_cast<std::size_t>(config_.directory_region_ways));
+                if (line_found) result.events[demand].found_entry = state_.directory[line_index];
+                if (region_found) {
+                    const auto& region = state_.dual_regions[region_index];
+                    result.events[demand].found_region_owner = region.owner;
+                    result.events[demand].found_region_present =
+                        region.presence[static_cast<std::size_t>((line - region.base) / config_.line_bytes)];
+                }
                 // One operation is active at a time, so nothing can remove the
                 // requester's S copy, or its registration, before this Upgrade.
                 if (upgrade && (!line_found || state_.directory[line_index].state != DirectoryState::S ||

@@ -15,8 +15,9 @@ Cases:
   seed 0, with the same memory-timing seeds. handoff, bulk_shared, gemm and
   llm_decode replay on default.yml, the small-capacity line-pressure.yml,
   region-default.yml and region-evict.yml, and dual-default.yml,
-  dual-small-l.yml and dual-small-e.yml. sparse_gather, flag_queue and read_shared
-  replay on default.yml, region-default.yml and dual-default.yml. The random stress
+  dual-small-l.yml and dual-small-e.yml. sparse_gather, flag_queue and read_shared,
+  and partitioned_reuse, llm_serve_paged, agentic_colocate, taskq_steal and
+  embed_zipf, replay on default.yml, region-default.yml and dual-default.yml. The random stress
   test replays on line-evict.yml, region-evict.yml, region-one-slot.yml,
   dual-small-l.yml, dual-small-e.yml and dual-one-slot.yml, and on
   line-evict-exclusive.yml, region-evict-exclusive.yml and
@@ -78,7 +79,7 @@ Cases:
   forward/permission twins, at one seed; the random preset, generated at 16 and
   5 agents from line-sets-a4.yml's forward/permission twin, on such twins of
   the three *-sets-a4.yml configs at 16 agents and of dual-sets-a4.yml at 5, at
-  one seed; and pkg_check on default.yml's twin. 850 cases in all.
+  one seed; and pkg_check on default.yml's twin. 955 cases in all.
 
 Every result is diagnostics_v4. Hand values are checked by counter name: the 28
 diagnostics_v3 counters of each tuple below, and for four directed traces and
@@ -687,6 +688,13 @@ PRESET_RUNS = {
     "flag_queue-tiny": SPARSE_CONFIGS,
     "read_shared-tiny": SPARSE_CONFIGS,
     "random-tiny": RANDOM_CONFIGS,
+    # Patterns sized so coherence, not cache capacity, causes the misses: one
+    # config per mode, like the sparse ones.
+    "partitioned_reuse-tiny": SPARSE_CONFIGS,
+    "llm_serve_paged-tiny": SPARSE_CONFIGS,
+    "agentic_colocate-tiny": SPARSE_CONFIGS,
+    "taskq_steal-tiny": SPARSE_CONFIGS,
+    "embed_zipf-tiny": SPARSE_CONFIGS,
 }
 
 # Tiers. full is every case above. core (about 80 cases) is for checking a change

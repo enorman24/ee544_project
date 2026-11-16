@@ -56,6 +56,12 @@ OPCODES = [
 LINKS = ["cache_to_directory", "directory_to_cache", "cache_to_cache", "directory_to_memory",
          "memory_to_directory"]
 TRAFFIC_COUNTS = ["messages", "control_bytes", "payload_bytes", "logical_bytes"]
+# The model_only_counters object, which RTL results do not have.
+MODEL_ONLY_COUNTERS = ["data_miss_causes", "permission_miss_causes", "bypass_eligible_lookups",
+                       "owner_region_lookups"]
+DATA_MISS_CAUSES = ["cold", "cache_replacement", "coherence", "false_invalidation", "directory_replacement",
+                    "split_replacement", "software"]
+PERMISSION_MISS_CAUSES = ["shared_grant", "coherence", "collateral_downgrade", "sharer_present", "region_sharer"]
 RESULT_FIELDS = {
     "schema_version": 1, "status": "success", "backend": "model",
     "measurement_scope": "diagnostics_v4",
@@ -117,9 +123,25 @@ def check_traffic(counters):
                              "control, payload and logical bytes")
 
 
+def check_model_only(model_only, counters):
+    if not isinstance(model_only, dict) or list(model_only) != MODEL_ONLY_COUNTERS:
+        raise RunFailure("result", "model_only_counters: unexpected fields")
+    for key, causes, total in (("data_miss_causes", DATA_MISS_CAUSES, "cache_data_misses"),
+                               ("permission_miss_causes", PERMISSION_MISS_CAUSES, "cache_permission_misses")):
+        value = model_only[key]
+        if not isinstance(value, dict) or list(value) != causes or not all(map(count, value.values())):
+            raise RunFailure("result", f"model_only_counters.{key}: expected integer counts by cause")
+        if sum(value.values()) != counters[total]:
+            raise RunFailure("result", f"model_only_counters.{key}: causes do not sum to counters.{total}")
+    for key in ("bypass_eligible_lookups", "owner_region_lookups"):
+        if not count(model_only[key]):
+            raise RunFailure("result", f"model_only_counters.{key}: expected a nonnegative integer")
+
+
 def check_result(result):
     """Check that the JSON fields match the C++ result format."""
-    expected_keys = set(RESULT_FIELDS) | {"mode", "completed_records", "configuration", "counters"}
+    expected_keys = set(RESULT_FIELDS) | {"mode", "completed_records", "configuration", "counters",
+                                          "model_only_counters"}
     if not isinstance(result, dict) or set(result) != expected_keys:
         raise RunFailure("result", "unexpected result fields")
     for key, value in RESULT_FIELDS.items():
@@ -152,6 +174,7 @@ def check_result(result):
                 raise RunFailure("result", f"counters.{key}: expected integer counts by cause")
         elif not count(value):
             raise RunFailure("result", f"counters.{key}: expected a nonnegative integer")
+    check_model_only(result["model_only_counters"], counters)
 
 
 def capture(run_dir, name, source):

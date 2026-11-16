@@ -1,0 +1,20 @@
+# Needs configs/workloads/workloads-small.yml (1 MiB, 64 cache lines, 4-line regions).
+# 4 sequences of 4 to 12 one-line tokens in 4-line blocks from a 16-block pool
+# (one block per region when aligned): the accelerator's per-step KV reread
+# fits its cache. A quarter of new sequences run on the CPU, a sequence
+# migrates every 8 steps, and 1 weight line streams per step.
+pattern: llm_serve_paged
+max_records: 1000000
+buffer_align: 4096
+block_lines: 4
+pool_blocks: 16
+sequences: 4
+min_tokens: 4
+max_tokens: 12
+steps: 300
+cpu_percent: 25
+migrate_every: 8
+weight_lines: 64
+weight_lines_per_step: 1
+structure_handoffs: 1
+access_bytes: 8

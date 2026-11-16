@@ -26,6 +26,9 @@ them are implemented.
 
 - [Tasks](tasks.md): current state, open decisions, and the running log.
 - [Proposal](proposal.md): project scope, deliverables, and timeline.
+- [Improvements](../IMPROVEMENTS.md): the ranked list of future work, with
+  Elliot's choices and the phases.
+- [Results](../results/README.md): curated results and their findings.
 
 **History: not current truth**
 
@@ -42,6 +45,8 @@ them are implemented.
 | Subsystem detail, tool use, known quirks | The README beside the code |
 | Current state, open questions, everything agents did | [Tasks](tasks.md), then the [task log](task-log/) |
 | A plan spanning sessions | One file in [plans/](plans/), linked from Now |
+| Future work, ranked, and which items Elliot chose | [IMPROVEMENTS.md](../IMPROVEMENTS.md) |
+| Curated results and what they show | [results/README.md](../results/README.md) |
 | Handoffs and temporary notes | [Tasks](tasks.md) or the session scratchpad |
 
 ## Change these together
@@ -55,6 +60,7 @@ Change an interface in its owner first, then in everything that follows it.
 | Protocol transition | [protocol.md](protocol.md) | [coherence_model.cc](../model/src/coherence_model.cc), [invariants.cc](../model/src/invariants.cc), [directory](../rtl/directory/dgc_line_dir.sv), [cache](../rtl/cache/dgc_line_cache.sv), [SVA](../tb/assertions/README.md), [test traces](../workloads/tests/README.md) |
 | Channel message | [dgc_pkg.sv](../rtl/common/dgc_pkg.sv), [0003](decisions/0003-line-rtl-interface.md) | [directory](../rtl/directory/dgc_line_dir.sv), [cache](../rtl/cache/dgc_line_cache.sv), [top](../rtl/common/dgc_line_top.sv), [memory](../tb/agents/dgc_tb_mem.sv), [SVA](../tb/assertions/README.md), [line_trace_tb.sv](../tb/sim/line_trace/line_trace_tb.sv), [pkg_check_tb.sv](../tb/sim/pkg_check/pkg_check_tb.sv) |
 | Counter | [metrics.md](metrics.md) | [metrics.hpp](../model/include/dgc/metrics.hpp), [metrics.cc](../model/src/metrics.cc), [result.cc](../model/src/result.cc), [dgc_line_counters.sv](../rtl/common/dgc_line_counters.sv), [dgc_dpi.cc](../tb/dpi/dgc_dpi.cc), [line_trace_tb.sv](../tb/sim/line_trace/line_trace_tb.sv), [dpi_check_tb.sv](../tb/sim/dpi_check/dpi_check_tb.sv), [run_model.py](../scripts/run_model.py) |
+| Model-only counter | [metrics.md](metrics.md#model-only-counters) | [metrics.hpp](../model/include/dgc/metrics.hpp), [metrics.cc](../model/src/metrics.cc), [replay.cc](../model/src/replay.cc), [result.cc](../model/src/result.cc), [run_model.py](../scripts/run_model.py), [test_model_runner.py](../scripts/test_model_runner.py), [compare_modes.py](../scripts/compare_modes.py), and any `Event` field it reads (such as `found_entry`, `found_region_owner`, `found_region_present`) in [coherence_model.hpp](../model/include/dgc/coherence_model.hpp) and where [coherence_model.cc](../model/src/coherence_model.cc) sets it; never the DPI or RTL |
 | DPI API | [dgc_dpi.hpp](../tb/dpi/dgc_dpi.hpp) | [dgc_dpi.cc](../tb/dpi/dgc_dpi.cc), [dgc_dpi_pkg.sv](../tb/dpi/dgc_dpi_pkg.sv), [dgc_dpi_test.cc](../tb/dpi/dgc_dpi_test.cc), [line_trace_tb.sv](../tb/sim/line_trace/line_trace_tb.sv), [dpi_check_tb.sv](../tb/sim/dpi_check/dpi_check_tb.sv), [pkg_check_tb.sv](../tb/sim/pkg_check/pkg_check_tb.sv) |
 | Result JSON | [metrics.md](metrics.md#model-result-format-v1) | [result.hpp](../model/include/dgc/result.hpp), [result.cc](../model/src/result.cc), [run_model.py](../scripts/run_model.py), [test_model_runner.py](../scripts/test_model_runner.py) |
 

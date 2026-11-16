@@ -1,0 +1,16 @@
+# Region-mode S grants with read_grant: exclusive. Use
+# configs/region/region-evict-exclusive.yml (2 cache slots per agent, 2 region
+# entries). Region 0x1000 has lines A 0x1000, B 0x1040, C 0x1080, D 0x10c0;
+# region 0x1100 has E 0x1100 and F 0x1140. Covers a GetS that finds an S
+# entry without the requester in its mask, and an S grant with no other agent
+# registered (shared_grant under the exclusive grant).
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 1 READ 0x1040 8 0x0 -
+2 1 READ 0x1100 8 0x0 -
+3 1 READ 0x1140 8 0x0 -
+4 0 READ 0x1080 8 0x0 -
+5 1 READ 0x10c0 8 0x0 -
+6 0 WRITE 0x1080 8 0x3333333333333333 -

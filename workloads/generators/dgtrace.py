@@ -62,10 +62,12 @@ class Layout:
         self.next = 0
         self.buffers = {}
 
-    def alloc(self, name, size):
+    def alloc(self, name, size, shift=0):
+        """Place `size` bytes `shift` bytes past the next aligned boundary. A seeded
+        shift of whole lines moves a buffer relative to region boundaries."""
         if name in self.buffers:
             raise GenerationError(f"duplicate buffer {name}")
-        base = -(-self.next // self.align) * self.align
+        base = -(-self.next // self.align) * self.align + shift
         if size <= 0 or base + size > self.memory_bytes:
             raise GenerationError(
                 f"buffer {name} ({size} B at 0x{base:x}) does not fit memory_bytes "
@@ -73,6 +75,13 @@ class Layout:
         self.buffers[name] = {"base": base, "bytes": size}
         self.next = base + size
         return base
+
+    def packed_shift(self, first_shift):
+        """Shift that starts the next buffer, past the next aligned boundary, at the
+        offset where the last buffer ended (`first_shift` for the first buffer). Such
+        buffers cover the directory sets as evenly as one packed allocation would, yet
+        no two share an aligned block, so none share a region."""
+        return self.next % self.align if self.buffers else first_shift
 
 
 class TraceBuilder:
@@ -164,6 +173,25 @@ class TraceBuilder:
         if writer is not None and writer != agent and \
                 self.synced.get((agent, line)) != self.write_gen[line]:
             self.handoff(writer, agent, line, self.line_bytes)
+
+    def acquire_range(self, agent, addr, nbytes):
+        """Structure-scope `acquire`: before `agent` uses a structure (a buffer or a
+        queue) at [addr, addr + nbytes), every other agent that wrote a line of it
+        that `agent` has not seen hands over the whole range, as software that
+        flushes and invalidates a whole structure at each lock handoff would.
+
+        Rule 2 holds if every touch of the structure follows an acquire_range of it:
+        an agent's writes there are then published to the next agent that acquires
+        it, before that agent can hand anything back.
+        """
+        writers = set()
+        for line in range(addr, addr + nbytes, self.line_bytes):
+            writer = self.last_writer.get(line)
+            if writer is not None and writer != agent and \
+                    self.synced.get((agent, line)) != self.write_gen[line]:
+                writers.add(writer)
+        for writer in sorted(writers):
+            self.handoff(writer, agent, addr, nbytes)
 
     # -- shadow memory ---------------------------------------------------
     def peek(self, addr, size):

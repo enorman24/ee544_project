@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""Plot a mode comparison's summary.csv (`make plots`).
+
+Reads results/<experiment>/summary.csv, written by compare_modes.py, and writes one
+figure per question into results/<experiment>/plots/ (or --out). Columns are looked up
+by name, so a summary.csv that lacks one fails with the column's name. Per-seed spread
+comes from the summary's own min and max columns; raw.csv is not read.
+"""
+
+import argparse
+import csv
+from pathlib import Path
+import re
+import sys
+
+import matplotlib
+
+matplotlib.use("Agg")  # files only; no display needed
+import matplotlib.pyplot as plt  # noqa: E402
+from matplotlib.lines import Line2D  # noqa: E402
+from matplotlib.patches import Patch  # noqa: E402
+
+DIRECTORY_MODES = ("line", "region", "dual")
+# Okabe-Ito colors (distinguishable with common color blindness); the markers keep
+# the modes apart in grayscale too. One style per mode in every figure.
+MODE_STYLE = {
+    "line": {"color": "#0072B2", "marker": "o"},
+    "region": {"color": "#E69F00", "marker": "s"},
+    "dual": {"color": "#009E73", "marker": "^"},
+    "software": {"color": "#555555", "marker": "x"},
+}
+# Paul Tol's muted palette, for miss causes (a different set from the modes' colors).
+CAUSE_COLORS = ["#332288", "#88CCEE", "#44AA99", "#117733", "#999933", "#DDCC77",
+                "#CC6677", "#882255", "#AA4499"]
+CAUSE_COLUMN = re.compile(r"^(data|permission)_miss_causes\.(\w+)_per_1k_median$")
+LABEL = "Synthetic workloads, model only; not application executions."
+PANEL_COLUMNS = 3
+
+
+def read_summary(path):
+    """Return summary.csv's rows as dicts; numeric text stays text until number() reads it."""
+    with open(path, newline="") as handle:
+        reader = csv.DictReader(handle)
+        rows = list(reader)
+        columns = reader.fieldnames or []
+    required = ["workload", "mode", "read_grant", "budget", "budget_factor", "tracking_bits",
+                "smallest_sufficient_budget"]
+    for stat in ("median", "min", "max"):
+        required.append(f"coherence_caused_misses_per_1k_{stat}")
+        required.append(f"bypass_eligible_share_{stat}")
+    missing = [name for name in required if name not in columns]
+    if missing:
+        raise ValueError(f"{path} lacks column(s): {', '.join(missing)}")
+    if not any(CAUSE_COLUMN.match(name) for name in columns):
+        raise ValueError(f"{path} has no data_miss_causes.<cause>_per_1k_median or "
+                         "permission_miss_causes.<cause>_per_1k_median column")
+    if not rows:
+        raise ValueError(f"{path} has no rows")
+    return rows, columns
+
+
+def number(row, column):
+    return float(row[column]) if row[column] != "" else None
+
+
+def choose_read_grant(rows, requested):
+    grants = sorted({row["read_grant"] for row in rows if row["mode"] != "software"})
+    if requested is None and len(grants) == 1:
+        return grants[0]
+    if requested not in grants:
+        raise ValueError(f"choose one read grant with --read-grant: {', '.join(grants)}")
+    return requested
+
+
+def budget_label(factor):
+    return f"{factor:g}x"
+
+
+def panel_grid(workloads, panel_width=4.6, panel_height=3.4):
+    columns = min(PANEL_COLUMNS, len(workloads))
+    rows = -(-len(workloads) // columns)
+    fig, axes = plt.subplots(rows, columns, figsize=(panel_width * columns, panel_height * rows + 1.8),
+                             squeeze=False)
+    flat = list(axes.flat)
+    for unused in flat[len(workloads):]:
+        unused.set_visible(False)
+    return fig, flat
+
+
+def finish(fig, title, directory, name, formats, bottom=0.12):
+    """Save the figure; `bottom` is the fraction of its height kept free for the legend and notes."""
+    fig.suptitle(f"{title}\n{LABEL}", fontsize=12)
+    fig.tight_layout(rect=(0, bottom, 1, 0.95))
+    for suffix in formats:
+        fig.savefig(directory / f"{name}.{suffix}", dpi=150)
+    plt.close(fig)
+
+
+def mode_legend(fig, modes, extra=()):
+    handles = [Line2D([], [], color=MODE_STYLE[m]["color"], marker=MODE_STYLE[m]["marker"], label=m)
+               for m in modes]
+    fig.legend(handles=handles + list(extra), loc="lower center", ncol=len(modes) + len(extra),
+               frameon=False, bbox_to_anchor=(0.5, 0.035))
+
+
+def plot_misses_vs_budget(rows, workloads, grant, directory, formats):
+    fig, axes = panel_grid(workloads)
+    for ax, workload in zip(axes, workloads):
+        for mode in DIRECTORY_MODES:
+            points = sorted((number(r, "budget_factor"), r) for r in rows
+                            if r["workload"] == workload and r["mode"] == mode and r["read_grant"] == grant)
+            if not points:
+                continue
+            factors = [factor for factor, _ in points]
+            style = MODE_STYLE[mode]
+            ax.fill_between(factors, [number(r, "coherence_caused_misses_per_1k_min") for _, r in points],
+                            [number(r, "coherence_caused_misses_per_1k_max") for _, r in points],
+                            color=style["color"], alpha=0.2, linewidth=0)
+            ax.plot(factors, [number(r, "coherence_caused_misses_per_1k_median") for _, r in points],
+                    color=style["color"], marker=style["marker"], markersize=5)
+        software = [r for r in rows if r["workload"] == workload and r["mode"] == "software"]
+        if software:
+            ax.axhline(number(software[0], "coherence_caused_misses_per_1k_median"),
+                       color=MODE_STYLE["software"]["color"], linestyle="--")
+        ax.set_xscale("log", base=2)
+        ax.invert_xaxis()  # large budgets on the left, as in the tables
+        factors = sorted({number(r, "budget_factor") for r in rows if r["budget_factor"] != ""})
+        ax.set_xticks(factors, [budget_label(f) for f in factors])
+        ax.minorticks_off()
+        ax.set_title(workload, fontsize=10)
+        ax.set_xlabel("budget (multiple of the workload's reference budget)", fontsize=8)
+        ax.set_ylabel("coherence-caused misses\nper 1,000 records", fontsize=8)
+        ax.set_ylim(bottom=0)
+        ax.grid(alpha=0.3)
+    mode_legend(fig, DIRECTORY_MODES + ("software",))
+    fig.text(0.5, 0.012, "Lines: median over seeds; bands: min to max over seeds; "
+             "dashed: software mode (no directory, no budget).", ha="center", fontsize=8)
+    finish(fig, "Coherence-caused misses vs. directory budget", directory,
+           "misses-vs-budget", formats)
+
+
+def plot_smallest_sufficient(rows, workloads, grant, directory, formats):
+    fig, ax = plt.subplots(figsize=(8, 0.55 * len(workloads) + 2.4))
+    offsets = {"line": -0.2, "region": 0.0, "dual": 0.2}
+    unanswered = []
+    for index, workload in enumerate(workloads):
+        for mode in DIRECTORY_MODES:
+            sweep = [r for r in rows if r["workload"] == workload and r["mode"] == mode
+                     and r["read_grant"] == grant]
+            label = sweep[0]["smallest_sufficient_budget"] if sweep else ""
+            if label == "":
+                unanswered.append(f"{workload} {mode}")
+                continue
+            factor = next(number(r, "budget_factor") for r in sweep if r["budget"] == label)
+            style = MODE_STYLE[mode]
+            ax.plot(factor, index + offsets[mode], linestyle="", color=style["color"],
+                    marker=style["marker"], markersize=8)
+    ax.set_xscale("log", base=2)
+    ax.invert_xaxis()
+    factors = sorted({number(r, "budget_factor") for r in rows if r["budget_factor"] != ""})
+    ax.set_xticks(factors, [budget_label(f) for f in factors])
+    ax.minorticks_off()
+    ax.set_yticks(range(len(workloads)), workloads, fontsize=9)
+    ax.invert_yaxis()
+    ax.set_xlabel("smallest sufficient budget (multiple of the workload's reference budget)")
+    ax.grid(alpha=0.3)
+    mode_legend(fig, DIRECTORY_MODES)
+    note = ("Sufficient: coherence-caused misses within the experiment's threshold of the "
+            "largest budget's, for every larger budget too.")
+    if unanswered:
+        note += f"\nNo answer (runs missing): {', '.join(unanswered)}."
+    fig.text(0.5, 0.012, note, ha="center", fontsize=7)
+    finish(fig, "Smallest sufficient budget", directory, "smallest-sufficient-budget", formats)
+
+
+def cause_columns(columns):
+    """(column, label, kind) for every miss cause in the summary, data causes first."""
+    causes = []
+    for name in columns:
+        match = CAUSE_COLUMN.match(name)
+        if match:
+            causes.append((name, f"{match.group(1)}: {match.group(2).replace('_', ' ')}", match.group(1)))
+    return sorted(causes, key=lambda cause: cause[2] != "data")
+
+
+def plot_miss_causes(rows, columns, workloads, grant, budget_factor, directory, formats):
+    chosen = [r for r in rows if r["mode"] == "software"
+              or (r["read_grant"] == grant and r["budget_factor"] != ""
+                  and number(r, "budget_factor") == budget_factor)]
+    if not any(r["mode"] != "software" for r in chosen):
+        factors = sorted({number(r, "budget_factor") for r in rows if r["budget_factor"] != ""})
+        raise ValueError(f"no budget {budget_factor:g}; the summary has {', '.join(f'{f:g}' for f in factors)}")
+    # A cause that is zero everywhere would only clutter the legend.
+    causes = [c for c in cause_columns(columns)
+              if any(number(r, c[0]) for r in chosen if r[c[0]] != "")]
+    fig, axes = panel_grid(workloads)
+    modes = DIRECTORY_MODES + ("software",)
+    for ax, workload in zip(axes, workloads):
+        totals = [0.0]
+        for position, mode in enumerate(modes):
+            row = next((r for r in chosen if r["workload"] == workload and r["mode"] == mode), None)
+            if row is None:
+                continue
+            bottom = 0.0
+            for index, (column, _, kind) in enumerate(causes):
+                value = number(row, column) or 0.0
+                ax.bar(position, value, bottom=bottom, color=CAUSE_COLORS[index % len(CAUSE_COLORS)],
+                       hatch="//" if kind == "permission" else None, edgecolor="white", linewidth=0.5)
+                bottom += value
+            totals.append(bottom)
+        ax.set_ylim(0, 1.05 * max(totals))  # stacked bars do not always autoscale
+        ax.set_xticks(range(len(modes)), modes, fontsize=8)
+        ax.set_title(workload, fontsize=10)
+        ax.set_ylabel("misses per 1,000 records", fontsize=8)
+        ax.grid(axis="y", alpha=0.3)
+    handles = [Patch(facecolor=CAUSE_COLORS[i % len(CAUSE_COLORS)], edgecolor="white",
+                     hatch="//" if kind == "permission" else None, label=label)
+               for i, (_, label, kind) in enumerate(causes)]
+    fig.legend(handles=handles, loc="lower center", ncol=min(4, len(handles)), frameon=False, fontsize=8,
+               bbox_to_anchor=(0.5, 0.03))
+    fig.text(0.5, 0.008, "Solid: data misses (line absent). Hatched: permission misses (line present, "
+             "wrong state). Cold and cache-replacement misses are not coherence-caused.",
+             ha="center", fontsize=7)
+    finish(fig, f"Miss causes at budget {budget_label(budget_factor)}", directory,
+           "miss-causes", formats, bottom=0.17)
+
+
+def plot_bypass_share(rows, workloads, grant, directory, formats):
+    largest = max(number(r, "budget_factor") for r in rows if r["budget_factor"] != "")
+    fig, ax = plt.subplots(figsize=(max(7, 1.1 * len(workloads) + 2), 5))
+    modes = ("region", "dual")
+    width = 0.38
+    for shift, mode in zip((-width / 2, width / 2), modes):
+        for index, workload in enumerate(workloads):
+            row = next((r for r in rows if r["workload"] == workload and r["mode"] == mode
+                        and r["read_grant"] == grant and r["budget_factor"] != ""
+                        and number(r, "budget_factor") == largest), None)
+            if row is None:
+                continue
+            median = 100 * number(row, "bypass_eligible_share_median")
+            low = 100 * number(row, "bypass_eligible_share_min")
+            high = 100 * number(row, "bypass_eligible_share_max")
+            ax.bar(index + shift, median, width, color=MODE_STYLE[mode]["color"],
+                   yerr=[[median - low], [high - median]], capsize=3)
+    ax.set_xticks(range(len(workloads)), workloads, rotation=30, ha="right", fontsize=8)
+    ax.set_ylabel("bypass-eligible share of demand lookups (%)")
+    ax.set_ylim(0, 100)
+    ax.grid(axis="y", alpha=0.3)
+    fig.legend(handles=[Patch(color=MODE_STYLE[m]["color"], label=m) for m in modes],
+               loc="lower center", ncol=2, frameon=False, bbox_to_anchor=(0.5, 0.035))
+    fig.text(0.5, 0.012, "An upper bound on the lookups a region permission buffer could skip, "
+             "not lookups saved. Bars: median over seeds; whiskers: min to max.",
+             ha="center", fontsize=7)
+    finish(fig, f"Bypass-eligible share at the largest budget ({budget_label(largest)})",
+           directory, "bypass-eligible-share", formats)
+
+
+def plot_tracking_bits(rows, workloads, grant, directory, formats):
+    factors = sorted({number(r, "budget_factor") for r in rows if r["budget_factor"] != ""}, reverse=True)
+    fig, axes = panel_grid(workloads)
+    width = 0.27
+    for ax, workload in zip(axes, workloads):
+        for shift, mode in zip((-width, 0, width), DIRECTORY_MODES):
+            for position, factor in enumerate(factors):
+                row = next((r for r in rows if r["workload"] == workload and r["mode"] == mode
+                            and r["read_grant"] == grant and r["budget_factor"] != ""
+                            and number(r, "budget_factor") == factor), None)
+                if row is not None:
+                    ax.bar(position + shift, number(row, "tracking_bits"), width,
+                           color=MODE_STYLE[mode]["color"])
+        ax.set_xticks(range(len(factors)), [budget_label(f) for f in factors], fontsize=8)
+        ax.set_title(workload, fontsize=10)
+        ax.set_xlabel("budget", fontsize=8)
+        ax.set_ylabel("tracking bits", fontsize=8)
+        ax.grid(axis="y", alpha=0.3)
+    mode_legend(fig, DIRECTORY_MODES)
+    fig.text(0.5, 0.012, "Provisioned storage of the active directory tables; similar bars "
+             "within a budget mean the modes are compared at equal storage.", ha="center", fontsize=8)
+    finish(fig, "Tracking bits by mode and budget", directory, "tracking-bits", formats)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("results", type=Path, help="results/<experiment> folder holding summary.csv")
+    parser.add_argument("--out", type=Path, help="figure folder (default: <results>/plots)")
+    parser.add_argument("--read-grant", help="read grant to plot; needed when the summary has several")
+    parser.add_argument("--miss-budget", type=float, default=1.0,
+                        help="budget factor for the miss-cause figure (default 1)")
+    parser.add_argument("--svg", action="store_true", help="also write SVG files")
+    args = parser.parse_args()
+    out = args.out or args.results / "plots"
+    formats = ("png", "svg") if args.svg else ("png",)
+    try:
+        rows, columns = read_summary(args.results / "summary.csv")
+        grant = choose_read_grant(rows, args.read_grant)
+        workloads = list(dict.fromkeys(r["workload"] for r in rows))
+        out.mkdir(parents=True, exist_ok=True)
+        plot_misses_vs_budget(rows, workloads, grant, out, formats)
+        plot_smallest_sufficient(rows, workloads, grant, out, formats)
+        plot_miss_causes(rows, columns, workloads, grant, args.miss_budget, out, formats)
+        plot_bypass_share(rows, workloads, grant, out, formats)
+        plot_tracking_bits(rows, workloads, grant, out, formats)
+    except (OSError, ValueError) as error:
+        sys.exit(f"plot_results.py: {error}")
+    print(f"wrote figures to {out}")
+
+
+if __name__ == "__main__":
+    main()

@@ -78,6 +78,13 @@ absent) on every model-resident or store-touched line. Mismatches throw
 
 [metrics.hpp](dgc/metrics.hpp): `Metrics` accumulates the shared line/region
 `Counters` from completed `StepResult`s; each field has one increment source.
+It also keeps the model-only counters: each agent's latest change to every line
+it has held, which gives each miss its cause (an S fill is classified at its
+GetS from `found_entry` and the read grant), and the demand lookups whose
+`found_entry`, `found_region_owner` and `found_region_present` show the
+requester already had region permission that the lookup would not change,
+and the dual lookups that find the requester's own region entry.
+These stay out of `counter_values`, so the DPI never compares them.
 [replay.hpp](dgc/replay.hpp): `replay` validates configuration, mode, and the
 whole record vector before running a fresh core, scoreboard, and collector; it
 returns counters, completed count, and final snapshot only if every record

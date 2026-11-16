@@ -152,10 +152,89 @@ class BudgetTest(unittest.TestCase):
             cm.largest_table(26, 6, 4, 100)
 
 
+class BudgetRuleTest(unittest.TestCase):
+    """L = factor * all agents' cached lines, rounded down to whole line-table sets."""
+
+    def test_two_equal_agents_keep_the_old_capacities(self):
+        # The old rule was L = old factor * cpu_cache_lines with factors 2 and 1; the new
+        # factors 1 and 0.5 give the same L, and so the same budget and E.
+        for base, old_full in ((SMALL, 128), (DEFAULT, 16)):
+            self.assertEqual(cm.budget_line_entries(base, 1), old_full)
+            self.assertEqual(cm.budget_line_entries(base, 0.5), old_full // 2)
+        # test_plan_example's capacities at L = 128.
+        for mode, line, region in (("region", None, 136), ("dual", 64, 66)):
+            _, config = cm.budget_capacities(SMALL, mode, cm.budget_line_entries(SMALL, 1))
+            if line:
+                self.assertEqual(config["directory_line_entries"], line)
+            self.assertEqual(config["directory_region_entries"], region)
+
+    def five_agents(self, **override):
+        # 4 CPUs with 8-line caches and 1 accelerator with 32: 4 * 8 + 32 = 64 cached lines.
+        return dict(DEFAULT, agent_count=5, cpu_agents=4, cpu_cache_lines=8, accel_cache_lines=32,
+                    **override)
+
+    def test_five_unequal_agents_fully_associative_by_hand(self):
+        base = self.five_agents()
+        self.assertEqual(cm.cached_lines(base), 64)
+        # Factor 1: L = 64. A line slot is 1 + 26 + 2 + 5 = 34 bits, so the budget is 2176.
+        # Region slot 1 + 24 + 2 + 5 = 32: 2176 / 32 = 68 entries. Dual halves of 1088:
+        # 1088 / 34 = 32 line entries; dual region slot 1 + 24 + p(5) = 3 + 4 = 32, so 34.
+        line_entries = cm.budget_line_entries(base, 1)
+        self.assertEqual(line_entries, 64)
+        expected = {"line": (2176, 64, None), "region": (2176, None, 68), "dual": (2176, 32, 34)}
+        for mode, (bits, line, region) in expected.items():
+            with self.subTest(mode=mode):
+                budget, config = cm.budget_capacities(base, mode, line_entries)
+                self.assertEqual(budget, bits)
+                if line:
+                    self.assertEqual(config["directory_line_entries"], line)
+                if region:
+                    self.assertEqual(config["directory_region_entries"], region)
+                self.assertEqual(cm.tracking_bits(config), 2176)
+
+    def test_five_unequal_agents_set_associative_by_hand(self):
+        # 16 and 8 entries in 4 ways: both tables set-associative, so they keep 4 ways.
+        base = self.five_agents(directory_line_ways=4, directory_region_entries=8,
+                                directory_region_ways=4)
+        # Factor 0.25: L = 16 in 4 sets, tag 26 - 2 = 24, slot 1 + 24 + 2 + 5 = 32: budget 512.
+        line_entries = cm.budget_line_entries(base, 0.25)
+        self.assertEqual(line_entries, 16)
+        # Region, 4 ways: bits(S) = 4S * (32 - floor(log2 S)); S = 4 costs 480, S = 5 costs 600.
+        budget, config = cm.budget_capacities(base, "region", line_entries)
+        self.assertEqual((budget, config["directory_region_entries"], cm.tracking_bits(config)),
+                         (512, 16, 480))
+        # Dual halves of 256. Line: S = 1 costs 4 * 34 = 136, S = 2 costs 8 * 33 = 264.
+        # Region slot 1 + 24 - floor(log2 S) + 3 + 4: S = 2 costs 8 * 31 = 248, S = 3 costs 372.
+        _, config = cm.budget_capacities(base, "dual", line_entries)
+        self.assertEqual((config["directory_line_entries"], config["directory_region_entries"],
+                          cm.tracking_bits(config)), (4, 8, 136 + 248))
+
+    def test_fractional_factors_round_down_to_whole_sets(self):
+        self.assertEqual([cm.budget_line_entries(SMALL, f) for f in (2, 0.25, 0.125, 0.3)],
+                         [256, 32, 16, 38])  # 0.3 * 128 = 38.4
+        four_way = dict(SMALL, directory_line_ways=4)
+        self.assertEqual(cm.budget_line_entries(four_way, 0.3), 36)  # 9.6 sets of 4
+        # Exact decimal arithmetic: in floating point 0.29 * 100 is 28.999999999999996.
+        hundred = dict(DEFAULT, cpu_cache_lines=50, accel_cache_lines=50, cache_ways=50)
+        self.assertEqual(cm.budget_line_entries(hundred, 0.29), 29)
+
+    def test_budget_too_small(self):
+        with self.assertRaises(ValueError):
+            cm.budget_line_entries(DEFAULT, 0.05)  # 0.8 line entries
+        with self.assertRaises(ValueError):
+            cm.budget_line_entries(dict(DEFAULT, directory_line_ways=4), 0.2)  # 3.2: under one set
+        # Four agents, 48 cached lines, 4-way tables: at 0.125, L = 4 (one set) costs 132 bits,
+        # and dual's half, 66, holds no 4-way set. The whole experiment stops.
+        base = cm.read_flat_config(ROOT / "configs/line/line-sets-a4.yml")
+        experiment = ExpansionTest.experiment(self, budgets={"tiny": 0.125})
+        with self.assertRaisesRegex(ValueError, "budget tiny in dual mode"):
+            cm.expand(experiment, base)
+
+
 class ExpansionTest(unittest.TestCase):
     def experiment(self, **override):
         return {"workloads": ["handoff-tiny", "gemm-tiny"], "seeds": [1, 2], "modes": list(cm.MODES),
-                "read_grants": ["exclusive", "shared"], "budgets": {"full": 2, "half": 1},
+                "read_grants": ["exclusive", "shared"], "budgets": {"full": 1, "half": 0.5},
                 "full_check_every": 1000, "base_config": "configs/default.yml"} | override
 
     def test_run_count_order_and_fields(self):
@@ -202,14 +281,39 @@ class ExpansionTest(unittest.TestCase):
         full = cm.load_experiment(ROOT / "configs/experiments/mode-compare.yml")
         self.assertEqual(len(cm.expand(full, SMALL)), 324)
 
+    def test_new_experiment_files_load(self):
+        # 9 workloads x 3 seeds x (5 budgets x 3 directory modes + 1 software run).
+        for name, runs in (("workloads-v2", 9 * 3 * 16), ("agents4-tiny", 5 * 3 * 13)):
+            with self.subTest(name):
+                experiment = cm.load_experiment(ROOT / f"configs/experiments/{name}.yml")
+                base = cm.read_flat_config(ROOT / experiment["base_config"])
+                self.assertEqual(len(cm.expand(experiment, base)), runs)
+
+    def test_fractional_budgets_and_threshold_load(self):
+        directory = Path(tempfile.mkdtemp(prefix="dgc-compare-test-"))
+        self.addCleanup(shutil.rmtree, directory)
+        good = (ROOT / "configs/experiments/mode-compare-tiny.yml").read_text()
+        path = directory / "e.yml"
+        path.write_text(good)
+        self.assertEqual(cm.load_experiment(path)["sufficient_threshold"], 0.05)  # the default
+        path.write_text(good.replace("half: 0.5", "half: 0.125") + "sufficient_threshold: 0.1\n")
+        experiment = cm.load_experiment(path)
+        self.assertEqual((experiment["budgets"]["half"], experiment["sufficient_threshold"]), (0.125, 0.1))
+        for text in (good.replace("full: 1", "full: -0.5"), good.replace("full: 1", "full: true"),
+                     good + "sufficient_threshold: -0.01\n", good + "sufficient_threshold: five\n"):
+            with self.subTest(text=text[-40:]):
+                path.write_text(text)
+                with self.assertRaises(ValueError):
+                    cm.load_experiment(path)
+
     def test_rejects_bad_experiments(self):
         directory = Path(tempfile.mkdtemp(prefix="dgc-compare-test-"))
         self.addCleanup(shutil.rmtree, directory)
         good = (ROOT / "configs/experiments/mode-compare-tiny.yml").read_text()
         for name, text in (("unknown key", good + "extra: 1\n"),
-                           ("bad mode", good.replace("[line, region, dual]", "[line, software]")),
+                           ("bad mode", good.replace("[line, region, dual]", "[line, bogus]")),
                            ("bad workload", good.replace("handoff-tiny", "nope-tiny")),
-                           ("bad budget", good.replace("full: 2", "full: 0")),
+                           ("bad budget", good.replace("full: 1", "full: 0")),
                            ("bad seeds", good.replace("seeds: [1]", "seeds: []"))):
             with self.subTest(name):
                 path = directory / "bad.yml"
@@ -223,9 +327,10 @@ COUNTERS = {
     "cache_data_misses": 0, "cache_permission_misses": 5, "directory_demand_lookups": 100,
     "directory_release_lookups": 0, "memory_line_reads": 50, "memory_line_writes": 20,
     "downgraded_lines": 10, "invalidated_lines": {"coherence": 30, "cache_replacement": 4,
-                                                  "directory_replacement": 2, "split_replacement": 0},
+                                                  "directory_replacement": 2, "split_replacement": 0,
+                                                  "software": 0},
     "dirty_writeback_lines": {"coherence": 8, "cache_replacement": 1, "directory_replacement": 1,
-                              "split_replacement": 0},
+                              "split_replacement": 0, "software": 0},
     "false_invalidated_lines": 6, "collateral_downgraded_lines": 3, "line_directory_evictions": 2,
     "region_directory_evictions": 0, "peak_line_entries_live": 10, "peak_region_entries_live": 0,
     "split_line_allocations": 0, "split_owner_transfers": 0,
@@ -244,12 +349,23 @@ def fake_outcome(mode, seed, lookups, workload="w", grant="exclusive", budget="f
         counters["peak_line_entries_live"], counters["peak_region_entries_live"] = 0, 3
         counters["line_directory_evictions"], counters["region_directory_evictions"] = 0, 5
     run = {"workload": workload, "seed": seed, "mode": mode, "read_grant": grant, "budget": budget,
-           "budget_bits": 496, "run_id": f"{workload}.s{seed}.{budget}.{grant}.{mode}"}
+           "budget_factor": 1, "budget_bits": 496, "run_id": f"{workload}.s{seed}.{budget}.{grant}.{mode}"}
     return {"run": run, "result_path": ROOT / f"runs/fake/{run['run_id']}/result.json",
             "trace": {"manifest": {"pattern": "p", "preset": {"sha256": "ab"}, "trace": {"sha256": f"cd{seed}"},
                                    "trace_statistics": STATS}},
             "result": {"backend": "model", "completed_records": 1007, "configuration": config,
-                       "counters": counters, "provenance": {"full_check_every": 1000}}}
+                       "counters": counters, "model_only_counters": model_only_counters(),
+                       "provenance": {"full_check_every": 1000}}}
+
+
+def model_only_counters(**data_causes):
+    """Coherence-caused: data 3 + 2 + 4 + 1 + 0, permission 1 + 2, so 13."""
+    data = {"cold": 10, "cache_replacement": 5, "coherence": 3, "false_invalidation": 2,
+            "directory_replacement": 4, "split_replacement": 1, "software": 0} | data_causes
+    return {"data_miss_causes": data,
+            "permission_miss_causes": {"shared_grant": 2, "coherence": 1, "collateral_downgrade": 2,
+                                       "sharer_present": 0, "region_sharer": 0},
+            "bypass_eligible_lookups": 20, "owner_region_lookups": 30}
 
 
 class AggregationTest(unittest.TestCase):
@@ -353,6 +469,196 @@ class AggregationTest(unittest.TestCase):
         for expected in ("model only", "Command: `python scripts/compare_modes.py --experiment x`",
                          "## w", "Failed runs", "boom"):
             self.assertIn(expected, markdown)
+
+
+class SoftwareColumnTest(unittest.TestCase):
+    def runs(self, workloads=("handoff-tiny", "random-tiny")):
+        experiment = ExpansionTest.experiment(self, workloads=list(workloads),
+                                              modes=["line", "region", "dual", "software"])
+        return cm.expand(experiment, DEFAULT)
+
+    def test_one_software_run_per_workload_and_seed(self):
+        runs = self.runs(["handoff-tiny"])
+        software = [r for r in runs if r["mode"] == "software"]
+        # 2 seeds x (2 budgets x 2 grants x 3 modes + 1 software run).
+        self.assertEqual((len(runs), len(software)), (2 * 13, 2))
+        for run in software:
+            self.assertEqual(run["run_id"], f"handoff-tiny.s{run['seed']}.software")
+            self.assertEqual((run["budget"], run["budget_factor"], run["read_grant"], run["budget_bits"]),
+                             ("", "", "", 0))
+            self.assertEqual(cm.tracking_bits(run["config"]), 0)
+            # No budget expansion: every field but mode and seed is the base config's.
+            self.assertEqual(run["config"], dict(DEFAULT, mode="software", seed=run["seed"]))
+            self.assertIn("software mode, no directory", cm.flat_config_text(run))
+        self.assertEqual(runs[12]["mode"], "software")  # after seed 1's budgets
+
+    def test_no_software_run_for_random(self):
+        runs = self.runs()
+        self.assertFalse(cm.has_software_trace("random-tiny"))
+        self.assertTrue(cm.has_software_trace("handoff-tiny"))
+        self.assertEqual({r["workload"] for r in runs if r["mode"] == "software"}, {"handoff-tiny"})
+        self.assertEqual(len([r for r in runs if r["workload"] == "random-tiny"]), 2 * 12)
+
+    def test_software_rows_and_summary(self):
+        software = fake_outcome("software", 1, 0, budget="", grant="")
+        software["run"].update(budget_factor="", budget_bits=0, run_id="w.s1.software")
+        software["result"]["model_only_counters"] = model_only_counters(
+            coherence=0, false_invalidation=0, directory_replacement=0, split_replacement=0, software=9)
+        software["result"]["counters"]["invalidated_lines"]["software"] = 9
+        row = cm.raw_row(software)
+        self.assertEqual((row["mode"], row["read_grant"], row["budget"], row["L"], row["E"],
+                          row["tracking_bits"], row["budget_bits"]), ("software", "", "", "", "", 0, 0))
+        rows = [cm.raw_row(fake_outcome("line", 1, 100)), row]
+        entry = next(e for e in cm.summarize(rows) if e["mode"] == "software")
+        # Software HANDOFF invalidations count in the total; coherence-caused 9 + 1 + 2.
+        self.assertEqual(entry["invalidated_lines.total_per_1k_median"], 45)
+        self.assertEqual(entry["coherence_caused_misses_per_1k_median"], 12)
+        self.assertIsNone(entry["directory_demand_lookups_per_1k_ratio_to_line"])
+        self.assertIsNone(entry["bypass_eligible_share_median"])  # no lookups
+        self.assertIsNone(entry["owner_region_share_median"])
+        self.assertEqual(entry["smallest_sufficient_budget"], "")
+        self.assertIsNone(entry["peak_line_over_capacity_median"])
+        summary = cm.summarize(rows)
+        markdown = cm.summary_markdown("demo", "cmd", rows, summary, [], 0.05, ["random-tiny"])
+        self.assertIn("| - | - | software | - / - | 0 |", markdown)
+        self.assertIn("No software column for random-tiny", markdown)
+        self.assertIn("HANDOFF invalidations 9", markdown)
+        # Software over line at line's (exclusive, full): data misses 0 / 0 is blank, then
+        # coherence-caused 12 / 13 and invalidated 45 / 36.
+        self.assertIn(f"| exclusive | full |  | {cm.fmt(12 / 13)} | {cm.fmt(45 / 36)} |", markdown)
+        self.assertIn("| line grant | line budget | data misses only |", markdown)
+        self.assertIn("Software has no permission misses", markdown)
+
+
+class SmallestSufficientTest(unittest.TestCase):
+    def sweep(self, misses, mode="line", grant="exclusive"):
+        return [{"workload": "w", "mode": mode, "read_grant": grant, "budget": f"x{factor}",
+                 "budget_factor": factor, "seeds": 1, "coherence_caused_misses_per_1k_median": value}
+                for factor, value in misses.items()]
+
+    def smallest(self, misses, threshold=0.05):
+        entries = self.sweep(misses)[::-1]  # input order does not matter
+        cm.mark_smallest_sufficient(entries, threshold)
+        self.assertEqual(len({e["smallest_sufficient_budget"] for e in entries}), 1)
+        return entries[0]["smallest_sufficient_budget"]
+
+    def test_within_threshold_of_the_largest_budget(self):
+        self.assertEqual(self.smallest({2: 100, 1: 104, 0.5: 105, 0.25: 106}), "x0.5")  # limit 105
+        self.assertEqual(self.smallest({2: 100, 1: 100, 0.5: 100}), "x0.5")
+        self.assertEqual(self.smallest({2: 100, 1: 120}), "x2")
+        self.assertEqual(self.smallest({2: 100, 1: 120}, threshold=0.25), "x1")
+
+    def test_every_larger_budget_must_be_sufficient(self):
+        # 0.25 is within 5% again, but 0.5 is not, so 1 is the answer.
+        self.assertEqual(self.smallest({2: 100, 1: 104, 0.5: 110, 0.25: 104}), "x1")
+
+    def test_a_smaller_budget_with_fewer_misses_passes(self):
+        self.assertEqual(self.smallest({2: 100, 1: 50, 0.5: 104}), "x0.5")
+
+    def test_missing_or_short_budget_is_no_answer(self):
+        budgets = {"x2": 2, "x1": 1, "x0.5": 0.5}
+        cases = (({2: 100, 1: 100}, None, "x0.5 missing"),  # every x0.5 run failed
+                 ({1: 100, 0.5: 100}, None, "x2 missing"),  # the largest budget too
+                 ({2: 100, 1: 100, 0.5: 100}, 1, "x1: 2 of 3 seeds"))
+        for misses, short, note in cases:
+            with self.subTest(note=note):
+                entries = self.sweep(misses)
+                for entry in entries:
+                    entry["seeds"] = 2 if entry["budget_factor"] == short else 3
+                cm.mark_smallest_sufficient(entries, 0.05, budgets, 3)
+                self.assertEqual({(e["smallest_sufficient_budget"], e["smallest_sufficient_incomplete"])
+                                  for e in entries}, {("", note)})
+        # Without the experiment's budgets and seeds, each sweep's own budgets and the most
+        # seeds of any entry are expected.
+        entries = self.sweep({2: 100, 1: 100}) + self.sweep({2: 100}, mode="region")
+        entries[0]["seeds"] = 2
+        cm.mark_smallest_sufficient(entries, 0.05)
+        self.assertEqual([(e["smallest_sufficient_budget"], e["smallest_sufficient_incomplete"])
+                          for e in entries], [("", "x1: 1 of 2 seeds")] * 2 + [("", "x2: 1 of 2 seeds")])
+
+    def test_zero_reference_and_zero_threshold(self):
+        self.assertEqual(self.smallest({2: 0, 1: 0, 0.5: 0.5}), "x1")
+        self.assertEqual(self.smallest({2: 10, 1: 10, 0.5: 10.5}, threshold=0), "x1")
+
+    def test_sweeps_are_per_mode_and_grant(self):
+        entries = (self.sweep({2: 10, 1: 30}) + self.sweep({2: 10, 1: 10}, mode="region")
+                   + self.sweep({2: 10, 1: 10}, grant="shared")
+                   + [{"workload": "w", "mode": "software", "read_grant": "", "budget": "",
+                       "budget_factor": "", "coherence_caused_misses_per_1k_median": 1}])
+        cm.mark_smallest_sufficient(entries, 0.05)
+        self.assertEqual([e["smallest_sufficient_budget"] for e in entries],
+                         ["x2", "x2", "x1", "x1", "x1", "x1", ""])
+
+
+class SummaryColumnsTest(unittest.TestCase):
+    def setUp(self):
+        outcomes = [fake_outcome("line", 1, 100), fake_outcome("region", 1, 50)]
+        half = fake_outcome("line", 1, 100, budget="half")
+        half["run"]["budget_factor"] = 0.5
+        half["result"]["model_only_counters"] = model_only_counters(directory_replacement=40)
+        self.rows = [cm.raw_row(o) for o in outcomes + [half]]
+        self.summary = cm.summarize(self.rows)
+
+    def test_raw_row_has_the_model_only_counters(self):
+        row = self.rows[0]
+        self.assertEqual((row["data_miss_causes.cold"], row["permission_miss_causes.collateral_downgrade"],
+                          row["bypass_eligible_lookups"], row["budget_factor"]), (10, 2, 20, 1))
+        self.assertEqual(row["owner_region_lookups"], 30)
+
+    def test_new_and_old_summary_columns(self):
+        line = next(e for e in self.summary if e["mode"] == "line" and e["budget"] == "full")
+        # 1,000 operations per run, so per-1k values equal counts.
+        self.assertEqual(line["coherence_caused_misses_per_1k_median"], 13)
+        self.assertEqual(line["data_miss_causes.cache_replacement_per_1k_median"], 5)
+        self.assertEqual(line["permission_miss_causes.shared_grant_per_1k_median"], 2)
+        self.assertEqual(line["bypass_eligible_lookups_per_1k_median"], 20)
+        self.assertEqual(line["bypass_eligible_share_median"], 0.2)
+        self.assertEqual(line["owner_region_lookups_per_1k_median"], 30)
+        self.assertEqual(line["owner_region_share_median"], 0.3)
+        self.assertEqual(line["handoff_ops_per_1k_median"], 7)
+        # The half budget has 49 coherence-caused misses, more than 5% over 13.
+        self.assertEqual({e["smallest_sufficient_budget"] for e in self.summary if e["mode"] == "line"},
+                         {"full"})
+        region = next(e for e in self.summary if e["mode"] == "region")
+        self.assertEqual(region["smallest_sufficient_budget"], "full")
+        for column in ("directory_demand_lookups_per_1k_median", "invalidated_lines.total_per_1k_ratio_to_line",
+                       "peak_line_over_capacity_max", "tracking_bits_ratio_to_line", "seeds"):
+            self.assertIn(column, line)
+
+    def test_markdown_tables(self):
+        markdown = cm.summary_markdown("demo", "cmd", self.rows, self.summary, [], 0.05, [])
+        for expected in ("coherence-caused misses | bypass-eligible (upper bound) | owner-region (dual) |",
+                         "Smallest sufficient budget",
+                         "| exclusive | full (13; full: 13) | full (13; full: 13 vs line 13) |",
+                         "Miss causes:", "| data: cold |", "| perm.: collateral downgrade |",
+                         "within 5% of the mode's largest budget"):
+            self.assertIn(expected, markdown)
+        self.assertNotIn("Software", markdown)
+
+    def test_sharer_causes_are_coherence_caused(self):
+        outcome = fake_outcome("region", 1, 50)
+        causes = outcome["result"]["model_only_counters"]["permission_miss_causes"]
+        causes.update(sharer_present=3, region_sharer=4)
+        entry = cm.summarize([cm.raw_row(outcome)])[0]
+        self.assertEqual(entry["coherence_caused_misses_per_1k_median"], 13 + 3 + 4)
+        self.assertEqual(entry["permission_miss_causes.region_sharer_per_1k_median"], 4)
+
+    def test_markdown_marks_a_missing_budget(self):
+        # The experiment has a half budget, but only line mode ran it.
+        summary = cm.summarize(self.rows, 0.05, {"full": 1, "half": 0.5}, 1)
+        markdown = cm.summary_markdown("demo", "cmd", self.rows, summary, [], 0.05, [])
+        self.assertIn("| exclusive | full (13; full: 13) | no answer (half missing) |", markdown)
+        region = next(e for e in summary if e["mode"] == "region")
+        self.assertEqual((region["smallest_sufficient_budget"], region["smallest_sufficient_incomplete"]),
+                         ("", "half missing"))
+
+    def test_no_line_comparison_when_line_has_no_answer(self):
+        # Only line mode ran half, so line lacks quarter and region lacks both.
+        summary = cm.summarize(self.rows, 0.05, {"full": 1, "half": 0.5, "quarter": 0.25}, 1)
+        markdown = cm.summary_markdown("demo", "cmd", self.rows, summary, [], 0.05, [])
+        self.assertIn("| exclusive | no answer (quarter missing) | no answer (half missing; quarter missing) |",
+                      markdown)
+        self.assertNotIn("vs line", markdown)
 
 
 class JobsTest(unittest.TestCase):

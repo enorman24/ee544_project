@@ -2005,3 +2005,282 @@ their messages, like every software message, have cause `software`. Traffic:
 MemRead 5 (50 / 0 / 50), MemData 5 (50 / 320 / 370), MemWrite 2
 (20 / 128 / 148), MemAck 2 (20 / 0 / 20). Links: directory→memory
 7 / 70 / 128 / 198, memory→directory 7 / 70 / 320 / 390.
+
+## Miss causes and bypass-eligible lookups
+
+The model-only counters of [metrics](../../docs/metrics.md#model-only-counters)
+give each cache miss one cause, the latest change to that line in the
+requester's own cache, and count the demand lookups a region permission buffer
+could have skipped. These values are hand calculations from those definitions,
+made before running the model; the model replay
+(`MODEL_REPLAY_TEST_FILTER=miss-cause-traces`) checks them, with the existing
+counters listed. Causes not listed are 0.
+
+Data-miss causes: `cold` (never held), `cache_replacement`, `coherence`,
+`false_invalidation`, `directory_replacement`, `split_replacement`,
+`software`. Permission-miss causes: `shared_grant` (installed S by its own
+read, no M since, and no other agent made it S), `coherence` (downgraded by a
+probe for this line), `collateral_downgrade` (downgraded by a region probe for
+another line), and, with `read_grant: exclusive` only, `sharer_present` (its
+read got S because another agent was registered for the line) and
+`region_sharer` (S because another agent was in the region-mode entry, none of
+them holding the line). In the tables, "cause" names the cause of the record's
+own miss, and "bypass" marks an eligible lookup. `owner_region_lookups`
+counts the dual lookups that find the requester's own region entry and no line
+entry, whatever the presence bit; it is 0 in the other modes.
+
+### Line mode
+
+[miss-causes-line-v1.trace](miss-causes-line-v1.trace) on
+[line-evict.yml](../../configs/line/line-evict.yml): 2 cache slots and 2
+directory entries, one set each, `round_robin`. Lines A 0x1000, B 0x1040, C
+0x1080. Caches are `[way 0, way 1] p`; `dir` lists the two entries.
+
+| seq | Record | Messages | Cause | State after |
+| --- | --- | --- | --- | --- |
+| 0 | CPU reads A | GetS; A U: GrantS | cold | CPU [A S, -] p1; dir [A S{CPU}, -] p1 |
+| 1 | CPU writes A | Permission miss: GetM; no other sharer; GrantM | shared_grant | CPU A M\* |
+| 2 | Accel reads A | GetS; ProbeS CPU: ProbeData, MemWrite, A downgraded; GrantS | cold | A S{CPU, accel}; accel [A S, -] p1 |
+| 3 | CPU writes A | Permission miss: GetM; ProbeI accel: A invalidated; GrantM | coherence (permission: the seq 2 downgrade) | A M{CPU}; accel empty |
+| 4 | Accel reads A | GetS; ProbeS CPU: ProbeData, MemWrite, downgrade; GrantS | coherence (the seq 3 invalidation) | A S{CPU, accel}; accel [-, A S] p0 |
+| 5 | CPU reads B | GetS; new entry in dir way 1 | cold | CPU [A S, B S] p0; dir [A, B S{CPU}] p0 |
+| 6 | CPU reads C | Victim way 0, clean A: PutS, A becomes S{accel}. Dir full, victim A: ProbeI accel, A invalidated (directory_replacement); C takes way 0 | cold | CPU [C S, B S] p1; accel empty; dir [C S{CPU}, B S{CPU}] p1 |
+| 7 | Accel reads A | GetS; dir victim B: ProbeI CPU, B invalidated (directory_replacement); A takes way 1 | directory_replacement (seq 6) | accel [A S, -] p1; CPU [C S, -]; dir [C, A S{accel}] p0 |
+| 8 | CPU reads B | GetS; dir victim C: ProbeI CPU, C invalidated (directory_replacement); B takes way 0 | directory_replacement (seq 7) | CPU [-, B S] p0; dir [B S{CPU}, A S{accel}] p1 |
+| 9 | CPU reads A | GetS; A S{accel}: GrantS | cache_replacement (its own seq 6 victim) | CPU [A S, B S] p1; A S{CPU, accel} |
+
+Seq 9 shows "the most recent removal wins": the CPU's A was downgraded at seq
+4 and then replaced by its own cache at seq 6, so the miss is the CPU's own
+replacement. The directory invalidated three lines (accel A, CPU B, CPU C) but
+only two came back as misses: an invalidation counts a miss only if the agent
+uses the line again. Line mode has no region permission, so no lookup is
+bypass-eligible.
+
+| Counter | Value |
+| --- | ---: |
+| cache_data_misses / cache_permission_misses | 8 / 2 |
+| directory_demand_lookups | 10 |
+| invalidated_lines.coherence / .cache_replacement / .directory_replacement | 1 / 1 / 3 |
+| data_miss_causes: cold / coherence / directory_replacement / cache_replacement | 4 / 1 / 2 / 1 |
+| permission_miss_causes: shared_grant / coherence | 1 / 1 |
+| bypass_eligible_lookups | 0 |
+
+### Region mode
+
+[miss-causes-region-v1.trace](miss-causes-region-v1.trace) on
+[region-one-entry.yml](../../configs/region/region-one-entry.yml): one region
+entry, 8 cache slots, so no cache replacement. Region R0 0x1000 holds A 0x1000,
+B 0x1040, C 0x1080 and D 0x10c0; E 0x1100 is in R1. A region-mode lookup is
+bypass-eligible when the entry already makes the requester its M owner, or,
+for a GetS, a sharer: those rows send no probe and change no state.
+
+| seq | Record | Messages | Cause | Bypass | State after |
+| --- | --- | --- | --- | --- | --- |
+| 0 | CPU writes A | GetM; R0 absent: GrantM | cold | no (absent) | R0 M{CPU}; CPU A M\* |
+| 1 | CPU reads B | GetS; M{CPU}: GrantM | cold | yes (owner) | CPU B M |
+| 2 | CPU writes C | GetM; M{CPU}: GrantM | cold | yes (owner) | CPU C M\* |
+| 3 | Accel reads D | GetS; ProbeS CPU over R0: A and C written back, A, B, C downgraded (all collateral); GrantS | cold | no | R0 S{CPU, accel}; CPU A, B, C S; accel D S |
+| 4 | CPU writes B | Permission miss: GetM; ProbeI accel over R0: D invalidated (a false invalidation); GrantM; A and C promoted to M | collateral_downgrade (seq 3) | no (S, a write) | R0 M{CPU}; CPU A M, B M\*, C M; accel empty |
+| 5 | Accel reads D | GetS; ProbeS CPU over R0: B written back, A, B, C downgraded (collateral); GrantS | false_invalidation (seq 4) | no | R0 S{CPU, accel}; accel D S |
+| 6 | Accel reads A | GetS; S with accel a sharer: GrantS, no probe | cold | yes (sharer read) | accel A S, D S |
+| 7 | Accel writes A | Permission miss: GetM; ProbeI CPU over R0: A (target), B, C (false) invalidated; GrantM; D promoted | shared_grant (seq 6's GrantS) | no | R0 M{accel}; CPU empty; accel A M\*, D M |
+| 8 | CPU reads A | GetS; ProbeS accel over R0: A written back and downgraded, D downgraded (collateral); GrantS | coherence (seq 7, target A) | no | R0 S{CPU, accel} |
+| 9 | CPU reads E | GetS; R1 absent, table full, victim R0: ProbeI CPU (A), ProbeI accel (A, D), all invalidated (directory_replacement); GrantS | cold | no | R1 S{CPU}; CPU E S; accel empty |
+| 10 | Accel reads D | GetS; R0 absent, victim R1: ProbeI CPU, E invalidated (directory_replacement); GrantS | directory_replacement (seq 9) | no | R0 S{accel}; accel D S |
+| 11 | Accel reads A | GetS; S{accel}: GrantS | directory_replacement (seq 9) | yes (sharer read) | accel A S, D S |
+
+Seq 4 and 5 are the cost of coarse tracking in one exchange: the CPU loses
+write permission on B because of the accel's read of D, and the accel loses D
+because of the CPU's write of B. false_invalidated_lines is 3 (D at seq 4, B
+and C at seq 7), but only D is used again, so only one miss has that cause.
+
+| Counter | Value |
+| --- | ---: |
+| cache_data_misses / cache_permission_misses | 10 / 2 |
+| directory_demand_lookups | 12 |
+| downgraded_lines / collateral_downgraded_lines | 8 / 7 |
+| invalidated_lines.coherence / false_invalidated_lines | 4 / 3 |
+| invalidated_lines.directory_replacement / region_directory_evictions | 4 / 2 |
+| data_miss_causes: cold / false_invalidation / coherence / directory_replacement | 6 / 1 / 1 / 2 |
+| permission_miss_causes: collateral_downgrade / shared_grant | 1 / 1 |
+| bypass_eligible_lookups | 4 |
+
+### Dual mode
+
+[miss-causes-dual-v1.trace](miss-causes-dual-v1.trace) on
+[dual-small-l.yml](../../configs/dual/dual-small-l.yml): one line entry, 4
+region entries, 8 cache slots. Lines A 0x1000, B 0x1040 and C 0x1080 are in
+region R. A dual lookup is bypass-eligible when no line entry tracks the target,
+the region entry is the requester's own (the "Region entry owned by a" row),
+and the target's presence bit is already set, so the lookup changes nothing.
+With `clean_eviction: notify` a set bit means the owner holds the line, so no
+lookup here is eligible: an owner's miss in its own region sets the bit, which
+a later split reads to decide whether to probe the owner. Allocating a new
+region entry is not eligible either. Seq 1, 8 and 11 are owner-region lookups
+all the same: an owner bypass with conservative presence could skip them.
+
+| seq | Record | Messages | Cause | Bypass | State after |
+| --- | --- | --- | --- | --- | --- |
+| 0 | CPU writes A | GetM; neither table: new R(CPU); GrantM | cold | no (no entry yet) | R(CPU){A}; CPU A M\* |
+| 1 | CPU reads B | GetS; R owned by the CPU: GrantM | cold | no (B's bit was clear) | R(CPU){A, B}; CPU B M |
+| 2 | Accel reads A | GetS; split, line table free: A M{CPU}; ProbeS CPU: ProbeData, MemWrite, downgrade; GrantS | cold | no (split) | A S{CPU, accel}; R(CPU){B} |
+| 3 | CPU writes A | Permission miss: GetM on the line entry; ProbeI accel: A invalidated; GrantM | coherence (permission: seq 2 downgrade) | no (line entry) | A M{CPU} |
+| 4 | Accel reads A | GetS; ProbeS CPU: ProbeData, MemWrite, downgrade; GrantS | coherence (seq 3) | no | A S{CPU, accel} |
+| 5 | Accel writes A | Permission miss: GetM; ProbeI CPU: A invalidated; GrantM | shared_grant (seq 4) | no | A M{accel}; CPU A gone |
+| 6 | Accel reads B | GetS; split; line table full, victim A M{accel}: ProbeI accel, ProbeData, MemWrite, A invalidated (split_replacement). B present: B M{CPU}; ProbeS CPU, downgrade; GrantS; R freed | cold | no | B S{CPU, accel}; no region entry |
+| 7 | Accel reads A | GetS; no line entry for A, no region entry: new R(accel); GrantM | split_replacement (seq 6) | no (no entry yet) | R(accel){A} |
+| 8 | Accel reads C | GetS; R owned by the accel: GrantM | cold | no (C's bit was clear) | R(accel){A, C} |
+| 9 | CPU reads A | GetS; split; victim B S{CPU, accel}: ProbeI CPU and accel, both invalidated (split_replacement). A present: A M{accel}; ProbeS accel, downgrade; GrantS | coherence (seq 5) | no | A S{CPU, accel}; R(accel){C} |
+| 10 | CPU writes B | GetM; split; victim A S{CPU, accel}: ProbeI CPU and accel, both invalidated (split_replacement). B not present: B U; GrantM | split_replacement (seq 9) | no | B M{CPU}; R(accel){C} |
+| 11 | Accel reads A | GetS; no line entry for A; R owned by the accel: GrantM | split_replacement (seq 10) | no (A's bit was cleared at seq 9) | R(accel){A, C} |
+
+Seq 10 is again "the most recent removal wins": the CPU's B was downgraded at
+seq 6 and then removed by seq 9's split replacement.
+
+| Counter | Value |
+| --- | ---: |
+| cache_data_misses / cache_permission_misses | 10 / 2 |
+| directory_demand_lookups | 12 |
+| invalidated_lines.coherence / .split_replacement | 2 / 5 |
+| split_line_allocations / split_owner_transfers / line_directory_evictions | 4 / 3 / 3 |
+| data_miss_causes: cold / coherence / split_replacement | 5 / 2 / 3 |
+| permission_miss_causes: coherence / shared_grant | 1 / 1 |
+| bypass_eligible_lookups / owner_region_lookups | 0 / 3 |
+
+### Miss causes with an exclusive read grant
+
+With `read_grant: exclusive` a reader that finds no other agent registered
+gets M, so an S grant means another agent was there, and the write that
+follows is caused by that agent, not by the requester's own grant.
+[miss-causes-exclusive-v1.trace](miss-causes-exclusive-v1.trace) runs on
+[line-exclusive.yml](../../configs/line/line-exclusive.yml),
+[region-exclusive.yml](../../configs/region/region-exclusive.yml) and
+[dual-exclusive.yml](../../configs/dual/dual-exclusive.yml): 8 cache slots, 16
+line and 4 region entries, so nothing is replaced. Lines A 0x1000, B 0x1040
+and C 0x1080 share region R.
+
+| seq | Record | Line mode | Region mode | Dual mode |
+| --- | --- | --- | --- | --- |
+| 0 | CPU reads A | GetS; A absent: GrantM; A M{CPU}. cold | GetS; R absent: GrantM; R M{CPU}. cold | GetS; neither: new R(CPU){A}; GrantM. cold |
+| 1 | Accel reads A | GetS; A M{CPU}: ProbeS CPU, A downgraded; GrantS; A S{CPU, accel}. cold; fill S because the CPU is registered | GetS; R M{CPU}: ProbeS CPU, A downgraded; GrantS; R S{CPU, accel}. cold; S because the CPU holds A | GetS; split of present A: A M{CPU}; ProbeS CPU, A downgraded; GrantS; A S{CPU, accel}; R freed. cold; S because the CPU owned A |
+| 2 | Accel writes A | Permission miss: GetM; ProbeI CPU, A invalidated; GrantM; A M{accel}. **sharer_present** | GetM; ProbeI CPU over R, A invalidated; GrantM; R M{accel}. **sharer_present** | GetM on the line entry; ProbeI CPU; GrantM; A M{accel}. **sharer_present** |
+| 3 | CPU reads B | GetS; B absent: GrantM; B M{CPU}. cold | GetS; R M{accel}: ProbeS accel over R: A ProbeData, MemWrite, downgraded (collateral); GrantS; R S{CPU, accel}. cold; S although the accel does not hold B | GetS; no line entry, no region entry: new R(CPU){B}; GrantM. cold |
+| 4 | CPU writes B | Write hit | Permission miss: GetM; ProbeI accel over R, A invalidated (false); GrantM; R M{CPU}. **region_sharer** | Write hit |
+| 5 | CPU reads C | GetS; C absent: GrantM. cold | GetS; R M{CPU}: GrantM. cold; bypass-eligible (owner) | GetS; R owned by the CPU, C's bit clear: GrantM, bit set. cold; not eligible |
+
+In seq 0-2 the accel's write misses because the CPU had the line: alone, the
+accel would have been granted M at seq 1. Seq 3-4 are the cost of the coarse region entry: the
+accel is in R's mask only for A, yet the CPU's read of B gets S and its write
+misses. A line directory gives the CPU M at seq 3, so line and dual mode hit
+at seq 4. Seq 5 in dual mode is the owner's miss in its own region: the lookup
+sets C's presence bit, so it is not eligible, while region mode's owner
+lookup changes nothing and is.
+
+| Counter | line | region | dual |
+| --- | ---: | ---: | ---: |
+| read_ops / write_ops / cache_write_hits | 4 / 2 / 1 | 4 / 2 / 0 | 4 / 2 / 1 |
+| cache_data_misses / cache_permission_misses | 4 / 1 | 4 / 2 | 4 / 1 |
+| directory_demand_lookups | 5 | 6 | 5 |
+| downgraded_lines / collateral_downgraded_lines | 1 / 0 | 2 / 1 | 1 / 0 |
+| invalidated_lines.coherence / false_invalidated_lines | 1 / 0 | 2 / 1 | 1 / 0 |
+| split_line_allocations / split_owner_transfers | 0 / 0 | 0 / 0 | 1 / 1 |
+| data_miss_causes.cold | 4 | 4 | 4 |
+| permission_miss_causes: sharer_present / region_sharer | 1 / 0 | 1 / 1 | 1 / 0 |
+| bypass_eligible_lookups | 0 | 1 | 0 |
+| owner_region_lookups | 0 | 0 | 1 (seq 5) |
+
+[miss-causes-region-exclusive-v1.trace](miss-causes-region-exclusive-v1.trace)
+on [region-evict-exclusive.yml](../../configs/region/region-evict-exclusive.yml):
+2 cache slots per agent (one set, `round_robin`) and 2 region entries. R0
+0x1000 holds A 0x1000, B 0x1040, C 0x1080 and D 0x10c0; R1 0x1100 holds E
+0x1100 and F 0x1140. It covers a GetS that finds an S entry without the
+requester in its mask, and an S grant under the exclusive grant with no other
+agent registered.
+
+| seq | Record | Messages | Cause | Bypass | State after |
+| --- | --- | --- | --- | --- | --- |
+| 0 | CPU reads A | GetS; R0 absent: GrantM | cold | no (absent) | R0 M{CPU}; CPU [A M, -] p1 |
+| 1 | Accel reads B | GetS; R0 M{CPU}: ProbeS CPU over R0, A downgraded (collateral); GrantS; fill S, the CPU not holding B | cold | no | R0 S{CPU, accel}; accel [B S, -] p1 |
+| 2 | Accel reads E | GetS; R1 absent: GrantM | cold | no (absent) | R1 M{accel}; accel [B S, E M] p0 |
+| 3 | Accel reads F | Victim B: PutS, last line in R0, so R0 drops the accel. GetS; R1 M{accel}: GrantM | cold | yes (owner) | R0 S{CPU}; accel [F M, E M] p1 |
+| 4 | CPU reads C | GetS; R0 S{CPU}: GrantS; no other agent registered | cold | yes (sharer read) | CPU [A S, C S] p0 |
+| 5 | Accel reads D | Victim E: PutS, not the last line in R1 (F). GetS; R0 S{CPU}, the accel not in the mask: GrantS; fill S, the CPU not holding D | cold | no (not in the mask) | R0 S{CPU, accel}; accel [F M, D S] p0 |
+| 6 | CPU writes C | Permission miss: GetM; ProbeI accel over R0, D invalidated (false); GrantM; A promoted to M | shared_grant (seq 4) | no (S, a write) | R0 M{CPU}; CPU A M, C M\* |
+
+Seq 4 is the one S grant under the exclusive grant with no other agent
+registered: R0 is S with only the CPU, and the demand table grants S for an S
+entry. The CPU's own read chose that S, so seq 6 is `shared_grant`. A protocol
+could give M there, since no other agent is registered; this one keeps the
+table simple. Seq 5 finds an S entry without the requester, so a region buffer
+would have nothing to skip with; its fill would be `region_sharer`, but D is
+lost to seq 6's false invalidation before any write.
+
+| Counter | Value |
+| --- | ---: |
+| read_ops / write_ops | 6 / 1 |
+| cache_data_misses / cache_permission_misses | 6 / 1 |
+| directory_demand_lookups / directory_release_lookups | 7 / 2 |
+| downgraded_lines / collateral_downgraded_lines | 1 / 1 |
+| invalidated_lines.coherence / .cache_replacement / false_invalidated_lines | 1 / 2 / 1 |
+| data_miss_causes.cold | 6 |
+| permission_miss_causes.shared_grant | 1 |
+| bypass_eligible_lookups | 2 |
+
+### Existing test traces
+
+The same counters on existing traces, from their walkthroughs above.
+
+[Producer/consumer](#producerconsumer-handoff) on default.yml, region-default,
+dual-default and software-default. Hardware modes: seq 0 and 3 are cold; seq
+4's write is a permission miss on the accel's own GrantS (shared_grant); seq 6
+follows seq 4's ProbeI of the CPU's A (coherence). No lookup is
+bypass-eligible: in region mode each request finds the other agent's entry,
+and in dual mode seq 0 allocates and seq 3 splits. Software: seq 0 and 3 are
+cold, and seq 6 follows the seq 5 HANDOFF's invalidation (software).
+
+| Counter | line | region | dual | software |
+| --- | ---: | ---: | ---: | ---: |
+| data_miss_causes: cold / coherence / software | 2 / 1 / 0 | 2 / 1 / 0 | 2 / 1 / 0 | 2 / 0 / 1 |
+| permission_miss_causes.shared_grant | 1 | 1 | 1 | 0 |
+| bypass_eligible_lookups | 0 | 0 | 0 | 0 |
+
+[Dirty and clean evictions](#dirty-and-clean-evictions) on software-evict.yml:
+seq 0-2 are cold, seq 3 and 4 follow the CPU's own replacements of A and B, so
+cold 3 and cache_replacement 2.
+
+[Region replacement keeps line entries](#region-replacement-keeps-line-entries)
+on dual-small-e.yml: seq 0-4 are cold; seq 6 follows seq 4's region-victim
+ProbeI of A1, so cold 5 and directory_replacement 1. Seq 1 and 2 find the
+CPU's own region entry, but A1's and A2's presence bits are clear and each
+lookup sets one, so neither is eligible: bypass_eligible_lookups 0, and
+owner_region_lookups 2.
+
+[Upgrade granted without data](#upgrade-granted-without-data) on
+line-permission, region-permission and dual-permission: seq 0-2 are cold, and
+seq 5 follows seq 3's ProbeI of the accel's A (coherence). Line mode's two
+Upgrades are each on a line the CPU got by GrantS (shared_grant 2). In region
+mode seq 4 hits, and seq 1 finds the CPU already a sharer (bypass). In dual
+mode seq 2's split downgraded the CPU's clean M copy of A, so seq 3's Upgrade
+is permission coherence, not shared_grant; seq 1 finds the CPU's own region
+entry with B's presence bit clear and sets it, so it is not eligible.
+
+| Counter | line | region | dual |
+| --- | ---: | ---: | ---: |
+| data_miss_causes: cold / coherence | 3 / 1 | 3 / 1 | 3 / 1 |
+| permission_miss_causes: shared_grant / coherence | 2 / 0 | 1 / 0 | 0 / 1 |
+| bypass_eligible_lookups | 0 | 1 | 0 |
+| owner_region_lookups | 0 | 0 | 1 |
+
+[A write to a silently evicted line](#a-write-to-a-silently-evicted-line) on
+line-silent-perm, region-silent-perm and dual-silent-perm: seq 0-2 and seq 4
+are cold, and seq 3 follows the CPU's own silent eviction of A
+(cache_replacement), in every mode. Eligibility follows directory state, stale
+or not. In region mode seq 3 is a write and the stale entry is S{CPU}, so it is
+not eligible. In dual mode A's region entry is still the CPU's, with A's
+presence bit stale but set, so seq 3 changes nothing and is eligible: memory is
+current, as A was clean.
+
+| Counter | line | region | dual |
+| --- | ---: | ---: | ---: |
+| data_miss_causes: cold / cache_replacement | 4 / 1 | 4 / 1 | 4 / 1 |
+| bypass_eligible_lookups / owner_region_lookups | 0 / 0 | 0 / 0 | 1 / 1 |

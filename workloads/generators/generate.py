@@ -28,16 +28,21 @@ import tempfile
 
 import yaml
 
+import agentic_colocate
 import bfs
 import bulk_shared
+import embed_zipf
 import flag_queue
 import gemm
 import handoff
 import llm_decode
+import llm_serve_paged
+import partitioned_reuse
 import random_stress  # not named random.py, which would shadow the standard library
 import read_shared
 import sparse_gather
 import spmv
+import taskq_steal
 from dgtrace import GenerationError, Layout, TraceBuilder, is_pow2, rng_stream
 
 HERE = Path(__file__).resolve().parent
@@ -45,7 +50,10 @@ ROOT = HERE.parents[1]
 PATTERNS = {"handoff": handoff, "bulk_shared": bulk_shared, "gemm": gemm,
             "llm_decode": llm_decode, "sparse_gather": sparse_gather,
             "flag_queue": flag_queue, "random": random_stress,
-            "read_shared": read_shared, "spmv": spmv, "bfs": bfs}
+            "read_shared": read_shared, "spmv": spmv, "bfs": bfs,
+            "partitioned_reuse": partitioned_reuse, "taskq_steal": taskq_steal,
+            "embed_zipf": embed_zipf, "llm_serve_paged": llm_serve_paged,
+            "agentic_colocate": agentic_colocate}
 COMMON = ("pattern", "max_records", "buffer_align")
 VALUE_STREAM = 0
 

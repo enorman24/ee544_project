@@ -17,7 +17,8 @@
 - [0006: Exclusive grant for a lone reader](0006-exclusive-read-grant.md) —
   accepted: an option to grant M for a GetS that finds no entry, like MESI's
   E state, so the mode comparison does not credit it to dual mode.
-- [0007: Realism pass](0007-realism-pass.md) — accepted, not yet in the specs or code: up to 16 agents,
+- [0007: Realism pass](0007-realism-pass.md) — accepted and implemented in the specs and model (software mode and silent
+  clean evictions model only; the RTL runs the rest); row 14 pending: up to 16 agents,
   set-associative tables with pseudo-LRU, forwarding, upgrades without data,
   silent clean evictions, traffic counters, and software mode, each with a
   setting that keeps today's behavior.

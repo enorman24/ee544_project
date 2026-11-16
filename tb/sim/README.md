@@ -111,7 +111,7 @@ must fail, a FwdData report the model did not send must fail with a message
 that repeats its four arguments, the right state must pass, and an early
 `dgc_finish` must be refused. That proves VCS passes the arguments, including
 a 512-bit line, the way the adapter expects. It needs the 7-record test trace
-trace (the default
+(the default
 `SIM_TRACE`); any 2-agent config with one `round_robin` set per cache and table
 that replays it works.
 
@@ -138,7 +138,7 @@ make line-rtl-test                               # the three line test traces, e
 make rtl-test                                    # every RTL test; see below
 ```
 
-`make rtl-test` (`scripts/rtl_test.py`) is the full RTL regression, 850 cases.
+`make rtl-test` (`scripts/rtl_test.py`) is the full RTL regression, 955 cases.
 Every result is `diagnostics_v4`, and hand values are compared by counter name:
 the 28 `diagnostics_v3` counters, plus the hand-counted traffic of
 producer/consumer, region-table-evict, dual-split-victim and dual-release
@@ -170,13 +170,20 @@ and of the forwarding and Upgrade traces
   `dual-small-e.yml`, `dual-one-slot.yml`, and the exclusive-read
   `line-evict-exclusive.yml`, `region-evict-exclusive.yml` and
   `dual-small-l-exclusive.yml` (27 cases), all with seeds 1-3;
+- the five tiny presets sized so coherence causes the misses
+  (`partitioned_reuse`, `llm_serve_paged`, `agentic_colocate`, `taskq_steal`,
+  `embed_zipf`) on `default.yml`, `region-default.yml` and `dual-default.yml`
+  with seeds 1-3 (45 cases), plus on the three exclusive-read configs and, in
+  the options cases below, on the nine options configs, at seed 1 (15 and 45
+  cases);
 - the exclusive read grant ([0006](../../docs/decisions/0006-exclusive-read-grant.md)),
   on `line-exclusive.yml`, `region-exclusive.yml` and `dual-exclusive.yml`:
   the six `exclusive-*` test traces on their configs, with seeds 1-3 (14
   config pairs, 42 cases), which also compare the result counters with the hand
   values in `rtl_test.py`; then every other directed trace (24, including the
-  line, region and dual ones) and the seven non-random tiny presets on each of the
-  three configs, with seed 1 only (72 and 21 cases), checked against the model
+  line, region and dual ones) and the seven older non-random tiny presets on each
+  of the three configs, with seed 1 only (72 and 21 cases; the five newer presets
+  are counted in their own bullet above), checked against the model
   alone. These replays use one seed to keep the run time down;
 - more agents, in cases named `agents4/`, `agents3/` and `agents16/` (94
   cases): every directed trace and config pair above (46) on its 4-agent twin,
@@ -206,7 +213,7 @@ and of the forwarding and Upgrade traces
   `random` preset at seed 1 on `{line,region,dual}-deep-a4.yml` (3); and
   pkg_check on `sets.yml`;
 - direct forwarding and Upgrades without data, in cases named `options/`
-  (292 cases):
+  (337 cases, 45 of them the five newer tiny presets of the bullet above):
   - hand-counted, seeds 1-3 (51): `forward-v1` and `forward-scope-v1` on
     `{line,region,dual}-forward.yml`, `region-getm-fwd-v1` and
     `region-fwd-above-v1` on `region-forward.yml`, `upgrade-v1` and
@@ -223,7 +230,7 @@ and of the forwarding and Upgrade traces
     exclusive replay, the six `exclusive-*` traces and four option traces on
     the options twins of `default.yml`, `region-default.yml` and
     `dual-default.yml` (101), and `region-fwd-above-v1` on them (3); the
-    seven non-random tiny presets on those twins
+    seven older non-random tiny presets on those twins
     and on the three forward and three permission configs (63); `three-sharers-v1` on the twins of
     the three `*-sets-a4.yml` (3), where agent 3's clean M copy is not
     forwarded at seq 1 and agent 2 forwards to agent 3 at seq 4; `forward-v1`,
@@ -255,7 +262,7 @@ the cases whose name contains it: `region` also matches `dual-region-evict`, so
 select a mode with `RTL_TEST_MODE`, which reads the config's `mode`.
 
 ```sh
-make rtl-test                              # all 850 cases, up to 8 jobs, 2 simulations
+make rtl-test                              # all 955 cases, up to 8 jobs, 2 simulations
 make rtl-test RTL_TEST_TIER=core           # about 80 cases; see TIERS in rtl_test.py
 make rtl-test RTL_TEST_TIER=smoke          # one case per mode and the flow checks
 make rtl-test RTL_TEST_MODE=dual RTL_TEST_SEEDS=1 RTL_TEST_FILTER=preset

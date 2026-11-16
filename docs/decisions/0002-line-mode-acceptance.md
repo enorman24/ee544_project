@@ -1,7 +1,9 @@
 # 0002 — Line-mode protocol acceptance and planned evolution
 
 Date: 2026-10-25. Status: accepted for line mode. Region, dual, and software
-details from [0001](0001-initial-protocol.md) remain proposed.
+details from [0001](0001-initial-protocol.md) were accepted later by
+[0004](0004-region-mode-acceptance.md), [0005](0005-dual-mode-acceptance.md),
+and [0007](0007-realism-pass.md).
 
 ## Decision
 

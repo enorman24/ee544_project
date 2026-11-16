@@ -13,6 +13,6 @@ seeds: [1]
 modes: [line, region, dual]
 read_grants: [exclusive, shared]
 budgets:
-  full: 2
-  half: 1
+  full: 1
+  half: 0.5
 full_check_every: 1000

@@ -72,6 +72,15 @@ HANDOFF_COUNTERS = {
 # The same trace in region mode uses only the region table and sends the same
 # messages: each probe's region holds only the target line.
 REGION_COUNTERS = dict(HANDOFF_COUNTERS, peak_line_entries_live=0, peak_region_entries_live=1)
+# Hand counts from workloads/tests/README.md (Miss causes, existing test
+# traces); the same in line and region mode.
+HANDOFF_MODEL_ONLY = {
+    "data_miss_causes": {"cold": 2, "cache_replacement": 0, "coherence": 1, "false_invalidation": 0,
+                         "directory_replacement": 0, "split_replacement": 0, "software": 0},
+    "permission_miss_causes": {"shared_grant": 1, "coherence": 0, "collateral_downgrade": 0,
+                               "sharer_present": 0, "region_sharer": 0},
+    "bypass_eligible_lookups": 0, "owner_region_lookups": 0,
+}
 
 
 def sha256(path):
@@ -207,6 +216,7 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(result["measurement_scope"], "diagnostics_v4")
         self.assertEqual(result["completed_records"], 7)
         self.assertEqual(result["counters"], HANDOFF_COUNTERS)
+        self.assertEqual(result["model_only_counters"], HANDOFF_MODEL_ONLY)
         self.assertEqual(len(result["configuration"]), 19)
         self.assertEqual(result["configuration"]["cpu_cache_lines"], 8)
         self.assertEqual(result["configuration"]["read_grant"], "shared")
@@ -279,6 +289,7 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(result["configuration"]["mode"], "region")
         self.assertEqual(result["measurement_scope"], "diagnostics_v4")
         self.assertEqual(result["counters"], REGION_COUNTERS)
+        self.assertEqual(result["model_only_counters"], HANDOFF_MODEL_ONLY)
 
     def test_dual_result(self):
         dual = self.write("dual.yml", CONFIG.read_text().replace("mode: line", "mode: dual"))
@@ -375,6 +386,14 @@ class RunnerTest(unittest.TestCase):
         del result["counters"]["invalidated_lines"]["software"]  # an RTL-style four-cause object
         binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
         self.reject("counters.invalidated_lines", binary=binary, build_info=info)
+        result = json.loads(good)
+        del result["model_only_counters"]  # an RTL-style result
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("unexpected result fields", binary=binary, build_info=info)
+        result = json.loads(good)
+        result["model_only_counters"]["data_miss_causes"]["cold"] += 1
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("model_only_counters.data_miss_causes", binary=binary, build_info=info)
 
     def test_runs_never_overwrite(self):
         first, _ = self.succeed()
