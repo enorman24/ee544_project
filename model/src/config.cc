@@ -12,11 +12,12 @@ namespace {
 
 bool power_of_two(std::uint64_t n) { return n != 0 && (n & (n - 1)) == 0; }
 
-const std::array<std::string, 19> fields{
+const std::array<std::string, 21> fields{
     "mode", "memory_bytes", "line_bytes", "region_lines", "agent_count", "cpu_agents",
     "cpu_cache_lines", "accel_cache_lines", "cache_ways", "directory_line_entries",
     "directory_line_ways", "directory_region_entries", "directory_region_ways", "replacement",
-    "read_grant", "dirty_transfer", "upgrade_grant", "clean_eviction", "seed"};
+    "read_grant", "dirty_transfer", "upgrade_grant", "clean_eviction", "owner_bypass_entries",
+    "owner_bypass_ways", "seed"};
 
 // Each entry count is a positive multiple of its ways; tree_plru needs power-of-two ways.
 void check_ways(const Config& c, const std::string& ways_field, std::uint64_t ways,
@@ -82,11 +83,14 @@ void validate_config(const Config& c) {
                c.directory_line_entries);
     check_ways(c, "directory_region_ways", c.directory_region_ways, "directory_region_entries",
                c.directory_region_entries);
+    // 0 entries (off) is a multiple of any ways.
+    check_ways(c, "owner_bypass_ways", c.owner_bypass_ways, "owner_bypass_entries", c.owner_bypass_entries);
 }
 
 void validate_rtl_subset(const Config& c) {
     if (c.mode == Mode::Software) throw InputError("mode: the RTL runs only line, region, and dual modes");
     if (c.clean_eviction != CleanEviction::Notify) throw InputError("clean_eviction: the RTL runs only notify");
+    if (c.owner_bypass_entries != 0) throw InputError("owner_bypass_entries: the RTL runs only 0 (no owner bypass)");
 }
 
 Config parse_config(std::istream& input) {
@@ -167,6 +171,8 @@ Config parse_config(std::istream& input) {
     c.directory_line_ways = integer("directory_line_ways");
     c.directory_region_entries = integer("directory_region_entries");
     c.directory_region_ways = integer("directory_region_ways");
+    c.owner_bypass_entries = integer("owner_bypass_entries");
+    c.owner_bypass_ways = integer("owner_bypass_ways");
     c.seed = static_cast<std::uint32_t>(integer("seed", max32));
     try {
         c.mode = static_cast<Mode>(choice("mode", {"line", "region", "dual", "software"}));

@@ -304,7 +304,9 @@ void handoff() {
         {"read_grant", static_cast<std::uint64_t>(c.read_grant)},
         {"dirty_transfer", static_cast<std::uint64_t>(c.dirty_transfer)},
         {"upgrade_grant", static_cast<std::uint64_t>(c.upgrade_grant)},
-        {"clean_eviction", static_cast<std::uint64_t>(c.clean_eviction)}, {"seed", c.seed}};
+        {"clean_eviction", static_cast<std::uint64_t>(c.clean_eviction)},
+        {"owner_bypass_entries", c.owner_bypass_entries}, {"owner_bypass_ways", c.owner_bypass_ways},
+        {"seed", c.seed}};
     for (const auto& f : fields) {
         unsigned long long field = ~0ULL;
         check(dgc_config_field(f.first.c_str(), &field) == 0 && field == f.second, "config field " + f.first);
@@ -1215,6 +1217,15 @@ void errors() {
         const auto path = write_file("option.yml", unsupported);
         expect_fail(dgc_open(path.c_str(), handoff_trace.c_str(), &n), "clean_eviction: the RTL runs only");
     }
+    {
+        auto unsupported = text;
+        const std::string off = "owner_bypass_entries: 0";
+        unsupported.replace(unsupported.find(off), off.size(), "owner_bypass_entries: 4");
+        unsupported.replace(unsupported.find("owner_bypass_ways: 1"), 20, "owner_bypass_ways: 4");
+        unsupported.replace(unsupported.find("mode: line"), 10, "mode: dual");
+        const auto path = write_file("bypass.yml", unsupported);
+        expect_fail(dgc_open(path.c_str(), handoff_trace.c_str(), &n), "owner_bypass_entries: the RTL runs only");
+    }
     expect_fail(dgc_open(nullptr, handoff_trace.c_str(), &n), "null argument");
     // A failed open leaves no run, and later calls repeat its error.
     expect_fail(dgc_open("", "", &n), "cannot open");
@@ -1355,12 +1366,93 @@ void errors() {
 
 } // namespace
 
+// Measured cycles: the rtl object gains the latency fields only when every
+// record reports its edges, and the edges must follow the serial driver.
+void cycles() {
+    const auto dir = env("DGC_DPI_TEST_DIR");
+    {
+        Session s(handoff_config, handoff_trace);
+        s.run_all();
+        check(dgc_finish(7, 900, 42, (dir + "/no-cycles.json").c_str()) == 0, err());
+    }
+    // Record i issues at edge 10i+1; WRITE READ HANDOFF READ WRITE HANDOFF READ.
+    const std::uint64_t latency[] = {3, 5, 7, 2, 4, 6, 9};
+    {
+        Session s(handoff_config, handoff_trace);
+        while (s.i < s.recs.size()) {
+            const auto issue = 10 * s.i + 1;
+            const auto f = s.next();
+            CHECK(report(f, s.cfg) == 0);
+            check(dgc_cycles(issue, issue + latency[f.rec.seq]) == 0, err());
+            check(dgc_complete(f.rec.seq, f.rdata) == 0, err());
+        }
+        check(dgc_finish(7, 900, 42, (dir + "/cycles.json").c_str()) == 0, err());
+    }
+    // Gaps are 10 - latency of the record before; 36 latency + 33 gap = 69.
+    auto expected = read_file(dir + "/no-cycles.json");
+    expected.insert(expected.size() - std::string("\n  }\n}\n").size(),
+                    ",\n    \"latency_cycles\": {\n"
+                    "      \"read\": {\"count\": 3, \"sum\": 16, \"max\": 9},\n"
+                    "      \"write\": {\"count\": 2, \"sum\": 7, \"max\": 4},\n"
+                    "      \"handoff\": {\"count\": 2, \"sum\": 13, \"max\": 7}\n"
+                    "    },\n"
+                    "    \"trace_cycles\": 69,\n"
+                    "    \"driver_gap_cycles\": {\"count\": 6, \"sum\": 33, \"max\": 8}");
+    CHECK(read_file(dir + "/cycles.json") == expected);
+
+    // One record: no gaps, so no driver_gap_cycles, and no types it lacks.
+    {
+        const auto trace = write_file("one-write.trace", "DGTRACE 1\n0 0 WRITE 0x1000 8 0x1 -\n");
+        Session s(handoff_config, trace);
+        const auto f = s.next();
+        CHECK(report(f, s.cfg) == 0);
+        check(dgc_cycles(4, 9) == 0, err());
+        check(dgc_complete(0, f.rdata) == 0, err());
+        check(dgc_finish(1, 1, 0, (dir + "/one-write.json").c_str()) == 0, err());
+        const auto text = read_file(dir + "/one-write.json");
+        CHECK(text.find(",\n    \"latency_cycles\": {\n      \"write\": {\"count\": 1, \"sum\": 5, \"max\": 5}\n"
+                        "    },\n    \"trace_cycles\": 5\n  }\n}\n") != std::string::npos);
+        CHECK(text.find("driver_gap_cycles") == std::string::npos);
+    }
+
+    const auto submit_with = [](Session& s, std::uint64_t issue, std::uint64_t completion) {
+        const auto f = s.next();
+        CHECK(report(f, s.cfg) == 0);
+        const int rc = dgc_cycles(issue, completion);
+        return rc ? rc : dgc_complete(f.rec.seq, f.rdata);
+    };
+    {
+        Session s(handoff_config, handoff_trace);
+        expect_fail(dgc_cycles(5, 5), "seq 0 completion edge 5 is not after issue edge 5");
+    }
+    {
+        Session s(handoff_config, handoff_trace);
+        CHECK(submit_with(s, 1, 6) == 0);
+        expect_fail(dgc_cycles(6, 9), "seq 1 issue edge 6 is not after the previous completion edge 6");
+    }
+    {
+        Session s(handoff_config, handoff_trace);
+        CHECK(dgc_cycles(1, 2) == 0);
+        expect_fail(dgc_cycles(1, 2), "cycles reported twice for seq 0");
+    }
+    {
+        Session s(handoff_config, handoff_trace);
+        CHECK(submit_with(s, 1, 6) == 0);
+        expect_fail(s.submit(s.next()), "seq 1 cycles not reported, but reported for earlier records");
+    }
+    {
+        Session s(handoff_config, handoff_trace);
+        CHECK(s.submit(s.next()) == 0);
+        expect_fail(submit_with(s, 10, 16), "seq 1 cycles reported, but not for earlier records");
+    }
+}
+
 int main(int argc, char** argv) {
     const std::vector<std::pair<std::string, std::function<void()>>> tests{
         {"handoff", handoff}, {"presets", presets}, {"region", region}, {"dual", dual}, {"exclusive", exclusive},
         {"forward", forward}, {"upgrade", upgrade}, {"agents", agents}, {"sets", sets}, {"probe-scope", probe_scope},
         {"mutations", mutations}, {"dont-care", dont_care}, {"shared-counters", shared_counter_mismatches},
-        {"completeness", completeness}, {"errors", errors}};
+        {"completeness", completeness}, {"errors", errors}, {"cycles", cycles}};
     unsigned ran = 0;
     for (const auto& test : tests) {
         if (argc == 2 && test.first != argv[1]) continue;

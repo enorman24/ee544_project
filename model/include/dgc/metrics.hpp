@@ -115,11 +115,22 @@ struct DataMissCauses {
 struct PermissionMissCauses {
     std::uint64_t shared_grant{}, coherence{}, collateral_downgrade{}, sharer_present{}, region_sharer{};
 };
+// The owner bypass counters (docs/metrics.md, Owner bypass counters), in
+// result-JSON order; all 0 with the bypass off.
+struct BypassRevocations {
+    std::uint64_t split{}, region_replacement{};
+};
+struct BypassCounters {
+    std::uint64_t bypassed_misses{}, bypass_grants{}, bypass_grants_refused{};
+    BypassRevocations bypass_revocations;
+    std::uint64_t bypass_split_probes{}, bypass_sweep_probes{}, bypass_unseen_releases{}, bypass_table_evictions{};
+};
 struct ModelOnlyCounters {
     DataMissCauses data_miss_causes;
     PermissionMissCauses permission_miss_causes;
     std::uint64_t bypass_eligible_lookups{};
     std::uint64_t owner_region_lookups{};
+    BypassCounters bypass;
 };
 
 // Flat result-JSON paths, such as data_miss_causes.cold, in result-JSON order.
@@ -154,6 +165,7 @@ private:
     Mode mode_;
     ReadGrant read_grant_;
     std::uint64_t header_bytes_;
+    std::uint64_t sweep_header_bytes_; // The header plus the sweep's R-bit exclusion mask.
     std::uint64_t line_bytes_;
     Counters counters_;
     V4Counters v4_;

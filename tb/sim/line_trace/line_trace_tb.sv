@@ -9,8 +9,9 @@
 //   compares them and the read data with the model after record i. The
 //   memory reports each MemWrite as it happens (dgc_tb_mem), and the testbench
 //   each accepted probe and FwdData.
-// - A per-record watchdog; after the last record, dgc_finish writes
-//   result.json (backend rtl) and the testbench prints the PASS token.
+// - A per-record watchdog. Each record's issue and completion edges go to
+//   dgc_cycles; after the last record, dgc_finish writes result.json (backend
+//   rtl, with the measured latency) and the testbench prints the PASS token.
 // SVA (tb/assertions) is bound into the RTL; every assertion failure is $fatal.
 //
 // Exception to the lowRISC DV guide: the module is <test>_tb, not tb, because
@@ -384,11 +385,29 @@ module line_trace_tb;
     end
   end
 
-  // ---- Watchdog ----
+  // ---- Watchdog and measured cycles ----
+  // clk_edges numbers the posedges since reset. A record's issue and completion
+  // edges are those of its op_req and op_done handshakes, sampled before that
+  // edge's updates like the probe log (docs/metrics.md, RTL results). This
+  // block only observes; it is the existing watchdog process, so no new process
+  // shifts the seeded random streams.
   bit rec_busy = 1'b0;
   longint unsigned rec_cycles;
   int unsigned rec_seq;
+  longint unsigned clk_edges = 0;
+  longint unsigned issue_edge, completion_edge;
   always @(posedge clk) begin
+    if (rst_n) begin
+      clk_edges++;
+      for (int a = 0; a < AGENTS; a++) begin
+        if (op_req_valid[a] && op_req_ready[a]) begin
+          issue_edge = clk_edges;
+        end
+        if (op_done_valid[a] && op_done_ready[a]) begin
+          completion_edge = clk_edges;
+        end
+      end
+    end
     if (rec_busy) begin
       rec_cycles++;
       if (rec_cycles > Watchdog) begin
@@ -506,6 +525,7 @@ module line_trace_tb;
       rec_busy = 1'b0;
       check_idle(seq);
       report_state();
+      must(c_dpi_dgc_cycles(issue_edge, completion_edge));
       if ($isunknown(rdata)) begin
         $fatal(1, "seq %0d: rdata is X/Z", seq);
       end

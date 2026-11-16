@@ -37,7 +37,8 @@ runs one group; groups are `scoreboard-history`, `scoreboard-memory`,
 `handoff`, `replacements`, `boundaries`, `rejections`, `json`, `region-json`,
 `dual-metrics`, `shared-metrics`, `region-traces`, `dual-traces`,
 `exclusive-traces`, `sets-traces`, `traffic-traces`, `option-traces`,
-`software-traces`, `miss-cause-traces`, `miss-cause-sums`, and the
+`software-traces`, `miss-cause-traces`, `miss-cause-sums`, `bypass-traces`,
+`bypass-properties`, and the
 directed groups `widths`, `transitions`, `evictions`, `directory`, `pointers`,
 and `eof`. The directed groups run every record through `check_order`, which
 checks the logical event order in `docs/protocol.md` (each probe and writeback
@@ -108,6 +109,21 @@ that `sharer_present` and `region_sharer` are 0 with `read_grant: shared` and
 outside dual mode and at least the dual bypass-eligible lookups. Pairs the model rejects are skipped
 unless the metrics layer raised the error.
 
+`bypass-traces` replays the thirteen owner bypass traces under
+[Owner bypass](../../workloads/tests/README.md#owner-bypass) on their configs
+(an existing dual config with its bypass table set in the test), comparing
+every counter (0 unless the hand table lists it), each opcode's messages, the
+cause totals given, and every link's message and byte counts, and reports all
+mismatches together. `bypass-properties` replays every test trace and five
+generated `random-tiny` traces (seeds 1-3 on `default.yml`, 1-2 on `dual-a4.yml`;
+the make target generates them and passes them in `DGC_REPLAY_TEST_TRACES`) on
+every config in `configs/dual/` with bypass tables of 1, 2 and 4 entries. Each
+record runs with the bypass off and on: read bytes must agree, and the bypass
+run passes the invariants and full scoreboard after every record; lookups plus
+bypassed misses must equal the misses. Over the suite every bypass counter must
+be nonzero, and some GetS must come from an agent already in its line entry's
+mask (a split's owner that holds nothing reading the line again).
+
 `poison_test.cc` is a separate binary because it replaces global
 `operator new` to fail exactly one chosen allocation, then disarms itself so
 error reporting can allocate. The `poison` group sweeps that failure across
@@ -126,7 +142,7 @@ fails deterministically rather than flaking.
 function in-process: the exact package text for `configs/default.yml`,
 agent counts, sets and ways, every mode, the `read_grant`, `dirty_transfer`
 and `upgrade_grant` bits, exact 64-bit literals, the RTL-subset rejections
-(software mode and `clean_eviction: silent`), usage errors (exit 2), input
+(software mode, `clean_eviction: silent` and a nonzero `owner_bypass_entries`), usage errors (exit 2), input
 errors (exit 1, with the path) and a failed write, with no output on any failure.
 `make model-cfg-sv-test MODEL_CFG_SV_TEST_FILTER=expected-output` runs one group;
 groups are `expected-output`, `agents`, `sets`, `modes`, `read-grant`,

@@ -29,7 +29,7 @@ const std::string config_text =
     "directory_line_entries: 16\ndirectory_line_ways: 16\n"
     "directory_region_entries: 4\ndirectory_region_ways: 4\nreplacement: round_robin\n"
     "read_grant: shared\ndirty_transfer: memory\nupgrade_grant: data\nclean_eviction: notify\n"
-    "seed: 0\n";
+    "owner_bypass_entries: 0\nowner_bypass_ways: 1\nseed: 0\n";
 
 std::string changed(std::string text, const std::string& key, const std::string& value) {
     const auto begin = text.find(key + ": ");
@@ -220,7 +220,10 @@ void wide_values() {
 void rtl_subset() {
     const std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> cases{
         {"mode", {{"mode", "software"}}},
-        {"clean_eviction", {{"clean_eviction", "silent"}}}};
+        {"clean_eviction", {{"clean_eviction", "silent"}}},
+        {"owner_bypass_entries", {{"mode", "dual"}, {"owner_bypass_entries", "4"}}},
+        // Inactive outside dual mode, but the RTL parses no bypass table at all.
+        {"owner_bypass_entries", {{"owner_bypass_entries", "1"}}}};
     for (const auto& c : cases) {
         auto text = config_text;
         for (const auto& field : c.second) text = changed(text, field.first, field.second);

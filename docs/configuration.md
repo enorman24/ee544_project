@@ -7,7 +7,9 @@ in the model only ([0007](decisions/0007-realism-pass.md) row 15). The fields
 from 0007 are accepted and parsed. The model runs every valid configuration:
 any agent count, cache sizes, ways and replacement, and every setting of
 `read_grant` and the three protocol options in every hardware mode (in software
-mode they are inactive). The RTL accepts the subset in [RTL subset](#rtl-subset). The model and RTL use the same configuration
+mode they are inactive). The RTL accepts the subset in [RTL subset](#rtl-subset). The
+two owner bypass fields are accepted in [0008](decisions/0008-owner-bypass.md)
+and parsed; the RTL rejects a nonzero `owner_bypass_entries`. The model and RTL use the same configuration
 format. The [example configuration](../configs/default.yml) accompanies the
 [protocol](protocol.md) and [trace format](trace-format.md).
 
@@ -61,6 +63,8 @@ in this subset, which is what the model and RTL consume.
 | dirty_transfer | `memory`: dirty data reaches another cache through memory (probe writeback, then a memory read). `forward`: a holder whose target line is dirty sends it straight to the requester in FwdData, which replaces the grant; for a GetS the holder also writes the line to memory. See [direct forwarding](protocol.md#direct-forwarding). Inactive in software mode |
 | upgrade_grant | `data`: a write to an S line sends GetM and gets GrantM with a full line read from memory. `permission`: it sends Upgrade and gets GrantM without data, keeping its own bytes. See [upgrades without data](protocol.md#upgrades-without-data). Inactive in software mode |
 | clean_eviction | `notify`: every replacement sends PutS or PutM, so registration is exact. `silent`: a clean victim is dropped without a message (dirty victims still send PutM), so registration is covering and probes may find nothing. See [silent clean evictions](protocol.md#silent-clean-evictions). Inactive in software mode |
+| owner_bypass_entries | 0 (off), or a positive multiple of `owner_bypass_ways`: entries in each agent's table of the [owner bypass](protocol.md#owner-bypass). Inactive outside dual mode |
+| owner_bypass_ways | Positive ways of each bypass table; a power of two under `tree_plru`, like every ways field |
 | seed | Integer 0 through 2^32 - 1 for reproducible randomized stimuli |
 
 The 2^31 cap keeps addresses and HANDOFF byte counts in 32 bits. A table or
@@ -72,7 +76,8 @@ validated.
 Values that reproduce the two-agent, fully associative behavior:
 `agent_count: 2`, `cpu_agents: 1`, equal `cpu_cache_lines` and
 `accel_cache_lines`, each ways field equal to its entries (so one set),
-`round_robin`, `memory`, `data`, and `notify`. Every file in
+`round_robin`, `memory`, `data`, `notify`, and the owner bypass off
+(`owner_bypass_entries: 0`, `owner_bypass_ways: 1`). Every file in
 [configs/](../configs/README.md) uses them except the ones listed there for
 more agents, sets, `tree_plru`, differing cache sizes, and each protocol option.
 
@@ -80,11 +85,11 @@ more agents, sets, `tree_plru`, differing cache sizes, and each protocol option.
 
 The RTL configuration package generator (`dgc_cfg_sv`) and the DPI adapter
 (`dgc_open`) reject, naming the field, any configuration outside line, region
-and dual mode and `clean_eviction: notify`. Every `agent_count`, cache size, ways field, `replacement`
+and dual mode, `clean_eviction: notify`, and `owner_bypass_entries: 0`. Every `agent_count`, cache size, ways field, `replacement`
 value, `read_grant`, `dirty_transfer` and `upgrade_grant` setting runs, with
 each cache at its role's size. RTL tests use
 power-of-two set counts ([protocol](protocol.md#capacity-and-replacement)).
-`silent` and software mode stay model only.
+`silent`, software mode and the owner bypass stay model only.
 
 ## Fixed values
 

@@ -80,6 +80,9 @@ HANDOFF_MODEL_ONLY = {
     "permission_miss_causes": {"shared_grant": 1, "coherence": 0, "collateral_downgrade": 0,
                                "sharer_present": 0, "region_sharer": 0},
     "bypass_eligible_lookups": 0, "owner_region_lookups": 0,
+    "bypass": {"bypassed_misses": 0, "bypass_grants": 0, "bypass_grants_refused": 0,
+               "bypass_revocations": {"split": 0, "region_replacement": 0}, "bypass_split_probes": 0,
+               "bypass_sweep_probes": 0, "bypass_unseen_releases": 0, "bypass_table_evictions": 0},
 }
 
 
@@ -154,7 +157,7 @@ class RunnerTest(unittest.TestCase):
             self.assertEqual(failure["stage"], "trace_manifest")
         # Forged, incomplete or mistyped manifests never reach result.json.
         forged = [("schema_version", v) for v in (2, True, 1.0)]
-        forged += [("synthetic", False), ("synthetic", 1), ("pattern", ""), ("seed", -1),
+        forged += [("synthetic", 1), ("synthetic", None), ("pattern", ""), ("seed", -1),
                    ("generator_version", "1"), ("parameters", []), ("config", {}),
                    ("record_counts", {"READ": 1}), ("generator_source", {}),
                    ("agents", {"agent_count": 2})]
@@ -174,6 +177,25 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(failure["provenance"]["trace_generator"]["record_counts"]["READ"], 0)
         self.assertTrue((run / "model_runner").exists())  # every input still captured
         self.reject("capture", trace=trace, manifest=self.temp / "missing.json")
+
+    def test_real_trace_manifest(self):
+        # `synthetic: false` is accepted only with the program and tracer that
+        # made the trace, so flipping a generator manifest's label is rejected.
+        trace, manifest = self.generated()
+        data = json.loads(manifest.read_text())
+        flipped = dict(data, synthetic=False)
+        _, failure = self.reject("missing or invalid program, tracer", trace=trace,
+                                 manifest=self.write("flipped.json", json.dumps(flipped)))
+        self.assertEqual(failure["stage"], "trace_manifest")
+        real = dict(flipped, program={"name": "p", "source_sha256": "1" * 64, "binary_sha256": "2" * 64},
+                    tracer={"tool": "valgrind --tool=lackey", "version": "valgrind-3.22.0"})
+        _, result = self.succeed(trace=trace, manifest=self.write("real.json", json.dumps(real)))
+        self.assertIs(result["provenance"]["trace_generator"]["synthetic"], False)
+        for key, value in (("program", dict(real["program"], binary_sha256="")),
+                           ("tracer", {"tool": "valgrind --tool=lackey"})):
+            with self.subTest(key=key):
+                self.reject(f"missing or invalid {key}", trace=trace,
+                            manifest=self.write("bad real.json", json.dumps(dict(real, **{key: value}))))
 
     def succeed(self, **kwargs):
         process = self.run_model(**kwargs)
@@ -217,7 +239,7 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(result["completed_records"], 7)
         self.assertEqual(result["counters"], HANDOFF_COUNTERS)
         self.assertEqual(result["model_only_counters"], HANDOFF_MODEL_ONLY)
-        self.assertEqual(len(result["configuration"]), 19)
+        self.assertEqual(len(result["configuration"]), 21)
         self.assertEqual(result["configuration"]["cpu_cache_lines"], 8)
         self.assertEqual(result["configuration"]["read_grant"], "shared")
         text = path.read_text()
@@ -241,6 +263,25 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(provenance["invocation"]["runner_argv"][0], str(run / "model_runner"))
         self.assertTrue((run / "stdout.log").exists() and (run / "stderr.log").exists())
         self.assertEqual(run.stat().st_mode & 0o777, 0o700)
+
+    def test_shared_binary_is_run_in_place(self):
+        shared = self.write("shared_runner", RUNNER.read_bytes())
+        shared.chmod(0o700)
+        process = python("run_model.py", "--binary", shared, "--shared-binary", "--build-info",
+                         BUILD_INFO, "--config", CONFIG, "--trace", TRACE, "--output-root", self.out)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        path = Path(process.stdout.strip())
+        provenance = json.loads(path.read_text())["provenance"]
+        self.assertFalse((path.parent / "model_runner").exists())
+        self.assertEqual(provenance["inputs"]["binary"]["captured_path"], str(shared.resolve()))
+        self.assertEqual(provenance["inputs"]["binary"]["sha256"], sha256(RUNNER))
+        self.assertEqual(provenance["invocation"]["runner_argv"][0], str(shared.resolve()))
+        # The manifest is still checked against the shared binary.
+        shared.write_bytes(shared.read_bytes() + b"\0")
+        process = python("run_model.py", "--binary", shared, "--shared-binary", "--build-info",
+                         BUILD_INFO, "--config", CONFIG, "--trace", TRACE, "--output-root", self.out)
+        self.assertNotEqual(process.returncode, 0)
+        self.assertIn("does not match", process.stderr)
 
     def test_full_check_interval(self):
         _, default = self.succeed()
@@ -312,7 +353,7 @@ class RunnerTest(unittest.TestCase):
                                CONFIG.read_text().replace("read_grant: shared", "read_grant: exclusive"))
         _, result = self.succeed(config=exclusive)
         self.assertEqual(result["configuration"]["read_grant"], "exclusive")
-        self.assertEqual(len(result["configuration"]), 19)
+        self.assertEqual(len(result["configuration"]), 21)
 
     def test_rejected_runs_leave_no_result(self):
         rows = TRACE.read_text().splitlines()
@@ -394,6 +435,10 @@ class RunnerTest(unittest.TestCase):
         result["model_only_counters"]["data_miss_causes"]["cold"] += 1
         binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
         self.reject("model_only_counters.data_miss_causes", binary=binary, build_info=info)
+        result = json.loads(good)
+        del result["model_only_counters"]["bypass"]["bypass_revocations"]["split"]
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("model_only_counters.bypass", binary=binary, build_info=info)
 
     def test_runs_never_overwrite(self):
         first, _ = self.succeed()

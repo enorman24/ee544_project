@@ -71,6 +71,7 @@ void CoherenceModel::reset() {
             config_.accel_cache_lines > std::vector<CacheLine>{}.max_size() ||
             directory_entries > fresh.directory.max_size() ||
             region_entries > fresh.dual_regions.max_size() ||
+            config_.owner_bypass_entries > std::vector<BypassTag>{}.max_size() ||
             config_.region_lines > std::vector<bool>{}.max_size() ||
             config_.line_bytes > Bytes{}.max_size())
             throw ModelError("configured geometry exceeds host container capacity");
@@ -91,6 +92,14 @@ void CoherenceModel::reset() {
                 policy, fresh.dual_regions.size(), static_cast<std::size_t>(config_.directory_region_ways));
         }
         fresh.next_transaction_id.assign(config_.agent_count, 0);
+        if (owner_bypass(config_)) {
+            fresh.bypass_tables.resize(config_.agent_count);
+            for (auto& table : fresh.bypass_tables) {
+                table.slots.resize(static_cast<std::size_t>(config_.owner_bypass_entries));
+                table.replacement = initial_replacement(policy, table.slots.size(),
+                                                        static_cast<std::size_t>(config_.owner_bypass_ways));
+            }
+        }
         state_ = std::move(fresh);
         failed_ = false;
     } catch (const std::exception& e) {
@@ -171,25 +180,73 @@ std::size_t CoherenceModel::find_region(std::uint64_t base) const {
     return state_.dual_regions.size();
 }
 
-// The agent's valid slots holding lines of unit, in address order. A unit's
-// consecutive lines fall in consecutive sets, so they all lie in the first
-// min(lines per unit, sets) sets from the unit's first line.
+// The agent's valid slots holding lines of unit, in address order.
 std::vector<std::size_t> CoherenceModel::unit_slots(std::uint32_t agent, std::uint64_t unit) const {
+    return span_slots(agent, unit, config_.mode == Mode::Region ? config_.region_lines : 1);
+}
+
+// The agent's valid slots holding the lines from base, in address order. The
+// consecutive lines fall in consecutive sets, so they all lie in the first
+// min(lines, sets) sets from base's line.
+std::vector<std::size_t> CoherenceModel::span_slots(std::uint32_t agent, std::uint64_t base,
+                                                    std::uint64_t lines) const {
     const auto& slots = state_.caches[agent].slots;
     const auto ways = static_cast<std::size_t>(config_.cache_ways);
     const std::uint64_t sets = slots.size() / ways;
-    const auto unit_lines = config_.mode == Mode::Region ? config_.region_lines : 1;
-    const auto first_line = unit / config_.line_bytes;
+    const auto first_line = base / config_.line_bytes;
+    const auto end = base + lines * config_.line_bytes;
     std::vector<std::size_t> found;
-    for (std::uint64_t i = 0; i < std::min(unit_lines, sets); ++i) {
+    for (std::uint64_t i = 0; i < std::min(lines, sets); ++i) {
         const auto first = static_cast<std::size_t>((first_line + i) % sets) * ways;
         for (auto slot = first; slot < first + ways; ++slot)
-            if (slots[slot].state != CacheState::I && unit_base(slots[slot].line) == unit) found.push_back(slot);
+            if (slots[slot].state != CacheState::I && slots[slot].line >= base && slots[slot].line < end)
+                found.push_back(slot);
     }
     std::sort(found.begin(), found.end(), [&](std::size_t a, std::size_t b) {
         return slots[a].line < slots[b].line;
     });
     return found;
+}
+
+// One bit per line of the region, set where a line entry tracks the line: R
+// line-table searches, one per set, since consecutive lines map to consecutive sets.
+std::vector<bool> CoherenceModel::tracked_lines(std::uint64_t region) const {
+    std::vector<bool> tracked(static_cast<std::size_t>(config_.region_lines));
+    for (std::size_t offset = 0; offset < tracked.size(); ++offset)
+        tracked[offset] = find_directory(region + offset * config_.line_bytes) != state_.directory.size();
+    return tracked;
+}
+
+// The slot of agent's bypass table holding region's tag, if any; none with the bypass off.
+std::optional<std::size_t> CoherenceModel::find_tag(std::uint32_t agent, std::uint64_t region) const {
+    if (state_.bypass_tables.empty()) return std::nullopt;
+    const auto& slots = state_.bypass_tables[agent].slots;
+    const auto ways = static_cast<std::size_t>(config_.owner_bypass_ways);
+    const auto set = region / (config_.line_bytes * config_.region_lines) % (slots.size() / ways);
+    for (auto slot = static_cast<std::size_t>(set) * ways; slot < (set + 1) * ways; ++slot)
+        if (slots[slot].valid && slots[slot].base == region) return slot;
+    return std::nullopt;
+}
+
+// A full set drops its victim tag silently: a missing tag only sends the
+// owner's misses to the directory, which re-grants.
+void CoherenceModel::install_tag(std::uint32_t agent, std::uint64_t region, const Transaction& tx,
+                                 StepResult& result) {
+    auto& table = state_.bypass_tables[agent];
+    const auto ways = static_cast<std::size_t>(config_.owner_bypass_ways);
+    const auto set = static_cast<std::size_t>(region / (config_.line_bytes * config_.region_lines) %
+                                              (table.slots.size() / ways));
+    const auto index = set * ways + choose_way(table.slots, table.replacement, config_.replacement, set, ways,
+                                               [](const BypassTag& tag) { return !tag.valid; });
+    if (table.slots[index].valid) emit(result, EventKind::BypassTableEvict, agent, table.slots[index].base, tx);
+    table.slots[index] = {true, region};
+    advance(table.replacement, config_.replacement, index, ways);
+    touch(table.replacement, config_.replacement, index, ways);
+}
+
+// Like freeing a directory entry, dropping a tag moves no replacement state.
+void CoherenceModel::drop_tag(std::uint32_t agent, std::uint64_t region) {
+    if (const auto slot = find_tag(agent, region)) state_.bypass_tables[agent].slots[*slot] = BypassTag{};
 }
 
 void CoherenceModel::emit(StepResult& result, EventKind kind, std::uint32_t agent, std::uint64_t line,
@@ -262,16 +319,54 @@ std::optional<Bytes> CoherenceModel::probe(std::uint32_t agent, std::uint64_t un
     return forwarded;
 }
 
-// A region entry with no present line tracks nothing, so it is freed at once.
+// A none entry with no present line tracks nothing, so it is freed at once. A
+// granted or revoked entry stays: its owner may still hold unseen lines.
 void CoherenceModel::clear_presence(RegionEntry& region, std::uint64_t line,
                                     const Transaction& tx, StepResult& result) {
     region.presence[static_cast<std::size_t>((line - region.base) / config_.line_bytes)] = false;
-    if (std::find(region.presence.begin(), region.presence.end(), true) != region.presence.end()) return;
+    if (region.bypass != BypassState::None ||
+        std::find(region.presence.begin(), region.presence.end(), true) != region.presence.end())
+        return;
+    free_region(region, tx, result);
+}
+
+void CoherenceModel::free_region(RegionEntry& region, const Transaction& tx, StepResult& result) {
     const auto base = region.base;
     region.valid = false;
     region.base = 0;
     region.owner = 0;
+    region.presence.assign(region.presence.size(), false);
+    region.bypass = BypassState::None;
     emit(result, EventKind::DirectoryFree, tx.key.requester, base, tx, DataSource::None, DirectoryTable::Region);
+}
+
+// The owner bypass's replacement of a granted or revoked victim: one
+// REGION-scope ProbeI to the owner, masking the lines a line entry tracks
+// (none in a granted region). An unmasked copy can only be the owner's, covered
+// by the victim alone, so it goes; a masked copy stays covered by its line
+// entry. The owner answers ProbeDone even if it held nothing unmasked.
+void CoherenceModel::sweep(const RegionEntry& victim, const Transaction& tx, StepResult& result) {
+    const auto masked = victim.bypass == BypassState::Revoked
+        ? tracked_lines(victim.base) : std::vector<bool>(static_cast<std::size_t>(config_.region_lines));
+    emit(result, EventKind::ProbeI, victim.owner, victim.base, tx);
+    result.events.back().sweep = true;
+    auto& cache = state_.caches[victim.owner];
+    bool held = false;
+    for (const auto index : span_slots(victim.owner, victim.base, config_.region_lines)) {
+        auto& slot = cache.slots[index];
+        const auto line = slot.line;
+        if (masked[static_cast<std::size_t>((line - victim.base) / config_.line_bytes)]) continue;
+        held = true;
+        if (slot.dirty) {
+            emit(result, EventKind::ProbeData, victim.owner, line, tx, DataSource::Cache);
+            writeback(slot, victim.owner, tx, result);
+        }
+        slot = CacheLine{};
+        emit(result, EventKind::Invalidate, victim.owner, line, tx);
+    }
+    drop_tag(victim.owner, victim.base);
+    emit(result, EventKind::ProbeDone, victim.owner, victim.base, tx);
+    result.events.back().empty_probe = !held;
 }
 
 void CoherenceModel::release(std::uint32_t agent, std::size_t index, StepResult& result) {
@@ -304,15 +399,26 @@ void CoherenceModel::release(std::uint32_t agent, std::size_t index, StepResult&
             }
         }
     } else {
-        // Without a line entry, only the owner's presence bit can cover the line;
+        // Without a line entry, only the owner's region entry can cover the line:
+        // its presence bit, or a granted or revoked entry whatever the bit.
         // dual_regions is empty outside dual mode, so this always throws there.
         const auto region_index = find_region(region_base(line));
         if (region_index == state_.dual_regions.size()) throw ModelError("release has no directory coverage");
         auto& region = state_.dual_regions[region_index];
         const auto offset = static_cast<std::size_t>((line - region.base) / config_.line_bytes);
-        if (region.owner != agent || !region.presence[offset]) throw ModelError("releasing agent is not registered");
+        const bool unseen = region.bypass != BypassState::None && !region.presence[offset];
+        if (region.owner != agent || !(region.presence[offset] || unseen))
+            throw ModelError("releasing agent is not registered");
+        if (unseen) emit(result, EventKind::BypassUnseenRelease, agent, line, tx);
         if (slot.dirty) writeback(slot, agent, tx, result);
         clear_presence(region, line, tx, result);
+        // A granted or revoked entry is freed only by the last-line bit, region
+        // mode's rule computed over the region: the owner holds nothing else in
+        // it, and drops its tag as it sends the release.
+        if (region.bypass != BypassState::None && span_slots(agent, region.base, config_.region_lines).size() == 1) {
+            drop_tag(agent, region.base);
+            free_region(region, tx, result);
+        }
     }
     emit(result, EventKind::ReleaseAck, agent, line, tx);
     // Keep victim bytes until the release is acknowledged.
@@ -367,13 +473,20 @@ std::size_t CoherenceModel::allocate_region(const Transaction& tx, StepResult& r
                                                [](const RegionEntry& entry) { return !entry.valid; });
     auto& entry = state_.dual_regions[index];
     if (entry.valid) {
-        // One line-scope probe per present line; line entries of the region stay.
-        // Each probe names its own line, so the transaction keeps the target's unit.
+        // Line entries of the region stay. A none victim gets one line-scope
+        // probe per present line; each names its own line, so the transaction
+        // keeps the target's unit.
         auto victim_tx = tx;
         victim_tx.cause = Cause::DirectoryReplacement;
-        for (std::size_t offset = 0; offset < entry.presence.size(); ++offset)
-            if (entry.presence[offset])
-                probe(entry.owner, entry.base + offset * config_.line_bytes, true, victim_tx, result);
+        if (entry.bypass == BypassState::None) {
+            for (std::size_t offset = 0; offset < entry.presence.size(); ++offset)
+                if (entry.presence[offset])
+                    probe(entry.owner, entry.base + offset * config_.line_bytes, true, victim_tx, result);
+        } else {
+            if (entry.bypass == BypassState::Granted)
+                emit(result, EventKind::BypassRevoke, entry.owner, entry.base, victim_tx);
+            sweep(entry, victim_tx, result);
+        }
         emit(result, EventKind::DirectoryEvict, tx.key.requester, entry.base, victim_tx, DataSource::None,
              DirectoryTable::Region);
     }
@@ -381,6 +494,7 @@ std::size_t CoherenceModel::allocate_region(const Transaction& tx, StepResult& r
     entry.base = region_base(tx.line);
     entry.owner = tx.key.requester;
     entry.presence.assign(entry.presence.size(), false);
+    entry.bypass = BypassState::None; // The caller decides the grant.
     emit(result, EventKind::DirectoryAllocate, tx.key.requester, entry.base, tx, DataSource::None,
          DirectoryTable::Region);
     advance(state_.dual_region_replacement, config_.replacement, index, ways);
@@ -399,6 +513,185 @@ void CoherenceModel::access(CacheLine& slot, const TraceRecord& r, StepResult& r
             slot.data[offset + i] = static_cast<std::uint8_t>(*r.value >> (8 * i));
         slot.dirty = true;
     }
+}
+
+// A data miss in a region whose tag the requester holds reads memory directly
+// and completes with no directory message. Memory is current: a granted region
+// has no line entries, so any other agent's access is a split, which revokes
+// first, and the only agent that can hold a line of the region is the owner,
+// which is missing this one. The line is installed M and clean, as for a
+// region GrantM.
+void CoherenceModel::bypass_fill(const TraceRecord& r, std::size_t index, std::size_t tag, StepResult& result) {
+    auto& table = state_.bypass_tables[r.agent];
+    touch(table.replacement, config_.replacement, tag, static_cast<std::size_t>(config_.owner_bypass_ways));
+    const auto line = r.address - r.address % config_.line_bytes;
+    const Transaction tx{{r.agent, state_.next_transaction_id[r.agent]++}, line, line, Cause::Coherence};
+    auto& cache = state_.caches[r.agent];
+    cache.slots[index] = {CacheState::M, false, line, memory_read(tx, result)};
+    touch(cache.replacement, config_.replacement, index, static_cast<std::size_t>(config_.cache_ways));
+    access(cache.slots[index], r, result);
+    emit(result, EventKind::BypassFill, r.agent, line, tx);
+}
+
+// A directory demand (GetS, GetM or Upgrade) for the record's line, filling
+// slot index of the requester's cache; its victim is already released.
+void CoherenceModel::demand(const TraceRecord& r, std::size_t index, bool present, StepResult& result) {
+    const auto line = r.address - r.address % config_.line_bytes;
+    auto& cache = state_.caches[r.agent];
+    const auto cache_ways = static_cast<std::size_t>(config_.cache_ways);
+    const bool writing = r.op == Op::Write;
+    // A write to an S copy asks for permission only; it keeps its bytes.
+    const bool upgrade = present && writing && config_.upgrade_grant == UpgradeGrant::Permission;
+    const auto tx = request(r.agent, line, upgrade ? EventKind::Upgrade : writing ? EventKind::GetM : EventKind::GetS,
+                            Cause::Coherence, result);
+    const auto demand_event = result.events.size() - 1;
+    // Dual mode looks up both tables. A demand touches the entry it finds in
+    // each table, even a region entry that a line entry overrides; allocations
+    // touch their new entries.
+    const auto line_index = find_directory(tx.unit);
+    const bool line_found = line_index != state_.directory.size();
+    auto region_index = find_region(region_base(line));
+    const bool region_found = region_index != state_.dual_regions.size();
+    if (line_found) touch(state_.directory_replacement, config_.replacement, line_index, directory_ways());
+    if (region_found)
+        touch(state_.dual_region_replacement, config_.replacement, region_index,
+              static_cast<std::size_t>(config_.directory_region_ways));
+    if (line_found) result.events[demand_event].found_entry = state_.directory[line_index];
+    if (region_found) {
+        const auto& region = state_.dual_regions[region_index];
+        result.events[demand_event].found_region_owner = region.owner;
+        result.events[demand_event].found_region_present =
+            region.presence[static_cast<std::size_t>((line - region.base) / config_.line_bytes)];
+        result.events[demand_event].found_region_bypassed = region.bypass != BypassState::None;
+    }
+    // One operation is active at a time, so nothing can remove the requester's
+    // S copy, or its registration, before this Upgrade.
+    if (upgrade && (!line_found || state_.directory[line_index].state != DirectoryState::S ||
+                    (state_.directory[line_index].mask & bit(r.agent)) == 0))
+        throw ModelError("Upgrade requester is not a registered sharer");
+    const bool region_routed = config_.mode == Mode::Dual && !line_found;
+    // A non-owner's demand on a line no line entry tracks splits the line out
+    // of the owner's region into the line table.
+    const bool split = region_routed && region_found && state_.dual_regions[region_index].owner != r.agent;
+    if (region_routed && !split) {
+        // The line is private to its region's owner, so even a read gets M and
+        // a later write hits.
+        bool grant_bypass = false;
+        if (!region_found) {
+            region_index = allocate_region(tx, result);
+            // Line entries outlive region entries, so a grant needs every line
+            // of the region untracked: a line another agent holds would let the
+            // owner bypass to M beside that copy.
+            if (owner_bypass(config_)) {
+                const auto tracked = tracked_lines(region_base(line));
+                grant_bypass = std::find(tracked.begin(), tracked.end(), true) == tracked.end();
+                if (!grant_bypass) emit(result, EventKind::BypassGrantRefused, r.agent, region_base(line), tx);
+            }
+        } else {
+            // A directory miss on the owner's granted entry proves its tag is
+            // gone (a tag would have served the miss), so it is re-granted.
+            grant_bypass = state_.dual_regions[region_index].bypass == BypassState::Granted;
+        }
+        auto data = memory_read(tx, result);
+        emit(result, EventKind::GrantM, r.agent, line, tx, DataSource::Memory);
+        if (grant_bypass) {
+            emit(result, EventKind::BypassGrant, r.agent, region_base(line), tx);
+            install_tag(r.agent, region_base(line), tx, result);
+        }
+        cache.slots[index] = {CacheState::M, false, line, std::move(data)};
+        touch(cache.replacement, config_.replacement, index, cache_ways);
+        access(cache.slots[index], r, result);
+        emit(result, EventKind::Commit, r.agent, line, tx);
+        auto& region = state_.dual_regions[region_index];
+        region.presence[static_cast<std::size_t>((line - region.base) / config_.line_bytes)] = true;
+        if (grant_bypass) region.bypass = BypassState::Granted;
+        emit(result, EventKind::CommitAck, r.agent, line, tx);
+        return;
+    }
+    auto& entry = state_.directory[line_found ? line_index : allocate_directory(tx, result)];
+    bool transferred = false;
+    bool unseen = false;
+    if (split) {
+        // A present line is the owner's M copy, so the new entry starts as
+        // M, {owner} and the line transition probes it. A granted or revoked
+        // owner may hold the target unseen, even dirty, with its bit clear, so
+        // that split starts the same way.
+        const auto& region = state_.dual_regions[region_index];
+        transferred = region.presence[static_cast<std::size_t>((line - region.base) / config_.line_bytes)];
+        unseen = !transferred && region.bypass != BypassState::None;
+        if (transferred || unseen) entry = {true, tx.unit, DirectoryState::M, bit(region.owner)};
+        // The probe to a granted owner carries the revoke bit: the owner drops
+        // its tag as it handles the probe.
+        if (region.bypass == BypassState::Granted) drop_tag(region.owner, region.base);
+    }
+    auto proposed = entry; // Publish the new permissions only at Commit.
+    CacheState grant = CacheState::S;
+    std::optional<Bytes> forwarded; // At most one holder has the target dirty.
+    if (writing) {
+        for (std::uint32_t other = 0; other < config_.agent_count; ++other)
+            if (other != r.agent && (entry.mask & bit(other)))
+                if (auto data = probe(other, tx.unit, true, tx, result)) forwarded = std::move(data);
+        proposed.state = DirectoryState::M;
+        proposed.mask = bit(r.agent);
+        grant = CacheState::M;
+    } else if (entry.state == DirectoryState::M && entry.mask == bit(r.agent)) {
+        // Conservative owner without data: its prior release/writeback already
+        // completed, so memory supplies a missing line.
+        grant = CacheState::M;
+    } else if (entry.state == DirectoryState::U && config_.read_grant == ReadGrant::Exclusive) {
+        // A lone reader gets a clean writable copy (MESI's E), so its later
+        // store needs no request.
+        proposed.state = DirectoryState::M;
+        proposed.mask = bit(r.agent);
+        grant = CacheState::M;
+    } else {
+        if (entry.state == DirectoryState::M)
+            for (std::uint32_t other = 0; other < config_.agent_count; ++other)
+                if (entry.mask & bit(other))
+                    if (auto data = probe(other, tx.unit, false, tx, result)) forwarded = std::move(data);
+        proposed.state = DirectoryState::S;
+        proposed.mask |= bit(r.agent);
+    }
+    // FwdData takes the grant's place: dirty for a GetM, clean S for a GetS.
+    // Otherwise all dirty probes finished first, so memory is current; an
+    // Upgrade's own S copy already equals it.
+    Bytes data;
+    if (forwarded) {
+        data = std::move(*forwarded);
+    } else if (upgrade) {
+        data = cache.slots[index].data;
+        emit(result, EventKind::GrantM, r.agent, line, tx); // No data source: no payload.
+    } else {
+        data = memory_read(tx, result);
+        emit(result, grant == CacheState::M ? EventKind::GrantM : EventKind::GrantS, r.agent, line, tx,
+             DataSource::Memory);
+    }
+    if (writing && entry.state == DirectoryState::S && (entry.mask & bit(r.agent))) {
+        // The coarse GrantM covers the requester's existing clean copies too;
+        // they must agree with the new exclusive unit.
+        for (const auto slot : unit_slots(r.agent, tx.unit))
+            if (cache.slots[slot].state == CacheState::S) cache.slots[slot].state = CacheState::M;
+    }
+    cache.slots[index] = {grant, forwarded && writing, line, std::move(data)};
+    touch(cache.replacement, config_.replacement, index, cache_ways);
+    access(cache.slots[index], r, result);
+    emit(result, EventKind::Commit, r.agent, line, tx);
+    entry = proposed;
+    if (split) {
+        emit(result, EventKind::Split, r.agent, line, tx);
+        auto& region = state_.dual_regions[region_index];
+        if (transferred) {
+            emit(result, EventKind::PresenceTransfer, region.owner, line, tx);
+            clear_presence(region, line, tx, result); // Never frees a granted or revoked entry.
+        } else if (unseen) {
+            emit(result, EventKind::BypassSplitProbe, region.owner, line, tx);
+        }
+        if (region.bypass == BypassState::Granted) {
+            emit(result, EventKind::BypassRevoke, region.owner, region.base, tx);
+            region.bypass = BypassState::Revoked;
+        }
+    }
+    emit(result, EventKind::CommitAck, r.agent, line, tx);
 }
 
 // Valid slots of agent's cache whose lines lie in [address, address + size),
@@ -509,134 +802,17 @@ StepResult CoherenceModel::apply(const TraceRecord& r, bool validate_state) {
             const auto outcome = hit ? (r.op == Op::Read ? EventKind::ReadHit : EventKind::WriteHit)
                                      : (present ? EventKind::PermissionMiss : EventKind::DataMiss);
             result.events.push_back({outcome, Cause::Coherence, r.agent, line, std::nullopt, DataSource::None});
-            const auto cache_ways = static_cast<std::size_t>(config_.cache_ways);
             if (hit) {
-                touch(cache.replacement, config_.replacement, index, cache_ways);
+                touch(cache.replacement, config_.replacement, index, static_cast<std::size_t>(config_.cache_ways));
                 access(cache.slots[index], r, result);
             } else {
                 if (!present) index = allocate_cache(r.agent, line, result);
-                const bool writing = r.op == Op::Write;
-                // A write to an S copy asks for permission only; it keeps its bytes.
-                const bool upgrade = present && writing && config_.upgrade_grant == UpgradeGrant::Permission;
-                const auto tx = request(r.agent, line,
-                                        upgrade ? EventKind::Upgrade : writing ? EventKind::GetM : EventKind::GetS,
-                                        Cause::Coherence, result);
-                const auto demand = result.events.size() - 1;
-                // Dual mode looks up both tables. A demand touches the entry it
-                // finds in each table, even a region entry that a line entry
-                // overrides; allocations touch their new entries.
-                const auto line_index = find_directory(tx.unit);
-                const bool line_found = line_index != state_.directory.size();
-                auto region_index = find_region(region_base(line));
-                const bool region_found = region_index != state_.dual_regions.size();
-                if (line_found)
-                    touch(state_.directory_replacement, config_.replacement, line_index, directory_ways());
-                if (region_found)
-                    touch(state_.dual_region_replacement, config_.replacement, region_index,
-                          static_cast<std::size_t>(config_.directory_region_ways));
-                if (line_found) result.events[demand].found_entry = state_.directory[line_index];
-                if (region_found) {
-                    const auto& region = state_.dual_regions[region_index];
-                    result.events[demand].found_region_owner = region.owner;
-                    result.events[demand].found_region_present =
-                        region.presence[static_cast<std::size_t>((line - region.base) / config_.line_bytes)];
-                }
-                // One operation is active at a time, so nothing can remove the
-                // requester's S copy, or its registration, before this Upgrade.
-                if (upgrade && (!line_found || state_.directory[line_index].state != DirectoryState::S ||
-                                (state_.directory[line_index].mask & bit(r.agent)) == 0))
-                    throw ModelError("Upgrade requester is not a registered sharer");
-                const bool region_routed = config_.mode == Mode::Dual && !line_found;
-                // A non-owner's demand on a line no line entry tracks splits the
-                // line out of the owner's region into the line table.
-                const bool split = region_routed && region_found &&
-                                   state_.dual_regions[region_index].owner != r.agent;
-                if (region_routed && !split) {
-                    // The line is private to its region's owner, so even a read
-                    // gets M and a later write hits.
-                    if (!region_found) region_index = allocate_region(tx, result);
-                    auto data = memory_read(tx, result);
-                    emit(result, EventKind::GrantM, r.agent, line, tx, DataSource::Memory);
-                    cache.slots[index] = {CacheState::M, false, line, std::move(data)};
-                    touch(cache.replacement, config_.replacement, index, cache_ways);
-                    access(cache.slots[index], r, result);
-                    emit(result, EventKind::Commit, r.agent, line, tx);
-                    auto& region = state_.dual_regions[region_index];
-                    region.presence[static_cast<std::size_t>((line - region.base) / config_.line_bytes)] = true;
-                    emit(result, EventKind::CommitAck, r.agent, line, tx);
-                } else {
-                    auto& entry = state_.directory[line_found ? line_index : allocate_directory(tx, result)];
-                    bool transferred = false;
-                    if (split) {
-                        // A present line is the owner's M copy, so the new entry
-                        // starts as M, {owner} and the line transition probes it.
-                        const auto& region = state_.dual_regions[region_index];
-                        transferred = region.presence[static_cast<std::size_t>((line - region.base) / config_.line_bytes)];
-                        if (transferred) entry = {true, tx.unit, DirectoryState::M, bit(region.owner)};
-                    }
-                    auto proposed = entry; // Publish the new permissions only at Commit.
-                    CacheState grant = CacheState::S;
-                    std::optional<Bytes> forwarded; // At most one holder has the target dirty.
-                    if (writing) {
-                        for (std::uint32_t other = 0; other < config_.agent_count; ++other)
-                            if (other != r.agent && (entry.mask & bit(other)))
-                                if (auto data = probe(other, tx.unit, true, tx, result)) forwarded = std::move(data);
-                        proposed.state = DirectoryState::M;
-                        proposed.mask = bit(r.agent);
-                        grant = CacheState::M;
-                    } else if (entry.state == DirectoryState::M && entry.mask == bit(r.agent)) {
-                        // Conservative owner without data: its prior release/writeback
-                        // already completed, so memory supplies a missing line.
-                        grant = CacheState::M;
-                    } else if (entry.state == DirectoryState::U && config_.read_grant == ReadGrant::Exclusive) {
-                        // A lone reader gets a clean writable copy (MESI's E), so its
-                        // later store needs no request.
-                        proposed.state = DirectoryState::M;
-                        proposed.mask = bit(r.agent);
-                        grant = CacheState::M;
-                    } else {
-                        if (entry.state == DirectoryState::M)
-                            for (std::uint32_t other = 0; other < config_.agent_count; ++other)
-                                if (entry.mask & bit(other))
-                                    if (auto data = probe(other, tx.unit, false, tx, result)) forwarded = std::move(data);
-                        proposed.state = DirectoryState::S;
-                        proposed.mask |= bit(r.agent);
-                    }
-                    // FwdData takes the grant's place: dirty for a GetM, clean S for
-                    // a GetS. Otherwise all dirty probes finished first, so memory
-                    // is current; an Upgrade's own S copy already equals it.
-                    Bytes data;
-                    if (forwarded) {
-                        data = std::move(*forwarded);
-                    } else if (upgrade) {
-                        data = cache.slots[index].data;
-                        emit(result, EventKind::GrantM, r.agent, line, tx); // No data source: no payload.
-                    } else {
-                        data = memory_read(tx, result);
-                        emit(result, grant == CacheState::M ? EventKind::GrantM : EventKind::GrantS,
-                             r.agent, line, tx, DataSource::Memory);
-                    }
-                    if (writing && entry.state == DirectoryState::S && (entry.mask & bit(r.agent))) {
-                        // The coarse GrantM covers the requester's existing clean
-                        // copies too; they must agree with the new exclusive unit.
-                        for (const auto slot : unit_slots(r.agent, tx.unit))
-                            if (cache.slots[slot].state == CacheState::S) cache.slots[slot].state = CacheState::M;
-                    }
-                    cache.slots[index] = {grant, forwarded && writing, line, std::move(data)};
-                    touch(cache.replacement, config_.replacement, index, cache_ways);
-                    access(cache.slots[index], r, result);
-                    emit(result, EventKind::Commit, r.agent, line, tx);
-                    entry = proposed;
-                    if (split) {
-                        emit(result, EventKind::Split, r.agent, line, tx);
-                        auto& region = state_.dual_regions[region_index];
-                        if (transferred) {
-                            emit(result, EventKind::PresenceTransfer, region.owner, line, tx);
-                            clear_presence(region, line, tx, result);
-                        }
-                    }
-                    emit(result, EventKind::CommitAck, r.agent, line, tx);
-                }
+                // The tag is checked after the victim's release, which can free
+                // the region entry and drop the tag. Permission misses never
+                // bypass: an S copy always has a line entry.
+                const auto tag = present ? std::nullopt : find_tag(r.agent, region_base(line));
+                if (tag) bypass_fill(r, index, *tag, result);
+                else demand(r, index, present, result);
             }
         }
         ++state_.next_seq;

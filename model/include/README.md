@@ -57,6 +57,15 @@ separate logical transfers. FwdData's `agent` is the holder that sends it, and
 the ProbeDone after it has `forwarded` set; a forwarded demand has no grant or
 memory read. An Upgrade's GrantM has no data source. A silent eviction is
 SilentEviction then Invalidate, both `cache_replacement` with no transaction key.
+The owner bypass adds bookkeeping events, none of them messages (each is
+described in the header): BypassFill after a bypass read's MemRead and MemData,
+BypassGrant after the GrantM that carries the grant bit, BypassGrantRefused,
+BypassRevoke (cause `coherence` for a split, `directory_replacement` for a
+region victim), BypassSplitProbe, BypassUnseenRelease and BypassTableEvict. A
+sweep is a ProbeI with `sweep` set at the region base; a demand's
+`found_region_bypassed` says its region entry was granted or revoked. With the
+bypass on, each `RegionEntry` has its `bypass` state and the snapshot one
+`BypassTable` per agent (empty otherwise).
 These are synchronous events, not cycle counts.
 
 `InputError` rejects malformed/out-of-order records before mutation. Internal

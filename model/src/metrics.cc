@@ -131,16 +131,28 @@ std::vector<std::pair<std::string, std::uint64_t>> model_only_counter_values(con
             {"permission_miss_causes.sharer_present", permission.sharer_present},
             {"permission_miss_causes.region_sharer", permission.region_sharer},
             {"bypass_eligible_lookups", c.bypass_eligible_lookups},
-            {"owner_region_lookups", c.owner_region_lookups}};
+            {"owner_region_lookups", c.owner_region_lookups},
+            {"bypass.bypassed_misses", c.bypass.bypassed_misses},
+            {"bypass.bypass_grants", c.bypass.bypass_grants},
+            {"bypass.bypass_grants_refused", c.bypass.bypass_grants_refused},
+            {"bypass.bypass_revocations.split", c.bypass.bypass_revocations.split},
+            {"bypass.bypass_revocations.region_replacement", c.bypass.bypass_revocations.region_replacement},
+            {"bypass.bypass_split_probes", c.bypass.bypass_split_probes},
+            {"bypass.bypass_sweep_probes", c.bypass.bypass_sweep_probes},
+            {"bypass.bypass_unseen_releases", c.bypass.bypass_unseen_releases},
+            {"bypass.bypass_table_evictions", c.bypass.bypass_table_evictions}};
 }
 
 // The reference header: 5-bit opcode, 32-bit ID, source and destination of
 // ceil(log2(A + 2)) bits each (A agents, the directory and memory), 32-bit
-// address and 1-bit scope, rounded up to whole bytes.
+// address and 1-bit scope, rounded up to whole bytes. A sweep adds its R mask
+// bits before rounding.
 Metrics::Metrics(const Config& config)
     : mode_(config.mode),
       read_grant_(config.read_grant),
       header_bytes_((5 + 32 + 2 * ceil_log2(config.agent_count + std::uint64_t{2}) + 32 + 1 + 7) / 8),
+      sweep_header_bytes_((5 + 32 + 2 * ceil_log2(config.agent_count + std::uint64_t{2}) + 32 + 1 +
+                           config.region_lines + 7) / 8),
       line_bytes_(config.line_bytes),
       line_changes_(config.agent_count) {}
 
@@ -218,8 +230,9 @@ Metrics::LineChange Metrics::shared_fill(const Event& e) const {
             if (((others >> agent) & 1) && holds(agent, e.line)) return LineChange::FilledSharerPresent;
         return LineChange::FilledRegionSharer;
     }
+    // A split of a granted or revoked entry starts M, {owner} whatever the bit.
     const bool split_of_present = !e.found_entry && e.found_region_owner && *e.found_region_owner != e.agent &&
-                                  e.found_region_present;
+                                  (e.found_region_present || e.found_region_bypassed);
     // An S grant with no other agent registered: the requester alone was in a
     // region-mode S entry, which grants S.
     return others != 0 || split_of_present ? LineChange::FilledSharerPresent : LineChange::FilledSharedGrant;
@@ -251,6 +264,7 @@ bool Metrics::owner_region(const Event& e) const {
 
 void Metrics::observe(const StepResult& result) {
     auto& c = counters_;
+    auto& bypass = model_only_.bypass;
     switch (result.op) {
     case Op::Read: ++c.read_ops; break;
     case Op::Write: ++c.write_ops; break;
@@ -261,9 +275,10 @@ void Metrics::observe(const StepResult& result) {
     for (const auto& e : result.events) {
         if (const auto opcode = message_opcode(e.kind)) {
             const auto payload_bytes = carries_line(*opcode, e) ? line_bytes_ : 0;
+            const auto control_bytes = e.sweep ? sweep_header_bytes_ : header_bytes_;
             add(v4_.traffic_by_opcode[static_cast<std::size_t>(*opcode)][static_cast<std::size_t>(e.cause)],
-                header_bytes_, payload_bytes);
-            add(v4_.traffic_by_link[static_cast<std::size_t>(link_of(*opcode))], header_bytes_, payload_bytes);
+                control_bytes, payload_bytes);
+            add(v4_.traffic_by_link[static_cast<std::size_t>(link_of(*opcode))], control_bytes, payload_bytes);
             if (*opcode == Opcode::GrantM && payload_bytes == 0) ++v4_.permission_only_grants;
         }
         switch (e.kind) {
@@ -324,11 +339,26 @@ void Metrics::observe(const StepResult& result) {
             --live;
             break;
         }
+        case EventKind::ProbeI: if (e.sweep) ++bypass.bypass_sweep_probes; break;
         case EventKind::ProbeDone: if (e.empty_probe) ++v4_.empty_probe_targets; break;
         case EventKind::FwdData: ++v4_.forwarded_lines; break;
         case EventKind::SilentEviction: ++v4_.silent_evictions; break;
         case EventKind::Split: ++c.split_line_allocations; break;
         case EventKind::PresenceTransfer: ++c.split_owner_transfers; break;
+        case EventKind::BypassFill:
+            // A bypass fill is the line's latest change, like a grant install.
+            ++bypass.bypassed_misses;
+            line_changes_.at(e.agent)[e.line] = LineChange::FilledM;
+            break;
+        case EventKind::BypassGrant: ++bypass.bypass_grants; break;
+        case EventKind::BypassGrantRefused: ++bypass.bypass_grants_refused; break;
+        case EventKind::BypassRevoke:
+            ++(e.cause == Cause::Coherence ? bypass.bypass_revocations.split
+                                           : bypass.bypass_revocations.region_replacement);
+            break;
+        case EventKind::BypassSplitProbe: ++bypass.bypass_split_probes; break;
+        case EventKind::BypassUnseenRelease: ++bypass.bypass_unseen_releases; break;
+        case EventKind::BypassTableEvict: ++bypass.bypass_table_evictions; break;
         default: break;
         }
     }

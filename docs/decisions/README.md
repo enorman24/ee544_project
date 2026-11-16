@@ -22,6 +22,9 @@
   set-associative tables with pseudo-LRU, forwarding, upgrades without data,
   silent clean evictions, traffic counters, and software mode, each with a
   setting that keeps today's behavior.
+- [0008: Owner bypass](0008-owner-bypass.md) — accepted, implemented in the model: a dual region's
+  owner skips the directory on its own misses, using the region entry as the
+  permission; model only, with a masked REGION probe as the sweep.
 
 Use `NNNN-short-title.md` for decisions that affect multiple components. Record:
 

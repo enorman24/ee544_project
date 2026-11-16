@@ -21,11 +21,17 @@ in the model only. The counters of the three protocol options are defined
 below.
 `scripts/latency_estimate.py` and `scripts/cacti_estimate.py` implement the
 modeled-latency (with the software cost C) and CACTI reporting rules from
-saved results. The RTL counts `diagnostics_v4` too (below).
+saved results. The RTL counts `diagnostics_v4` too (below). The RTL cycle
+latency rules are accepted and implemented: RTL trace results carry measured
+latency fields (below), and model results never do.
 The software maintenance counters and the software cost C are accepted
-(0007 row 15). The [model-only counters](#model-only-counters), miss causes and
-bypass-eligible lookups, are accepted and implemented in the model only; the
-RTL does not count them. Remaining counters and reporting rules are proposed; see the
+(0007 row 15). The [model-only counters](#model-only-counters), miss causes,
+bypass-eligible lookups and owner-region lookups, are accepted and implemented
+in the model only; the
+RTL does not count them. The [owner bypass counters](#owner-bypass-counters)
+and [storage](#owner-bypass-storage) are accepted in
+[0008](decisions/0008-owner-bypass.md) and implemented in the model and
+`scripts/compare_modes.py`. Remaining counters and reporting rules are proposed; see the
 [approved model plan](plans/2026-10-25-line-model.md) for the acceptance scope.
 The [trace walkthrough](../workloads/tests/README.md) gives expected values
 calculated by hand, not measurements.
@@ -54,7 +60,7 @@ see [results](../results/README.md) for what to keep for the report.
 
 `model_runner` prints a JSON object: `schema_version` 1, `status` `success`,
 `backend` `model`, `mode` `line`, `region`, `dual`, or `software`, `measurement_scope`
-`diagnostics_v4`, `completed_records`, `configuration` (all 19 effective
+`diagnostics_v4`, `completed_records`, `configuration` (all 21 effective
 fields of the [configuration](configuration.md#fields), in that table's order,
 including the same mode), and `counters`: the shared integer counters listed
 above, then the `diagnostics_v4` additions below, one set for every mode.
@@ -63,11 +69,12 @@ above, then the `diagnostics_v4` additions below, one set for every mode.
 and, in `diagnostics_v4` only, `software` (0 in hardware modes). After
 `counters` comes `model_only_counters`, which is outside the measurement scope:
 `data_miss_causes` and `permission_miss_causes`, each an object of causes in
-the order [below](#model-only-counters), then `bypass_eligible_lookups` and
-`owner_region_lookups`. No
+the order [below](#model-only-counters), then `bypass_eligible_lookups`,
+`owner_region_lookups`, and the [`bypass` object](#owner-bypass-counters). No
 cycle or latency fields and no memory dump.
 `false_invalidated_lines` and `collateral_downgraded_lines` are 0 in line mode,
-and in dual mode because it sends no REGION-scope probes. Each table reports
+and in dual mode because it sends no demand REGION-scope probes (the owner
+bypass's sweep is a replacement probe). Each table reports
 `peak_line_entries_live`/`peak_region_entries_live` and
 `line_directory_evictions`/`region_directory_evictions`; an inactive table
 reports 0, and so do the split counters and `split_replacement` outside dual
@@ -101,7 +108,8 @@ entry is present in every run. `forwarded_lines`, the FwdData row and
 `permission_only_grants` and the Upgrade row are 0 unless `upgrade_grant` is
 `permission`; `silent_evictions` is 0 unless `clean_eviction` is `silent`.
 Under `notify` every probe target holds a line of the unit, so
-`empty_probe_targets` is 0 too. The `software` cause is
+`empty_probe_targets` is 0 too, except with the
+[owner bypass](#owner-bypass-counters). The `software` cause is
 nonzero only in software mode, where every message has it.
 
 RTL results (decision 0003, the DPI adapter's `dgc_finish`) use
@@ -116,16 +124,30 @@ byte rule below. FwdData crosses no directory port, so the RTL counts it, and
 `forwarded_lines`, at each cache's FwdData handshake, and
 `permission_only_grants` at each GrantM handshake without data, which the byte
 rule then counts with no payload. The RTL subset has no silent eviction or
-software cause, so those entries are 0 (`empty_probe_targets` is counted). No
-latency fields yet: the RTL cycle latency rules below are still review draft
-(the modeled-estimate paragraph is accepted, and it is not a result field). RTL
+software cause, so those entries are 0 (`empty_probe_targets` is counted).
+
+The `rtl` object of a trace run (`line_trace`) also holds the measured cycles
+of [Latency and software maintenance](#latency-and-software-maintenance),
+counting clock edges from reset. Issue is the edge where the cache accepts the
+record's `op_req`; completion is the edge where the driver accepts its
+`op_done`. `latency_cycles` has one object per operation type present in the
+trace (`read`, `write`, `handoff`), each `{"count", "sum", "max"}` of
+completion - issue. `trace_cycles` is the final completion minus the first
+issue. `driver_gap_cycles`, `{"count", "sum", "max"}` of each issue minus the
+previous record's completion, is present only with two or more records, so
+`trace_cycles` is the latency sums plus the gap sum. A type with no records
+gets no object, never zeros. The model never writes these fields and no
+comparison with the model reads them; the modeled estimate is not a result
+field. RTL
 results do not yet save the inputs and build details that `make model-run` saves;
 `make rtl-run` is not implemented.
 
 `scripts/run_model.py` saves that object as `result.json`, adding `provenance`
 (schema_version 1): run_id, UTC run time, invocation and runner argv, Python
 version; original paths, captured names, SHA-256 and sizes of config, trace,
-binary and build manifest; the full build manifest (per-file and aggregate input
+binary and build manifest (with `--shared-binary`, which `make compare` uses
+to keep one copy per experiment, the binary's captured name is that shared
+copy's path); the full build manifest (per-file and aggregate input
 hashes, compiler command/version, compile/link flags, Git commit and worktree
 flag); `config_seed` (from the result); and `trace_generator`.
 `trace_generator` is `unspecified` for traces supplied directly. With
@@ -133,7 +155,13 @@ flag); `config_seed` (from the result); and `trace_generator`.
 MODEL_TRACE_MANIFEST=...`), it is the generator's `manifest.json`, captured
 like the other inputs. The run fails at stage `trace_manifest` unless:
 - the manifest has every required field with the right type, with integer
-  schema_version 1 and `synthetic: true`;
+  schema_version 1 and a boolean `synthetic`: `true` for a generated pattern,
+  `false` for a trace converted from a traced program run (see
+  [real traces](../workloads/real/README.md#manifest)), whose manifest must also
+  name the program (`program` with nonempty `name`, `source_sha256` and
+  `binary_sha256`) and the tracer (`tracer` with nonempty `tool` and `version`;
+  with SCALE-Sim accelerator phases it is Lackey, which traced the CPU phases,
+  and `accelerator_model`, recorded but not checked, names SCALE-Sim);
 - its trace SHA-256 matches the trace;
 - its `line_bytes`, `agents.agent_count` and `agents.cpu_agents` match the run
   configuration; and
@@ -268,7 +296,8 @@ Every cache miss gets exactly one cause: the latest change to that line in the
 requester's own cache, which the model records per agent and line from the
 fills, downgrades and invalidations of each step. Data-miss causes sum to
 cache_data_misses and permission-miss causes to cache_permission_misses, so in
-hardware modes all causes together sum to directory_demand_lookups. Software
+hardware modes all causes together sum to directory_demand_lookups (plus
+`bypassed_misses` with the [owner bypass](#owner-bypass-counters)). Software
 mode has misses but no lookups. Unlike invalidated_lines, where false
 invalidations are a subset of `coherence`, these causes are disjoint.
 
@@ -291,7 +320,7 @@ invalidations are a subset of `coherence`, these causes are disjoint.
 | shared_grant | The agent's own miss installed it S, and it has not had M since: it never had write permission. With `read_grant: shared` every S fill is this; with `exclusive`, an S grant that found no other agent registered (a region-mode S entry naming only the requester) |
 | coherence | A demand's ProbeS for that line downgraded it from M |
 | collateral_downgrade | A region-mode ProbeS for another line downgraded it (the collateral_downgraded_lines case) |
-| sharer_present | With `read_grant: exclusive`, its own miss installed it S because another agent was registered for the line: in the line entry's mask (line mode, or a dual line entry), as the dual region owner of a present line that the miss split out, or in the region-mode entry's mask while holding the line |
+| sharer_present | With `read_grant: exclusive`, its own miss installed it S because another agent was registered for the line: in the line entry's mask (line mode, or a dual line entry), as the dual region owner of a present line that the miss split out (or of any line of a granted or revoked [bypass](protocol.md#split-revocation) entry, since its split starts M, {owner}), or in the region-mode entry's mask while holding the line |
 | region_sharer | With `read_grant: exclusive`, a region-mode miss installed it S because other agents were in the region entry's mask, none of them holding the line |
 
 The fill is classified when the GetS is looked up, by the directory state it
@@ -371,8 +400,9 @@ presence bit, or a region replacement. A buffer that kept permission past
 those releases could skip more misses than this counts, and `silent` runs,
 which keep clean registrations, come closer to it. A real buffer is also finite
 and must be probed and filled by a grant, and a skipped lookup would not touch
-the directory's replacement state. The protocol has no such
-buffer ([Demand transitions](protocol.md#demand-transitions)).
+the directory's replacement state. Line and region modes have no such buffer;
+dual mode's [owner bypass](protocol.md#owner-bypass) is one, with
+conservative presence, and its saving is `bypassed_misses`.
 
 ### Owner-region lookups
 
@@ -383,8 +413,8 @@ Allocating a new region entry does not count. An Upgrade always finds a line
 entry, so it never counts. Line, region and software mode count 0.
 
 It is the input to the owner-bypass bound under conservative presence, not an
-upper bound for today's protocol. An owner bypass
-([plan](plans/2026-11-15-owner-bypass.md)) lets the owner skip the directory
+upper bound for the protocol without the bypass. The
+[owner bypass](protocol.md#owner-bypass) lets the owner skip the directory
 on a miss in a region it owns. The directory then never sets that line's
 presence bit, so it must treat every line of a bypass-granted region as
 possibly present: a split probes the owner whatever the bit says, and the
@@ -393,7 +423,58 @@ paid for in probes. Under it every lookup this counter names could be
 skipped, while today each one sets a presence bit that a later split reads,
 which is why the strict
 [bypass-eligible count](#bypass-eligible-lookups) excludes it. Each
-bypass-eligible dual lookup is also an owner-region lookup.
+bypass-eligible dual lookup is also an owner-region lookup. Counters for the
+bypass are [below](#owner-bypass-counters).
+
+### Owner bypass counters
+
+Status: **accepted** in [0008](decisions/0008-owner-bypass.md) and emitted by
+the model. A `bypass` object comes last in `model_only_counters`, after
+`owner_region_lookups`, with these keys in this order. Every key is present in
+every run and is 0 outside dual mode or with `owner_bypass_entries: 0`. The
+RTL rejects bypass configurations, so nothing here is compared with the RTL.
+
+| Counter | Counted at |
+| --- | --- |
+| bypassed_misses | Each data miss served by a bypass read, at its install |
+| bypass_grants | Each GrantM sent with the grant bit, re-grants included |
+| bypass_grants_refused | Each "Neither" allocation with bypass on that starts in none because a line entry tracks a line of the region |
+| bypass_revocations | An object: `split` counts granted entries revoked by a split, at Commit; `region_replacement` counts granted victims swept |
+| bypass_split_probes | Splits of a granted or revoked entry whose target's presence bit was clear: the owner is probed only because of the bypass |
+| bypass_sweep_probes | REGION-scope sweep ProbeIs, one per granted or revoked victim |
+| bypass_unseen_releases | Accepted owner releases of a line whose presence bit was clear and no line entry tracks |
+| bypass_table_evictions | Valid tags dropped from a full bypass-table set to install another |
+
+Effects on the accepted counters, with bypass on:
+
+- A bypassed miss counts `cache_data_misses` and `memory_line_reads`, but no
+  `directory_demand_lookups`. So in dual mode the miss causes sum to
+  `directory_demand_lookups` + `bypassed_misses`. A bypass fill is the line's
+  latest change, like a grant install.
+- `bypass_eligible_lookups` and `owner_region_lookups` keep their definitions
+  and count only lookups that reach the directory; a bypassed miss counts in
+  neither.
+- Bypass MemRead and MemData have cause `coherence` and count on
+  `directory_to_memory` and `memory_to_directory`, as software mode's do. A
+  bypass MemRead uses a transaction ID of its requester.
+- The grant bit (GrantM) and revoke bit (ProbeS, ProbeI) use three more free
+  opcode values, so they add no header bytes and still count as GrantM, ProbeS
+  and ProbeI.
+- **Sweep header.** A sweep ProbeI's header is the common header plus the R
+  mask bits, rounded up to whole bytes together:
+  ceil((70 + 2 * ceil(log2(A + 2)) + R) / 8) bytes. At A = 2, R = 4 that is
+  78 bits, still 10 bytes; at A = 5, R = 16 it is 92 bits, 12 bytes. Its
+  ProbeData and ProbeDone keep the common header.
+- Sweep traffic and invalidations have cause `directory_replacement`. Masked
+  lines are outside the sweep's scope: they are never invalidated or counted.
+- `empty_probe_targets` uses the unmasked lines as a sweep's scope. It can be
+  nonzero under `notify`: a split probe of a line the owner does not hold, or
+  a sweep of an entry whose owner holds no unmasked line.
+- `false_invalidated_lines` and `collateral_downgraded_lines` stay 0 in dual
+  mode: a sweep is a replacement probe, which the false-invalidation count
+  excludes, and a ProbeI, not a downgrade.
+- `split_owner_transfers` still counts only splits whose presence bit was set;
+  the clear-bit probes are `bypass_split_probes`.
 
 ## Configured metadata storage
 
@@ -440,6 +521,29 @@ selection keeps each table's ways and picks the largest whole number of sets
 whose bits fit the budget (entries = sets * ways), so each mode lands within
 one set of it; a fully associative base table (ways equal to entries) stays at
 one set, so its ways follow the chosen entries. Report the achieved bits.
+
+### Owner bypass storage
+
+Status: **accepted** in [0008](decisions/0008-owner-bypass.md) and
+implemented in `scripts/compare_modes.py`. With bypass
+on, a dual region slot adds g = 2 bypass-state bits (g = 0 when off), and the
+agents' bypass tables are reported separately from tracking_bits. With N_b =
+`owner_bypass_entries` and W_b = `owner_bypass_ways`:
+
+```text
+dual:              L * (1 + T'_L + 2 + A) + E * (1 + T'_R + p(A) + R + g)
+bypass_table_bits: A * N_b * (1 + T_R - floor(log2(N_b / W_b)))
+```
+
+`bypass_table_bits` totals all A agents: a valid bit and a region tag per
+entry, set index removed. On the example configuration dual's 616 bits become
+624; a 16-entry, one-set table is 16 * 25 = 400 bits per agent, 800 for two.
+At equal budget the dual tables share B with g counted, as
+[below](#storage-budgets). One charged variant also subtracts the agent
+tables: each dual table gets (B - bypass_table_bits) / 2, and a budget that
+leaves no set stops the experiment by the usual rule. `compare_modes.py` runs
+these as modes `dual_bypass` and `dual_bypass_charged`, with the experiment's
+table size ([configs/](../configs/README.md#experiments)); plain `dual` stays off.
 
 ### Storage budgets
 
@@ -532,7 +636,9 @@ cache lookup, stalls, replacement, splits, and acknowledgments. Define issue as
 the edge where the driver/cache request handshake accepts the record, completion
 as the edge where the driver accepts its completion. Report count, sum, and max
 by operation type, plus total trace cycles from first issue to final completion.
-Report driver gaps separately. A functional model leaves cycle fields absent;
+Report driver gaps (each issue minus the previous record's completion)
+separately, and omit an operation type with no records rather than report zeros.
+A functional model leaves cycle fields absent;
 do not emit invented zero-cycle latency or mix modeled estimates with RTL cycles.
 
 A modeled latency estimate comes from a script that reads a run's counters
@@ -578,3 +684,10 @@ architectural outcomes across modes; traffic and backing-memory state may differ
 Include private uncontended data and same-region/different-line sharing in the
 later workload suite, alongside the four proposed synthetic workload patterns.
 Never describe synthetic traces as full GEMM or LLM application execution.
+Label real traces (`synthetic: false`) separately from synthetic ones,
+as a traced CPU program whose accelerator phases are either the CPU running the
+kernel (not accelerator dataflow) or, for `<program>_scalesim` traces,
+SCALE-Sim's modeled DRAM traffic for the same GEMM (a simulated accelerator,
+not a traced one); their write values are seeded, and only accesses to the
+program's declared buffers are kept
+([real traces](../workloads/real/README.md)).

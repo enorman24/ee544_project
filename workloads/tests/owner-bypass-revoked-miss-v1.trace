@@ -1,0 +1,12 @@
+# Owner bypass: the owner's misses after a revocation go to the directory and
+# set presence bits. Config: dual-default.yml plus owner_bypass_entries: 4 and
+# owner_bypass_ways: 4. Region 0x1000 uses lines 0x1000, 0x1040, 0x1080 and
+# 0x10c0. The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 1 READ 0x10c0 8 0x0 -
+2 0 WRITE 0x1040 8 0x2222222222222222 -
+3 0 READ 0x1080 8 0x0 -
+4 1 READ 0x1040 8 0x2222222222222222 -
+5 0 READ 0x1000 8 0x1111111111111111 -

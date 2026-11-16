@@ -8,6 +8,7 @@ take minutes. Small presets are generated and count-checked.
 """
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -195,6 +196,41 @@ class ValueTest(unittest.TestCase):
             old = b.peek(0, 1)
             b.write(0, 0, 1)
             self.assertNotEqual(b.peek(0, 1), old)
+
+
+class StreamingTest(unittest.TestCase):
+    """A builder given `out` writes, record by record, the bytes render() returns."""
+
+    def test_every_tiny_preset_streams_the_same_records(self):
+        cfg = config(TINY_CONFIG)
+        geo = generate.geometry(cfg)
+        for name in TINY:
+            with self.subTest(name=name):
+                p = preset(name)
+                module = generate.check_preset(p)
+                out = io.BytesIO()
+                b = TraceBuilder(geo["line_bytes"], geo["memory_bytes"], p["max_records"],
+                                 rng_stream(0, generate.VALUE_STREAM), *generate.agents_of(cfg),
+                                 out=out)
+                module.generate(b, Layout(geo["memory_bytes"], p["buffer_align"]),
+                                {k: p[k] for k in module.PARAMS}, 0)
+                data, fields = build(name)
+                self.assertEqual(data.split(b"DGTRACE 1\n", 1)[1], out.getvalue())
+                self.assertEqual((b.next_seq, b.counts, b.records),
+                                 (fields["records"], fields["record_counts"], None))
+
+    def test_checks_still_apply(self):
+        b = TraceBuilder(LINE, MEMORY, 3, random.Random(0), out=io.BytesIO())
+        b.write(0, 0, 8)
+        with self.assertRaisesRegex(GenerationError, "^seq 1: .*without a covering HANDOFF"):
+            b.read(1, 0, 8)
+        b.handoff(0, 1, 0, 64)
+        b.read(1, 0, 8)
+        with self.assertRaisesRegex(GenerationError, "exceeds max_records 3"):
+            b.read(1, 8, 8)
+        with self.assertRaisesRegex(GenerationError, "render"):
+            b.render([])
+        self.assertEqual(len(b.out.getvalue().splitlines()), 3)
 
 
 class CheckerTest(unittest.TestCase):

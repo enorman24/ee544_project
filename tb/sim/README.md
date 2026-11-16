@@ -85,7 +85,8 @@ trace paths must not contain spaces.
 
 [`pkg_check/`](pkg_check/) checks the packages. It opens
 `+config=` through the DPI adapter and compares every field with
-`dgc_cfg_pkg`. A test-local DPI function returns the C++ enum values, which
+`dgc_cfg_pkg`, except the owner bypass fields, which the package lacks because
+the RTL accepts only the bypass off. A test-local DPI function returns the C++ enum values, which
 must equal the SV encodings. It also checks each `dgc_pkg` width and struct
 width against a hand-computed value for 64-byte lines, with the agent field
 width from a hand table (1 bit for 2 agents, 2 for 3-4, 3 for 5-8, 4 for
@@ -125,7 +126,10 @@ cache slot, directory entry, each set's replacement state and every counter
 counts and link totals). During the record it logs
 every accepted probe, FwdData and memory write. `dgc_complete` compares all of
 them with the model. The run writes `runs/line_trace/result.json`
-(`backend: rtl`). Any line, region or dual trace and config in the
+(`backend: rtl`), whose `rtl` object also holds the measured latency of each
+record, from its `op_req` handshake to its `op_done` handshake, by operation
+type ([metrics](../../docs/metrics.md#model-result-format-v1), never compared with the
+model; these cycles depend on `SEED`). Any line, region or dual trace and config in the
 [RTL subset](../../docs/configuration.md#rtl-subset) work, with 2 to 16
 agents, any sets, either replacement policy, and either setting of
 `dirty_transfer` and of `upgrade_grant`; each cache has its role's size:

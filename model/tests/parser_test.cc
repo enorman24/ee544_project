@@ -26,7 +26,7 @@ const std::string config_text =
     "directory_line_entries: 16\ndirectory_line_ways: 16\n"
     "directory_region_entries: 4\ndirectory_region_ways: 4\nreplacement: round_robin\n"
     "read_grant: shared\ndirty_transfer: memory\nupgrade_grant: data\nclean_eviction: notify\n"
-    "seed: 0\n";
+    "owner_bypass_entries: 0\nowner_bypass_ways: 1\nseed: 0\n";
 
 std::string changed(const std::string& key, const std::string& value, std::string text = config_text) {
     const auto begin = text.find(key + ": ");
@@ -69,6 +69,7 @@ void handoff_parsing() {
     CHECK(cfg.replacement == dgc::Replacement::RoundRobin && cfg.read_grant == dgc::ReadGrant::Shared);
     CHECK(cfg.dirty_transfer == dgc::DirtyTransfer::Memory && cfg.upgrade_grant == dgc::UpgradeGrant::Data);
     CHECK(cfg.clean_eviction == dgc::CleanEviction::Notify);
+    CHECK(cfg.owner_bypass_entries == 0 && cfg.owner_bypass_ways == 1);
     std::ifstream input("workloads/tests/producer-consumer-v1.trace");
     CHECK(input.is_open());
     const auto rows = dgc::parse_trace(input, cfg);
@@ -119,6 +120,12 @@ void config_valid_forms() {
     CHECK(config(changed("dirty_transfer", "forward")).dirty_transfer == dgc::DirtyTransfer::Forward);
     CHECK(config(changed("upgrade_grant", "permission")).upgrade_grant == dgc::UpgradeGrant::Permission);
     CHECK(config(changed("clean_eviction", "silent")).clean_eviction == dgc::CleanEviction::Silent);
+    // The owner bypass fields: off (0 entries) is valid with any ways; a table
+    // is a multiple of its ways, also outside dual mode, where it is inactive.
+    cfg = config(changed("owner_bypass_ways", "4", changed("owner_bypass_entries", "12")));
+    CHECK(cfg.owner_bypass_entries == 12 && cfg.owner_bypass_ways == 4 && !dgc::owner_bypass(cfg));
+    CHECK(dgc::owner_bypass(config(changed("mode", "dual", changed("owner_bypass_entries", "1")))));
+    CHECK(!dgc::owner_bypass(config(changed("mode", "dual", changed("owner_bypass_ways", "3")))));
     // accel_cache_lines is still validated when every agent is a CPU.
     rejects([] { config(changed("accel_cache_lines", "0", changed("cpu_agents", "2"))); }, "accel_cache_lines");
 }
@@ -165,13 +172,17 @@ void config_semantic_rejections() {
         {"directory_region_entries", "0"}, {"directory_region_entries", "6"},
         {"directory_region_ways", "0"}, {"directory_region_ways", "3"},
         {"replacement", "lru"}, {"replacement", "1"}, {"dirty_transfer", "other"},
-        {"upgrade_grant", "other"}, {"clean_eviction", "other"}};
+        {"upgrade_grant", "other"}, {"clean_eviction", "other"}, {"owner_bypass_ways", "0"},
+        {"owner_bypass_entries", "word"}};
     for (const auto& item : cases)
         rejects([&] { config(changed(item.first, item.second)); }, item.first);
+    rejects([] { config(changed("owner_bypass_entries", "3", changed("owner_bypass_ways", "2"))); },
+            "owner_bypass_entries: must be a multiple of owner_bypass_ways");
     // tree_plru needs power-of-two ways in every cache and table, active or not.
-    for (const auto& ways : {"cache_ways", "directory_line_ways", "directory_region_ways"}) {
+    for (const auto& ways : {"cache_ways", "directory_line_ways", "directory_region_ways", "owner_bypass_ways"}) {
         const std::string entries = ways == std::string("cache_ways") ? "cpu_cache_lines" :
-            ways == std::string("directory_line_ways") ? "directory_line_entries" : "directory_region_entries";
+            ways == std::string("directory_line_ways") ? "directory_line_entries" :
+            ways == std::string("directory_region_ways") ? "directory_region_entries" : "owner_bypass_entries";
         auto text = changed(entries, "6", changed(ways, "3"));
         if (entries == "cpu_cache_lines") text = changed("accel_cache_lines", "6", text);
         CHECK(config(text).replacement == dgc::Replacement::RoundRobin);
@@ -211,7 +222,7 @@ void encoding_and_line_endings() {
         rejects([&] { config(std::string(prefix) + config_text); }, "line 1");
     auto lone_cr = config_text;
     lone_cr.back() = '\r';
-    rejects([&] { config(lone_cr); }, "line 19");
+    rejects([&] { config(lone_cr); }, "line 21");
     rejects([] { trace("DGTRACE 1\r"); }, "line 1");
     rejects([] { trace(u8"# café\nDGTRACE 1\n"); }, "line 1");
 }

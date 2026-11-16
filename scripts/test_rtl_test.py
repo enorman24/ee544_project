@@ -889,6 +889,33 @@ class CasesTest(unittest.TestCase):
             self.assertEqual(run_line.split("&&", 1)[1].split(), rt.simv_command(case), name)
 
 
+class FinishCaseTest(unittest.TestCase):
+    """Hand values are checked against counters only; the measured latency in the
+    rtl object (docs/metrics.md) is RTL-only and never compared."""
+
+    def judge(self, counters):
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            (out / "sim.log").write_text("DGC_RESULT: PASS\n")
+            (out / "result.json").write_text(json.dumps({"counters": counters, "rtl": {
+                "simulation_seed": 1, "latency_cycles": {"read": {"count": 1, "sum": 5, "max": 5}},
+                "trace_cycles": 5}}))
+            case = rt.Case("directed/x", "line_trace", "directed", expected=(0,) * len(rt.V3_COUNTERS))
+            return rt.finish_case(case, out, 0), case.result
+
+    def test_latency_fields_do_not_affect_hand_values(self):
+        passed, result = self.judge({name: 0 for name in rt.V3_COUNTERS})
+        self.assertTrue(passed, result.get("_error"))
+        self.assertEqual(result["rtl"]["trace_cycles"], 5)
+
+    def test_counter_mismatch_still_fails(self):
+        counters = {name: 0 for name in rt.V3_COUNTERS}
+        counters[rt.V3_COUNTERS[0]] = 1
+        passed, result = self.judge(counters)
+        self.assertFalse(passed)
+        self.assertIn(rt.V3_COUNTERS[0], result["_error"])
+
+
 class OutputTest(unittest.TestCase):
     def test_complete_run_writes_runs_rtl_test(self):
         self.assertEqual(rt.output_dir(True, None), rt.OUT)

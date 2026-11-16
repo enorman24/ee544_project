@@ -82,10 +82,21 @@ MODEL_DPI_TEST_RUN = rm -rf $(MODEL_DPI_TEST_DIR) && mkdir -p $(MODEL_DPI_TEST_D
     traces="$$traces $$d/trace"; done && \
   DGC_DPI_TEST_TRACES="$$traces" DGC_DPI_TEST_DIR=$(MODEL_DPI_TEST_DIR) $(MODEL_DPI_TEST) $(MODEL_DPI_TEST_FILTER)
 
+# The replay test's bypass-properties group also replays random-tiny traces
+# (seeds 1-3 on two agents, 1-2 on four), generated fresh the same way.
+MODEL_REPLAY_TEST_DIR := $(MODEL_BUILD_DIR)/replay-test
+MODEL_REPLAY_TEST_RUN = rm -rf $(MODEL_REPLAY_TEST_DIR) && mkdir -p $(MODEL_REPLAY_TEST_DIR) && \
+  traces= && for c in configs/default.yml:1 configs/default.yml:2 configs/default.yml:3 \
+    configs/dual/dual-a4.yml:1 configs/dual/dual-a4.yml:2; do \
+    d=$$($(PYTHON) workloads/generators/generate.py --preset workloads/generators/presets/random-tiny.yml \
+      --config $${c%:*} --seed $${c\#\#*:} --out-root $(MODEL_REPLAY_TEST_DIR)) || exit 1; \
+    traces="$$traces $$d/trace"; done && \
+  DGC_REPLAY_TEST_TRACES="$$traces" $(MODEL_REPLAY_TEST) $(MODEL_REPLAY_TEST_FILTER)
+
 model-test: model-build
 	$(MODEL_TEST) $(MODEL_TEST_FILTER)
 	$(MODEL_CORE_TEST) $(MODEL_CORE_TEST_FILTER)
-	$(MODEL_REPLAY_TEST) $(MODEL_REPLAY_TEST_FILTER)
+	$(MODEL_REPLAY_TEST_RUN)
 	$(MODEL_POISON_TEST) $(MODEL_POISON_TEST_FILTER)
 	$(MODEL_CFG_SV_TEST) $(MODEL_CFG_SV_TEST_FILTER)
 	$(MODEL_DPI_TEST_RUN)
@@ -96,6 +107,7 @@ model-test: model-build
 	$(PYTHON) scripts/test_latency_estimate.py
 	$(PYTHON) scripts/test_cacti_estimate.py
 	$(WORKLOAD_TEST)
+	$(REAL_TEST)
 
 # The model must build and run without a simulator license. This hides the VCS
 # and Verdi paths, and uses its own build directory so that nothing compiled with
@@ -129,8 +141,8 @@ $(MODEL_RUNNER_INFO): $(MODEL_RUNNER) $(MODEL_BUILD_STAMP)
 model-core-test: $(MODEL_CORE_TEST)
 	$(MODEL_CORE_TEST) $(MODEL_CORE_TEST_FILTER)
 
-model-replay-test: $(MODEL_REPLAY_TEST)
-	$(MODEL_REPLAY_TEST) $(MODEL_REPLAY_TEST_FILTER)
+model-replay-test: $(MODEL_REPLAY_TEST) | $(VENV)/.installed
+	$(MODEL_REPLAY_TEST_RUN)
 
 model-poison-test: $(MODEL_POISON_TEST)
 	$(MODEL_POISON_TEST) $(MODEL_POISON_TEST_FILTER)

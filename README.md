@@ -111,7 +111,8 @@ RTL_TEST_TIER=smoke make rtl-test   # 6 RTL cases against the model; needs VCS a
 | `make model-only-test` | Run `model-test` with the VCS and Verdi paths hidden, to confirm the model doesn't depend on them |
 | `make model-run` | Replay the default trace and config; saves `result.json` under `runs/model/` |
 | `make workload-fetch` | Download and verify the real input data (a matrix and a graph) for the `spmv` and `bfs` presets into `workloads/data/` |
-| `make workload-test` | Test the generators alone (`WORKLOAD_SLOW=1` adds the small presets); `make model-test` also runs it |
+| `make workload-test` | Test the generators and the real-trace converter (`WORKLOAD_SLOW=1` adds the small presets); `make model-test` also runs it |
+| `make real-trace` | Compile a real program (`REAL_PROGRAM=gemm_pipeline`, `REAL_ARGS="32 4"`), trace it under Valgrind Lackey and write a `synthetic: false` trace and manifest into `REAL_TRACE_DIR`; `REAL_SCALESIM=1` takes the accelerator phases from SCALE-Sim instead (default directory `runs/real/gemm_pipeline-scalesim`); see [`workloads/real/`](workloads/real/README.md) |
 | `make workload-run WORKLOAD_PRESET=gemm-tiny` | Generate a synthetic trace and replay it in the model; `WORKLOAD_FULL_CHECK_EVERY=N` runs the full check every N records (default 1) |
 | `make compare` | Compare line, region, and dual modes on the model at equal tracking bits (`COMPARE_EXPERIMENT=`, `COMPARE_JOBS=` 1 to 8); writes `results/<experiment>/`, see [`configs/`](configs/README.md#experiments) |
 | `make plots` | Plot a comparison's `summary.csv` into `results/<experiment>/plots/` (`PLOT_RESULTS=results/<experiment>`) |
@@ -143,7 +144,7 @@ Verible isn't on the lab machines: install a
 | `rtl/` | Directory, private caches, shared types, and counters |
 | `tb/` | Testbench memory, assertions, the DPI adapter, and test tops in `sim/` |
 | `model/` | C++ reference model and its tests |
-| `workloads/` | Trace generators and hand-written test traces |
+| `workloads/` | Trace generators, real-program traces, and hand-written test traces |
 | `configs/` | Run configurations: `default.yml`, one folder per mode (`line/`, `region/`, `dual/`, `software/`), `workloads/` for the generated presets, and `experiments/` for `make compare` |
 | `scripts/` | Model runner, RTL regression, and doc checks |
 | `mk/` | Tool paths; per-user overrides go in the ignored `mk/local.mk` |

@@ -55,22 +55,48 @@ void validate_snapshot(const Config& c, const ModelSnapshot& s) {
     require(s.caches.size() == c.agent_count && s.next_transaction_id.size() == c.agent_count,
             "agent count mismatch");
     const auto valid_mask = (std::uint32_t{1} << c.agent_count) - 1;
+    const bool bypass = owner_bypass(c);
     std::unordered_map<std::uint64_t, const RegionEntry*> regions(s.dual_regions.size());
     for (std::size_t index = 0; index < s.dual_regions.size(); ++index) {
         const auto& entry = s.dual_regions[index];
         require(entry.presence.size() == c.region_lines, "presence vector is not one bit per line");
         const bool any_present = std::find(entry.presence.begin(), entry.presence.end(), true) != entry.presence.end();
         if (!entry.valid) {
-            require(!any_present, "invalid region slot has presence bits");
+            require(!any_present && entry.bypass == BypassState::None, "invalid region slot has presence bits");
             continue;
         }
+        require(bypass || entry.bypass == BypassState::None, "bypass state with the owner bypass off");
         check_line(c, entry.base);
         require(entry.base % region_bytes == 0, "invalid aligned region address");
         require(index / c.directory_region_ways == entry.base / region_bytes % region_sets,
                 "region entry is in the wrong set");
         require(regions.emplace(entry.base, &entry).second, "duplicate region tag");
         require(entry.owner < c.agent_count, "region owner names nonexistent agent");
-        require(any_present, "region entry has no present lines");
+        // A granted or revoked entry may cover only unseen lines.
+        require(any_present || entry.bypass != BypassState::None, "region entry has no present lines");
+    }
+    // A tag implies its region entry is valid, owned by the tag's agent, and granted.
+    if (bypass) {
+        require(s.bypass_tables.size() == c.agent_count, "bypass table count mismatch");
+        const auto sets = c.owner_bypass_entries / c.owner_bypass_ways;
+        for (std::uint32_t agent = 0; agent < c.agent_count; ++agent) {
+            const auto& table = s.bypass_tables[agent];
+            require(table.slots.size() == c.owner_bypass_entries, "bypass table capacity mismatch");
+            check_replacement(c, table.replacement, table.slots.size(), c.owner_bypass_ways,
+                              "bypass table replacement state size mismatch", "bypass table pointer out of bounds");
+            std::unordered_set<std::uint64_t> tags(table.slots.size());
+            for (std::size_t index = 0; index < table.slots.size(); ++index) {
+                const auto& tag = table.slots[index];
+                if (!tag.valid) continue;
+                require(index / c.owner_bypass_ways == tag.base / region_bytes % sets, "bypass tag is in the wrong set");
+                require(tags.insert(tag.base).second, "duplicate bypass tag");
+                const auto region = regions.find(tag.base);
+                require(region != regions.end() && region->second->owner == agent &&
+                        region->second->bypass == BypassState::Granted, "bypass tag without its granted region entry");
+            }
+        }
+    } else {
+        require(s.bypass_tables.empty(), "bypass tables with the owner bypass off");
     }
     std::unordered_map<std::uint64_t, const DirectoryEntry*> directory(s.directory.size());
     for (std::size_t index = 0; index < s.directory.size(); ++index) {
@@ -143,11 +169,13 @@ void validate_snapshot(const Config& c, const ModelSnapshot& s) {
                 else
                     require(!line.dirty && entry.state == DirectoryState::S, "S copy is dirty or has incompatible permissions");
             } else {
-                // Dual mode: without a line entry, the line must be its owner's present line.
-                // regions is empty in the other modes, so this always fails there.
+                // Dual mode: without a line entry, the line must be its owner's present
+                // line, or any owner's line of a granted or revoked entry. regions is
+                // empty in the other modes, so this always fails there.
                 const auto region = regions.find(line.line - line.line % region_bytes);
                 require(region != regions.end() && region->second->owner == agent &&
-                        region->second->presence[(line.line - region->first) / c.line_bytes],
+                        (region->second->presence[(line.line - region->first) / c.line_bytes] ||
+                         region->second->bypass != BypassState::None),
                         "cache line has no directory coverage");
                 require(line.state == CacheState::M, "present line is not M");
             }
@@ -165,15 +193,21 @@ void validate_snapshot(const Config& c, const ModelSnapshot& s) {
     for (const auto line : exclusive)
         require((residents.at(line) & (residents.at(line) - 1)) == 0, "M copy coexists with another valid copy");
     // Registration is exact with notify. A silent clean eviction leaves the
-    // agent registered, so with silent it is only covering, checked above.
+    // agent registered, so with silent it is only covering, checked above. With
+    // the owner bypass, a split's line entry may name an owner that holds
+    // nothing, so line entries are only covering too; presence bits stay exact,
+    // since the owner's release, a split, or a sweep clears each one.
     const bool exact = c.clean_eviction == CleanEviction::Notify;
-    if (exact)
+    if (exact && !bypass)
         for (const auto& item : directory)
             require(item.second->mask == unit_residents[item.first], "registered agent has no cached line");
     for (const auto& item : regions)
         for (std::size_t offset = 0; offset < item.second->presence.size(); ++offset) {
-            if (!item.second->presence[offset]) continue;
             const auto line = item.first + offset * c.line_bytes;
+            // Only splits create line entries in a region, and every split revokes.
+            if (item.second->bypass == BypassState::Granted)
+                require(directory.count(line) == 0, "granted region has a line entry");
+            if (!item.second->presence[offset]) continue;
             require(directory.count(line) == 0, "line has both a line entry and a presence bit");
             if (exact) require((residents[line] >> item.second->owner) & 1, "present line is not held by its owner");
         }

@@ -1,0 +1,20 @@
+# Owner bypass: region replacement sweeps of granted and revoked entries. Run it
+# on dual-small-e.yml (1 region entry) plus owner_bypass_entries: 4 and
+# owner_bypass_ways: 4, and again with region_lines: 16 added. The regions are
+# 0x400 apart and use only their first lines, so one trace fits both sizes:
+# G 0x1000, H 0x1400, J 0x1800, K 0x1c00.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 0 WRITE 0x1040 8 0x2222222222222222 -
+2 1 READ 0x1400 8 0x0 -
+3 1 WRITE 0x1440 8 0x3333333333333333 -
+4 1 WRITE 0x1480 8 0x4444444444444444 -
+5 0 READ 0x1440 8 0x3333333333333333 -
+6 0 READ 0x1800 8 0x0 -
+7 1 READ 0x1800 8 0x0 -
+8 1 READ 0x1c00 8 0x0 -
+9 0 READ 0x1040 8 0x2222222222222222 -
+10 0 READ 0x1000 8 0x1111111111111111 -
+11 1 READ 0x1480 8 0x4444444444444444 -

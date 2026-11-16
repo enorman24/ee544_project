@@ -2284,3 +2284,622 @@ current, as A was clean.
 | --- | ---: | ---: | ---: |
 | data_miss_causes: cold / cache_replacement | 4 / 1 | 4 / 1 | 4 / 1 |
 | bypass_eligible_lookups / owner_region_lookups | 0 / 0 | 0 / 0 | 1 / 1 |
+
+## Owner bypass
+
+Hand calculations for the owner bypass of
+[0008](../../docs/decisions/0008-owner-bypass.md), made from its rules in
+[the protocol](../../docs/protocol.md), [configuration](../../docs/configuration.md)
+and [metrics](../../docs/metrics.md) before running the model. The first ten
+traces are 0008's ten tests; the last three pin replacement in the bypass table
+and the cache, and two rules that never free or grant an entry. The model is
+the only implementation; the RTL rejects a nonzero `owner_bypass_entries`.
+
+Configs. Each trace runs on the named existing config with the added fields,
+which are `owner_bypass_entries: 4` and `owner_bypass_ways: 4` (one set of four
+tags per agent) unless the row says otherwise.
+
+| Trace | Existing config | Fields changed |
+| --- | --- | --- |
+| [grant](owner-bypass-grant-v1.trace) | dual-default.yml | |
+| [split-read](owner-bypass-split-read-v1.trace) | dual-default.yml, dual-forward.yml | |
+| [split-write](owner-bypass-split-write-v1.trace) | dual-default.yml, dual-exclusive.yml | |
+| [revoked-miss](owner-bypass-revoked-miss-v1.trace) | dual-default.yml | |
+| [releases](owner-bypass-releases-v1.trace) | dual-default.yml | `cpu_cache_lines`, `accel_cache_lines`, `cache_ways` all 2 |
+| [sweep](owner-bypass-sweep-v1.trace) | dual-small-e.yml (1 region entry) | none; then again with `region_lines: 16` |
+| [grant-refused](owner-bypass-grant-refused-v1.trace) | dual-small-e.yml | |
+| [table-capacity](owner-bypass-table-capacity-v1.trace) | dual-default.yml | `owner_bypass_entries: 1`, `owner_bypass_ways: 1` |
+| [upgrade](owner-bypass-upgrade-v1.trace) | dual-permission.yml | |
+| [silent](owner-bypass-silent-v1.trace) | dual-silent.yml (2-line caches) | |
+| [tag-replacement](owner-bypass-tag-replacement-v1.trace) | dual-default.yml, run with `replacement: round_robin` and `tree_plru` | `owner_bypass_entries` 2, `owner_bypass_ways` 2, `directory_region_entries` 8, `directory_region_ways` 8, `cpu_cache_lines` 16, `accel_cache_lines` 4, `cache_ways` 4 |
+| [revoked-regrant](owner-bypass-revoked-regrant-v1.trace) | dual-default.yml | `cpu_cache_lines` 8, `accel_cache_lines` 2, `cache_ways` 2 |
+| [line-release](owner-bypass-line-release-v1.trace) | dual-default.yml | `cpu_cache_lines` 2, `accel_cache_lines` 8, `cache_ways` 2 |
+
+Notation: CPU is agent 0, accel agent 1. A region entry is `G state(owner){present
+lines}` with state `granted`, `revoked` or `none` (the 2-bit bypass state); a
+line entry is written as in line mode. A line a cache holds without a set
+presence bit is "unseen". A cache is `[way 0, way 1] p`, `p` being the
+`round_robin` pointer. `\*` marks a dirty line. "Tag G" is the owner's bypass
+table entry. Every message has cause `coherence` unless a row says otherwise.
+Counters not listed are 0, including `false_invalidated_lines`,
+`collateral_downgraded_lines`, `line_directory_evictions` and
+`region_directory_evictions`.
+
+Identities that hold in every trace below, as a cross-check on the counts:
+`cache_data_misses` + `cache_permission_misses` = `directory_demand_lookups` +
+`bypassed_misses` = the sum of the miss causes; MemRead = MemData =
+`memory_line_reads`; MemWrite = MemAck = `memory_line_writes` = PutM +
+ProbeData; Commit = CommitAck = `directory_demand_lookups` = GrantS + GrantM
+(+ FwdData in place of a grant); ProbeDone = ProbeS + ProbeI; PutS + PutM =
+ReleaseAck = `directory_release_lookups`. Header bytes are 10 per message with
+two agents; a line payload is 64 bytes. Byte counts are given only where the
+sweep mask matters; elsewhere the link rows are messages / control / payload /
+logical bytes for checking the message counts.
+
+### Grant, then bypassed misses
+
+[owner-bypass-grant-v1.trace](owner-bypass-grant-v1.trace). Lines G0 0x1000, G1
+0x1040, G2 0x1080, G3 0x10c0.
+
+| seq | Record | Messages | State after |
+| --- | --- | --- | --- |
+| 0 | CPU reads G0, returns 0 | GetS; no line entry in G (4 line-table searches), no region entry: allocate, MemRead, MemData, GrantM with the grant bit; the CPU installs M clean and tag G; Commit, CommitAck | G granted(CPU){G0} |
+| 1 | CPU writes G1 | Data miss, tag G hits: MemRead, MemData, install M, write. No directory message; G1's bit stays clear | CPU G1 M\* |
+| 2 | CPU reads G2, returns 0 | Bypass: MemRead, MemData, install M clean | CPU G2 M |
+| 3 | CPU writes G3 | Bypass | CPU G3 M\* |
+| 4, 5 | CPU reads G1, G3 | Hits; return 0x2222222222222222 and 0x4444444444444444 | unchanged |
+
+| Counter | Value |
+| --- | ---: |
+| read_ops / write_ops | 4 / 2 |
+| cache_read_hits / cache_data_misses | 2 / 4 |
+| directory_demand_lookups / memory_line_reads | 1 / 4 |
+| data_miss_causes.cold | 4 |
+| peak_region_entries_live | 1 |
+| bypass: bypassed_misses / bypass_grants | 3 / 1 |
+
+With `owner_bypass_entries: 0` the same trace takes 4 lookups. Traffic: GetS 1,
+GrantM 1, Commit 1, CommitAck 1, MemRead 4, MemData 4 (12 messages). Links:
+cache to directory 2 / 20 / 0 / 20; directory to cache 2 / 20 / 64 / 84;
+directory to memory 4 / 40 / 0 / 40; memory to directory 4 / 40 / 256 / 296.
+
+### Split of an unseen dirty line on a read
+
+[owner-bypass-split-read-v1.trace](owner-bypass-split-read-v1.trace) on
+dual-default.yml (shared) and dual-forward.yml (forward). Lines G0 0x1000, G1
+0x1040.
+
+| seq | Record | Messages | State after |
+| --- | --- | --- | --- |
+| 0 | CPU writes G0 | GetM; neither table: allocate, grant | G granted(CPU){G0} |
+| 1 | CPU writes G1 | Bypass; G1 is unseen and dirty | CPU G0 M\*, G1 M\* |
+| 2 | Accel reads G1, returns 0x2222222222222222 | GetS; no line entry; G is the CPU's: split. G1's bit is clear, but G is granted, so the line entry starts M{CPU}. ProbeS(G1, revoke bit) to the CPU: it drops tag G, sends G1 as ProbeData, MemWrite, MemAck, keeps G1 as S, ProbeDone. MemRead (the written line), MemData, GrantS. **With forward:** the CPU sends FwdData (clean) to the accel and also ProbeData for memory (MemWrite, MemAck); ProbeDone has the forwarded bit; no MemRead, MemData or GrantS | G1 S{CPU, accel}; G revoked(CPU){G0} |
+| 3 | CPU reads G0 | Hit; returns 0x1111111111111111 | unchanged |
+| 4 | CPU reads G1 | Hit on S; returns 0x2222222222222222 | unchanged |
+
+Without the revoke rule the line entry would start U, no probe would go to the
+CPU, and the accel would read the stale zero line; the read value at seq 2 is
+the check.
+
+| Counter | shared | forward |
+| --- | ---: | ---: |
+| read_ops / write_ops / cache_read_hits | 3 / 2 / 2 | 3 / 2 / 2 |
+| cache_data_misses / directory_demand_lookups | 3 / 2 | 3 / 2 |
+| memory_line_reads / memory_line_writes | 3 / 1 | 2 / 1 |
+| downgraded_lines / dirty_writeback_lines.coherence | 1 / 1 | 1 / 1 |
+| forwarded_lines | 0 | 1 |
+| split_line_allocations / split_owner_transfers | 1 / 0 | 1 / 0 |
+| empty_probe_targets | 0 | 0 |
+| data_miss_causes.cold | 3 | 3 |
+| bypass: bypassed_misses / bypass_grants | 1 / 1 | 1 / 1 |
+| bypass_revocations.split / region_replacement | 1 / 0 | 1 / 0 |
+| bypass_split_probes | 1 | 1 |
+| peak_line_entries_live / peak_region_entries_live | 1 / 1 | 1 / 1 |
+
+Seq 2's presence bit was clear, so `split_owner_transfers` is 0 and the probe
+is counted by `bypass_split_probes`.
+
+Traffic, shared (19 messages): GetS 1, GetM 1, GrantS 1, GrantM 1, ProbeS 1,
+ProbeData 1, ProbeDone 1, Commit 2, CommitAck 2, MemRead 3, MemWrite 1, MemData
+3, MemAck 1. Links: cache to directory 6 / 60 / 64 / 124; directory to cache 5 /
+50 / 128 / 178; directory to memory 4 / 40 / 64 / 104; memory to directory 4 /
+40 / 192 / 232.
+
+Traffic, forward (17 messages): as shared without GrantS, with MemRead 2 and
+MemData 2, and FwdData 1. Links: cache to directory 6 / 60 / 64 / 124;
+directory to cache 4 / 40 / 64 / 104; cache to cache 1 / 10 / 64 / 74;
+directory to memory 3 / 30 / 64 / 94; memory to directory 3 / 30 / 128 / 158.
+
+### Split on lines the owner does not hold
+
+[owner-bypass-split-write-v1.trace](owner-bypass-split-write-v1.trace) on
+dual-default.yml and dual-exclusive.yml. Lines G0 0x1000, G2 0x1080, G3 0x10c0.
+
+| seq | Record | Messages | State after |
+| --- | --- | --- | --- |
+| 0 | CPU writes G0 | GetM; allocate, grant | G granted(CPU){G0} |
+| 1 | Accel writes G3 | GetM; split. G3's bit is clear, G granted: line entry M{CPU}. ProbeI(G3, revoke) to the CPU: it drops tag G and holds no G3, so it answers ProbeDone only (`empty_probe_targets` 1). MemRead, MemData, GrantM | G3 M{accel}; G revoked(CPU){G0} |
+| 2 | CPU reads G0 | Hit; returns 0x1111111111111111 | unchanged |
+| 3 | Accel reads G2, returns 0 | GetS; split of a revoked entry, bit clear: line entry M{CPU}. ProbeS(G2), no revoke bit, empty (2). MemRead, GrantS: the accel gets S, not E, even with `read_grant: exclusive`, because the entry is M, not U | G2 S{accel, CPU} |
+| 4 | Accel writes G2 | Permission miss: GetM (`upgrade_grant: data`); S{accel, CPU}: ProbeI the CPU, empty (3); MemRead; GrantM | G2 M{accel} |
+| 5 | Accel reads G3 | Hit; returns 0x4444444444444444 | unchanged |
+
+The data is zero where nothing was written, so the empty-probe counts and the
+message counts are the check that the splits probed the owner.
+
+| Counter | shared | exclusive |
+| --- | ---: | ---: |
+| read_ops / write_ops / cache_read_hits | 3 / 3 / 2 | 3 / 3 / 2 |
+| cache_data_misses / cache_permission_misses | 3 / 1 | 3 / 1 |
+| directory_demand_lookups / memory_line_reads | 4 / 4 | 4 / 4 |
+| memory_line_writes, downgraded_lines, invalidated_lines | 0 | 0 |
+| split_line_allocations / split_owner_transfers | 2 / 0 | 2 / 0 |
+| empty_probe_targets | 3 | 3 |
+| data_miss_causes.cold | 3 | 3 |
+| permission_miss_causes.shared_grant / sharer_present | 1 / 0 | 0 / 1 |
+| bypass_grants / bypass_revocations.split | 1 / 1 | 1 / 1 |
+| bypass_split_probes | 2 | 2 |
+| peak_line_entries_live / peak_region_entries_live | 2 / 1 | 2 / 1 |
+
+Seq 4 differs between configs only in its cause: with a shared grant the
+accel's S came from its own choice; with an exclusive grant the CPU in the
+line entry's mask is why it did not get E. Traffic (identical, 30 messages):
+GetS 1, GetM 3, GrantS 1, GrantM 3, ProbeS 1, ProbeI 2, ProbeDone 3, Commit 4,
+CommitAck 4, MemRead 4, MemData 4. Links: cache to directory 11 / 110 / 0 /
+110; directory to cache 11 / 110 / 256 / 366; directory to memory 4 / 40 / 0 /
+40; memory to directory 4 / 40 / 256 / 296.
+
+### The owner's misses after a revocation
+
+[owner-bypass-revoked-miss-v1.trace](owner-bypass-revoked-miss-v1.trace) on
+dual-default.yml. Lines G0 0x1000, G1 0x1040, G2 0x1080, G3 0x10c0.
+
+| seq | Record | Messages | State after |
+| --- | --- | --- | --- |
+| 0 | CPU writes G0 | GetM; allocate, grant | G granted(CPU){G0} |
+| 1 | Accel reads G3 | GetS; split, bit clear: M{CPU}; ProbeS(G3, revoke): tag G dropped, empty (1); MemRead; GrantS | G3 S{accel, CPU}; G revoked(CPU){G0} |
+| 2 | CPU writes G1 | No tag, so GetM; no line entry for G1; G is the CPU's own (revoked) entry: MemRead, GrantM with no grant bit; G1's bit is set. Revoked entries are never granted | G revoked(CPU){G0, G1}; CPU G1 M\* |
+| 3 | CPU reads G2, returns 0 | Same: GetS, GrantM, G2's bit set | G revoked(CPU){G0, G1, G2} |
+| 4 | Accel reads G1, returns 0x2222222222222222 | Split, G1's bit is set: clear it, M{CPU}; ProbeS(G1): ProbeData, MemWrite, MemAck, downgrade; GrantS | G1 S{CPU, accel}; G revoked(CPU){G0, G2} |
+| 5 | CPU reads G0 | Hit; returns 0x1111111111111111 | unchanged |
+
+| Counter | Value |
+| --- | ---: |
+| read_ops / write_ops / cache_read_hits | 4 / 2 / 1 |
+| cache_data_misses / directory_demand_lookups / memory_line_reads | 5 / 5 / 5 |
+| memory_line_writes / downgraded_lines / dirty_writeback_lines.coherence | 1 / 1 / 1 |
+| split_line_allocations / split_owner_transfers / empty_probe_targets | 2 / 1 / 1 |
+| owner_region_lookups (seq 2, 3) / bypass_eligible_lookups | 2 / 0 |
+| data_miss_causes.cold | 5 |
+| bypass: bypass_grants / bypass_revocations.split | 1 / 1 |
+| bypass_split_probes (seq 1; seq 4's bit was set) | 1 |
+| peak_line_entries_live / peak_region_entries_live | 2 / 1 |
+
+All other bypass counters are 0: nothing is bypassed after the revocation.
+Traffic (37 messages): GetS 3, GetM 2, GrantS 2, GrantM 3, ProbeS 2, ProbeData
+1, ProbeDone 2, Commit 5, CommitAck 5, MemRead 5, MemWrite 1, MemData 5, MemAck
+1. Links: cache to directory 13 / 130 / 64 / 194; directory to cache 12 / 120 /
+320 / 440; directory to memory 6 / 60 / 64 / 124; memory to directory 6 / 60 /
+320 / 380.
+
+### Releases, lingering entries and a last-line victim
+
+[owner-bypass-releases-v1.trace](owner-bypass-releases-v1.trace) on
+dual-default.yml with 2-line caches, so every miss after the second replaces a
+line. Regions G 0x1000, H 0x1100, I 0x1200; G0 is 0x1000, G1 0x1040, and so on.
+
+| seq | Record | Messages | State after |
+| --- | --- | --- | --- |
+| 0 | CPU writes G0 | GetM; allocate, grant | G granted(CPU){G0}; CPU [G0 M\*, -] p1 |
+| 1 | CPU writes G1 | Bypass | CPU [G0 M\*, G1 M\*] p0 |
+| 2 | CPU reads H0, returns 0 | Victim G0, dirty: PutM, last-line bit clear (the CPU holds G1). No line entry; G0's bit is set: clear it, MemWrite, MemAck, ReleaseAck. G has no bits but survives. No tag H: GetS, allocate, grant | G granted(CPU){}; H granted(CPU){H0}; CPU [H0 M, G1 M\*] p1 |
+| 3 | CPU reads H1, returns 0 | Victim G1, dirty: PutM, last-line bit set. G1's bit is clear and no line entry tracks it: an unseen release, accepted (`bypass_unseen_releases` 1); MemWrite, MemAck, ReleaseAck. The last-line bit frees G and the CPU drops tag G. Tag H hits: bypass | H granted(CPU){H0}; CPU [H0 M, H1 M] p0 |
+| 4 | Accel reads G1, returns 0x2222222222222222 | GetS; G is gone, so this is "Neither": allocate, grant, no probe, no split. MemRead returns the line seq 3 wrote | G granted(accel){G1}; accel [G1 M, -] p1 |
+| 5 | CPU reads I0, returns 0 | Victim H0, clean M: PutS, last-line bit clear (H1 held); H0's bit set: clear it, ReleaseAck; H survives with no bits. GetS, allocate I, grant | H granted(CPU){}; I granted(CPU){I0}; CPU [I0 M, H1 M] p1 |
+| 6 | CPU reads I1, returns 0 | Victim H1, clean M: PutS, last-line bit set; bit clear: unseen release (2); H freed, tag H dropped. Tag I hits: bypass | CPU [I0 M, I1 M] p0; regions G(accel), I(CPU) |
+| 7 | Accel reads H0, returns 0 | GetS; H is gone: allocate, grant | H granted(accel){H0}; accel [G1 M, H0 M] p0 |
+| 8 | Accel reads G0, returns 0x1111111111111111 | Victim G1, clean M: PutS, last-line bit set (the accel holds H0 only), G1's bit set: not unseen. G is freed and the accel drops tag G, before the tag check, so G0 does not bypass: GetS, "Neither", allocate G, grant, MemRead returns seq 2's writeback | G granted(accel){G0}; accel [G0 M, H0 M] p1 |
+| 9 | Accel writes I0 | Victim H0: PutS, last-line set, H freed. No tag I: GetM; no line entry; I is the CPU's granted entry: split, I0's bit set: clear it, M{CPU}. ProbeI(I0, revoke): the CPU's I0 (clean) invalidated, tag I dropped. MemRead, GrantM, write | I0 M{accel}; I revoked(CPU){}; accel [G0 M, I0 M\*] p0; CPU [-, I1 M] |
+| 10 | Accel writes I1 | Victim G0: PutS, last-line set, G freed. GetM; split of a revoked entry, bit clear: M{CPU}; ProbeI(I1) invalidates the CPU's clean I1. MemRead, GrantM, write. The CPU now holds nothing in I: the entry lingers | I1 M{accel}; I revoked(CPU){}; accel [I1 M\*, I0 M\*] p1; CPU empty |
+| 11 | Accel reads I2, returns 0 | Victim I0, dirty: PutM; a line entry tracks I0, so the line rule applies: free that entry, MemWrite (0xcccc...), MemAck, ReleaseAck. GetS; split of the lingering entry, bit clear: M{CPU}; ProbeS(I2): the CPU holds nothing, ProbeDone only (`empty_probe_targets` 1). MemRead, GrantS | I2 S{accel, CPU}; I1 M{accel}; accel [I1 M\*, I2 S] p0 |
+| 12 | Accel reads I3, returns 0 | Victim I1, dirty: PutM, line rule, free it, MemWrite (0xdddd...). GetS; split; ProbeS(I3) empty (2); GrantS | I2, I3 S{accel, CPU}; accel [I3 S, I2 S] p1 |
+| 13 | CPU reads I0, returns 0xcccccccccccccccc | Data miss. GetS; no line entry for I0 (freed at seq 11); I is the CPU's own revoked entry: MemRead, GrantM with no grant bit; I0's bit set | I revoked(CPU){I0}; CPU [I0 M, -] p1 |
+
+Seq 2 and 5 leave an entry with no bits; seq 3 and 6 could not be accepted if
+those entries had been freed. Seq 9 to 12 are b's four misses on one region:
+the last two find the CPU holding nothing, yet each is a split because the
+entry is not freed.
+
+| Counter | Value |
+| --- | ---: |
+| read_ops / write_ops / cache hits | 10 / 4 / 0 |
+| cache_data_misses / directory_demand_lookups | 14 / 11 |
+| directory_release_lookups | 9 (PutM 4, PutS 5) |
+| memory_line_reads / memory_line_writes | 14 / 4 |
+| invalidated_lines.cache_replacement / .coherence | 9 / 2 |
+| dirty_writeback_lines.cache_replacement | 4 |
+| split_line_allocations / split_owner_transfers / empty_probe_targets | 4 / 1 / 2 |
+| owner_region_lookups (seq 13) / bypass_eligible_lookups | 1 / 0 |
+| data_miss_causes: cold / coherence | 13 / 1 |
+| peak_line_entries_live / peak_region_entries_live | 2 / 3 |
+| bypass: bypassed_misses (seq 1, 3, 6) / bypass_grants | 3 / 6 |
+| bypass_revocations.split (seq 9) | 1 |
+| bypass_split_probes (seq 10, 11, 12) | 3 |
+| bypass_unseen_releases (seq 3, 6) | 2 |
+
+Seq 13's miss is `coherence`: the CPU's I0 was last changed by seq 9's ProbeI.
+Seq 9's bit was set, so it counts as a `split_owner_transfers`, not a split
+probe. Traffic (106 messages; 80 coherence, 26 cache_replacement): GetS 8, GetM
+3, PutS 5, PutM 4, GrantS 2, GrantM 9, ReleaseAck 9, ProbeS 2, ProbeI 2,
+ProbeDone 4, Commit 11, CommitAck 11, MemRead 14, MemWrite 4, MemData 14, MemAck
+4; the release messages (PutS, PutM, ReleaseAck, and the MemWrite and MemAck
+they cause) are cache_replacement. Links: cache to directory 35 / 350 / 256 /
+606; directory to cache 35 / 350 / 704 / 1054; directory to memory 18 / 180 /
+256 / 436; memory to directory 18 / 180 / 896 / 1076.
+
+### Sweeps
+
+[owner-bypass-sweep-v1.trace](owner-bypass-sweep-v1.trace) on dual-small-e.yml,
+so every new region replaces the one entry. Regions G 0x1000, H 0x1400, J
+0x1800, K 0x1c00 (0x400 apart, so the same trace runs at R = 4 and R = 16);
+lines are named G0, G1 and so on from each base. Every sweep has cause
+`directory_replacement`, as does the invalidation it causes.
+
+| seq | Record | Messages | State after |
+| --- | --- | --- | --- |
+| 0, 1 | CPU writes G0, G1 | GetM, grant; bypass | G granted(CPU){G0}; G1 unseen dirty |
+| 2 | Accel reads H0, returns 0 | GetS; H absent, table full, victim G (granted). **Sweep:** ProbeI(REGION G, mask 0) to the CPU: ProbeData G0, ProbeData G1 (MemWrite, MemAck each), both invalidated, tag G dropped, ProbeDone. Then H has no line entry: allocate, grant, MemRead, GrantM | H granted(accel){H0}; CPU empty |
+| 3, 4 | Accel writes H1, H2 | Bypass | accel H0 M, H1 M\*, H2 M\* |
+| 5 | CPU reads H1, returns 0x3333333333333333 | GetS; split of granted H, bit clear: M{accel}; ProbeS(H1, revoke): tag H dropped, ProbeData H1 (MemWrite, MemAck), S, ProbeDone; MemRead, GrantS | H1 S{accel, CPU}; H revoked(accel){H0} |
+| 6 | CPU reads J0, returns 0 | GetS; J absent, victim H (revoked). The directory searches H0-H3, finds H1: mask {H1}. **Sweep:** ProbeI(REGION H, mask {H1}) to the accel: H0 (clean) invalidated, H1 masked and kept, H2 (dirty) ProbeData (MemWrite, MemAck) and invalidated, ProbeDone. J has no line entry: grant | J granted(CPU){J0}; H1 S{accel, CPU} survives; accel [H1 S]; CPU [H1 S, J0 M] |
+| 7 | Accel reads J0, returns 0 | Split of granted J, bit set: clear it, M{CPU}; ProbeS(J0, revoke): tag J dropped, J0 clean M becomes S, no data, ProbeDone; MemRead, GrantS. J has no bits and is not freed | J0 S{CPU, accel}; J revoked(CPU){} |
+| 8 | Accel reads K0, returns 0 | GetS; K absent, victim J (revoked), mask {J0}. **Sweep:** ProbeI(REGION J, mask {J0}) to the CPU: its only J line is masked and kept, so ProbeDone only (`empty_probe_targets` 1). K: grant | K granted(accel){K0} |
+| 9 | CPU reads G1, returns 0x2222222222222222 | GetS; G absent, victim K (granted). **Sweep:** ProbeI(REGION K, mask 0) to the accel: K0 (clean) invalidated, tag K dropped, ProbeDone. G has no line entry: grant. MemRead returns seq 2's writeback | G granted(CPU){G1} |
+| 10 | CPU reads G0, returns 0x1111111111111111 | Tag G hits: bypass; MemRead returns the writeback | CPU G1 M, G0 M |
+| 11 | Accel reads H2, returns 0x4444444444444444 | GetS; no line entry for H2, H absent, victim G (granted). **Sweep:** ProbeI(REGION G, mask 0) to the CPU: G0, G1 (clean) invalidated, tag G dropped. H1's line entry tracks a line of H: **grant refused**, entry none. MemRead returns seq 6's writeback; GrantM without the grant bit | H none(accel){H2}; no tag |
+
+| Counter | Value |
+| --- | ---: |
+| read_ops / write_ops / cache hits | 8 / 4 / 0 |
+| cache_data_misses / directory_demand_lookups / memory_line_reads | 12 / 8 / 12 |
+| memory_line_writes | 4 (seq 2: 2, seq 5: 1, seq 6: 1) |
+| downgraded_lines / dirty_writeback_lines.coherence | 2 (seq 5, 7) / 1 |
+| invalidated_lines.directory_replacement | 7 (seq 2: 2, 6: 2, 9: 1, 11: 2) |
+| dirty_writeback_lines.directory_replacement | 3 |
+| region_directory_evictions | 5 |
+| split_line_allocations / split_owner_transfers | 2 / 1 (seq 7) |
+| empty_probe_targets | 1 (seq 8) |
+| data_miss_causes: cold / directory_replacement | 9 / 3 (seq 9, 10, 11) |
+| peak_line_entries_live / peak_region_entries_live | 2 / 1 |
+| bypass: bypassed_misses (seq 1, 3, 4, 10) / bypass_grants | 4 / 5 (seq 0, 2, 6, 8, 9) |
+| bypass_grants_refused (seq 11) | 1 |
+| bypass_revocations: split / region_replacement | 2 / 3 |
+| bypass_split_probes (seq 5) / bypass_sweep_probes | 1 / 5 |
+
+`region_replacement` counts the granted victims G (seq 2), K (seq 9) and G
+(seq 11), not the revoked H and J. Seq 7's bit was set, so it is an owner
+transfer and `bypass_split_probes` stays 1. `owner_region_lookups` is 0: no
+lookup finds the requester's own region entry.
+
+Traffic (82 messages; 63 coherence, 19 directory_replacement): GetS 7, GetM 1,
+GrantS 2, GrantM 6, ProbeS 2, ProbeI 5, ProbeData 4, ProbeDone 7, Commit 8,
+CommitAck 8, MemRead 12, MemWrite 4, MemData 12, MemAck 4. The sweeps' messages
+are directory_replacement: ProbeI 5, ProbeData 3, ProbeDone 5, MemWrite 3,
+MemAck 3. Seq 5's ProbeData, MemWrite and MemAck and the two ProbeS probes'
+ProbeDone are coherence.
+
+A sweep ProbeI's header is ceil((70 + 2 * ceil(log2(A + 2)) + R) / 8) bytes:
+at A = 2, R = 4 it is ceil(78 / 8) = 10, the common header; at R = 16 it is
+ceil(90 / 8) = 12. Only the ProbeI grows: ProbeData and ProbeDone keep 10.
+
+| Link | R = 4: messages / control / payload / logical | R = 16 |
+| --- | --- | --- |
+| cache to directory | 27 / 270 / 256 / 526 | same |
+| directory to cache | 23 / 230 / 512 / 742 | 23 / 240 / 512 / 752 |
+| directory to memory | 16 / 160 / 256 / 416 | same |
+| memory to directory | 16 / 160 / 768 / 928 | same |
+
+The ProbeI row alone: 5 messages, 50 control bytes at R = 4, 60 at R = 16. Every
+other counter is the same at R = 4 and R = 16: the extra 12 mask bits and 12
+region lines are never used.
+
+### A grant refused over a surviving line entry
+
+[owner-bypass-grant-refused-v1.trace](owner-bypass-grant-refused-v1.trace) on
+dual-small-e.yml. Lines G0 0x1000, G1 0x1040, G2 0x1080; H0 0x1100.
+
+| seq | Record | Messages | State after |
+| --- | --- | --- | --- |
+| 0 | CPU writes G0 | GetM; allocate, grant | G granted(CPU){G0} |
+| 1 | Accel writes G1 | GetM; split, bit clear: M{CPU}; ProbeI(G1, revoke): tag G dropped, the CPU holds no G1, empty (1); MemRead; GrantM | G1 M{accel}; G revoked(CPU){G0} |
+| 2 | Accel reads H0, returns 0 | GetS; H absent, victim G (revoked), mask {G1}. Sweep ProbeI(REGION G, mask {G1}) to the CPU: G0 (dirty) ProbeData, MemWrite, MemAck, invalidated, ProbeDone. H: allocate, grant | H granted(accel){H0}; G1 M{accel} survives; CPU empty |
+| 3 | CPU reads G0, returns 0x1111111111111111 | GetS; no line entry for G0, G absent, victim H (granted): ProbeI(REGION H, mask 0) to the accel, H0 (clean) invalidated, ProbeDone. G's allocation searches G0-G3 and finds G1's line entry: **grant refused**, entry starts none. MemRead returns the writeback; GrantM with no grant bit | G none(CPU){G0}; no tag |
+| 4 | CPU reads G1, returns 0x2222222222222222 | GetS; line entry G1 M{accel} takes precedence: ProbeS accel, ProbeData, MemWrite, MemAck, S; GrantS. A granted entry would have let the CPU bypass G1 and read the stale zero line | G1 S{accel, CPU} |
+| 5 | CPU reads G2, returns 0 | No tag; GetS; no line entry; G is the CPU's own none entry: MemRead, GrantM, no grant bit; G2's bit set. A none entry is never granted | G none(CPU){G0, G2} |
+
+| Counter | Value |
+| --- | ---: |
+| read_ops / write_ops | 4 / 2 |
+| cache_data_misses / directory_demand_lookups / memory_line_reads | 6 / 6 / 6 |
+| memory_line_writes (seq 2, 4) | 2 |
+| downgraded_lines / dirty_writeback_lines.coherence | 1 / 1 |
+| invalidated_lines.directory_replacement / dirty_writeback_lines.directory_replacement | 2 / 1 |
+| region_directory_evictions | 2 |
+| split_line_allocations / split_owner_transfers / empty_probe_targets | 1 / 0 / 1 |
+| owner_region_lookups (seq 5) / bypass_eligible_lookups | 1 / 0 |
+| data_miss_causes: cold / directory_replacement | 5 / 1 (seq 3) |
+| peak_line_entries_live / peak_region_entries_live | 1 / 1 |
+| bypass: bypassed_misses | 0 |
+| bypass_grants (seq 0, 2) / bypass_grants_refused (seq 3) | 2 / 1 |
+| bypass_revocations: split / region_replacement (H, seq 3) | 1 / 1 |
+| bypass_split_probes (seq 1) / bypass_sweep_probes (seq 2, 3) | 1 / 2 |
+
+Traffic (50 messages; 43 coherence, 7 directory_replacement): GetS 4, GetM 2,
+GrantS 1, GrantM 5, ProbeS 1, ProbeI 3, ProbeData 2, ProbeDone 4, Commit 6,
+CommitAck 6, MemRead 6, MemWrite 2, MemData 6, MemAck 2; the two sweeps' ProbeI,
+ProbeData, MemWrite, MemAck and ProbeDone are directory_replacement (7).
+Links: cache to directory 18 / 180 / 128 / 308; directory to cache 16 / 160 /
+384 / 544; directory to memory 8 / 80 / 128 / 208; memory to directory 8 / 80 /
+384 / 464.
+
+### A tag dropped for capacity, then re-granted
+
+[owner-bypass-table-capacity-v1.trace](owner-bypass-table-capacity-v1.trace) on
+dual-default.yml with one tag per agent. Regions G 0x1000 and H 0x1100.
+
+| seq | Record | Messages | State after |
+| --- | --- | --- | --- |
+| 0 | CPU writes G0 | GetM; allocate, grant; tag G installed | G granted(CPU){G0}; tags [G] |
+| 1 | CPU writes H0 | GetM; allocate, grant. Installing tag H drops tag G silently (`bypass_table_evictions` 1) | H granted(CPU){H0}; G unchanged; tags [H] |
+| 2 | CPU writes G1 | No tag. GetM; no line entry; G is the CPU's granted entry: MemRead, GrantM with the grant bit, G1's bit set. The re-grant installs tag G and drops tag H (2) | G granted(CPU){G0, G1}; tags [G] |
+| 3 | CPU writes G2 | Tag hit: bypass | G2 M\* unseen |
+| 4 | CPU writes H1 | No tag H: GetM; H is the CPU's granted entry: GrantM with the grant bit, bit set; tag H installed, tag G dropped (3) | H granted(CPU){H0, H1}; tags [H] |
+| 5 | CPU writes H2 | Bypass | |
+| 6 | CPU reads G2 | Hit; returns 0x4444444444444444: a line outlives its tag | unchanged |
+| 7 | Accel reads G2, returns 0x4444444444444444 | GetS; split of granted G, bit clear: M{CPU}; ProbeS(G2, revoke): the CPU holds no tag G, G2 dirty: ProbeData, MemWrite, MemAck, S; ProbeDone; MemRead; GrantS | G2 S{CPU, accel}; G revoked(CPU){G0, G1} |
+
+Seq 7 shows the directory still protects G2 after its tag was dropped.
+
+| Counter | Value |
+| --- | ---: |
+| read_ops / write_ops / cache_read_hits | 2 / 6 / 1 |
+| cache_data_misses / directory_demand_lookups / memory_line_reads | 7 / 5 / 7 |
+| memory_line_writes / downgraded_lines / dirty_writeback_lines.coherence | 1 / 1 / 1 |
+| split_line_allocations / split_owner_transfers | 1 / 0 |
+| owner_region_lookups (seq 2, 4) / bypass_eligible_lookups | 2 / 0 |
+| data_miss_causes.cold | 7 |
+| peak_line_entries_live / peak_region_entries_live | 1 / 2 |
+| bypass: bypassed_misses (seq 3, 5) / bypass_grants (seq 0, 1, 2, 4) | 2 / 4 |
+| bypass_revocations.split / bypass_split_probes | 1 / 1 |
+| bypass_table_evictions (seq 1, 2, 4) | 3 |
+
+With `owner_bypass_entries: 4` the same trace has no tag evictions, 3 lookups
+(seq 0, 1, 7) and 4 bypassed misses. Traffic (39 messages): GetS 1, GetM 4,
+GrantS 1, GrantM 4, ProbeS 1, ProbeData 1, ProbeDone 1, Commit 5, CommitAck 5,
+MemRead 7, MemWrite 1, MemData 7, MemAck 1. Links: cache to directory 12 / 120
+/ 64 / 184; directory to cache 11 / 110 / 320 / 430; directory to memory 8 / 80
+/ 64 / 144; memory to directory 8 / 80 / 448 / 528.
+
+### The owner's Upgrade of a split line
+
+[owner-bypass-upgrade-v1.trace](owner-bypass-upgrade-v1.trace) on
+dual-permission.yml. Lines G0 0x1000, G1 0x1040.
+
+| seq | Record | Messages | State after |
+| --- | --- | --- | --- |
+| 0, 1 | CPU writes G0, G1 | GetM, grant; bypass | G granted(CPU){G0} |
+| 2 | Accel reads G1, returns 0x2222222222222222 | Split, bit clear: M{CPU}; ProbeS(G1, revoke): ProbeData, MemWrite, MemAck, S; MemRead; GrantS | G1 S{CPU, accel}; G revoked(CPU){G0} |
+| 3 | CPU writes 0x1048 | Permission miss on its S copy: Upgrade, never a bypass (the tag went at seq 2, and a granted region has no S copies). Line entry S{CPU, accel}: ProbeI accel (clean S invalidated), ProbeDone; GrantM without data; no memory read. The CPU keeps 0x2222... at 0x1040 and writes 0x7777... | G1 M{CPU}; accel G1 invalid |
+| 4 | Accel reads G1, returns 0x2222222222222222 | GetS; M{CPU}: ProbeS, ProbeData (both words), MemWrite, MemAck, S; MemRead; GrantS | G1 S{CPU, accel} |
+| 5 | Accel reads 0x1048 | Hit; returns 0x7777777777777777 | unchanged |
+
+| Counter | Value |
+| --- | ---: |
+| read_ops / write_ops / cache_read_hits | 3 / 3 / 1 |
+| cache_data_misses / cache_permission_misses | 4 / 1 |
+| directory_demand_lookups / memory_line_reads | 4 / 4 |
+| memory_line_writes / downgraded_lines / dirty_writeback_lines.coherence | 2 / 2 / 2 |
+| invalidated_lines.coherence / permission_only_grants | 1 / 1 |
+| split_line_allocations / split_owner_transfers / empty_probe_targets | 1 / 0 / 0 |
+| owner_region_lookups / bypass_eligible_lookups | 0 / 0 |
+| data_miss_causes: cold / coherence | 3 / 1 (seq 4) |
+| permission_miss_causes.coherence | 1 (seq 3) |
+| bypass: bypassed_misses / bypass_grants / bypass_revocations.split / bypass_split_probes | 1 / 1 / 1 / 1 |
+| peak_line_entries_live / peak_region_entries_live (G1's line entry from seq 2; G) | 1 / 1 |
+
+Traffic (36 messages): GetS 2, GetM 1, Upgrade 1, GrantS 2, GrantM 2 (one
+without data), ProbeS 2, ProbeI 1, ProbeData 2, ProbeDone 3, Commit 4, CommitAck
+4, MemRead 4, MemWrite 2, MemData 4, MemAck 2. Links: cache to directory 13 /
+130 / 128 / 258; directory to cache 11 / 110 / 192 / 302; directory to memory 6
+/ 60 / 128 / 188; memory to directory 6 / 60 / 256 / 316.
+
+### Silent eviction of a bypassed line, then splits
+
+[owner-bypass-silent-v1.trace](owner-bypass-silent-v1.trace) on dual-silent.yml,
+2-line caches. Lines G0 0x1000, G1 0x1040, G2 0x1080, G3 0x10c0. Memory is zero
+throughout and every line is clean, so the counters and probe counts are the
+check.
+
+| seq | Record | Messages | State after |
+| --- | --- | --- | --- |
+| 0 | CPU reads G0 | GetS; allocate, grant | G granted(CPU){G0}; CPU [G0 M, -] p1 |
+| 1 | CPU reads G1 | Bypass | CPU [G0 M, G1 M] p0 |
+| 2 | CPU reads G2 | Victim G0, clean: silent eviction, no message (`silent_evictions` 1); G0's bit stays set. Tag hits: bypass | CPU [G2 M, G1 M] p1 |
+| 3 | CPU reads G3 | Victim G1, clean: silent (2). Bypass | CPU [G2 M, G3 M] p0; directory unchanged |
+| 4 | Accel reads G1 | GetS; split, G1's bit clear: M{CPU}; ProbeS(G1, revoke): tag G dropped, the CPU holds no G1: ProbeDone only (`empty_probe_targets` 1); MemRead; GrantS | G1 S{accel, CPU}; G revoked(CPU){G0} |
+| 5 | Accel reads G0 | Split, G0's bit set but stale: clear it, M{CPU}; ProbeS(G0): empty (2); MemRead; GrantS. Counts as an owner transfer, because the bit was set | G0 S{accel, CPU}; G revoked(CPU){} |
+
+| Counter | Value |
+| --- | ---: |
+| read_ops / write_ops | 6 / 0 |
+| cache_data_misses / directory_demand_lookups / memory_line_reads | 6 / 3 / 6 |
+| silent_evictions / invalidated_lines.cache_replacement | 2 / 2 |
+| split_line_allocations / split_owner_transfers (seq 5) | 2 / 1 |
+| empty_probe_targets | 2 |
+| data_miss_causes.cold | 6 |
+| bypass: bypassed_misses (seq 1, 2, 3) / bypass_grants | 3 / 1 |
+| bypass_revocations.split / bypass_split_probes (seq 4) | 1 / 1 |
+| bypass_unseen_releases | 0 |
+| peak_line_entries_live / peak_region_entries_live | 2 / 1 |
+
+Traffic (28 messages): GetS 3, GrantM 1, GrantS 2, ProbeS 2, ProbeDone 2, Commit
+3, CommitAck 3, MemRead 6, MemData 6. Links: cache to directory 8 / 80 / 0 /
+80; directory to cache 8 / 80 / 192 / 272; directory to memory 6 / 60 / 0 / 60;
+memory to directory 6 / 60 / 384 / 444.
+
+### Which tag and which line a full table drops
+
+[owner-bypass-tag-replacement-v1.trace](owner-bypass-tag-replacement-v1.trace)
+on dual-default.yml with the fields in the config table, once under
+`round_robin` and once under `tree_plru`. Each agent's bypass table is one set
+of two ways, `[way 0, way 1]`. The CPU uses regions A 0x1000, B 0x1100, C
+0x1200 and D 0x1300 (lines A0 0x1000, A1 0x1040, A2 0x1080, and so on); the
+accel uses E 0x1400 and F 0x1500. The CPU's 16-line, 4-way cache and the
+8-entry region table never replace anything, so only the tag tables evict; the
+accel's 4-line cache is one set of four ways. A directory miss on the owner's
+own granted entry whose tag is gone is a re-grant. It sends a GrantM with the
+grant bit and installs the tag, so it counts in `bypass_grants` and
+`owner_region_lookups`.
+
+A table's `round_robin` pointer `p` advances past each installed way; a full
+set drops the way `p` names. With `tree_plru` one tree bit `b` points at the
+victim way (0 is way 0), and an install or a bypassed miss that serves a tag
+touches that way, which points `b` at the other way. Every record to seq 13 is
+a miss in its cache, so the tags decide its path:
+
+| seq | Record | round_robin: path; tags after, `p` | tree_plru: path; tags after, `b` |
+| --- | --- | --- | --- |
+| 0 | CPU reads A0 | Directory, "Neither": allocate A, grant; install in way 0; `[A, -]` p1 | Directory; way 0, touch; `[A, -]` b1 |
+| 1 | CPU reads B0 | Directory, grant; first free way from p1 is way 1; `[A, B]` p0 | Directory, grant; way 1, touch; `[A, B]` b0 |
+| 2 | CPU writes A1 | Bypass: tag A hits; no touch under `round_robin` | Bypass: tag A hits and is touched; `[A, B]` b1 |
+| 3 | CPU reads C0 | Directory, grant; full, victim way 0: **A dropped** (evictions 1); `[C, B]` p1 | Directory, grant; full, b1 names way 1: **B dropped** (1); `[A, C]` b0 |
+| 4 | CPU reads A2 | Tag A is gone: GetS, re-grant; victim way 1: B dropped (2); `[C, A]` p0 | Tag A hits: bypass, touched; `[A, C]` b1 |
+| 5 | CPU writes B1 | Tag B is gone: GetM, re-grant; victim way 0: C dropped (3); `[B, A]` p1 | Tag B is gone: GetM, re-grant; b1: C dropped (2); `[A, B]` b0 |
+| 6 | CPU reads C1 | Tag C is gone: re-grant; victim way 1: A dropped (4); `[B, C]` p0 | Tag C is gone: re-grant; b0: A dropped (3); `[C, B]` b1 |
+| 7 | CPU reads D0 | Directory, "Neither": allocate D, grant; victim way 0: B dropped (5); `[D, C]` p1 | Directory, grant; b1: B dropped (4); `[C, D]` b0 |
+| 8 | CPU reads C2 | Bypass: tag C hits | Bypass: tag C hits |
+| 9 | Accel reads E0 | Directory, "Neither": allocate E, grant; tag E; accel cache way 0 | same |
+| 10 | Accel writes E1 | Bypass fill into way 1, dirty | same |
+| 11, 12 | Accel reads E2, E3 | Bypass fills into ways 2 and 3 | same |
+| 13 | Accel reads F0 | Cache full. Victim is way 0, E0, whichever the policy (see below): clean M, PutS, last-line bit clear (the accel holds E1-E3), E0's bit set: ReleaseAck, E stays. Then GetS, "Neither": allocate F, grant, tag F in way 1 (no drop: two tags) | same |
+| 14 | Accel reads E1, returns 0x5555555555555555 | Hit | Hit |
+| 15, 16 | CPU reads A1, B1, returns 0x2222222222222222, 0x3333333333333333 | Hits | Hits |
+
+The two policies agree until seq 3: seq 2's bypassed miss touched A, so
+`tree_plru` drops the older-looking B where `round_robin` drops A. From there
+`round_robin` loses every tag the CPU wants next (seq 4 to 6 are re-grants),
+while `tree_plru` keeps A for seq 4 and drops different tags at seq 5 to 7. A
+table that never advanced `p` would drop C at seq 4 and then still hold B for
+seq 5; a table that touched nothing on an install would drop B at seq 6 where
+A should go, then C at seq 7, so C is gone at seq 8. Each such difference changes
+a lookup or bypass count.
+
+The accel's cache under `tree_plru` has three tree nodes: the root (ways 0-1
+against ways 2-3) and one node for each pair. The grant install at seq 9 and
+each bypass fill at seq 10 to 12 touches its way, so after seq 12 every node
+points at way 0, the oldest line, E0. `round_robin`'s pointer has gone round the
+four ways and also points at way 0. Without the touch on a bypass fill, only
+seq 9 would be remembered: the root would point at ways 2-3 and that pair's node
+at way 2, so seq 13 would drop E2. E2 is a bypass-filled line whose presence bit
+is clear, so its release would be an unseen release (`bypass_unseen_releases` 1)
+of a different line.
+
+| Counter | round_robin | tree_plru |
+| --- | ---: | ---: |
+| read_ops / write_ops / cache_read_hits | 14 / 3 / 3 | 14 / 3 / 3 |
+| cache_data_misses / memory_line_reads | 14 / 14 | 14 / 14 |
+| directory_demand_lookups | 9 | 8 |
+| invalidated_lines.cache_replacement / directory_release_lookups | 1 / 1 | 1 / 1 |
+| owner_region_lookups (the re-grants) | 3 (seq 4 to 6) | 2 (seq 5, 6) |
+| data_miss_causes.cold | 14 | 14 |
+| peak_region_entries_live | 6 | 6 |
+| bypass: bypassed_misses | 5 (seq 2, 8, 10 to 12) | 6 (seq 2, 4, 8, 10 to 12) |
+| bypass_grants (re-grants included) | 9 | 8 |
+| bypass_table_evictions | 5 (seq 3 to 7) | 4 (seq 3, 5, 6, 7) |
+
+Lookups plus bypassed misses are 14 under both. Traffic, `round_robin` (66
+messages; 64 coherence, 2 cache_replacement): GetS 8, GetM 1, PutS 1, GrantM 9,
+ReleaseAck 1, Commit 9, CommitAck 9, MemRead 14, MemData 14. Links: cache to
+directory 19 / 190 / 0 / 190; directory to cache 19 / 190 / 576 / 766; directory
+to memory 14 / 140 / 0 / 140; memory to directory 14 / 140 / 896 / 1036.
+`tree_plru` (62 messages; 60 coherence, 2 cache_replacement): GetS 7, GetM 1,
+PutS 1, GrantM 8, ReleaseAck 1, Commit 8, CommitAck 8, MemRead 14, MemData 14.
+Links: cache to directory 17 / 170 / 0 / 170; directory to cache 17 / 170 / 512 /
+682; directory to memory 14 / 140 / 0 / 140; memory to directory 14 / 140 / 896 /
+1036.
+
+### A revoked entry is never re-granted
+
+[owner-bypass-revoked-regrant-v1.trace](owner-bypass-revoked-regrant-v1.trace)
+on dual-default.yml with an 8-line CPU cache and a 2-line accel cache. Lines G0
+0x1000 to G3 0x10c0; H0 0x1100, H1 0x1140. After seq 3 no line entry tracks any
+line of G, the case in which a re-grant would be safe; the rule still forbids it.
+
+| seq | Record | Messages | State after |
+| --- | --- | --- | --- |
+| 0 | CPU writes G0 | GetM; allocate, grant | G granted(CPU){G0} |
+| 1 | Accel writes G3 | GetM; split, bit clear, G granted: line entry M{CPU}. ProbeI(G3, revoke): the CPU drops tag G and holds no G3, so ProbeDone only (`empty_probe_targets` 1). MemRead, GrantM | G3 M{accel}; G revoked(CPU){G0}; accel [G3 M\*, -] |
+| 2 | Accel reads H0 | GetS; "Neither": allocate H, grant | H granted(accel){H0}; accel [G3 M\*, H0 M] |
+| 3 | Accel reads H1 | Victim G3, dirty: PutM; a line entry tracks it, so the line rule applies: its mask empties and it is freed; MemWrite (0x4444...), MemAck, ReleaseAck. Tag H hits: bypass | G revoked(CPU){G0}, no line entry; accel [H1 M, H0 M] |
+| 4 | CPU reads G1, returns 0 | No tag; GetS; no line entry; G is the CPU's own revoked entry: MemRead, GrantM with no grant bit; G1's bit set | G revoked(CPU){G0, G1} |
+| 5 | CPU reads G2, returns 0 | The same: a grant at seq 4 would have made this a bypass | {G0, G1, G2} |
+| 6 | CPU reads G3, returns 0x4444444444444444 | The same; MemRead returns seq 3's writeback | {G0 to G3} |
+| 7 | CPU reads G0, returns 0x1111111111111111 | Hit | unchanged |
+
+| Counter | Value |
+| --- | ---: |
+| read_ops / write_ops / cache_read_hits | 6 / 2 / 1 |
+| cache_data_misses / directory_demand_lookups / memory_line_reads | 7 / 6 / 7 |
+| memory_line_writes / invalidated_lines.cache_replacement / dirty_writeback_lines.cache_replacement | 1 / 1 / 1 |
+| directory_release_lookups | 1 (PutM) |
+| split_line_allocations / split_owner_transfers / empty_probe_targets | 1 / 0 / 1 |
+| owner_region_lookups (seq 4 to 6) / bypass_eligible_lookups | 3 / 0 |
+| data_miss_causes.cold | 7 |
+| peak_line_entries_live / peak_region_entries_live | 1 / 2 |
+| bypass: bypassed_misses (seq 3) / bypass_grants (seq 0, 2) | 1 / 2 |
+| bypass_revocations.split / bypass_split_probes | 1 / 1 |
+
+Traffic (44 messages; 40 coherence, 4 cache_replacement): GetS 4, GetM 2, PutM
+1, GrantM 6, ProbeI 1, ProbeDone 1, Commit 6, CommitAck 6, ReleaseAck 1, MemRead
+7, MemData 7, MemWrite 1, MemAck 1; the PutM, ReleaseAck, MemWrite and MemAck
+are cache_replacement. Links: cache to directory 14 / 140 / 64 / 204; directory
+to cache 14 / 140 / 384 / 524; directory to memory 8 / 80 / 64 / 144; memory to
+directory 8 / 80 / 448 / 528.
+
+### The owner's release of a tracked line
+
+[owner-bypass-line-release-v1.trace](owner-bypass-line-release-v1.trace) on
+dual-default.yml with a 2-line CPU cache. Lines G0 0x1000, G1 0x1040, G2
+0x1080; H0 0x1100, H1 0x1140.
+
+| seq | Record | Messages | State after |
+| --- | --- | --- | --- |
+| 0 | CPU writes G0 | GetM; allocate, grant | G granted(CPU){G0}; CPU [G0 M\*, -] p1 |
+| 1 | CPU writes G1 | Bypass; G1 unseen and dirty | CPU [G0 M\*, G1 M\*] p0 |
+| 2 | Accel reads G1, returns 0x2222222222222222 | GetS; split, bit clear, granted: M{CPU}; ProbeS(G1, revoke): tag G dropped, ProbeData, MemWrite, MemAck, S, ProbeDone; MemRead; GrantS | G1 S{CPU, accel}; G revoked(CPU){G0}; CPU [G0 M\*, G1 S] |
+| 3 | CPU reads H0, returns 0 | Victim G0, dirty: PutM, last-line bit clear (the CPU holds G1). No line entry: accepted, G0's bit set, cleared; MemWrite, MemAck, ReleaseAck. GetS, "Neither": allocate H, grant | G revoked(CPU){}; H granted(CPU){H0}; CPU [H0 M, G1 S] p1 |
+| 4 | CPU reads H1, returns 0 | Victim G1, clean S: PutS, last-line bit **set** (the CPU holds only H0 besides it). A line entry tracks G1, so only the line rule applies: the CPU leaves its mask, which keeps the accel; ReleaseAck. The region entry is not freed, although the bit proves the CPU holds nothing in G. Tag H hits: bypass | G1 S{accel}; G revoked(CPU){}; CPU [H0 M, H1 M] |
+| 5 | Accel reads G2, returns 0 | GetS; no line entry; G is the CPU's lingering revoked entry: split, bit clear, so the line entry starts M{CPU}; ProbeS(G2) finds nothing, ProbeDone only (`empty_probe_targets` 1); MemRead; GrantS. Had seq 4 freed G, this would be "Neither": the line entry for G1 would have refused the grant, with no probe | G2 S{accel, CPU}; G1 S{accel} |
+
+| Counter | Value |
+| --- | ---: |
+| read_ops / write_ops / cache hits | 4 / 2 / 0 |
+| cache_data_misses / directory_demand_lookups / memory_line_reads | 6 / 4 / 6 |
+| memory_line_writes (seq 2, 3) | 2 |
+| downgraded_lines / dirty_writeback_lines.coherence / dirty_writeback_lines.cache_replacement | 1 / 1 / 1 |
+| invalidated_lines.cache_replacement | 2 |
+| directory_release_lookups | 2 (PutM, PutS) |
+| split_line_allocations / split_owner_transfers / empty_probe_targets | 2 / 0 / 1 |
+| owner_region_lookups / bypass_eligible_lookups | 0 / 0 |
+| data_miss_causes.cold | 6 |
+| peak_line_entries_live / peak_region_entries_live | 2 / 2 |
+| bypass: bypassed_misses (seq 1, 4) / bypass_grants (seq 0, 3) | 2 / 2 |
+| bypass_revocations.split / bypass_split_probes (seq 2, 5) | 1 / 2 |
+| bypass_grants_refused / bypass_unseen_releases | 0 / 0 |
+
+Traffic (41 messages; 35 coherence, 6 cache_replacement): GetS 3, GetM 1, PutM
+1, PutS 1, GrantS 2, GrantM 2, ReleaseAck 2, ProbeS 2, ProbeData 1, ProbeDone 2,
+Commit 4, CommitAck 4, MemRead 6, MemWrite 2, MemData 6, MemAck 2; seq 3 and 4's
+release messages and seq 3's MemWrite and MemAck are cache_replacement. Links:
+cache to directory 13 / 130 / 128 / 258; directory to cache 12 / 120 / 256 / 376;
+directory to memory 8 / 80 / 128 / 208; memory to directory 8 / 80 / 384 / 464.

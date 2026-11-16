@@ -7,7 +7,8 @@
 // Lifecycle:
 //   dgc_open -> per record i: report RTL state (dgc_cache_slot, dgc_cache_replacement,
 //   dgc_dir_entry, dgc_dir_replacement, in dual mode dgc_region_entry,
-//   dgc_region_presence and dgc_region_replacement, dgc_counter for every reported counter, plus
+//   dgc_region_presence and dgc_region_replacement, dgc_counter for every reported counter,
+//   optionally dgc_cycles, plus
 //   dgc_mem_write for each accepted MemWrite, dgc_probe for each accepted
 //   probe and dgc_fwd_data for each accepted FwdData of that record), then
 //   dgc_complete(i, rdata) -> after the last record: dgc_finish.
@@ -138,8 +139,17 @@ int dgc_complete(unsigned int seq, unsigned long long rdata);
 // Byte counts and traffic_by_link are not reported: they are derived.
 int dgc_counter(const char* name, unsigned long long value);
 
+// Optional, at most once per record and before its dgc_complete: the clock
+// edges, counted from reset, where the cache accepted the record's request
+// (issue) and the driver accepted its completion. Report it for every record
+// or for none. Each completion must be after its issue, and each issue after
+// the previous record's completion. Never compared with the model.
+int dgc_cycles(unsigned long long issue, unsigned long long completion);
+
 // Needs every record completed. Writes the diagnostics_v4 result JSON
-// (backend "rtl") to out_path.
+// (backend "rtl") to out_path; when dgc_cycles was reported, its rtl object
+// ends with the latency_cycles, trace_cycles and driver_gap_cycles of
+// docs/metrics.md.
 int dgc_finish(unsigned long long fairness_bound_cycles, unsigned long long watchdog_cycles,
                unsigned long long simulation_seed, const char* out_path);
 

@@ -47,7 +47,9 @@ configs after them, and the fourteen protocol-option configs below has two agent
 with equal cache sizes, each ways field equal to its entries (one set, fully associative),
 `round_robin`, `memory`, `data`, and `notify`: the values that reproduce the
 behavior before [0007](../docs/decisions/0007-realism-pass.md) (see
-[configuration](../docs/configuration.md#fields)). A "cache slot" count below sets
+[configuration](../docs/configuration.md#fields)). Every config has the owner
+bypass off (`owner_bypass_entries: 0`, `owner_bypass_ways: 1`); the bypass test
+traces set their tables in the model tests. A "cache slot" count below sets
 `cpu_cache_lines`, `accel_cache_lines`, and `cache_ways` together.
 
 These go with the test traces under
@@ -145,7 +147,9 @@ and the capacity values that inactive tables keep), `workloads` (preset names),
 `seeds`, `modes` (`line`, `region`, `dual`, `software`), `read_grants`, `budgets`
 (labels mapped to positive factors), `full_check_every` (how often the model runs
 its full check; saved in each result), and optionally `sufficient_threshold` (default
-0.05). A factor sizes line mode's table from all agents' cached lines and sets the
+0.05) and `owner_bypass_entries` and `owner_bypass_ways` (default 0 and 1: each
+agent's table for the modes `dual_bypass` and `dual_bypass_charged`, dual mode with
+the [owner bypass](../docs/metrics.md#owner-bypass-storage), which need a table). A factor sizes line mode's table from all agents' cached lines and sets the
 budget every directory mode gets; software mode runs once per workload and seed,
 without a budget or read grant ([storage budgets](../docs/metrics.md#storage-budgets),
 [comparison summaries](../docs/metrics.md#comparison-summaries)). The base config may
@@ -168,6 +172,10 @@ set-associative base table. The achieved bits are saved with every run.
   1, 0.5, 0.25 and 0.125 (`x2` to `x0.125`), seeds 1 to 3: 432 runs. The six new
   presets hand over whole structures (`structure_handoffs: 1`); the other three
   hand over exactly the lines another agent wrote, as an ideal software would.
+- [workloads-v2-bypass.yml](experiments/workloads-v2-bypass.yml): `workloads-v2.yml`'s
+  workloads, seeds and grant in modes `dual`, `dual_bypass` and `dual_bypass_charged`,
+  with 16-entry 4-way bypass tables (each agent's 64-line cache holds at most 16 whole
+  regions) and budgets x2, x1 and x0.5, the ones where the charged tables fit: 243 runs.
 - [agents4-tiny.yml](experiments/agents4-tiny.yml): the five reach and coherence
   tiny presets on four agents with unequal caches
   ([line-sets-a4.yml](line/line-sets-a4.yml): 2 CPUs with 8 lines and 2 accelerators

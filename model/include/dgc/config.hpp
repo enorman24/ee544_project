@@ -50,8 +50,16 @@ struct Config {
     DirtyTransfer dirty_transfer{DirtyTransfer::Memory};
     UpgradeGrant upgrade_grant{UpgradeGrant::Data};
     CleanEviction clean_eviction{CleanEviction::Notify};
+    // Each agent's owner-bypass table; 0 entries is off. Active only in dual mode.
+    std::uint64_t owner_bypass_entries{};
+    std::uint64_t owner_bypass_ways{1};
     std::uint32_t seed{};
 };
+
+// Whether the dual-mode owner bypass runs (docs/protocol.md, Owner bypass).
+inline bool owner_bypass(const Config& config) {
+    return config.mode == Mode::Dual && config.owner_bypass_entries != 0;
+}
 
 // Lines in agent's cache: CPUs are agents 0..cpu_agents-1, the rest accelerators.
 inline std::uint64_t cache_lines(const Config& config, std::uint32_t agent) {

@@ -5,12 +5,12 @@
   "experiment": {
     "name": "mode-compare",
     "path": "configs/experiments/mode-compare.yml",
-    "sha256": "3d6792216f2dca15b13f236d5aadb9ac336f66883cfc3480883a77aaf4d6c94d"
+    "sha256": "3c24653d7665f75a88258f701f0be5444fc2c19f9b9099194e233427bd2e302f"
   },
   "failures": [],
   "full_check_every": 1000,
   "git": {
-    "commit": "20c7b8ea91f35c5930446f6acdc05fb9049f285b",
+    "commit": "635baf9d960b24a778dde73c0dfd6a7fd6a2abf3",
     "modified": true
   },
   "jobs": 4,
@@ -18,10 +18,10 @@
   "model_build_info": {
     "binary": {
       "path": "build/model/model_runner",
-      "sha256": "124a84f1eac10360a47f08aee34118b01109d1af11ac042504c58777b51315c2"
+      "sha256": "70a8187ca9a8436f88c97dc7bd9d0484e0b5fe20a095a7ccc54e2cf97034fafa"
     },
     "build_inputs": {
-      "aggregate_sha256": "07ab3182f473ded157659eba050d11cdf62a8ebb7353f520216c20784fc77ba0",
+      "aggregate_sha256": "dc797a00becd69c11500daea407694f2c60f0976d71dcb1852bc7f0615828db7",
       "compiler": {
         "command": [
           "g++"
@@ -32,7 +32,7 @@
       "files": [
         {
           "path": "Makefile",
-          "sha256": "596d2aafa16dd3106861e7f367cfbe35a1c18ed52152daae31db5ba8703f9c36"
+          "sha256": "63927fcd45fd741879023e7413556abf2b4cbe14366446be476f0514c1c0daf5"
         },
         {
           "path": "docs/configuration.md",
@@ -40,15 +40,15 @@
         },
         {
           "path": "docs/decisions/0002-line-mode-acceptance.md",
-          "sha256": "7da1458a71c8cf28c7dc0f4462e7c6c9d4284d28df2aca382d40e222e5637082"
+          "sha256": "1e3d4e7e97c01237cfb6a63d123cd33ab58cd9f862c5283c4efd41ac9db55d08"
         },
         {
           "path": "docs/metrics.md",
-          "sha256": "bd33de0cbf2d250305d9fe79b9ddf2cb1651c9322f0c15e28103ef832fb8ac07"
+          "sha256": "bd9ebc0601ec2c9fd1c2daffff5710e5bb68ec21e8e998d38787f3ba4cee546b"
         },
         {
           "path": "docs/protocol.md",
-          "sha256": "5bd4ae8634cb211197ad6250e18ea1b8d3bbcff28a9f8fe591ba2b37e622ccf9"
+          "sha256": "cb5bb03a3c073d35aa7455d181d03fd6be93f251aa057d51a190f0a35627324c"
         },
         {
           "path": "docs/trace-format.md",
@@ -60,7 +60,7 @@
         },
         {
           "path": "model/include/dgc/coherence_model.hpp",
-          "sha256": "4af9256d13bc99b05a13516481f92fbbe25f8d313c7cac829856006c40bae8c1"
+          "sha256": "d0c3d8b02661e3ad36a9064b2272c042ad6a553bebf596b9fce046d6de12dce1"
         },
         {
           "path": "model/include/dgc/config.hpp",
@@ -68,15 +68,15 @@
         },
         {
           "path": "model/include/dgc/metrics.hpp",
-          "sha256": "260b9438f41d82294f657c2dfb45dcbc7a5bf7896a181982fd0dcf3aed53e3ec"
+          "sha256": "12a6361220a66d493afd1c90047df0510ade6299daa8b5c1c7fc62ee8eaef1f9"
         },
         {
           "path": "model/include/dgc/replay.hpp",
-          "sha256": "6face65b8c8e605c05e6244597feb1557fdcba4cf6b85502304b4273f4675cce"
+          "sha256": "eaf1b52b3cef98893fe7aad0b6183b67d79c9fdfc1d36a6e75ddcdf7537756ea"
         },
         {
           "path": "model/include/dgc/result.hpp",
-          "sha256": "6a47adff3e4cfd1ea0bb22a5bbcddf1c1ab3f2f9b5b4ee96fa14c00bc1dea18c"
+          "sha256": "40c8300fb6a15573b715fb9771a3a97b22ef08d9c2e1f9666dea259d978ea87f"
         },
         {
           "path": "model/include/dgc/scoreboard.hpp",
@@ -88,11 +88,11 @@
         },
         {
           "path": "model/model.mk",
-          "sha256": "3cea9d49345f8721400068d86ab28bd3092af06c92a22a645c882b02e96252c6"
+          "sha256": "3de6306e8ff92adb102ee1591cf28a244ec0f30d75c4fffceeba7f5cea9f7cad"
         },
         {
           "path": "model/src/coherence_model.cc",
-          "sha256": "2af99191b41ef0df6ea8f22ea3efc8194aa12f2f7a9ca6f1cb61cc103d3f2dcd"
+          "sha256": "255698be0c3dd0d46ad9ddddbf0639bb22864aa04263531546eded0dd04077dc"
         },
         {
           "path": "model/src/config.cc",
@@ -112,15 +112,15 @@
         },
         {
           "path": "model/src/metrics.cc",
-          "sha256": "b8bc6753d7bd3142ad97a64429b83872f301aae103006db7bed6b133bc241085"
+          "sha256": "91743fecd7a6660981fc43fa2e89c8a7d0d38db70ababdbc1e9b0628a558a4f6"
         },
         {
           "path": "model/src/replay.cc",
-          "sha256": "480153f4f13202dd1986938fc5a89734d0dd71936a70b6cf82b4ce5b3baab2e1"
+          "sha256": "21379ab8ad9a6c0b052bf351f684f62fae1154b391d3a7e7d0535d80df55af4d"
         },
         {
           "path": "model/src/result.cc",
-          "sha256": "39450cf4db4ec69907c441465344639fd0a30bc13d3d1ed2c6c952482e02c8bc"
+          "sha256": "d0d7a7c80d64e588d14145cd4655ebe1baa8640662a3b79db1f9a7fe50a5779a"
         },
         {
           "path": "model/src/scoreboard.cc",
@@ -148,7 +148,7 @@
         },
         {
           "path": "model/tests/replay_test.cc",
-          "sha256": "d38d192f3007fd4a279bb1e6f03080fa6ad2c7bc1f6db667cc866c99bd430db5"
+          "sha256": "589620a54a0e051352eeaf88a92d9532f78874457077cc1486934b0e990fe463"
         },
         {
           "path": "model/tools/cfg_sv.cc",
@@ -168,7 +168,7 @@
         },
         {
           "path": "scripts/run_model.py",
-          "sha256": "47a73d0ff943a7319596ef53519ee85435ab57c4392df35c4c14520d571022ea"
+          "sha256": "f554e0c468cbc257f8e651f4c5f61ed98623c27a63c90868e75ca79ca0fee71e"
         },
         {
           "path": "tb/dpi/dgc_dpi.cc",
@@ -204,18 +204,18 @@
       },
       "schema_version": 1
     },
-    "linked_utc": "2026-11-15T20:58:19+00:00",
+    "linked_utc": "2026-11-16T01:14:38+00:00",
     "schema_version": 1,
     "source_revision": {
-      "commit": "20c7b8ea91f35c5930446f6acdc05fb9049f285b",
+      "commit": "635baf9d960b24a778dde73c0dfd6a7fd6a2abf3",
       "worktree_modified": true
     }
   },
-  "model_build_info_sha256": "d87cb307458793e89d5950d13f1fc62ef33417ff945a491908b3eacdcaf77526",
+  "model_build_info_sha256": "abf54989e75a01ffff2ab28de89da0d6afb93739c4566b2b073fb5dae6a2ed33",
   "per_run_details": "each result.json (raw.csv result_path) has the run's provenance",
   "python": "3.12.15",
   "runs": 324,
-  "started_utc": "2026-11-15T21:12:13+00:00",
+  "started_utc": "2026-11-16T01:14:50+00:00",
   "synthetic": true,
-  "wall_seconds": 66.8
+  "wall_seconds": 51.1
 }

@@ -2,7 +2,8 @@
 
 Python scripts generate synthetic memory accesses in [trace v1 format](../../docs/trace-format.md).
 A seed makes each trace repeatable. These patterns approximate how applications
-access memory; they do not execute the applications.
+access memory; they do not execute the applications. Traces of programs that do
+run are in [`workloads/real/`](../real/README.md).
 
 | File | Role |
 | --- | --- |

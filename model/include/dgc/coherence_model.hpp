@@ -37,7 +37,18 @@ enum class EventKind {
     // Upgrade is a demand message (upgrade_grant: permission). FwdData names its
     // sender, the holder (dirty_transfer: forward). SilentEviction marks a clean
     // victim replaced with no message (clean_eviction: silent); its Invalidate follows.
-    Upgrade, FwdData, SilentEviction
+    Upgrade, FwdData, SilentEviction,
+    // Owner bypass bookkeeping, none of them messages. BypassFill: a data miss
+    // served by a bypass read, at its install. BypassGrant: the GrantM carried
+    // the grant bit. BypassGrantRefused: a "Neither" allocation started in none
+    // because a line entry tracks a line of the region. BypassRevoke: a granted
+    // entry revoked, by a split (cause coherence, at Commit) or as a region-table
+    // victim (cause directory_replacement). BypassSplitProbe: a split probed the
+    // owner although the target's presence bit was clear. BypassUnseenRelease: an
+    // owner release accepted with the presence bit clear. BypassTableEvict: a
+    // valid tag dropped from a full bypass-table set; its line is the region base.
+    BypassFill, BypassGrant, BypassGrantRefused, BypassRevoke, BypassSplitProbe, BypassUnseenRelease,
+    BypassTableEvict
 };
 
 struct TransactionKey {
@@ -73,6 +84,12 @@ struct Event {
     std::optional<DirectoryEntry> found_entry{};
     std::optional<std::uint32_t> found_region_owner{};
     bool found_region_present{};
+    // ProbeI: the owner bypass's REGION-scope sweep, whose header carries the
+    // R-bit exclusion mask.
+    bool sweep{};
+    // GetS/GetM: the dual region entry found is granted or revoked, so a split
+    // starts its line entry M, {owner} whatever the presence bit says.
+    bool found_region_bypassed{};
 };
 
 struct StepResult {
@@ -113,6 +130,12 @@ struct CacheSnapshot {
     ReplacementState replacement;
 };
 
+// Owner bypass state of a dual region entry. None: every dual rule holds.
+// Granted: the owner may hold the tag and "unseen" lines, whose presence bits
+// are clear; no line entry tracks a line of the region. Revoked: the tag is
+// gone, but unseen lines may remain.
+enum class BypassState { None, Granted, Revoked };
+
 // Dual mode: a set presence bit means the owner holds that line in M and no
 // line entry tracks it, so the entry needs no state or sharer mask.
 struct RegionEntry {
@@ -120,6 +143,18 @@ struct RegionEntry {
     std::uint64_t base{};
     std::uint32_t owner{};
     std::vector<bool> presence; // One bit per line in address order; always R bits.
+    BypassState bypass{BypassState::None};
+};
+
+// One agent's owner bypass table: a valid bit and a region base per slot, set
+// = region number mod sets.
+struct BypassTag {
+    bool valid{};
+    std::uint64_t base{};
+};
+struct BypassTable {
+    std::vector<BypassTag> slots; // Slot set * owner_bypass_ways + way.
+    ReplacementState replacement;
 };
 
 // Tables index sets by unit number mod sets: the line number in caches and the
@@ -134,6 +169,7 @@ struct ModelSnapshot {
     // One per agent. Wraps at 2^32, like the RTL's counter; no trace comes close.
     std::vector<std::uint32_t> next_transaction_id;
     std::uint64_t next_seq{};
+    std::vector<BypassTable> bypass_tables; // One per agent with the owner bypass on; empty otherwise.
 };
 
 // The slot holding a valid copy of line in cache, or cache.slots.size() if none.
@@ -180,6 +216,11 @@ private:
     std::size_t find_directory(std::uint64_t unit) const;
     std::size_t find_region(std::uint64_t base) const;
     std::vector<std::size_t> unit_slots(std::uint32_t agent, std::uint64_t unit) const;
+    std::vector<std::size_t> span_slots(std::uint32_t agent, std::uint64_t base, std::uint64_t lines) const;
+    std::vector<bool> tracked_lines(std::uint64_t region) const;
+    std::optional<std::size_t> find_tag(std::uint32_t agent, std::uint64_t region) const;
+    void install_tag(std::uint32_t agent, std::uint64_t region, const Transaction&, StepResult&);
+    void drop_tag(std::uint32_t agent, std::uint64_t region);
     Transaction request(std::uint32_t agent, std::uint64_t line, EventKind kind,
                         Cause cause, StepResult& result);
     void emit(StepResult&, EventKind, std::uint32_t agent, std::uint64_t line,
@@ -190,11 +231,15 @@ private:
     std::optional<Bytes> probe(std::uint32_t agent, std::uint64_t unit, bool invalidate,
                                const Transaction&, StepResult&);
     void clear_presence(RegionEntry&, std::uint64_t line, const Transaction&, StepResult&);
+    void free_region(RegionEntry&, const Transaction&, StepResult&);
+    void sweep(const RegionEntry& victim, const Transaction&, StepResult&);
     void release(std::uint32_t agent, std::size_t slot, StepResult&);
     std::size_t allocate_cache(std::uint32_t agent, std::uint64_t line, StepResult&);
     std::size_t allocate_directory(const Transaction&, StepResult&);
     std::size_t allocate_region(const Transaction&, StepResult&);
     void access(CacheLine&, const TraceRecord&, StepResult&);
+    void bypass_fill(const TraceRecord&, std::size_t index, std::size_t tag, StepResult&);
+    void demand(const TraceRecord&, std::size_t index, bool present, StepResult&);
     std::vector<std::size_t> range_slots(std::uint32_t agent, std::uint64_t address, std::uint64_t size) const;
     void software_access(const TraceRecord&, StepResult&);
     void software_evict(std::uint32_t agent, std::size_t slot, StepResult&);

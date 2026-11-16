@@ -18,7 +18,9 @@ Dual mode gets the largest whole number of sets for each table within B/2. A bas
 table whose ways equal its entries stays fully associative (one set, ways =
 entries); any other table keeps its ways. Inactive capacity fields keep the base
 value. A budget too small for one set of some table stops the experiment before
-any run.
+any run. The modes dual_bypass and dual_bypass_charged are dual mode with the
+owner bypass tables the experiment names: g = 2 bits more per region entry, and
+for the charged variant the agents' bypass tables come out of the budget too.
 
 Outputs: <work-root>/<name>/ holds traces, configurations, and every run's saved
 inputs; <results-root>/<name>/ holds raw.csv (counters and run details per run),
@@ -55,11 +57,16 @@ CONFIG_FIELDS = ("mode", "memory_bytes", "line_bytes", "region_lines", "agent_co
                  "cpu_cache_lines", "accel_cache_lines", "cache_ways", "directory_line_entries",
                  "directory_line_ways", "directory_region_entries", "directory_region_ways",
                  "replacement", "read_grant", "dirty_transfer", "upgrade_grant", "clean_eviction",
-                 "seed")
+                 "owner_bypass_entries", "owner_bypass_ways", "seed")
 EXPERIMENT_KEYS = {"base_config", "workloads", "seeds", "modes", "read_grants", "budgets",
                    "full_check_every"}
-OPTIONAL_EXPERIMENT_KEYS = {"sufficient_threshold": 0.05}
+OPTIONAL_EXPERIMENT_KEYS = {"sufficient_threshold": 0.05, "owner_bypass_entries": 0, "owner_bypass_ways": 1}
 MODES = ("line", "region", "dual")  # the modes with a directory, so a storage budget
+# Dual mode with the owner bypass (docs/metrics.md, Owner bypass storage), as the
+# experiment's owner_bypass_entries and owner_bypass_ways. Both count g = 2 bits
+# per region entry; the charged variant also pays for the agents' bypass tables
+# out of the budget. Their runs are dual-mode configurations.
+BYPASS_MODES = ("dual_bypass", "dual_bypass_charged")
 SOFTWARE = "software"
 READ_GRANTS = ("shared", "exclusive")
 # random is a stress test without the handoffs software mode needs (decision 0007 row 15).
@@ -93,6 +100,8 @@ PER_1K = (
     *(f"data_miss_causes.{c}" for c in DATA_MISS_CAUSES),
     *(f"permission_miss_causes.{c}" for c in PERMISSION_MISS_CAUSES),
     "coherence_caused_misses", "bypass_eligible_lookups", "owner_region_lookups",
+    "empty_probe_targets", "bypass.bypassed_misses", "bypass.bypass_grants", "bypass.bypass_split_probes",
+    "bypass.bypass_sweep_probes", "bypass.bypass_unseen_releases",
 )
 # Ratios of one run, not per 1,000 records; bypass_eligible_share and
 # owner_region_share are those lookups over directory_demand_lookups.
@@ -107,6 +116,12 @@ HEADLINE = (
     ("coherence-caused misses", "coherence_caused_misses"),
     ("bypass-eligible (upper bound)", "bypass_eligible_lookups"),
     ("owner-region (dual)", "owner_region_lookups"),
+)
+# Dual mode against its owner bypass variants in summary.md: (heading, per-1,000 metric)
+BYPASS_HEADLINE = (
+    ("demand lookups", "directory_demand_lookups"), ("bypassed misses", "bypass.bypassed_misses"),
+    ("data misses", "cache_data_misses"), ("split probes", "bypass.bypass_split_probes"),
+    ("sweeps", "bypass.bypass_sweep_probes"), ("empty probes", "empty_probe_targets"),
 )
 # Software mode against line mode in summary.md: (heading, per-1,000 metric)
 SOFTWARE_VERSUS_LINE = (
@@ -137,12 +152,29 @@ def unit_tag_bits(config, kind):
     return ADDRESS_BITS - log2_exact(unit_bytes)
 
 
+def owner_bypass(config):
+    return config["mode"] == "dual" and config["owner_bypass_entries"] > 0
+
+
 def other_bits(config, kind):
-    """Bits of one entry besides its tag: valid, then state and permissions or owner and presence."""
+    """Bits of one entry besides its tag: valid, then state and permissions or owner, presence and,
+    with the owner bypass, g = 2 bypass-state bits."""
     agents = config["agent_count"]
     if kind == "dual_region":
-        return 1 + pointer_bits(agents) + config["region_lines"]
+        return 1 + pointer_bits(agents) + config["region_lines"] + (2 if owner_bypass(config) else 0)
     return 1 + 2 + agents
+
+
+def bypass_table_bits(config):
+    """All agents' owner bypass tables: a valid bit and a region tag per entry, set index removed.
+
+    Cache-side state, so reported apart from tracking_bits; 0 with the bypass off.
+    """
+    if not owner_bypass(config):
+        return 0
+    entries, ways = config["owner_bypass_entries"], config["owner_bypass_ways"]
+    return config["agent_count"] * entries * (
+        1 + stored_tag_bits(unit_tag_bits(config, "region"), entries // ways))
 
 
 def stored_tag_bits(unit_tag, sets):
@@ -229,8 +261,9 @@ def budget_capacities(base, mode, line_entries):
     """Return (budget bits, config) for `mode` within line mode's tracking_bits at L = line_entries.
 
     Selection rules (fully associative tables, whole sets): docs/metrics.md, storage budgets.
+    A bypass mode needs the base's owner bypass fields set; its config is a dual one.
     """
-    if mode not in MODES:
+    if mode not in MODES + BYPASS_MODES:
         raise ValueError(f"mode {mode} is not compared")
     ways = {t: None if base[f"directory_{t}_ways"] == base[f"directory_{t}_entries"]
             else base[f"directory_{t}_ways"] for t in ("line", "region")}
@@ -239,17 +272,27 @@ def budget_capacities(base, mode, line_entries):
     line_sets = 1 if ways["line"] is None else line_entries // ways["line"]
     budget = line_entries * (other_bits(base, "line") + stored_tag_bits(
         unit_tag_bits(base, "line"), line_sets))
-    config = dict(base, mode=mode)
+    if mode in BYPASS_MODES:
+        config = dict(base, mode="dual")
+        if not owner_bypass(config):
+            raise ValueError(f"{mode} needs owner_bypass_entries")
+    else:
+        config = dict(base, mode=mode, owner_bypass_entries=0, owner_bypass_ways=1)
     if mode == "line":
         config["directory_line_entries"] = line_entries
         config["directory_line_ways"] = ways["line"] or line_entries
     else:
-        # Dual mode gives each table half of the budget.
+        # Dual mode gives each table half of the budget; the charged variant first
+        # takes the agents' bypass tables out of it.
+        share = (budget - (bypass_table_bits(config) if mode == "dual_bypass_charged" else 0)) // 2
+        if share < 1:
+            raise ValueError(f"the bypass tables' {bypass_table_bits(config)} bits leave nothing of "
+                             f"{budget}")
         tables = ((("region", "region", budget),) if mode == "region" else
-                  (("line", "line", budget // 2), ("region", "dual_region", budget // 2)))
-        for table, kind, share in tables:
+                  (("line", "line", share), ("region", "dual_region", share)))
+        for table, kind, table_budget in tables:
             entries, table_ways = largest_table(
-                unit_tag_bits(base, table), other_bits(base, kind), ways[table], share)
+                unit_tag_bits(base, table), other_bits(config, kind), ways[table], table_budget)
             config[f"directory_{table}_entries"] = entries
             config[f"directory_{table}_ways"] = table_ways
     return budget, config
@@ -287,7 +330,13 @@ def load_experiment(path):
             raise ValueError(f"{path}: {key} must be a nonempty list from {allowed}")
 
     integers("seeds")
-    choices("modes", MODES + (SOFTWARE,))
+    choices("modes", MODES + BYPASS_MODES + (SOFTWARE,))
+    entries, ways = experiment["owner_bypass_entries"], experiment["owner_bypass_ways"]
+    if type(entries) is not int or type(ways) is not int or ways < 1 or entries < 0 or entries % ways:
+        raise ValueError(f"{path}: owner_bypass_entries must be a nonnegative multiple of the positive "
+                         "owner_bypass_ways")
+    if set(BYPASS_MODES) & set(experiment["modes"]) and entries == 0:
+        raise ValueError(f"{path}: {' and '.join(BYPASS_MODES)} need owner_bypass_entries")
     choices("read_grants", READ_GRANTS)
     workloads = experiment["workloads"]
     if not isinstance(workloads, list) or not workloads or not all(
@@ -319,6 +368,9 @@ def expand(experiment, base):
     those fields are blank, and its inactive fields keep the base values.
     """
     hardware_modes = [m for m in experiment["modes"] if m != SOFTWARE]
+    experiment = OPTIONAL_EXPERIMENT_KEYS | experiment
+    bypass_base = dict(base, owner_bypass_entries=experiment["owner_bypass_entries"],
+                       owner_bypass_ways=experiment["owner_bypass_ways"])
     runs = []
     for workload in experiment["workloads"]:
         software = SOFTWARE in experiment["modes"] and has_software_trace(workload)
@@ -328,7 +380,8 @@ def expand(experiment, base):
                 for grant in experiment["read_grants"]:
                     for mode in hardware_modes:
                         try:
-                            budget, config = budget_capacities(base, mode, line_entries)
+                            budget, config = budget_capacities(
+                                bypass_base if mode in BYPASS_MODES else base, mode, line_entries)
                         except ValueError as error:
                             raise ValueError(f"budget {label} in {mode} mode: {error}") from None
                         config.update(read_grant=grant, seed=seed)
@@ -380,7 +433,8 @@ def run_one(run, trace, args, full_check_every, work):
     config_path.write_text(flat_config_text(run), encoding="utf-8")
     output_root = work / "model" / run["run_id"]
     process = subprocess.run(
-        [sys.executable, str(RUN_MODEL), "--binary", args.binary, "--build-info", args.build_info,
+        [sys.executable, str(RUN_MODEL), "--binary", args.binary, "--shared-binary",
+         "--build-info", args.build_info,
          "--config", str(config_path), "--trace", str(trace["trace"]),
          "--trace-manifest", str(trace["manifest_path"]), "--output-root", str(output_root),
          "--full-check-every", str(full_check_every)],
@@ -448,11 +502,13 @@ def raw_row(outcome):
     row = {
         "workload": run["workload"], "pattern": manifest["pattern"],
         "preset_sha256": manifest["preset"]["sha256"], "seed": run["seed"],
-        "mode": mode, "read_grant": run["read_grant"], "budget": run["budget"],
+        # The run's mode names a bypass variant; its configuration says dual.
+        "mode": run["mode"], "read_grant": run["read_grant"], "budget": run["budget"],
         "budget_factor": run["budget_factor"], "budget_bits": run["budget_bits"],
         "L": config["directory_line_entries"] if mode in ("line", "dual") else "",
         "E": config["directory_region_entries"] if mode in ("region", "dual") else "",
-        "tracking_bits": tracking_bits(config), "completed_records": result["completed_records"],
+        "tracking_bits": tracking_bits(config), "bypass_table_bits": bypass_table_bits(config),
+        "completed_records": result["completed_records"],
         "backend": result["backend"], "full_check_every": result["provenance"]["full_check_every"],
         "trace_sha256": manifest["trace"]["sha256"],
     }
@@ -514,7 +570,8 @@ def summarize(rows, threshold=OPTIONAL_EXPERIMENT_KEYS["sufficient_threshold"], 
         numbers = [derived(row) for row in members]
         entry = {"workload": key[0], "mode": key[1], "read_grant": key[2], "budget": key[3],
                  "budget_factor": members[0]["budget_factor"], "seeds": len(members),
-                 "tracking_bits": members[0]["tracking_bits"]}
+                 "tracking_bits": members[0]["tracking_bits"],
+                 "bypass_table_bits": members[0]["bypass_table_bits"]}
         for name in PEAKS + SHARES + tuple(f"{n}_per_1k" for n in PER_1K):
             for stat, value in spread([n[name] for n in numbers]).items():
                 entry[f"{name}_{stat}"] = value
@@ -652,6 +709,7 @@ def summary_markdown(experiment_name, command, rows, summary, failures, threshol
                                                      ("permission", PERMISSION_MISS_CAUSES))
                                  for c in names])
         text += table(heads, headline)
+        text += bypass_lines(entries, raw_by_key)
         text += smallest_sufficient_lines(entries)
         text += ["Miss causes:", ""] + table(cause_heads, causes)
         software = next((e for e in entries if e["mode"] == SOFTWARE), None)
@@ -662,6 +720,23 @@ def summary_markdown(experiment_name, command, rows, summary, failures, threshol
         text += [f"- {f['run_id']}: {f['stage']}: {f['message']} ({f['path']})" for f in failures]
         text.append("")
     return "\n".join(text)
+
+
+def bypass_lines(entries, raw_by_key):
+    """Plain dual mode beside its owner bypass variants, if the experiment has any."""
+    rows = [e for e in entries if e["mode"] in ("dual",) + BYPASS_MODES]
+    if not any(e["mode"] in BYPASS_MODES for e in rows):
+        return []
+    cells = []
+    for entry in rows:
+        sample = raw_by_key[(entry["workload"], entry["mode"], entry["read_grant"], entry["budget"])]
+        cells.append([entry["read_grant"], entry["budget"], entry["mode"], f"{sample['L']} / {sample['E']}",
+                      entry["tracking_bits"], entry["bypass_table_bits"]]
+                     + [fmt(entry[f"{metric}_per_1k_median"]) for _, metric in BYPASS_HEADLINE])
+    return (["Owner bypass: bypass table bits are all agents' tables, outside tracking bits; the charged "
+             "variant's directory tables share what they leave of the budget.", ""]
+            + table(["grant", "budget", "mode", "L / E", "tracking bits", "bypass table bits"]
+                    + [h for h, _ in BYPASS_HEADLINE], cells))
 
 
 def smallest_sufficient_lines(entries):
@@ -752,7 +827,7 @@ def write_results(results_dir, experiment_path, experiment, outcomes, command, a
         "runs": len(outcomes), "completed": len(successes), "failures": failures,
         "started_utc": timing["started"], "wall_seconds": round(timing["wall"], 1),
         "python": platform.python_version(), "git": git_state(),
-        "model_binary": display_path(args.binary),
+        "model_binary": display_path(args.original_binary),
         "model_build_info_sha256": hashlib.sha256(build_info).hexdigest(),
         "model_build_info": json.loads(build_info),
         "per_run_details": "each result.json (raw.csv result_path) has the run's provenance",
@@ -791,6 +866,14 @@ def main(argv=None):
     for sub in ("traces", "configs", "model"):
         (work / sub).mkdir(parents=True)
     args.binary, args.build_info = str(Path(args.binary).resolve()), str(Path(args.build_info).resolve())
+    args.original_binary = args.binary
+    # One private copy for the whole experiment: a rebuild mid-comparison cannot
+    # change the binary the runs use. Each run still checks its hash against the
+    # build manifest (run_model.py --shared-binary).
+    shared = work / "model_runner"
+    shutil.copyfile(args.binary, shared)
+    shared.chmod(0o700)
+    args.binary = str(shared)
 
     started = datetime.datetime.now(datetime.timezone.utc)
     clock = time.monotonic()

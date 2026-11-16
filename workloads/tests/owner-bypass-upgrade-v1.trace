@@ -1,0 +1,12 @@
+# Owner bypass: the owner's Upgrade of a split line. Config: dual-permission.yml
+# plus owner_bypass_entries: 4 and owner_bypass_ways: 4. Region 0x1000 uses
+# lines 0x1000 and 0x1040.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 0 WRITE 0x1040 8 0x2222222222222222 -
+2 1 READ 0x1040 8 0x2222222222222222 -
+3 0 WRITE 0x1048 8 0x7777777777777777 -
+4 1 READ 0x1040 8 0x2222222222222222 -
+5 1 READ 0x1048 8 0x7777777777777777 -

@@ -3,7 +3,8 @@
 
 Each run gets a new private directory under the output root holding captured
 copies of the configuration, trace, runner binary and its build manifest, plus
-stdout/stderr logs. The captured binary is run on the captured inputs. Only a
+stdout/stderr logs. The captured binary is run on the captured inputs; with
+--shared-binary the binary is hashed and run in place, not copied. Only a
 fully checked success writes result.json; any failure writes failure.json and
 exits nonzero. This script does not parse configuration or trace contents: the
 seed and effective configuration come from the runner's own result.
@@ -29,7 +30,7 @@ CONFIG_FIELDS = {
     "cache_ways": int, "directory_line_entries": int, "directory_line_ways": int,
     "directory_region_entries": int, "directory_region_ways": int, "replacement": str,
     "read_grant": str, "dirty_transfer": str, "upgrade_grant": str, "clean_eviction": str,
-    "seed": int,
+    "owner_bypass_entries": int, "owner_bypass_ways": int, "seed": int,
 }
 # Allowed values of the word fields other than mode.
 CONFIG_WORDS = {
@@ -58,7 +59,11 @@ LINKS = ["cache_to_directory", "directory_to_cache", "cache_to_cache", "director
 TRAFFIC_COUNTS = ["messages", "control_bytes", "payload_bytes", "logical_bytes"]
 # The model_only_counters object, which RTL results do not have.
 MODEL_ONLY_COUNTERS = ["data_miss_causes", "permission_miss_causes", "bypass_eligible_lookups",
-                       "owner_region_lookups"]
+                       "owner_region_lookups", "bypass"]
+# The owner bypass counters of model_only_counters.bypass; bypass_revocations is an object.
+BYPASS_COUNTERS = ["bypassed_misses", "bypass_grants", "bypass_grants_refused", "bypass_revocations",
+                   "bypass_split_probes", "bypass_sweep_probes", "bypass_unseen_releases", "bypass_table_evictions"]
+BYPASS_REVOCATIONS = ["split", "region_replacement"]
 DATA_MISS_CAUSES = ["cold", "cache_replacement", "coherence", "false_invalidation", "directory_replacement",
                     "split_replacement", "software"]
 PERMISSION_MISS_CAUSES = ["shared_grant", "coherence", "collateral_downgrade", "sharer_present", "region_sharer"]
@@ -136,6 +141,13 @@ def check_model_only(model_only, counters):
     for key in ("bypass_eligible_lookups", "owner_region_lookups"):
         if not count(model_only[key]):
             raise RunFailure("result", f"model_only_counters.{key}: expected a nonnegative integer")
+    bypass = model_only["bypass"]
+    if (not isinstance(bypass, dict) or list(bypass) != BYPASS_COUNTERS
+            or not isinstance(bypass["bypass_revocations"], dict)
+            or list(bypass["bypass_revocations"]) != BYPASS_REVOCATIONS
+            or not all(map(count, bypass["bypass_revocations"].values()))
+            or not all(count(v) for k, v in bypass.items() if k != "bypass_revocations")):
+        raise RunFailure("result", "model_only_counters.bypass: expected the owner bypass counters")
 
 
 def check_result(result):
@@ -177,14 +189,16 @@ def check_result(result):
     check_model_only(result["model_only_counters"], counters)
 
 
-def capture(run_dir, name, source):
+def capture(run_dir, name, source, copy=True):
+    """Read and hash source; with copy=False, record its own path instead of a copy."""
     try:
         data = Path(source).read_bytes()
     except OSError as error:
         raise RunFailure("capture", f"{source}: {error.strerror or error}") from error
-    target = run_dir / name
-    target.write_bytes(data)
-    return data, {"original_path": str(Path(source).resolve()), "captured_path": name,
+    if copy:
+        (run_dir / name).write_bytes(data)
+    return data, {"original_path": str(Path(source).resolve()),
+                  "captured_path": name if copy else str(Path(source).resolve()),
                   "sha256": sha256(data), "bytes": len(data)}
 
 
@@ -195,7 +209,7 @@ def execute(run_dir, args, provenance):
     if args.trace_manifest is not None:
         manifest_data, inputs["trace_manifest"] = capture(run_dir, "trace.manifest.json",
                                                           args.trace_manifest)
-    binary, inputs["binary"] = capture(run_dir, "model_runner", args.binary)
+    binary, inputs["binary"] = capture(run_dir, "model_runner", args.binary, copy=not args.shared_binary)
     manifest_bytes, inputs["build_info"] = capture(run_dir, "model_runner.build.json", args.build_info)
     generator = None
     if args.trace_manifest is not None:
@@ -211,8 +225,11 @@ def execute(run_dir, args, provenance):
     if recorded != sha256(binary):
         raise RunFailure("build_info", "runner binary does not match its build manifest",
                          recorded_sha256=recorded, binary_sha256=sha256(binary))
-    runner = run_dir / "model_runner"
-    runner.chmod(0o700)
+    if args.shared_binary:
+        runner = Path(args.binary).resolve()
+    else:
+        runner = run_dir / "model_runner"
+        runner.chmod(0o700)
     argv = [str(runner), "--config", str(run_dir / "config.yml"), "--trace", str(run_dir / "input.trace"),
             "--full-check-every", str(args.full_check_every)]
     provenance["invocation"]["runner_argv"] = argv
@@ -257,11 +274,10 @@ def is_int(value):
 
 
 # Required manifest fields and their checks. Everything here reaches result
-# provenance, so a manifest missing any of them, or not labeled synthetic, is
-# rejected rather than recorded.
+# provenance, so a manifest missing any of them is rejected rather than recorded.
 MANIFEST_FIELDS = {
     "schema_version": lambda v: is_int(v) and v == 1,
-    "synthetic": lambda v: v is True,
+    "synthetic": lambda v: type(v) is bool,
     "pattern": lambda v: isinstance(v, str) and v != "",
     "description": lambda v: isinstance(v, str) and v != "",
     "generator_version": lambda v: is_int(v) and v >= 1,
@@ -279,8 +295,20 @@ MANIFEST_FIELDS = {
 }
 
 
+def named_strings(v, keys):
+    return isinstance(v, dict) and all(isinstance(v.get(k), str) and v[k] != "" for k in keys)
+
+
+# A real trace (`synthetic: false`) must also name the program and the tracer,
+# so a generator manifest with the label flipped is still rejected.
+REAL_TRACE_FIELDS = {
+    "program": lambda v: named_strings(v, ("name", "source_sha256", "binary_sha256")),
+    "tracer": lambda v: named_strings(v, ("tool", "version")),
+}
+
+
 def check_trace_manifest(data, trace):
-    """Return a complete synthetic-generator manifest for the captured trace.
+    """Return a complete generator or real-trace manifest for the captured trace.
 
     It checks the manifest's form and trace hash; after the replay, execute()
     checks geometry and record counts. The remaining fields (parameters,
@@ -292,7 +320,8 @@ def check_trace_manifest(data, trace):
         raise RunFailure("trace_manifest", f"unreadable trace manifest: {error}") from error
     if not isinstance(manifest, dict):
         raise RunFailure("trace_manifest", "unreadable trace manifest: expected a JSON object")
-    bad = sorted(k for k, ok in MANIFEST_FIELDS.items() if k not in manifest or not ok(manifest[k]))
+    required = MANIFEST_FIELDS | (REAL_TRACE_FIELDS if manifest.get("synthetic") is False else {})
+    bad = sorted(k for k, ok in required.items() if k not in manifest or not ok(manifest[k]))
     if bad:
         raise RunFailure("trace_manifest", f"trace manifest: missing or invalid {', '.join(bad)}")
     if manifest["trace"]["sha256"] != sha256(trace):
@@ -304,6 +333,9 @@ def check_trace_manifest(data, trace):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--binary", required=True)
+    parser.add_argument("--shared-binary", action="store_true",
+                        help="run --binary in place, recording its hash, instead of copying it "
+                             "into the run directory (the caller keeps it unchanged)")
     parser.add_argument("--build-info", required=True)
     parser.add_argument("--config", required=True)
     parser.add_argument("--trace", required=True)

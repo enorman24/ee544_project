@@ -33,6 +33,35 @@ class TrackingBitsTest(unittest.TestCase):
         self.assertEqual([cm.tracking_bits(dict(DEFAULT, mode=m)) for m in cm.MODES],
                          [496, 116, 616])
 
+    def test_owner_bypass_storage(self):
+        # docs/metrics.md, Owner bypass storage: g = 2 makes dual 616 + 4 * 2 = 624; a 16-entry,
+        # one-set table is 16 * (1 + 24) = 400 bits per agent, 800 for two. Off, both are as before.
+        bypass = dict(DEFAULT, mode="dual", owner_bypass_entries=16, owner_bypass_ways=16)
+        self.assertEqual((cm.tracking_bits(bypass), cm.bypass_table_bits(bypass)), (624, 800))
+        # Four sets of four drop 2 tag bits: 2 * 16 * (1 + 22).
+        self.assertEqual(cm.bypass_table_bits(dict(bypass, owner_bypass_ways=4)), 736)
+        self.assertEqual(cm.bypass_table_bits(dict(DEFAULT, mode="dual")), 0)
+        self.assertEqual((cm.tracking_bits(dict(bypass, mode="line")), cm.bypass_table_bits(dict(bypass, mode="line"))),
+                         (496, 0))
+
+    def test_bypass_budgets(self):
+        # Budget 496 at L = 16. Each dual table gets 248 bits; with g a dual region entry costs 32,
+        # so 7 entries, not 8. Charged with 2 * 4 * 25 = 200 table bits, each table gets 148:
+        # 4 line entries of 31 bits and 4 region entries of 32.
+        base = dict(DEFAULT, owner_bypass_entries=4, owner_bypass_ways=4)
+        budget, dual = cm.budget_capacities(base, "dual", 16)
+        self.assertEqual((budget, dual["directory_region_entries"], dual["owner_bypass_entries"]), (496, 8, 0))
+        _, bypass = cm.budget_capacities(base, "dual_bypass", 16)
+        self.assertEqual((bypass["mode"], bypass["directory_line_entries"], bypass["directory_region_entries"],
+                          bypass["owner_bypass_entries"]), ("dual", 8, 7, 4))
+        _, charged = cm.budget_capacities(base, "dual_bypass_charged", 16)
+        self.assertEqual((charged["directory_line_entries"], charged["directory_region_entries"]), (4, 4))
+        self.assertLessEqual(cm.tracking_bits(charged) + cm.bypass_table_bits(charged), budget)
+        with self.assertRaises(ValueError):
+            cm.budget_capacities(DEFAULT, "dual_bypass", 16)  # no table named
+        with self.assertRaises(ValueError):
+            cm.budget_capacities(dict(base, owner_bypass_entries=64, owner_bypass_ways=64), "dual_bypass_charged", 16)
+
     def test_inactive_table_costs_nothing(self):
         for field, mode in (("directory_region_entries", "line"), ("directory_line_entries", "region")):
             for entries in (1, 9, 1000):
@@ -265,11 +294,30 @@ class ExpansionTest(unittest.TestCase):
             self.assertEqual(cm.tracking_bits(by_budget[budget, "line"]["config"]),
                              by_budget[budget, "line"]["budget_bits"])
 
+    def test_bypass_modes_expand_to_dual_configs(self):
+        experiment = self.experiment(modes=["dual", "dual_bypass", "dual_bypass_charged"],
+                                     owner_bypass_entries=1, owner_bypass_ways=1)
+        runs = cm.expand(experiment, DEFAULT)
+        self.assertEqual([r["mode"] for r in runs[:3]], ["dual", "dual_bypass", "dual_bypass_charged"])
+        for run in runs:
+            self.assertEqual(run["config"]["mode"], "dual")
+            self.assertEqual(run["config"]["owner_bypass_entries"], 0 if run["mode"] == "dual" else 1)
+            self.assertEqual(run["budget_bits"], 496 if run["budget"] == "full" else 248)
+        # The runs' mode, not their configuration's, labels the rows.
+        outcome = fake_outcome("dual", 1, 100)
+        outcome["run"]["mode"] = "dual_bypass"
+        outcome["result"]["configuration"] = runs[1]["config"]
+        row = cm.raw_row(outcome)
+        self.assertEqual((row["mode"], row["E"], row["tracking_bits"], row["bypass_table_bits"]),
+                         ("dual_bypass", 7, 8 * 31 + 7 * 32, 50))
+        with self.assertRaises(ValueError):  # Four tags per agent leave the charged half budget 24 bits.
+            cm.expand(dict(experiment, owner_bypass_entries=4, owner_bypass_ways=4), DEFAULT)
+
     def test_flat_config_text_is_flat_subset(self):
         run = cm.expand(self.experiment(), DEFAULT)[1]
         lines = cm.flat_config_text(run).splitlines()
         self.assertTrue(all(FLAT_LINE.match(line) for line in lines), lines)
-        self.assertEqual(len([l for l in lines if not l.startswith("#")]), 19)
+        self.assertEqual(len([l for l in lines if not l.startswith("#")]), 21)
         self.assertEqual(cm.yaml.safe_load(cm.flat_config_text(run)), run["config"])
 
     def test_experiment_files_load(self):
@@ -283,7 +331,9 @@ class ExpansionTest(unittest.TestCase):
 
     def test_new_experiment_files_load(self):
         # 9 workloads x 3 seeds x (5 budgets x 3 directory modes + 1 software run).
-        for name, runs in (("workloads-v2", 9 * 3 * 16), ("agents4-tiny", 5 * 3 * 13)):
+        # workloads-v2-bypass: 9 workloads x 3 seeds x 3 budgets x 3 dual variants.
+        for name, runs in (("workloads-v2", 9 * 3 * 16), ("agents4-tiny", 5 * 3 * 13),
+                           ("workloads-v2-bypass", 9 * 3 * 9)):
             with self.subTest(name):
                 experiment = cm.load_experiment(ROOT / f"configs/experiments/{name}.yml")
                 base = cm.read_flat_config(ROOT / experiment["base_config"])
@@ -314,7 +364,10 @@ class ExpansionTest(unittest.TestCase):
                            ("bad mode", good.replace("[line, region, dual]", "[line, bogus]")),
                            ("bad workload", good.replace("handoff-tiny", "nope-tiny")),
                            ("bad budget", good.replace("full: 1", "full: 0")),
-                           ("bad seeds", good.replace("seeds: [1]", "seeds: []"))):
+                           ("bad seeds", good.replace("seeds: [1]", "seeds: []")),
+                           ("bypass mode without a table", good.replace("[line, region, dual]", "[dual_bypass]")),
+                           ("bypass entries not a multiple of ways",
+                            good + "owner_bypass_entries: 3\nowner_bypass_ways: 2\n")):
             with self.subTest(name):
                 path = directory / "bad.yml"
                 path.write_text(text)
@@ -333,7 +386,7 @@ COUNTERS = {
                               "split_replacement": 0, "software": 0},
     "false_invalidated_lines": 6, "collateral_downgraded_lines": 3, "line_directory_evictions": 2,
     "region_directory_evictions": 0, "peak_line_entries_live": 10, "peak_region_entries_live": 0,
-    "split_line_allocations": 0, "split_owner_transfers": 0,
+    "split_line_allocations": 0, "split_owner_transfers": 0, "empty_probe_targets": 0,
 }
 STATS = {"region_lines": 4, "lines_touched": 40, "lines_touched_by_agent": [30, 20],
          "lines_touched_by_both": 10, "regions_touched": 12, "regions_touched_by_both": 6,
@@ -365,7 +418,10 @@ def model_only_counters(**data_causes):
     return {"data_miss_causes": data,
             "permission_miss_causes": {"shared_grant": 2, "coherence": 1, "collateral_downgrade": 2,
                                        "sharer_present": 0, "region_sharer": 0},
-            "bypass_eligible_lookups": 20, "owner_region_lookups": 30}
+            "bypass_eligible_lookups": 20, "owner_region_lookups": 30,
+            "bypass": {"bypassed_misses": 0, "bypass_grants": 0, "bypass_grants_refused": 0,
+                       "bypass_revocations": {"split": 0, "region_replacement": 0}, "bypass_split_probes": 0,
+                       "bypass_sweep_probes": 0, "bypass_unseen_releases": 0, "bypass_table_evictions": 0}}
 
 
 class AggregationTest(unittest.TestCase):
@@ -449,7 +505,8 @@ class AggregationTest(unittest.TestCase):
         failed = {"run": fake_outcome("dual", 1, 1)["run"], "trace": {},
                   "failure": {"run_id": "w.s1.full.exclusive.dual", "stage": "execute",
                               "message": "boom", "path": "runs/fake/failure.json"}}
-        args = type("Args", (), {"build_info": str(build_info), "binary": "model_runner", "jobs": 2})()
+        args = type("Args", (), {"build_info": str(build_info), "original_binary": "model_runner",
+                                  "jobs": 2})()
         completed, failures = cm.write_results(
             directory / "demo", experiment_path, cm.load_experiment(experiment_path),
             self.outcomes + [failed], "python scripts/compare_modes.py --experiment x", args,

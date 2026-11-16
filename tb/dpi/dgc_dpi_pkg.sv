@@ -83,6 +83,9 @@ package dgc_dpi_pkg;
   import "DPI-C" dgc_counter = function int c_dpi_dgc_counter(
     input string           name,
     input longint unsigned value);
+  import "DPI-C" dgc_cycles = function int c_dpi_dgc_cycles(
+    input longint unsigned issue,
+    input longint unsigned completion);
   import "DPI-C" dgc_finish = function int c_dpi_dgc_finish(
     input longint unsigned fairness_bound_cycles,
     input longint unsigned watchdog_cycles,

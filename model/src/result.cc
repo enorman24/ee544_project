@@ -59,6 +59,7 @@ void add_v4_counters(Members& counters, const V4Counters& c) {
 std::string model_only(const ModelOnlyCounters& c) {
     const auto& data = c.data_miss_causes;
     const auto& permission = c.permission_miss_causes;
+    const auto& b = c.bypass;
     return object({{"data_miss_causes", object({
                        {"cold", std::to_string(data.cold)},
                        {"cache_replacement", std::to_string(data.cache_replacement)},
@@ -74,7 +75,20 @@ std::string model_only(const ModelOnlyCounters& c) {
                        {"sharer_present", std::to_string(permission.sharer_present)},
                        {"region_sharer", std::to_string(permission.region_sharer)}}, "    ")},
                    {"bypass_eligible_lookups", std::to_string(c.bypass_eligible_lookups)},
-                   {"owner_region_lookups", std::to_string(c.owner_region_lookups)}}, "  ");
+                   {"owner_region_lookups", std::to_string(c.owner_region_lookups)},
+                   {"bypass", object({
+                       {"bypassed_misses", std::to_string(b.bypassed_misses)},
+                       {"bypass_grants", std::to_string(b.bypass_grants)},
+                       {"bypass_grants_refused", std::to_string(b.bypass_grants_refused)},
+                       {"bypass_revocations", object({
+                           {"split", std::to_string(b.bypass_revocations.split)},
+                           {"region_replacement", std::to_string(b.bypass_revocations.region_replacement)}},
+                           "      ")},
+                       {"bypass_split_probes", std::to_string(b.bypass_split_probes)},
+                       {"bypass_sweep_probes", std::to_string(b.bypass_sweep_probes)},
+                       {"bypass_unseen_releases", std::to_string(b.bypass_unseen_releases)},
+                       {"bypass_table_evictions", std::to_string(b.bypass_table_evictions)}}, "    ")}},
+                  "  ");
 }
 
 } // namespace
@@ -103,6 +117,8 @@ void write_result_json(std::ostream& out, const Config& config, const ReplayResu
         {"dirty_transfer", word(config.dirty_transfer == DirtyTransfer::Forward ? "forward" : "memory")},
         {"upgrade_grant", word(config.upgrade_grant == UpgradeGrant::Permission ? "permission" : "data")},
         {"clean_eviction", word(config.clean_eviction == CleanEviction::Silent ? "silent" : "notify")},
+        {"owner_bypass_entries", std::to_string(config.owner_bypass_entries)},
+        {"owner_bypass_ways", std::to_string(config.owner_bypass_ways)},
         {"seed", std::to_string(config.seed)}}, "  ");
 #define DGC_SCALAR_JSON(name) {#name, std::to_string(c.name)},
 #define DGC_CAUSED_JSON(name) {#name, causes(c.name, result.v4_counters.name##_software)},

@@ -10,13 +10,16 @@ Model tools (standard library only; Make supplies the paths):
   linking, it checks that the inputs stayed unchanged and records the binary hash.
 - `run_model.py`: runs the model and saves its inputs, results, and build details
   (`make model-run`). The C++ model parses the configuration and trace; the script
-  gets the seed from the model's result.
+  gets the seed from the model's result. It copies the binary into each run's
+  directory; `--shared-binary` runs and hashes it in place instead (the caller
+  keeps it unchanged).
 - `test_model_runner.py`: subprocess integration tests for both.
 
 - `compare_modes.py`: the mode comparison (`make compare`). It expands an
   experiment file from `configs/experiments/` into flat run configurations,
   generates each trace once, replays every configuration through `run_model.py` in
-  parallel (`--jobs` 1 to 8, pinned to the regression's 8 CPUs), and writes
+  parallel (`--jobs` 1 to 8, pinned to the regression's 8 CPUs) against one copy of
+  the model binary per experiment (in its work directory), and writes
   `results/<experiment>/`. It also holds `tracking_bits` and
   the equal-budget selection by whole sets.
 - `test_compare_modes.py`: tests for storage bits, budget selection, expansion, and

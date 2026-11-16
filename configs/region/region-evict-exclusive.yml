@@ -20,4 +20,6 @@ read_grant: exclusive
 dirty_transfer: memory
 upgrade_grant: data
 clean_eviction: notify
+owner_bypass_entries: 0
+owner_bypass_ways: 1
 seed: 0

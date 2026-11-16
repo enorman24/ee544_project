@@ -83,7 +83,8 @@ help:
 	  'make workload-fetch'    'Download input data for the spmv and bfs presets' \
 	  'make workload-gen'      'Generate WORKLOAD_PRESET with WORKLOAD_CONFIG/SEED' \
 	  'make workload-run'      'Generate and replay a workload (WORKLOAD_FULL_CHECK_EVERY=N)' \
-	  'make workload-test'     'Test generators (WORKLOAD_SLOW=1 adds small presets)' \
+	  'make workload-test'     'Test generators and real traces (WORKLOAD_SLOW=1 adds small presets)' \
+	  'make real-trace'        'Trace REAL_PROGRAM under Valgrind into REAL_TRACE_DIR (REAL_ARGS=, REAL_SCALESIM=1)' \
 	  'make compare'           'Compare modes on the model (COMPARE_EXPERIMENT=, COMPARE_JOBS=)' \
 	  'make plots'             'Plot a comparison (PLOT_RESULTS=results/<experiment>)' \
 	  'make latency-estimate'  'Modeled latency from RESULTS="result.json ..." (LATENCY_COEFFICIENTS=)' \
@@ -110,7 +111,7 @@ help:
 	  'SIM_ARGS'   '(empty)' \
 	  'SIM_CONFIG' 'configs/default.yml (model-linked tests)' \
 	  'SIM_TRACE'  'workloads/tests/producer-consumer-v1.trace'
-	@printf '\n%s\n' 'Tool paths: VCS_HOME, VERDI_HOME, SNPSLMD_LICENSE_FILE, VERIBLE_FORMAT, VERIBLE_LINT (mk/env.mk)'
+	@printf '\n%s\n' 'Tool paths: VCS_HOME, VERDI_HOME, SNPSLMD_LICENSE_FILE, VERIBLE_FORMAT, VERIBLE_LINT, VALGRIND (mk/env.mk)'
 
 venv: $(VENV)/.installed
 

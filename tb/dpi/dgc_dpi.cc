@@ -224,6 +224,11 @@ struct Run {
     std::vector<ProbeReport> probes; // In acceptance order.
     std::vector<ForwardReport> forwards; // In acceptance order.
     std::map<std::string, std::uint64_t> counters; // Cumulative through record `next`.
+    std::optional<std::pair<std::uint64_t, std::uint64_t>> edges; // Record `next`'s issue, completion.
+
+    // Issue and completion edges of every completed record, or none for a run
+    // that never reports them.
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> record_edges;
 
     Run(const Config& c, std::vector<TraceRecord> r)
         : config(c), records(std::move(r)), model(config), board(config), metrics(config) { clear_reports(); }
@@ -255,6 +260,7 @@ struct Run {
         probes.clear();
         forwards.clear();
         counters.clear();
+        edges.reset();
     }
 
     Bytes line_bytes(const dgc_word_t* data, unsigned nbytes) const {
@@ -489,6 +495,48 @@ void compare(Run& r, const TraceRecord& record, const StepResult& step, const Mo
     }
 }
 
+struct CycleStats {
+    std::uint64_t count{};
+    std::uint64_t sum{};
+    std::uint64_t max{};
+
+    void add(std::uint64_t cycles) {
+        ++count;
+        sum += cycles;
+        max = std::max(max, cycles);
+    }
+
+    std::string json() const {
+        return "{\"count\": " + std::to_string(count) + ", \"sum\": " + std::to_string(sum) +
+               ", \"max\": " + std::to_string(max) + "}";
+    }
+};
+
+// The measured-cycle members of the rtl object (docs/metrics.md, RTL results),
+// each line starting ",\n". Types with no records, and gaps with one record,
+// get no member rather than zeros.
+std::string cycle_members(const Run& r) {
+    const char* op_names[] = {"read", "write", "handoff"}; // dgc::Op order
+    std::array<CycleStats, 3> latency{};
+    CycleStats gaps;
+    for (std::size_t i = 0; i < r.record_edges.size(); ++i) {
+        const auto& e = r.record_edges[i];
+        latency[static_cast<std::size_t>(r.records[i].op)].add(e.second - e.first);
+        if (i > 0) gaps.add(e.first - r.record_edges[i - 1].second);
+    }
+    std::string text = ",\n    \"latency_cycles\": {";
+    const char* separator = "\n";
+    for (std::size_t op = 0; op < latency.size(); ++op) {
+        if (latency[op].count == 0) continue;
+        text += separator + std::string("      \"") + op_names[op] + "\": " + latency[op].json();
+        separator = ",\n";
+    }
+    text += "\n    },\n    \"trace_cycles\": " +
+            std::to_string(r.record_edges.back().second - r.record_edges.front().first);
+    if (gaps.count != 0) text += ",\n    \"driver_gap_cycles\": " + gaps.json();
+    return text;
+}
+
 } // namespace
 
 extern "C" {
@@ -530,7 +578,9 @@ int dgc_config_field(const char* name, unsigned long long* value) {
             {"read_grant", static_cast<std::uint64_t>(c.read_grant)},
             {"dirty_transfer", static_cast<std::uint64_t>(c.dirty_transfer)},
             {"upgrade_grant", static_cast<std::uint64_t>(c.upgrade_grant)},
-            {"clean_eviction", static_cast<std::uint64_t>(c.clean_eviction)}, {"seed", c.seed}};
+            {"clean_eviction", static_cast<std::uint64_t>(c.clean_eviction)},
+            {"owner_bypass_entries", c.owner_bypass_entries}, {"owner_bypass_ways", c.owner_bypass_ways},
+            {"seed", c.seed}};
         const auto found = fields.find(name);
         if (found == fields.end()) throw Failure(std::string("unknown config field ") + name);
         *value = found->second;
@@ -716,6 +766,9 @@ int dgc_complete(unsigned int seq, unsigned long long rdata) {
         require_reported(r.region_sets, "region", at);
         for (const auto& name : reported_counters())
             if (!r.counters.count(name)) throw Failure(at + "counter " + name + " not reported");
+        if (r.next > 0 && r.edges.has_value() != !r.record_edges.empty())
+            throw Failure(at + (r.edges ? "cycles reported, but not for earlier records" :
+                                          "cycles not reported, but reported for earlier records"));
 
         const auto& record = r.records[r.next];
         StepResult step;
@@ -737,6 +790,7 @@ int dgc_complete(unsigned int seq, unsigned long long rdata) {
                               " model " + hex(model));
         }
         compare(r, record, step, snap);
+        if (r.edges) r.record_edges.push_back(*r.edges);
         ++r.next;
         r.clear_reports();
     });
@@ -750,6 +804,24 @@ int dgc_counter(const char* name, unsigned long long value) {
         if (!reported_counters().count(name)) throw Failure(std::string("unknown counter ") + name);
         if (!r.counters.emplace(name, value).second)
             throw Failure(std::string("counter ") + name + " reported twice for seq " + std::to_string(r.next));
+    });
+}
+
+int dgc_cycles(unsigned long long issue, unsigned long long completion) {
+    return guarded("dgc_cycles", [&] {
+        auto& r = current();
+        r.require_pending();
+        if (r.edges) throw Failure("cycles reported twice for seq " + std::to_string(r.next));
+        // The driver is serial: each record issues after the previous one
+        // completed and completes at a later edge than it issued.
+        if (completion <= issue)
+            throw Failure("seq " + std::to_string(r.next) + " completion edge " + std::to_string(completion) +
+                          " is not after issue edge " + std::to_string(issue));
+        if (!r.record_edges.empty() && issue <= r.record_edges.back().second)
+            throw Failure("seq " + std::to_string(r.next) + " issue edge " + std::to_string(issue) +
+                          " is not after the previous completion edge " +
+                          std::to_string(r.record_edges.back().second));
+        r.edges.emplace(issue, completion);
     });
 }
 
@@ -768,10 +840,19 @@ int dgc_finish(unsigned long long fairness_bound_cycles, unsigned long long watc
         const RtlRun rtl{fairness_bound_cycles, watchdog_cycles, simulation_seed};
         std::ostringstream json;
         write_result_json(json, r.config, result, &rtl);
+        auto text = json.str();
+        if (!r.record_edges.empty()) {
+            // The rtl object is the result's last member, so its cycle members
+            // go before the closing braces it ends with.
+            const std::string end = "\n  }\n}\n";
+            if (text.size() < end.size() || text.compare(text.size() - end.size(), end.size(), end) != 0)
+                throw Failure("result JSON does not end with the rtl object");
+            text.insert(text.size() - end.size(), cycle_members(r));
+        }
         const std::string path(out_path), temp = path + ".tmp";
         {
             std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-            out << json.str();
+            out << text;
             out.close(); // A close-time error (NFS) must not leave a truncated result.
             if (!out) {
                 std::remove(temp.c_str());
