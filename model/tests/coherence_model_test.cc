@@ -4,6 +4,7 @@
 #include <functional>
 #include <iostream>
 #include <string>
+#include <utility>
 
 namespace {
 using namespace dgc;
@@ -449,6 +450,55 @@ void region_invariant_rejections() {
     rejects<ModelError>([&] { validate_snapshot(run.config, snapshot); }, "region entry has no registered agents");
 }
 
+// The sectored invariants catch what region-level checks cannot: per-line
+// encodings, and a registration on one line while the agent holds another.
+void sectored_invariant_rejections() {
+    auto cfg = region_geometry();
+    cfg.region_entry = RegionEntryFormat::Sectored;
+    RegionRun run(cfg);
+    run.apply(write(0, 0, 0x11));          // G0 M{CPU}
+    run.apply(read(1, 1, 0x1040));         // G1 S{accel}
+    const auto valid = run.snapshot();
+    const auto& g = entry(valid);
+    CHECK(g.state == DirectoryState::U && g.mask == 0 && g.lines.size() == 4);
+    CHECK(g.lines[0].mask == 1 && g.lines[0].m && g.lines[1].mask == 2 && !g.lines[1].m && g.lines[2].mask == 0);
+    const auto broken = [&](const std::string& message, const std::function<void(LineBits*)>& change) {
+        auto s = valid;
+        for (auto& slot : s.directory)
+            if (slot.valid) change(slot.lines.data());
+        rejects<ModelError>([&] { validate_snapshot(cfg, s); }, message);
+    };
+    broken("sectored M line needs one owner", [](LineBits* l) { l[0].mask = 3; });
+    broken("sectored M line needs one owner", [](LineBits* l) { l[2].m = true; });
+    broken("sectored entry tracks no line", [](LineBits* l) { l[0] = l[1] = LineBits{}; });
+    broken("sectored line mask names nonexistent agent", [](LineBits* l) { l[2].mask = 4; });
+    // The accel registered on G2 instead of the G1 it holds.
+    broken("cached agent is not registered", [](LineBits* l) { std::swap(l[1], l[2]); });
+    // A stale registration beside a held line: exact registration under notify.
+    broken("registered agent does not hold the line", [](LineBits* l) { l[3].mask = 2; });
+    broken("S copy is dirty or has incompatible permissions", [](LineBits* l) { l[1].m = true; });
+    auto s = valid;
+    for (auto& slot : s.directory) if (slot.valid) slot.mask = 1;
+    rejects<ModelError>([&] { validate_snapshot(cfg, s); }, "sectored entry is not one mask and M bit per line");
+    s = valid;
+    for (auto& slot : s.directory) if (slot.valid) slot.lines.pop_back();
+    rejects<ModelError>([&] { validate_snapshot(cfg, s); }, "sectored entry is not one mask and M bit per line");
+    // Line bits, even empty ones, belong only to a valid sectored entry.
+    s = valid;
+    for (auto& slot : s.directory) if (!slot.valid) slot.lines.resize(4);
+    rejects<ModelError>([&] { validate_snapshot(cfg, s); }, "invalid directory slot has permissions");
+    RegionRun coarse;
+    coarse.apply(write(0, 0, 0x11));
+    s = coarse.snapshot();
+    for (auto& slot : s.directory) if (slot.valid) slot.lines.resize(4);
+    rejects<ModelError>([&] { validate_snapshot(coarse.config, s); }, "per-line bits outside a sectored entry");
+    // The same stale bit is legal under silent, where registration only covers.
+    cfg.clean_eviction = CleanEviction::Silent;
+    s = valid;
+    for (auto& slot : s.directory) if (slot.valid) slot.lines[3].mask = 2;
+    validate_snapshot(cfg, s);
+}
+
 void region_single_line_units() {
     auto cfg = region_geometry(2, 2);
     cfg.region_lines = 1;
@@ -858,11 +908,87 @@ void dual_invariant_rejections() {
     // but one line is never tracked by both.
     auto coexist = valid;
     at(coexist).presence[1] = false;
-    coexist.directory[0] = {true, 0x1040, DirectoryState::M, 1};
+    coexist.directory[0] = {true, 0x1040, DirectoryState::M, 1, {}};
     validate_snapshot(cfg, coexist);
     at(coexist).presence[1] = true;
     rejects<ModelError>([&] { validate_snapshot(cfg, coexist); }, "both a line entry and a presence bit");
     rejects<ModelError>([&] { validate_snapshot(geometry(4), valid); }, "region table outside dual mode");
+}
+
+// docs/protocol.md, Variant invariants. Each broken snapshot sits beside the
+// nearest one that validates, so only the named rule can reject it.
+void dual_variant_invariant_rejections() {
+    const auto at = [](ModelSnapshot& s, std::uint64_t base) -> RegionEntry& {
+        for (auto& slot : s.dual_regions) if (slot.valid && slot.base == base) return slot;
+        throw std::runtime_error("missing region entry");
+    };
+    const auto slot_of = [](ModelSnapshot& s, unsigned agent, std::uint64_t line) -> CacheLine& {
+        for (auto& slot : s.caches.at(agent).slots) if (slot.state != CacheState::I && slot.line == line) return slot;
+        throw std::runtime_error("missing cache line");
+    };
+    // Merge without the bypass: the CPU owns G with G0 (dirty) and G1 present.
+    auto merge = dual_geometry();
+    merge.dual_merge = DualMerge::Lazy;
+    RegionRun merged(merge);
+    merged.apply(write(0, 0, 0x11, 0x1000));
+    merged.apply(read(1, 0, 0x1040));
+    auto s = merged.snapshot();
+    // A set bit may cover the owner's S copy, which is clean like any S copy.
+    slot_of(s, 0, 0x1040).state = CacheState::S;
+    validate_snapshot(merge, s);
+    slot_of(s, 0, 0x1040).dirty = true;
+    rejects<ModelError>([&] { validate_snapshot(merge, s); }, "S copy under a presence bit is dirty");
+    // Without the bypass a set bit stays exact under notify, merge or not.
+    s = merged.snapshot();
+    at(s, 0x1000).presence[2] = true;
+    rejects<ModelError>([&] { validate_snapshot(merge, s); }, "present line is not held by its owner");
+
+    // The bypass: the CPU's read of G0 is granted, and its read of G1 is a
+    // bypass fill, an unseen line with its bit clear.
+    auto both = merge;
+    both.owner_bypass_entries = both.owner_bypass_ways = 2;
+    auto bypass_only = both;
+    bypass_only.dual_merge = DualMerge::None;
+    RegionRun granted(both);
+    granted.apply(read(0, 0, 0x1000));
+    granted.apply(read(1, 0, 0x1040));
+    s = granted.snapshot();
+    CHECK(at(s, 0x1000).bypass == BypassState::Granted && !at(s, 0x1000).presence[1]);
+    CHECK(slot_of(s, 0, 0x1040).state == CacheState::M);
+    validate_snapshot(bypass_only, s);
+    // An unseen line is M even with merge on: only a set bit covers an S copy.
+    slot_of(s, 0, 0x1040).state = CacheState::S;
+    rejects<ModelError>([&] { validate_snapshot(both, s); }, "present line is not M");
+    // A set bit whose owner holds nothing: exact with the bypass alone; only a
+    // merge with the bypass can leave a split's stale registration in a bit.
+    s = granted.snapshot();
+    at(s, 0x1000).presence[2] = true;
+    rejects<ModelError>([&] { validate_snapshot(bypass_only, s); }, "present line is not held by its owner");
+    validate_snapshot(both, s);
+
+    // An 8-slot pool of 2 ways, so 4 sets: G (region number 16) and line
+    // 0x2000 (line number 128) both select set 0, slots 0 and 1.
+    auto pool = dual_geometry();
+    pool.dual_pool_entries = 8;
+    pool.dual_pool_ways = 2;
+    RegionRun pooled(pool);
+    pooled.apply(read(0, 0, 0x1000));
+    const auto valid = pooled.snapshot();
+    CHECK(valid.dual_regions[0].valid && valid.dual_regions[0].base == 0x1000);
+    const DirectoryEntry line_entry{true, 0x2000, DirectoryState::U, 0, {}};
+    s = valid;
+    s.directory[1] = line_entry;
+    validate_snapshot(pool, s);
+    s = valid;
+    s.directory[0] = line_entry;
+    rejects<ModelError>([&] { validate_snapshot(pool, s); }, "pool slot holds two entries");
+    s = valid;
+    s.directory[2] = line_entry;
+    rejects<ModelError>([&] { validate_snapshot(pool, s); }, "directory entry is in the wrong set");
+    s = valid;
+    s.dual_regions[2] = s.dual_regions[0];
+    s.dual_regions[0] = RegionEntry{false, 0, 0, std::vector<bool>(4)};
+    rejects<ModelError>([&] { validate_snapshot(pool, s); }, "region entry is in the wrong set");
 }
 
 Config exclusive(Config cfg) {
@@ -1144,12 +1270,14 @@ int main(int argc, char** argv) {
         {"region-promotion", region_upgrade_promotion}, {"region-owner", region_owner_miss},
         {"region-releases", region_release_rules}, {"region-replacement", region_inclusive_replacement},
         {"region-invariants", region_invariant_rejections}, {"region-one-line", region_single_line_units},
+        {"sectored-invariants", sectored_invariant_rejections},
         {"dual-private", dual_private_regions}, {"dual-releases", dual_release_rules},
         {"dual-replacement", dual_region_replacement}, {"dual-line-releases", dual_line_entry_releases},
         {"dual-present-splits", dual_present_splits}, {"dual-absent-splits", dual_absent_splits},
         {"dual-split-free", dual_split_frees_region}, {"dual-split-victim", dual_split_victim},
         {"dual-replacement-lines", dual_replacement_keeps_line_entries},
         {"dual-invariants", dual_invariant_rejections},
+        {"dual-variant-invariants", dual_variant_invariant_rejections},
         {"exclusive-line", exclusive_line_grants}, {"exclusive-region", exclusive_region_grants},
         {"exclusive-dual", exclusive_dual_grants},
         {"tree-plru", tree_plru_order}, {"sets", set_lookup}, {"software", software_caches}};

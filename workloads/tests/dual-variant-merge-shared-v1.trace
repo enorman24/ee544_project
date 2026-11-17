@@ -1,0 +1,14 @@
+# Dual variant: lazy merge of an S, {owner} victim. Config: dual-small-l.yml
+# plus dual_merge: lazy, accel_cache_lines: 1 and cache_ways: 1. The CPU cache is
+# then direct-mapped (8 sets), and lines 0x1000, 0x1040 and 0x1100 fall in
+# different sets of it (0, 1 and 4).
+# Regions: G 0x1000 (lines 0x1000, 0x1040), H 0x1100.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 0 WRITE 0x1040 8 0x2222222222222222 -
+2 0 WRITE 0x1100 8 0x3333333333333333 -
+3 1 READ 0x1040 8 0x2222222222222222 -
+4 1 READ 0x1100 8 0x3333333333333333 -
+5 0 READ 0x1040 8 0x2222222222222222 -

@@ -29,7 +29,8 @@ const std::string config_text =
     "directory_line_entries: 16\ndirectory_line_ways: 16\n"
     "directory_region_entries: 4\ndirectory_region_ways: 4\nreplacement: round_robin\n"
     "read_grant: shared\ndirty_transfer: memory\nupgrade_grant: data\nclean_eviction: notify\n"
-    "owner_bypass_entries: 0\nowner_bypass_ways: 1\nseed: 0\n";
+    "owner_bypass_entries: 0\nowner_bypass_ways: 1\nregion_entry: coarse\n"
+    "dual_merge: none\ndual_pool_entries: 0\ndual_pool_ways: 1\nseed: 0\n";
 
 std::string changed(std::string text, const std::string& key, const std::string& value) {
     const auto begin = text.find(key + ": ");
@@ -223,7 +224,13 @@ void rtl_subset() {
         {"clean_eviction", {{"clean_eviction", "silent"}}},
         {"owner_bypass_entries", {{"mode", "dual"}, {"owner_bypass_entries", "4"}}},
         // Inactive outside dual mode, but the RTL parses no bypass table at all.
-        {"owner_bypass_entries", {{"owner_bypass_entries", "1"}}}};
+        {"owner_bypass_entries", {{"owner_bypass_entries", "1"}}},
+        {"region_entry", {{"mode", "region"}, {"region_entry", "sectored"}}},
+        {"region_entry", {{"region_entry", "sectored"}}},
+        {"dual_merge", {{"mode", "dual"}, {"dual_merge", "lazy"}}},
+        {"dual_merge", {{"dual_merge", "lazy"}}},
+        {"dual_pool_entries", {{"mode", "dual"}, {"dual_pool_entries", "4"}, {"dual_pool_ways", "4"}}},
+        {"dual_pool_entries", {{"dual_pool_entries", "2"}, {"dual_pool_ways", "2"}}}};
     for (const auto& c : cases) {
         auto text = config_text;
         for (const auto& field : c.second) text = changed(text, field.first, field.second);

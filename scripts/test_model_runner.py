@@ -81,8 +81,11 @@ HANDOFF_MODEL_ONLY = {
                                "sharer_present": 0, "region_sharer": 0},
     "bypass_eligible_lookups": 0, "owner_region_lookups": 0,
     "bypass": {"bypassed_misses": 0, "bypass_grants": 0, "bypass_grants_refused": 0,
-               "bypass_revocations": {"split": 0, "region_replacement": 0}, "bypass_split_probes": 0,
+               "bypass_revocations": {"split": 0, "region_replacement": 0}, "bypass_stale_probes": 0,
                "bypass_sweep_probes": 0, "bypass_unseen_releases": 0, "bypass_table_evictions": 0},
+    "dual_variant": {"line_entry_merges": 0, "unmerged_single_sharer_victims": 0, "merged_line_upgrades": 0,
+                     "pool_peak_entries_live": 0, "region_entries_evicted_by_splits": 0,
+                     "line_entries_evicted_by_region_allocations": 0},
 }
 
 
@@ -239,7 +242,7 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(result["completed_records"], 7)
         self.assertEqual(result["counters"], HANDOFF_COUNTERS)
         self.assertEqual(result["model_only_counters"], HANDOFF_MODEL_ONLY)
-        self.assertEqual(len(result["configuration"]), 21)
+        self.assertEqual(len(result["configuration"]), 25)
         self.assertEqual(result["configuration"]["cpu_cache_lines"], 8)
         self.assertEqual(result["configuration"]["read_grant"], "shared")
         text = path.read_text()
@@ -331,12 +334,23 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(result["measurement_scope"], "diagnostics_v4")
         self.assertEqual(result["counters"], REGION_COUNTERS)
         self.assertEqual(result["model_only_counters"], HANDOFF_MODEL_ONLY)
+        sectored = self.write("sectored.yml", region.read_text().replace("region_entry: coarse",
+                                                                         "region_entry: sectored"))
+        _, result = self.succeed(config=sectored)
+        self.assertEqual((result["mode"], result["configuration"]["region_entry"]), ("region", "sectored"))
 
     def test_dual_result(self):
         dual = self.write("dual.yml", CONFIG.read_text().replace("mode: line", "mode: dual"))
         _, result = self.succeed(config=dual)
         self.assertEqual(result["mode"], "dual")
         self.assertEqual(result["configuration"]["mode"], "dual")
+        variant = self.write("variant.yml", dual.read_text().replace("dual_merge: none", "dual_merge: lazy")
+                             .replace("dual_pool_entries: 0", "dual_pool_entries: 8")
+                             .replace("dual_pool_ways: 1", "dual_pool_ways: 8"))
+        _, result = self.succeed(config=variant)
+        self.assertEqual([result["configuration"][k] for k in ("dual_merge", "dual_pool_entries", "dual_pool_ways")],
+                         ["lazy", 8, 8])
+        self.assertGreater(result["model_only_counters"]["dual_variant"]["pool_peak_entries_live"], 0)
 
     def test_software_result(self):
         # Hand counts from workloads/tests/README.md (Software mode, producer/consumer).
@@ -353,7 +367,7 @@ class RunnerTest(unittest.TestCase):
                                CONFIG.read_text().replace("read_grant: shared", "read_grant: exclusive"))
         _, result = self.succeed(config=exclusive)
         self.assertEqual(result["configuration"]["read_grant"], "exclusive")
-        self.assertEqual(len(result["configuration"]), 21)
+        self.assertEqual(len(result["configuration"]), 25)
 
     def test_rejected_runs_leave_no_result(self):
         rows = TRACE.read_text().splitlines()
@@ -420,6 +434,14 @@ class RunnerTest(unittest.TestCase):
         binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
         self.reject("configuration.read_grant", binary=binary, build_info=info)
         result = json.loads(good)
+        result["configuration"]["region_entry"] = "fine"
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("configuration.region_entry", binary=binary, build_info=info)
+        result = json.loads(good)
+        result["configuration"]["dual_merge"] = "eager"
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("configuration.dual_merge", binary=binary, build_info=info)
+        result = json.loads(good)
         result["mode"] = result["configuration"]["mode"] = "hybrid"
         binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
         self.reject("mode", binary=binary, build_info=info)
@@ -439,6 +461,10 @@ class RunnerTest(unittest.TestCase):
         del result["model_only_counters"]["bypass"]["bypass_revocations"]["split"]
         binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
         self.reject("model_only_counters.bypass", binary=binary, build_info=info)
+        result = json.loads(good)
+        result["model_only_counters"]["dual_variant"]["line_entry_merges"] = -1
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("model_only_counters.dual_variant", binary=binary, build_info=info)
 
     def test_runs_never_overwrite(self):
         first, _ = self.succeed()

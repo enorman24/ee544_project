@@ -82,6 +82,23 @@ class CactiTest(unittest.TestCase):
                          "-output/input bus width 24"):
             self.assertIn(expected, lines)
 
+    def test_sectored_region_table(self):
+        # Sectored entries, 64 in one set: tag 24, other bits 1 + 4 * (2 + 1) = 13, so two bytes.
+        table = self.table(result("region", region_entry="sectored")["configuration"], "region")
+        text, block = ce.cacti_config(TEMPLATE, table, 22)
+        self.assertEqual((table["tag_bits"], table["other_bits"], block), (24, 13, 2))
+        self.assertIn("-size (bytes) 128", text.splitlines())
+
+    def test_dual_pool_is_one_array(self):
+        # docs/metrics.md, Dual variant storage: 16 slots in 4-way sets (4 sets), tag T'_L = 26 - 2 = 24,
+        # slot 2 + max(24 + 2 + 2, 22 + 1 + 4) = 30, so 6 other bits, one byte.
+        config = result("dual", dual_pool_entries=16, dual_pool_ways=4)["configuration"]
+        self.assertEqual([t["name"] for t in cm.directory_tables(config)], ["pool"])
+        table = self.table(config, "pool")
+        text, block = ce.cacti_config(TEMPLATE, table, 22)
+        self.assertEqual((table["sets"], table["tag_bits"], table["other_bits"], block), (4, 24, 6, 1))
+        self.assertIn("-associativity 4", text.splitlines())
+
     def test_missing_template_line(self):
         with self.assertRaises(ValueError):
             ce.substitute("-size (bytes) 1\n", "-block size (bytes)", 1)

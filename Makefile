@@ -62,6 +62,7 @@ cacti-estimate: $(CACTI) | $(VENV)/.installed
 estimate-test: | $(VENV)/.installed
 	$(PYTHON) scripts/test_latency_estimate.py
 	$(PYTHON) scripts/test_cacti_estimate.py
+	$(PYTHON) scripts/test_rtl_latency.py
 
 help:
 	@printf '%s\n' 'Available commands:'
@@ -85,17 +86,19 @@ help:
 	  'make workload-run'      'Generate and replay a workload (WORKLOAD_FULL_CHECK_EVERY=N)' \
 	  'make workload-test'     'Test generators and real traces (WORKLOAD_SLOW=1 adds small presets)' \
 	  'make real-trace'        'Trace REAL_PROGRAM under Valgrind into REAL_TRACE_DIR (REAL_ARGS=, REAL_SCALESIM=1)' \
+	  'make llama-trace'       'Trace llama2.c LLM decode into LLAMA_TRACE_DIR (LLAMA_DIR=, LLAMA_CONFIG=, LLAMA_STEPS=)' \
 	  'make compare'           'Compare modes on the model (COMPARE_EXPERIMENT=, COMPARE_JOBS=)' \
 	  'make plots'             'Plot a comparison (PLOT_RESULTS=results/<experiment>)' \
 	  'make latency-estimate'  'Modeled latency from RESULTS="result.json ..." (LATENCY_COEFFICIENTS=)' \
 	  'make cacti-estimate'    'CACTI area and energy from RESULTS="result.json ..." (CACTI_TECH_NM=)' \
-	  'make estimate-test'     'Test the latency and CACTI estimate scripts' \
+	  'make estimate-test'     'Test the latency and CACTI estimate scripts and rtl_latency.py' \
 	  'make dirs'              'Create build/ and runs/' \
 	  'make env'               'Show tool paths and license server' \
 	  'make sim-build'         'Compile TEST with VCS' \
 	  'make sim'               'Build and run TEST; check PASS' \
 	  'make line-rtl-test'     'Run all line-mode RTL test traces' \
 	  'make rtl-test'          'Run the RTL regression (RTL_TEST_TIER=, _JOBS=, _CASE_JOBS=, _FILTER=)' \
+	  'make rtl-latency'       'RTL latency per mode on tiny presets (RTL_LATENCY_OUT=, _EXPERIMENT=, _SEEDS=)' \
 	  'make quick'             'Checks for the changed files; not the full regression' \
 	  'make view'              'Open TEST waveform in Verdi' \
 	  'make sv-lint'           'Lint SystemVerilog with Verible' \

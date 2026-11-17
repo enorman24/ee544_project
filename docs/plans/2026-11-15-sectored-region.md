@@ -2,6 +2,8 @@
 
 Status: draft for Elliot's review. Nothing here is accepted as specification
 or implemented. Model only.
+Elliot answered the open questions on 2026-11-15 ("Decisions" below); the
+rules are now in [0010](../decisions/0010-sectored-region.md).
 Covers [IMPROVEMENTS.md](../../IMPROVEMENTS.md#after-the-novelty-review) item
 42, from the [filters report](2026-11-15-novelty-review/7-filters-and-other-ideas.md).
 It would change the [protocol](../protocol.md#demand-transitions),

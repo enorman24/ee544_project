@@ -60,6 +60,7 @@ std::string model_only(const ModelOnlyCounters& c) {
     const auto& data = c.data_miss_causes;
     const auto& permission = c.permission_miss_causes;
     const auto& b = c.bypass;
+    const auto& v = c.dual_variant;
     return object({{"data_miss_causes", object({
                        {"cold", std::to_string(data.cold)},
                        {"cache_replacement", std::to_string(data.cache_replacement)},
@@ -84,10 +85,18 @@ std::string model_only(const ModelOnlyCounters& c) {
                            {"split", std::to_string(b.bypass_revocations.split)},
                            {"region_replacement", std::to_string(b.bypass_revocations.region_replacement)}},
                            "      ")},
-                       {"bypass_split_probes", std::to_string(b.bypass_split_probes)},
+                       {"bypass_stale_probes", std::to_string(b.bypass_stale_probes)},
                        {"bypass_sweep_probes", std::to_string(b.bypass_sweep_probes)},
                        {"bypass_unseen_releases", std::to_string(b.bypass_unseen_releases)},
-                       {"bypass_table_evictions", std::to_string(b.bypass_table_evictions)}}, "    ")}},
+                       {"bypass_table_evictions", std::to_string(b.bypass_table_evictions)}}, "    ")},
+                   {"dual_variant", object({
+                       {"line_entry_merges", std::to_string(v.line_entry_merges)},
+                       {"unmerged_single_sharer_victims", std::to_string(v.unmerged_single_sharer_victims)},
+                       {"merged_line_upgrades", std::to_string(v.merged_line_upgrades)},
+                       {"pool_peak_entries_live", std::to_string(v.pool_peak_entries_live)},
+                       {"region_entries_evicted_by_splits", std::to_string(v.region_entries_evicted_by_splits)},
+                       {"line_entries_evicted_by_region_allocations",
+                        std::to_string(v.line_entries_evicted_by_region_allocations)}}, "    ")}},
                   "  ");
 }
 
@@ -119,6 +128,10 @@ void write_result_json(std::ostream& out, const Config& config, const ReplayResu
         {"clean_eviction", word(config.clean_eviction == CleanEviction::Silent ? "silent" : "notify")},
         {"owner_bypass_entries", std::to_string(config.owner_bypass_entries)},
         {"owner_bypass_ways", std::to_string(config.owner_bypass_ways)},
+        {"region_entry", word(config.region_entry == RegionEntryFormat::Sectored ? "sectored" : "coarse")},
+        {"dual_merge", word(config.dual_merge == DualMerge::Lazy ? "lazy" : "none")},
+        {"dual_pool_entries", std::to_string(config.dual_pool_entries)},
+        {"dual_pool_ways", std::to_string(config.dual_pool_ways)},
         {"seed", std::to_string(config.seed)}}, "  ");
 #define DGC_SCALAR_JSON(name) {#name, std::to_string(c.name)},
 #define DGC_CAUSED_JSON(name) {#name, causes(c.name, result.v4_counters.name##_software)},

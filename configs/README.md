@@ -48,8 +48,11 @@ with equal cache sizes, each ways field equal to its entries (one set, fully ass
 `round_robin`, `memory`, `data`, and `notify`: the values that reproduce the
 behavior before [0007](../docs/decisions/0007-realism-pass.md) (see
 [configuration](../docs/configuration.md#fields)). Every config has the owner
-bypass off (`owner_bypass_entries: 0`, `owner_bypass_ways: 1`); the bypass test
-traces set their tables in the model tests. A "cache slot" count below sets
+bypass off (`owner_bypass_entries: 0`, `owner_bypass_ways: 1`), coarse region
+entries (`region_entry: coarse`) and the dual variant off (`dual_merge: none`,
+`dual_pool_entries: 0`, `dual_pool_ways: 1`); the model tests set the bypass test traces'
+tables, the sectored ones' `region_entry: sectored`, and the dual variant traces'
+merge and pool. A "cache slot" count below sets
 `cpu_cache_lines`, `accel_cache_lines`, and `cache_ways` together.
 
 These go with the test traces under
@@ -144,12 +147,17 @@ only that field to `exclusive`, for the exclusive read grant
 it expands each into flat run configurations under `runs/compare/<name>/configs/`,
 so these files are not run configurations. Keys: `base_config` (geometry, agents,
 and the capacity values that inactive tables keep), `workloads` (preset names),
-`seeds`, `modes` (`line`, `region`, `dual`, `software`), `read_grants`, `budgets`
+`seeds`, `modes` (`line`, `region`, `dual`, `software`, `region_sectored`, region
+mode with [sectored entries](../docs/metrics.md#sectored-region-storage), and `dual_merge`,
+`dual_pool` and `dual_pool_merge`, dual mode with the
+[lazy merge or shared pool](../docs/metrics.md#dual-variant-storage)), `read_grants`, `budgets`
 (labels mapped to positive factors), `full_check_every` (how often the model runs
 its full check; saved in each result), and optionally `sufficient_threshold` (default
-0.05) and `owner_bypass_entries` and `owner_bypass_ways` (default 0 and 1: each
+0.05), `owner_bypass_entries` and `owner_bypass_ways` (default 0 and 1: each
 agent's table for the modes `dual_bypass` and `dual_bypass_charged`, dual mode with
-the [owner bypass](../docs/metrics.md#owner-bypass-storage), which need a table). A factor sizes line mode's table from all agents' cached lines and sets the
+the [owner bypass](../docs/metrics.md#owner-bypass-storage), which need a table), and
+`dual_line_shares` (default none: whole percentages, each adding a fixed-split mode
+`dual_line<p>`). A factor sizes line mode's table from all agents' cached lines and sets the
 budget every directory mode gets; software mode runs once per workload and seed,
 without a budget or read grant ([storage budgets](../docs/metrics.md#storage-budgets),
 [comparison summaries](../docs/metrics.md#comparison-summaries)). The base config may
@@ -181,6 +189,16 @@ set-associative base table. The achieved bits are saved with every run.
   ([line-sets-a4.yml](line/line-sets-a4.yml): 2 CPUs with 8 lines and 2 accelerators
   with 16, so 48 cached lines), four modes, the exclusive grant, factors 2 to 0.25,
   seeds 1 to 3: 195 runs. At 0.125 dual mode would not fit one 4-way line set.
+- [workloads-v2-sectored.yml](experiments/workloads-v2-sectored.yml) and
+  [agents4-tiny-sectored.yml](experiments/agents4-tiny-sectored.yml): the workloads,
+  seeds, grant and budgets of their parents in modes `line`, `region`,
+  `region_sectored` and `dual` ([0010](../docs/decisions/0010-sectored-region.md)):
+  540 and 240 runs.
+- [workloads-v2-variant.yml](experiments/workloads-v2-variant.yml): `workloads-v2.yml`'s
+  workloads, seeds and grant in modes `line`, `dual`, `dual_merge`, `dual_pool` and
+  `dual_pool_merge`, with `dual_line_shares: [25, 75]`
+  ([0009](../docs/decisions/0009-mgd-dual-variant.md)), budgets x2 to x0.25, the ones
+  where every mode fits a set: 756 runs.
 - [latency-coefficients.yml](experiments/latency-coefficients.yml): the coefficient sets
   `make latency-estimate` applies to saved results (`LATENCY_COEFFICIENTS=`).
 

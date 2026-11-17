@@ -21,6 +21,13 @@ value. A budget too small for one set of some table stops the experiment before
 any run. The modes dual_bypass and dual_bypass_charged are dual mode with the
 owner bypass tables the experiment names: g = 2 bits more per region entry, and
 for the charged variant the agents' bypass tables come out of the budget too.
+The mode region_sectored is region mode with sectored entries (region_entry:
+sectored), sized like region mode with its larger entry; plain region is coarse.
+The modes dual_merge, dual_pool and dual_pool_merge are dual mode with lazy merge
+on dual's tables, and with the shared pool, which takes the most whole sets of
+the base line table's ways within all of B. The experiment key dual_line_shares
+adds a mode dual_line<p> for each p: plain dual mode with the largest line table
+within p% of B and the largest region table within the rest.
 
 Outputs: <work-root>/<name>/ holds traces, configurations, and every run's saved
 inputs; <results-root>/<name>/ holds raw.csv (counters and run details per run),
@@ -57,16 +64,29 @@ CONFIG_FIELDS = ("mode", "memory_bytes", "line_bytes", "region_lines", "agent_co
                  "cpu_cache_lines", "accel_cache_lines", "cache_ways", "directory_line_entries",
                  "directory_line_ways", "directory_region_entries", "directory_region_ways",
                  "replacement", "read_grant", "dirty_transfer", "upgrade_grant", "clean_eviction",
-                 "owner_bypass_entries", "owner_bypass_ways", "seed")
+                 "owner_bypass_entries", "owner_bypass_ways", "region_entry", "dual_merge",
+                 "dual_pool_entries", "dual_pool_ways", "seed")
 EXPERIMENT_KEYS = {"base_config", "workloads", "seeds", "modes", "read_grants", "budgets",
                    "full_check_every"}
-OPTIONAL_EXPERIMENT_KEYS = {"sufficient_threshold": 0.05, "owner_bypass_entries": 0, "owner_bypass_ways": 1}
+OPTIONAL_EXPERIMENT_KEYS = {"sufficient_threshold": 0.05, "owner_bypass_entries": 0, "owner_bypass_ways": 1,
+                            "dual_line_shares": []}
 MODES = ("line", "region", "dual")  # the modes with a directory, so a storage budget
 # Dual mode with the owner bypass (docs/metrics.md, Owner bypass storage), as the
 # experiment's owner_bypass_entries and owner_bypass_ways. Both count g = 2 bits
 # per region entry; the charged variant also pays for the agents' bypass tables
 # out of the budget. Their runs are dual-mode configurations.
 BYPASS_MODES = ("dual_bypass", "dual_bypass_charged")
+# Region mode with sectored entries (docs/metrics.md, Sectored region storage); its runs
+# are region-mode configurations.
+SECTORED = "region_sectored"
+# Dual mode's MGD-style variant (docs/metrics.md, Dual variant storage): lazy merge on
+# dual's two tables, and the shared pool, which gets the whole budget, without and with
+# merge. The fixed-split control dual_line<p>, one mode per p of the experiment's
+# dual_line_shares, is plain dual mode with p% of the budget for the line table. All
+# their runs are dual-mode configurations.
+VARIANT_MODES = ("dual_merge", "dual_pool", "dual_pool_merge")
+LINE_SHARE = "dual_line"
+VARIANT_OFF = {"dual_merge": "none", "dual_pool_entries": 0, "dual_pool_ways": 1}
 SOFTWARE = "software"
 READ_GRANTS = ("shared", "exclusive")
 # random is a stress test without the handoffs software mode needs (decision 0007 row 15).
@@ -100,12 +120,15 @@ PER_1K = (
     *(f"data_miss_causes.{c}" for c in DATA_MISS_CAUSES),
     *(f"permission_miss_causes.{c}" for c in PERMISSION_MISS_CAUSES),
     "coherence_caused_misses", "bypass_eligible_lookups", "owner_region_lookups",
-    "empty_probe_targets", "bypass.bypassed_misses", "bypass.bypass_grants", "bypass.bypass_split_probes",
+    "empty_probe_targets", "bypass.bypassed_misses", "bypass.bypass_grants", "bypass.bypass_stale_probes",
     "bypass.bypass_sweep_probes", "bypass.bypass_unseen_releases",
+    *(f"dual_variant.{c}" for c in ("line_entry_merges", "unmerged_single_sharer_victims", "merged_line_upgrades",
+                                    "region_entries_evicted_by_splits",
+                                    "line_entries_evicted_by_region_allocations")),
 )
 # Ratios of one run, not per 1,000 records; bypass_eligible_share and
 # owner_region_share are those lookups over directory_demand_lookups.
-PEAKS = ("peak_line_over_capacity", "peak_region_over_capacity")
+PEAKS = ("peak_line_over_capacity", "peak_region_over_capacity", "peak_pool_over_capacity")
 SHARES = ("bypass_eligible_share", "owner_region_share")
 # Headline columns of summary.md: (heading, per-1,000 metric)
 HEADLINE = (
@@ -120,8 +143,19 @@ HEADLINE = (
 # Dual mode against its owner bypass variants in summary.md: (heading, per-1,000 metric)
 BYPASS_HEADLINE = (
     ("demand lookups", "directory_demand_lookups"), ("bypassed misses", "bypass.bypassed_misses"),
-    ("data misses", "cache_data_misses"), ("split probes", "bypass.bypass_split_probes"),
+    ("data misses", "cache_data_misses"), ("stale probes", "bypass.bypass_stale_probes"),
     ("sweeps", "bypass.bypass_sweep_probes"), ("empty probes", "empty_probe_targets"),
+)
+# Dual mode against its variant and fixed-split modes in summary.md: (heading, per-1,000 metric)
+VARIANT_HEADLINE = (
+    ("coherence-caused misses", "coherence_caused_misses"),
+    ("split-repl. misses", "data_miss_causes.split_replacement"),
+    ("dir.-repl. misses", "data_miss_causes.directory_replacement"), ("dir. evictions", "directory_evictions.total"),
+    ("merges", "dual_variant.line_entry_merges"),
+    ("unmerged single sharers", "dual_variant.unmerged_single_sharer_victims"),
+    ("merged upgrades", "dual_variant.merged_line_upgrades"),
+    ("region victims of splits", "dual_variant.region_entries_evicted_by_splits"),
+    ("line victims of region allocations", "dual_variant.line_entries_evicted_by_region_allocations"),
 )
 # Software mode against line mode in summary.md: (heading, per-1,000 metric)
 SOFTWARE_VERSUS_LINE = (
@@ -156,12 +190,30 @@ def owner_bypass(config):
     return config["mode"] == "dual" and config["owner_bypass_entries"] > 0
 
 
+def sectored(config):
+    return config["mode"] == "region" and config["region_entry"] == "sectored"
+
+
+def pool(config):
+    return config["mode"] == "dual" and config["dual_pool_entries"] > 0
+
+
+def pool_slot_bits(config, sets):
+    """A pool slot: a type bit and the larger of a line entry and a dual region entry (each with
+    its valid bit), both tags short of the pool's set index; the smaller type's padding counts."""
+    return 1 + max(stored_tag_bits(unit_tag_bits(config, kind), sets) + other_bits(config, entry)
+                   for kind, entry in (("line", "line"), ("region", "dual_region")))
+
+
 def other_bits(config, kind):
     """Bits of one entry besides its tag: valid, then state and permissions or owner, presence and,
-    with the owner bypass, g = 2 bypass-state bits."""
+    with the owner bypass, g = 2 bypass-state bits; a sectored entry has a sharer mask and an M
+    bit per line instead."""
     agents = config["agent_count"]
     if kind == "dual_region":
         return 1 + pointer_bits(agents) + config["region_lines"] + (2 if owner_bypass(config) else 0)
+    if kind == "sectored_region":
+        return 1 + config["region_lines"] * (agents + 1)
     return 1 + 2 + agents
 
 
@@ -186,12 +238,26 @@ def stored_tag_bits(unit_tag, sets):
 
 
 def directory_tables(config):
-    """The active directory tables of a flat configuration, with their storage layout."""
+    """The active directory tables of a flat configuration, with their storage layout.
+
+    The dual pool is one table whose tag is the line tag and whose other bits are the rest
+    of the slot (docs/metrics.md, Dual variant storage).
+    """
     mode = config["mode"]
     kinds = {"line": (("line", "line"),), "region": (("region", "region"),),
              "dual": (("line", "line"), ("region", "dual_region"))}
     if mode not in kinds:
         raise ValueError(f"no tracking_bits formula for mode {mode}")
+    if pool(config):
+        entries, ways = config["dual_pool_entries"], config["dual_pool_ways"]
+        if ways < 2 or entries % ways:
+            raise ValueError(f"dual_pool_entries {entries} is not a multiple of ways {ways} of at least 2")
+        sets = entries // ways
+        tag = stored_tag_bits(unit_tag_bits(config, "line"), sets)
+        return [{"name": "pool", "entries": entries, "ways": ways, "sets": sets, "tag_bits": tag,
+                 "other_bits": pool_slot_bits(config, sets) - tag}]
+    if sectored(config):
+        kinds["region"] = (("region", "sectored_region"),)
     tables = []
     for table, kind in kinds[mode]:
         entries, ways = config[f"directory_{table}_entries"], config[f"directory_{table}_ways"]
@@ -235,6 +301,29 @@ def largest_table(unit_tag, other, ways, budget):
     raise ValueError(f"budget {budget} bits is too small for one set of {ways} entries")
 
 
+def largest_pool(config, ways, budget):
+    """Return (entries, ways) of the largest dual pool whose bits fit in `budget`, as
+    largest_table does, with the slot of pool_slot_bits; a pool needs two ways."""
+    if ways is None:
+        entries = budget // pool_slot_bits(config, 1)
+        if entries < 2:
+            raise ValueError(f"budget {budget} bits is too small for a pool of two slots")
+        return entries, entries
+    if ways < 2:
+        raise ValueError("a pool needs at least 2 ways; the base line table has 1")
+    region_tag = unit_tag_bits(config, "region")  # the smaller tag, so the first to run out
+    for sets in range(budget // (ways * 2), 0, -1):
+        if region_tag - log2_exact(sets) >= 0 and sets * ways * pool_slot_bits(config, sets) <= budget:
+            return sets * ways, ways
+    raise ValueError(f"budget {budget} bits is too small for one pool set of {ways} slots")
+
+
+def line_share(mode):
+    """p of a fixed-split mode dual_line<p>, or None for any other mode."""
+    suffix = mode[len(LINE_SHARE):] if mode.startswith(LINE_SHARE) else ""
+    return int(suffix) if suffix.isdigit() and str(int(suffix)) == suffix and 1 <= int(suffix) <= 99 else None
+
+
 def cached_lines(config):
     """Lines in all agents' caches together: what a line table must track to cover them."""
     accelerators = config["agent_count"] - config["cpu_agents"]
@@ -261,9 +350,11 @@ def budget_capacities(base, mode, line_entries):
     """Return (budget bits, config) for `mode` within line mode's tracking_bits at L = line_entries.
 
     Selection rules (fully associative tables, whole sets): docs/metrics.md, storage budgets.
-    A bypass mode needs the base's owner bypass fields set; its config is a dual one.
+    A bypass mode needs the base's owner bypass fields set; its config is a dual one. The
+    sectored mode's config is a region one; the variant and fixed-split modes' are dual ones.
     """
-    if mode not in MODES + BYPASS_MODES:
+    share = line_share(mode)
+    if mode not in MODES + BYPASS_MODES + VARIANT_MODES + (SECTORED,) and share is None:
         raise ValueError(f"mode {mode} is not compared")
     ways = {t: None if base[f"directory_{t}_ways"] == base[f"directory_{t}_entries"]
             else base[f"directory_{t}_ways"] for t in ("line", "region")}
@@ -272,24 +363,37 @@ def budget_capacities(base, mode, line_entries):
     line_sets = 1 if ways["line"] is None else line_entries // ways["line"]
     budget = line_entries * (other_bits(base, "line") + stored_tag_bits(
         unit_tag_bits(base, "line"), line_sets))
+    no_bypass = {"owner_bypass_entries": 0, "owner_bypass_ways": 1}
     if mode in BYPASS_MODES:
-        config = dict(base, mode="dual")
+        config = dict(base, mode="dual", region_entry="coarse", **VARIANT_OFF)
         if not owner_bypass(config):
             raise ValueError(f"{mode} needs owner_bypass_entries")
+    elif mode == SECTORED:
+        config = dict(base, mode="region", region_entry="sectored", **no_bypass, **VARIANT_OFF)
+    elif mode in VARIANT_MODES:
+        config = dict(base, mode="dual", region_entry="coarse", **no_bypass,
+                      **dict(VARIANT_OFF, dual_merge="none" if mode == "dual_pool" else "lazy"))
     else:
-        config = dict(base, mode=mode, owner_bypass_entries=0, owner_bypass_ways=1)
+        config = dict(base, mode="dual" if share else mode, region_entry="coarse", **no_bypass, **VARIANT_OFF)
     if mode == "line":
         config["directory_line_entries"] = line_entries
         config["directory_line_ways"] = ways["line"] or line_entries
+    elif mode in ("dual_pool", "dual_pool_merge"):
+        # The pool gets whole sets within all of the budget, with the base line table's ways.
+        config["dual_pool_entries"], config["dual_pool_ways"] = largest_pool(config, ways["line"], budget)
     else:
         # Dual mode gives each table half of the budget; the charged variant first
-        # takes the agents' bypass tables out of it.
-        share = (budget - (bypass_table_bits(config) if mode == "dual_bypass_charged" else 0)) // 2
-        if share < 1:
+        # takes the agents' bypass tables out of it, and dual_line<p> gives the line
+        # table p% and the region table the rest.
+        half = (budget - (bypass_table_bits(config) if mode == "dual_bypass_charged" else 0)) // 2
+        if half < 1:
             raise ValueError(f"the bypass tables' {bypass_table_bits(config)} bits leave nothing of "
                              f"{budget}")
         tables = ((("region", "region", budget),) if mode == "region" else
-                  (("line", "line", share), ("region", "dual_region", share)))
+                  (("region", "sectored_region", budget),) if mode == SECTORED else
+                  (("line", "line", share * budget // 100), ("region", "dual_region", (100 - share) * budget // 100))
+                  if share else
+                  (("line", "line", half), ("region", "dual_region", half)))
         for table, kind, table_budget in tables:
             entries, table_ways = largest_table(
                 unit_tag_bits(base, table), other_bits(config, kind), ways[table], table_budget)
@@ -330,7 +434,10 @@ def load_experiment(path):
             raise ValueError(f"{path}: {key} must be a nonempty list from {allowed}")
 
     integers("seeds")
-    choices("modes", MODES + BYPASS_MODES + (SOFTWARE,))
+    choices("modes", MODES + BYPASS_MODES + VARIANT_MODES + (SECTORED, SOFTWARE))
+    shares = experiment["dual_line_shares"]
+    if not isinstance(shares, list) or not all(type(p) is int and 1 <= p <= 99 for p in shares):
+        raise ValueError(f"{path}: dual_line_shares must be a list of whole percentages from 1 to 99")
     entries, ways = experiment["owner_bypass_entries"], experiment["owner_bypass_ways"]
     if type(entries) is not int or type(ways) is not int or ways < 1 or entries < 0 or entries % ways:
         raise ValueError(f"{path}: owner_bypass_entries must be a nonnegative multiple of the positive "
@@ -367,8 +474,9 @@ def expand(experiment, base):
     mode and the workload a software trace: no budget or read grant applies there, so
     those fields are blank, and its inactive fields keep the base values.
     """
-    hardware_modes = [m for m in experiment["modes"] if m != SOFTWARE]
     experiment = OPTIONAL_EXPERIMENT_KEYS | experiment
+    hardware_modes = ([m for m in experiment["modes"] if m != SOFTWARE]
+                      + [f"{LINE_SHARE}{p}" for p in experiment["dual_line_shares"]])
     bypass_base = dict(base, owner_bypass_entries=experiment["owner_bypass_entries"],
                        owner_bypass_ways=experiment["owner_bypass_ways"])
     runs = []
@@ -505,8 +613,11 @@ def raw_row(outcome):
         # The run's mode names a bypass variant; its configuration says dual.
         "mode": run["mode"], "read_grant": run["read_grant"], "budget": run["budget"],
         "budget_factor": run["budget_factor"], "budget_bits": run["budget_bits"],
-        "L": config["directory_line_entries"] if mode in ("line", "dual") else "",
-        "E": config["directory_region_entries"] if mode in ("region", "dual") else "",
+        "L": config["directory_line_entries"] if mode == "line" or mode == "dual" and not pool(config) else "",
+        "E": config["directory_region_entries"] if mode == "region" or mode == "dual" and not pool(config) else "",
+        "P": config["dual_pool_entries"] if pool(config) else "",
+        # The most lines a sectored table can track, when every line of every entry is in use.
+        "lines_covered": config["directory_region_entries"] * config["region_lines"] if sectored(config) else "",
         "tracking_bits": tracking_bits(config), "bypass_table_bits": bypass_table_bits(config),
         "completed_records": result["completed_records"],
         "backend": result["backend"], "full_check_every": result["provenance"]["full_check_every"],
@@ -540,6 +651,8 @@ def derived(row):
         row["peak_line_entries_live"] / row["L"] if row["L"] != "" else None)
     numbers["peak_region_over_capacity"] = (
         row["peak_region_entries_live"] / row["E"] if row["E"] != "" else None)
+    numbers["peak_pool_over_capacity"] = (
+        row["dual_variant.pool_peak_entries_live"] / row["P"] if row["P"] != "" else None)
     lookups = row["directory_demand_lookups"]
     numbers["bypass_eligible_share"] = row["bypass_eligible_lookups"] / lookups if lookups else None
     numbers["owner_region_share"] = row["owner_region_lookups"] / lookups if lookups else None
@@ -681,6 +794,10 @@ def summary_markdown(experiment_name, command, rows, summary, failures, threshol
                  "budget and no read grant (`-` below)."
                  + (f" No software column for {', '.join(no_software)}: no software trace."
                     if no_software else ""), ""]
+    if any(e["mode"] == SECTORED for e in summary):
+        text += [f"`{SECTORED}` is region mode with sectored entries "
+                 "([storage](../../docs/metrics.md#sectored-region-storage)); its lines covered, E * R, "
+                 "are reached only when every line of every tracked region is in use.", ""]
     text += [f"Command: `{command}`", ""]
     heads = ["grant", "budget", "mode", "L / E", "tracking bits"] + [h for h, _ in HEADLINE]
     cause_heads = (["grant", "budget", "mode"] + [f"data: {c.replace('_', ' ')}" for c in DATA_MISS_CAUSES]
@@ -702,7 +819,8 @@ def summary_markdown(experiment_name, command, rows, summary, failures, threshol
         for entry in entries:
             sample = raw_by_key[(workload, entry["mode"], entry["read_grant"], entry["budget"])]
             run = [entry["read_grant"] or "-", entry["budget"] or "-", entry["mode"]]
-            headline.append(run + [f"{sample['L'] or '-'} / {sample['E'] or '-'}", entry["tracking_bits"]]
+            covered = f" ({sample['lines_covered']} lines covered)" if sample["lines_covered"] != "" else ""
+            headline.append(run + [table_sizes(sample) + covered, entry["tracking_bits"]]
                             + [fmt(entry[f"{metric}_per_1k_median"]) for _, metric in HEADLINE])
             causes.append(run + [fmt(entry[f"{kind}_miss_causes.{c}_per_1k_median"])
                                  for kind, names in (("data", DATA_MISS_CAUSES),
@@ -710,6 +828,7 @@ def summary_markdown(experiment_name, command, rows, summary, failures, threshol
                                  for c in names])
         text += table(heads, headline)
         text += bypass_lines(entries, raw_by_key)
+        text += variant_lines(entries, raw_by_key)
         text += smallest_sufficient_lines(entries)
         text += ["Miss causes:", ""] + table(cause_heads, causes)
         software = next((e for e in entries if e["mode"] == SOFTWARE), None)
@@ -737,6 +856,28 @@ def bypass_lines(entries, raw_by_key):
              "variant's directory tables share what they leave of the budget.", ""]
             + table(["grant", "budget", "mode", "L / E", "tracking bits", "bypass table bits"]
                     + [h for h, _ in BYPASS_HEADLINE], cells))
+
+
+def table_sizes(sample):
+    """L / E of a raw.csv row, or P for a dual pool."""
+    return f"P {sample['P']}" if sample["P"] != "" else f"{sample['L'] or '-'} / {sample['E'] or '-'}"
+
+
+def variant_lines(entries, raw_by_key):
+    """Plain dual mode beside its variant and fixed-split modes, if the experiment has any."""
+    rows = [e for e in entries if e["mode"] == "dual" or e["mode"] in VARIANT_MODES or line_share(e["mode"])]
+    if not any(e["mode"] != "dual" for e in rows):
+        return []
+    cells = []
+    for entry in rows:
+        sample = raw_by_key[(entry["workload"], entry["mode"], entry["read_grant"], entry["budget"])]
+        cells.append([entry["read_grant"], entry["budget"], entry["mode"], table_sizes(sample), entry["tracking_bits"]]
+                     + [fmt(entry[f"{metric}_per_1k_median"]) for _, metric in VARIANT_HEADLINE])
+    return (["Dual variant: lazy merge, the shared pool (P slots within the whole budget) and fixed splits "
+             "(dual_line<p>: p% of the budget for the line table). Whole-set rounding leaves each a different "
+             "number of tracking bits under the budget.", ""]
+            + table(["grant", "budget", "mode", "L / E or P", "tracking bits"] + [h for h, _ in VARIANT_HEADLINE],
+                    cells))
 
 
 def smallest_sufficient_lines(entries):

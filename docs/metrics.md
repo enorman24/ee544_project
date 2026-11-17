@@ -31,7 +31,14 @@ in the model only; the
 RTL does not count them. The [owner bypass counters](#owner-bypass-counters)
 and [storage](#owner-bypass-storage) are accepted in
 [0008](decisions/0008-owner-bypass.md) and implemented in the model and
-`scripts/compare_modes.py`. Remaining counters and reporting rules are proposed; see the
+`scripts/compare_modes.py`. The [sectored region counters](#sectored-region-counters)
+and [storage](#sectored-region-storage) are accepted in
+[0010](decisions/0010-sectored-region.md) and implemented in the model and
+`scripts/compare_modes.py`. The [dual variant counters](#dual-variant-counters)
+and [storage](#dual-variant-storage) are accepted in
+[0009](decisions/0009-mgd-dual-variant.md) and implemented in the model and
+`scripts/compare_modes.py`.
+Remaining counters and reporting rules are proposed; see the
 [approved model plan](plans/2026-10-25-line-model.md) for the acceptance scope.
 The [trace walkthrough](../workloads/tests/README.md) gives expected values
 calculated by hand, not measurements.
@@ -60,7 +67,7 @@ see [results](../results/README.md) for what to keep for the report.
 
 `model_runner` prints a JSON object: `schema_version` 1, `status` `success`,
 `backend` `model`, `mode` `line`, `region`, `dual`, or `software`, `measurement_scope`
-`diagnostics_v4`, `completed_records`, `configuration` (all 21 effective
+`diagnostics_v4`, `completed_records`, `configuration` (all 25 effective
 fields of the [configuration](configuration.md#fields), in that table's order,
 including the same mode), and `counters`: the shared integer counters listed
 above, then the `diagnostics_v4` additions below, one set for every mode.
@@ -70,11 +77,13 @@ and, in `diagnostics_v4` only, `software` (0 in hardware modes). After
 `counters` comes `model_only_counters`, which is outside the measurement scope:
 `data_miss_causes` and `permission_miss_causes`, each an object of causes in
 the order [below](#model-only-counters), then `bypass_eligible_lookups`,
-`owner_region_lookups`, and the [`bypass` object](#owner-bypass-counters). No
+`owner_region_lookups`, the [`bypass` object](#owner-bypass-counters), and the
+[`dual_variant` object](#dual-variant-counters). No
 cycle or latency fields and no memory dump.
 `false_invalidated_lines` and `collateral_downgraded_lines` are 0 in line mode,
-and in dual mode because it sends no demand REGION-scope probes (the owner
-bypass's sweep is a replacement probe). Each table reports
+and in dual mode and with [sectored](#sectored-region-counters) region entries
+because they send no demand REGION-scope probes (the owner bypass's sweep is a
+replacement probe). Each table reports
 `peak_line_entries_live`/`peak_region_entries_live` and
 `line_directory_evictions`/`region_directory_evictions`; an inactive table
 reports 0, and so do the split counters and `split_replacement` outside dual
@@ -247,7 +256,8 @@ Its line counters still name the reason: a replaced line counts under
 HANDOFF maintenance under `software`. Traffic from a
 line-table victim evicted to make room for a split is split_replacement, even
 though it uses the ordinary eviction mechanism; region-table victims are
-directory_replacement.
+directory_replacement. In dual mode's shared pool a victim of either type takes
+the cause of the allocation instead ([dual variant counters](#dual-variant-counters)).
 
 Count invalidated_lines.<cause> for each actual valid cache line changed to I,
 not for empty probes or an already invalid line. A silent eviction counts
@@ -279,7 +289,8 @@ Line mode uses only the line table and region mode only the region table.
 Each table has one eviction cause per mode, so per-table evictions also give
 the cause: line-table victims are `split_replacement` in dual mode and
 `directory_replacement` in line mode; region-table victims are
-`directory_replacement`. Expose latency spent
+`directory_replacement`. Dual mode's shared pool has one table and both
+causes ([dual variant counters](#dual-variant-counters)). Expose latency spent
 splitting separately in RTL if the implementation supports that attribution;
 the functional model reports work counts only.
 
@@ -308,20 +319,20 @@ invalidations are a subset of `coherence`, these causes are disjoint.
 | cold | None: the agent has not held the line since cold reset |
 | cache_replacement | Its own cache replaced it, with a release or silently |
 | coherence | A demand's ProbeI for that line invalidated it |
-| false_invalidation | A region-mode ProbeI for another line invalidated it (the false_invalidated_lines case) |
-| directory_replacement | Replacing the entry that tracked it sent a ProbeI: a line- or region-mode entry, or a dual region entry |
-| split_replacement | Replacing a dual line entry to make room for a split sent a ProbeI |
+| false_invalidation | A coarse region-mode ProbeI for another line invalidated it (the false_invalidated_lines case) |
+| directory_replacement | Replacing the entry that tracked it sent a ProbeI: a line- or region-mode entry, or a dual region entry (in the shared pool, any entry a region allocation replaced) |
+| split_replacement | Replacing a dual line entry to make room for a split sent a ProbeI (in the shared pool, any entry a split's allocation replaced) |
 | software | A software-mode HANDOFF invalidated it |
 
 `permission_miss_causes`, for a hardware WRITE that finds S:
 
 | Cause | Why the copy is S |
 | --- | --- |
-| shared_grant | The agent's own miss installed it S, and it has not had M since: it never had write permission. With `read_grant: shared` every S fill is this; with `exclusive`, an S grant that found no other agent registered (a region-mode S entry naming only the requester) |
+| shared_grant | The agent's own miss installed it S, and it has not had M since: it never had write permission. With `read_grant: shared` every S fill is this; with `exclusive`, an S grant that found no other agent registered (a coarse region-mode S entry naming only the requester) |
 | coherence | A demand's ProbeS for that line downgraded it from M |
-| collateral_downgrade | A region-mode ProbeS for another line downgraded it (the collateral_downgraded_lines case) |
-| sharer_present | With `read_grant: exclusive`, its own miss installed it S because another agent was registered for the line: in the line entry's mask (line mode, or a dual line entry), as the dual region owner of a present line that the miss split out (or of any line of a granted or revoked [bypass](protocol.md#split-revocation) entry, since its split starts M, {owner}), or in the region-mode entry's mask while holding the line |
-| region_sharer | With `read_grant: exclusive`, a region-mode miss installed it S because other agents were in the region entry's mask, none of them holding the line |
+| collateral_downgrade | A coarse region-mode ProbeS for another line downgraded it (the collateral_downgraded_lines case) |
+| sharer_present | With `read_grant: exclusive`, its own miss installed it S because another agent was registered for the line: in the line entry's mask (line mode, a dual line entry, or a sectored entry's line mask), as the dual region owner of a present line that the miss split out (or of any line of a granted or revoked [bypass](protocol.md#split-revocation) entry, since its split starts M, {owner}), or in the coarse region-mode entry's mask while holding the line |
+| region_sharer | With `read_grant: exclusive`, a coarse region-mode miss installed it S because other agents were in the region entry's mask, none of them holding the line |
 
 The fill is classified when the GetS is looked up, by the directory state it
 found (`found_entry`, after the requester's own victim release). The test is
@@ -333,13 +344,13 @@ another agent was forced by that agent. For example, on line-exclusive.yml:
 the CPU reads A (GetS, GrantM: A M{CPU}); the accel reads A (ProbeS CPU,
 GrantS: A S{CPU, accel}); the accel writes A (GetM, ProbeI CPU). Without the
 CPU, the accel's read would have got M and its write would have hit, so the
-miss is `sharer_present`. A region entry does not record lines, so region mode
-asks the other agents' caches: if none holds the target, a line directory
-would have granted M, and the miss is `region_sharer`, a cost of coarse
-tracking like `collateral_downgrade`. Line and dual line entries go by the
-mask, the directory state, so under `clean_eviction: silent` a stale
-registration counts as `sharer_present`, while in region mode an agent that
-dropped the line silently does not hold it.
+miss is `sharer_present`. A coarse region entry does not record lines, so
+coarse region mode asks the other agents' caches: if none holds the target, a
+line directory would have granted M, and the miss is `region_sharer`, a cost of
+coarse tracking like `collateral_downgrade`. Line, dual line and sectored
+entries go by the mask, the directory state, so under `clean_eviction: silent`
+a stale registration counts as `sharer_present`, while in coarse region mode an
+agent that dropped the line silently does not hold it.
 
 Edge cases:
 - The most recent change wins. A line downgraded and later replaced by its own
@@ -365,8 +376,8 @@ in any mode. An HSC-style region permission buffer at the cache could have
 skipped the directory for these, reading memory directly, and the directory
 would end in the same state:
 
-- Region mode: the region entry is M with the requester as owner, or, for a
-  GetS, S with the requester in its mask. These rows send no probe and change
+- Region mode with coarse entries: the region entry is M with the requester as
+  owner, or, for a GetS, S with the requester in its mask. These rows send no probe and change
   no state, and memory is current for the target: the only possible writer is
   the requester, which does not hold it. An Upgrade is never eligible, since S
   does not permit a write. A GetS that finds S without the requester in the
@@ -383,11 +394,14 @@ would end in the same state:
   With `clean_eviction: notify` a set bit means the owner holds the line: the
   owner's release clears the bit, so it can miss only on a line whose bit is
   clear. Its accesses to set-bit lines hit, and dual mode counts 0; only
-  `silent` runs, whose bits can be stale, count dual lookups. A dual owner
+  `silent` runs, whose bits can be stale, count dual lookups, and with
+  [lazy merge](#dual-variant-counters) the owner's write to a merged S line. A dual owner
   bypass needs conservative presence instead, which
   [owner-region lookups](#owner-region-lookups) measure.
-- Line mode: 0 by definition. A line-mode agent holds permission only per line,
-  and a region buffer tracks regions, of which line mode has none. Software
+- Line mode and [sectored](#sectored-region-counters) region entries: 0 by
+  definition. A line-mode agent holds permission only per line, and a region
+  buffer tracks regions, of which line mode has none; a sectored entry grants
+  no region permission. Software
   mode: 0, since it makes no lookups.
 
 Eligibility follows directory state, so under `clean_eviction: silent` a
@@ -409,8 +423,9 @@ conservative presence, and its saving is `bypassed_misses`.
 `owner_region_lookups` counts dual-mode demand lookups (GetS and GetM) that
 find no line entry for the target and the requester's own region entry (the
 "Region entry owned by a" row), whatever the target's presence bit says.
-Allocating a new region entry does not count. An Upgrade always finds a line
-entry, so it never counts. Line, region and software mode count 0.
+Allocating a new region entry does not count. An Upgrade finds a line entry,
+so it counts only after a [lazy merge](#dual-variant-counters) has put its S
+copy under a set bit. Line, region and software mode count 0.
 
 It is the input to the owner-bypass bound under conservative presence, not an
 upper bound for the protocol without the bypass. The
@@ -440,7 +455,7 @@ RTL rejects bypass configurations, so nothing here is compared with the RTL.
 | bypass_grants | Each GrantM sent with the grant bit, re-grants included |
 | bypass_grants_refused | Each "Neither" allocation with bypass on that starts in none because a line entry tracks a line of the region |
 | bypass_revocations | An object: `split` counts granted entries revoked by a split, at Commit; `region_replacement` counts granted victims swept |
-| bypass_split_probes | Splits of a granted or revoked entry whose target's presence bit was clear: the owner is probed only because of the bypass |
+| bypass_stale_probes | Each line-scope probe sent to the owner only because of the bypass: a split of a granted or revoked entry whose target's presence bit was clear, and each later probe of that line to the owner while it is registered only by such a split of a GetS that found it holding nothing, until its own demand for the line or a ProbeI ends that. Sweeps count in `bypass_sweep_probes` instead |
 | bypass_sweep_probes | REGION-scope sweep ProbeIs, one per granted or revoked victim |
 | bypass_unseen_releases | Accepted owner releases of a line whose presence bit was clear and no line entry tracks |
 | bypass_table_evictions | Valid tags dropped from a full bypass-table set to install another |
@@ -465,7 +480,8 @@ Effects on the accepted counters, with bypass on:
   ceil((70 + 2 * ceil(log2(A + 2)) + R) / 8) bytes. At A = 2, R = 4 that is
   78 bits, still 10 bytes; at A = 5, R = 16 it is 92 bits, 12 bytes. Its
   ProbeData and ProbeDone keep the common header.
-- Sweep traffic and invalidations have cause `directory_replacement`. Masked
+- Sweep traffic and invalidations have cause `directory_replacement` (in the
+  shared pool, the allocation's cause: [dual variant counters](#dual-variant-counters)). Masked
   lines are outside the sweep's scope: they are never invalidated or counted.
 - `empty_probe_targets` uses the unmasked lines as a sweep's scope. It can be
   nonzero under `notify`: a split probe of a line the owner does not hold, or
@@ -474,7 +490,114 @@ Effects on the accepted counters, with bypass on:
   mode: a sweep is a replacement probe, which the false-invalidation count
   excludes, and a ProbeI, not a downgrade.
 - `split_owner_transfers` still counts only splits whose presence bit was set;
-  the clear-bit probes are `bypass_split_probes`.
+  the clear-bit probes are `bypass_stale_probes`.
+
+### Dual variant counters
+
+Status: **accepted** in [0009](decisions/0009-mgd-dual-variant.md) and
+emitted by the model. A `dual_variant` object comes last in `model_only_counters`,
+after `bypass`, with these keys in this order. Every key is present in every
+run and is 0 outside dual mode or with its option off
+([lazy merge, shared pool](protocol.md#dual-variant-lazy-merge-and-shared-pool)).
+The RTL rejects both options, so nothing here is compared with the RTL. The
+three configuration fields follow `region_entry` in results (25 fields).
+
+| Counter | Counted at |
+| --- | --- |
+| line_entry_merges | Each line-entry victim merged instead of probed, at Commit |
+| unmerged_single_sharer_victims | With merge on, each line-entry victim whose mask names one agent and that was probed because no published region entry of that agent covers its region |
+| merged_line_upgrades | Each GetM or Upgrade answered by the requester's own region entry while the requester holds the target in S |
+| pool_peak_entries_live | With the pool, the maximum valid published slots of both types together, after each Commit: a split's new line entry and the region entry its Commit frees never count together |
+| region_entries_evicted_by_splits | With the pool, each region-entry victim of a split's allocation |
+| line_entries_evicted_by_region_allocations | With the pool, each line-entry victim of a "Neither" row's allocation, merged or probed |
+
+`unmerged_single_sharer_victims` bounds what a merge that also created region
+entries could add. The last two are the victim-and-cause pairs that two
+tables cannot produce.
+
+Effects on the accepted counters, with `dual_merge: lazy`:
+
+- `line_directory_evictions` counts a merged victim like any other replaced
+  line entry, so an eviction no longer implies a probe. A merge sends no
+  message and counts no invalidation, writeback or traffic.
+- A merge changes no cache, so it is never a line's latest change for the
+  [miss causes](#miss-causes). The owner's later write to a merged S line is a
+  permission miss with the cause its S copy already had.
+- That write (a GetM or an Upgrade) counts `directory_demand_lookups`,
+  `owner_region_lookups` and `bypass_eligible_lookups`: it finds its own
+  region entry with the bit set, probes nobody and changes no directory
+  state. So an Upgrade can now be an owner-region lookup, and dual mode's
+  bypass-eligible count is no longer 0 under `notify`. With
+  `upgrade_grant: permission` it also counts `permission_only_grants`.
+- `split_owner_transfers` still counts splits that found a set bit. The
+  owner's copy may be S; the ProbeS then counts no `downgraded_lines` and no
+  writeback, and no `empty_probe_targets`, because the owner holds the line.
+- With the owner bypass, a merge keeps the owner's registration, so the
+  stale-owner state behind `bypass_stale_probes` continues through it: a
+  later split's probe of the merged line to an owner that still holds nothing
+  counts there, once. Besides the two endings in that counter's definition,
+  the state ends when the region entry holding the merged bit is freed or
+  replaced; otherwise a later split of a clear-bit line would count its one
+  probe twice. No other `bypass` counter is affected.
+
+With the pool on:
+
+- `line_directory_evictions` and `region_directory_evictions` count victims by
+  entry type, and `peak_line_entries_live` and `peak_region_entries_live`
+  count live entries by type; each peak can reach P.
+  `pool_peak_entries_live` is the peak of their sum, not the sum of the peaks.
+- Evictions no longer give the cause
+  ([Split and capacity work](#split-and-capacity-work)). A victim's traffic,
+  invalidations and writebacks take the cause of the allocation:
+  `split_replacement` when a split needed the slot, `directory_replacement`
+  when a "Neither" row's region entry did, whatever the victim's type.
+- The data-miss causes follow: `split_replacement` means a split's allocation
+  replaced the entry that tracked the line (a line entry or a region entry),
+  and `directory_replacement` means a region allocation did.
+- With the owner bypass, a sweep takes the allocation's cause too, so it can
+  be `split_replacement`. `bypass_sweep_probes` and
+  `bypass_revocations.region_replacement` count swept victims whatever the
+  cause.
+
+### Sectored region counters
+
+Status: **accepted** in [0010](decisions/0010-sectored-region.md) and
+implemented in the model. [Sectored region entries](protocol.md#sectored-region-entries)
+add no counter. The only new result key is the `region_entry` configuration
+field, after `owner_bypass_ways` (22 fields); `mode` stays `region`. With
+`region_entry: sectored` the accepted counters behave as follows:
+
+- `false_invalidated_lines` and `collateral_downgraded_lines` are 0, because
+  no demand probe has REGION scope. So are the data cause `false_invalidation`
+  and the permission causes `collateral_downgrade` and `region_sharer`. Report
+  these as not possible, never as a measured gain; the measured result is what
+  the larger entry costs.
+- `invalidated_lines.coherence` and `downgraded_lines` count only a demand's
+  target line.
+- Miss causes follow the line-entry rules. A fill is classified by the target
+  line's own mask at the lookup, after the requester's victim release:
+  `sharer_present` and `shared_grant` are decided as for a line entry, so
+  under `clean_eviction: silent` a stale registration counts as
+  `sharer_present` (coarse region mode asks the caches instead). A line the
+  entry's replacement ProbeI invalidated misses as `directory_replacement`.
+- `bypass_eligible_lookups` is 0 by definition, as in line mode: a sectored
+  entry grants no region permission that a buffer could hold.
+  `owner_region_lookups` and the `bypass` object are 0, as in every
+  region-mode run.
+- `region_directory_evictions` and `peak_region_entries_live` keep their
+  meaning; the line-table and split counters stay 0. An entry freed by a
+  release and later reused is not an eviction. Copies lost per replaced entry
+  is `invalidated_lines.directory_replacement` over
+  `region_directory_evictions`.
+- `empty_probe_targets`: a demand probe's scope is its target line and a
+  replacement probe's scope is the region. Under `notify` every probed agent
+  holds a line in scope, so the count is 0; under `silent` either probe can
+  find nothing.
+- Every message keeps the common header. Replacement traffic, invalidations
+  and writebacks have cause `directory_replacement`.
+
+When neither run replaces a directory entry, every counter equals line mode's
+except the two table peaks ([line equivalence](protocol.md#sectored-invariants)).
 
 ## Configured metadata storage
 
@@ -545,6 +668,108 @@ leaves no set stops the experiment by the usual rule. `compare_modes.py` runs
 these as modes `dual_bypass` and `dual_bypass_charged`, with the experiment's
 table size ([configs/](../configs/README.md#experiments)); plain `dual` stays off.
 
+### Dual variant storage
+
+Status: **accepted** in [0009](decisions/0009-mgd-dual-variant.md) and
+implemented in `scripts/compare_modes.py`. Lazy merge adds no bits. A [pool](protocol.md#shared-pool) slot
+is a valid bit, a type bit, and the larger of the two entry bodies. Both tags
+lose the pool's set-index bits: with S = P / W sets,
+T'_L = T_L - floor(log2(S)) and T'_R = T_R - floor(log2(S)). With g the
+bypass-state bits (0 or 2):
+
+```text
+dual, pool: P * (2 + max(T'_L + 2 + A, T'_R + p(A) + R + g))
+```
+
+The smaller type's padding is charged: it is the price of mixing two sizes in
+one table. One-set sizes, in bits:
+
+| Sizes | Line entry | Dual region entry | Pool slot |
+| --- | --- | --- | --- |
+| A = 2, R = 4 (`default.yml`) | 31 | 30 | 32 |
+| A = 5, R = 16 (headline) | 34 | 42 | 43 |
+
+For the [CACTI estimate](#area-and-energy-estimate) the pool is one array
+with tag bits T'_L and the rest of the slot as the block.
+
+At equal budget the pool gets the largest whole number of sets within the
+whole budget B, with the base line table's ways; there is no half.
+`compare_modes.py` runs `dual_merge` (two tables as `dual`, merge on),
+`dual_pool` and `dual_pool_merge` beside plain `dual`, which stays off. The
+rule gives these sizes (arithmetic, not results):
+
+| Budget | Line L | Dual L + E | Pool P (slot bits) |
+| --- | --- | --- | --- |
+| `workloads-v2` x2 (6,400 bits) | 256 | 116 + 128 | 236 (27) |
+| `workloads-v2` x1 (3,328 bits) | 128 | 56 + 64 | 116 (28) |
+| `workloads-v2` x0.5 (1,728 bits) | 64 | 28 + 32 | 56 (29) |
+| `workloads-v2` x0.25 (896 bits) | 32 | 12 + 16 | 28 (30) |
+| Headline x1 (753,664 bits) | 32,768 | 15,072 + 11,408 | 22,832 (33) |
+
+When every line is shared, the pool holds about 90% of line mode's entries at
+the small sizes and 70% at the headline sizes, where 8 padding bits ride on
+every line entry.
+
+**Fixed-split control.** To tell the pool's gain from that of a better fixed
+split, an experiment may set `dual_line_shares`, a list of whole percentages
+from 1 to 99. Each p adds a mode `dual_line<p>`: plain dual mode (merge, pool
+and bypass off) whose line table is the largest within floor(p * B / 100) bits
+and whose region table is the largest within floor((100 - p) * B / 100).
+`dual_line50` selects exactly `dual`'s tables. A share that leaves no set of
+either table stops the experiment by the usual rule. For `workloads-v2`:
+
+| Budget | 25%: L + E | 50% (`dual`): L + E | 75%: L + E |
+| --- | --- | --- | --- |
+| x2 | 56 + 192 | 116 + 128 | 184 + 56 |
+| x1 | 28 + 96 | 56 + 64 | 92 + 28 |
+| x0.5 | 12 + 48 | 28 + 32 | 44 + 12 |
+| x0.25 | 4 + 24 | 12 + 16 | 20 + 4 |
+
+At x0.125 a 25% share leaves no 4-way line set and a 75% share no region
+set, so the control sweep stops at x0.25.
+
+### Sectored region storage
+
+Status: **accepted** in [0010](decisions/0010-sectored-region.md) and
+implemented in `scripts/compare_modes.py`. A sectored region slot costs 1 valid + T'_R tag + R * (A + 1)
+bits, a sharer mask and an M bit for each line and no region state:
+
+```text
+region, sectored: E * (1 + T'_R + R * (A + 1))
+```
+
+Every line of the region is paid for, in use or not. One-set entry sizes, in
+bits:
+
+| Sizes | Line | Region, coarse | Dual region | Region, sectored |
+| --- | --- | --- | --- | --- |
+| A = 2, R = 4 (`default.yml`) | 31 | 29 | 30 | 37 |
+| A = 5, R = 16 (headline) | 34 | 30 | 42 | 119 |
+
+`region-default.yml` with sectored entries is 4 * 37 = 148 bits, against 116
+coarse.
+
+At equal budget sectored gets the largest region table within B by the
+selection rule above, with the base region table's ways, as coarse region
+mode does ([below](#storage-budgets)). `compare_modes.py` runs it as mode
+`region_sectored`, a region-mode configuration with `region_entry: sectored`;
+plain `region` stays coarse. Report E, the achieved bits, and E * R as "lines
+covered": the most lines the table can track, reached only when every line of
+every tracked region is in use. The rule gives these sizes (arithmetic, not
+results):
+
+| Budget | Line L | Region E | Sectored E (lines covered) | Sectored entry bits |
+| --- | --- | --- | --- | --- |
+| `workloads-v2` x1 (3,328 bits) | 128 | 136 | 100 (400) | 33 |
+| `workloads-v2` x0.125 (464 bits) | 16 | 16 | 12 (48) | 36 |
+| `agents4-tiny` x1 (1,440 bits) | 48 | 48 | 32 (128) | 42 |
+| Headline x1 (753,664 bits) | 32,768 | 39,664 | 6,784 (108,544) | 111 |
+
+At the headline budget a line entry is 23 bits, so sectored tracks more
+cached lines than line mode only where regions average five or more lines in
+use at once; at `workloads-v2` x1 (26-bit line entries) the break-even is two
+of four.
+
 ### Storage budgets
 
 `scripts/compare_modes.py` compares the directory modes at equal storage. A
@@ -562,7 +787,8 @@ agent count and cache sizes; a fully associative table can then track every
 cached line at once, while a set-associative one can still replace entries
 when more cached lines map to one set than it has ways. The budget B is line mode's tracking_bits at that L. Region
 mode gets the largest table within B, and dual mode the largest line table and
-the largest region table within B/2 each, by the selection rule above. A budget
+the largest region table within B/2 each, by the selection rule above (the pool
+and the fixed splits: [dual variant storage](#dual-variant-storage)). A budget
 that leaves less than one set of some table (L below one line-table set, or
 no set of a region table or dual half that fits) stops the experiment before
 any run, naming the budget and mode. Software mode has no directory, so no

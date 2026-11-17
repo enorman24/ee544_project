@@ -29,6 +29,14 @@ enum class UpgradeGrant { Data, Permission };
 // Whether replacing a clean line sends PutS (notify) or nothing (silent).
 enum class CleanEviction { Notify, Silent };
 
+// A region-mode entry's state: one state and mask for the region (coarse), or
+// a sharer mask and an M bit for each line (sectored).
+enum class RegionEntryFormat { Coarse, Sectored };
+
+// Whether a dual line-entry victim whose only sharer owns its region folds
+// back into the region entry (lazy) or is always probed (none).
+enum class DualMerge { None, Lazy };
+
 // No implicit configuration defaults: parsed files must supply every field.
 // Fields are in docs/configuration.md order.
 struct Config {
@@ -53,12 +61,33 @@ struct Config {
     // Each agent's owner-bypass table; 0 entries is off. Active only in dual mode.
     std::uint64_t owner_bypass_entries{};
     std::uint64_t owner_bypass_ways{1};
+    RegionEntryFormat region_entry{RegionEntryFormat::Coarse}; // Active only in region mode.
+    // The MGD-style dual variant; active only in dual mode. 0 pool entries is
+    // off: a line table and a region table.
+    DualMerge dual_merge{DualMerge::None};
+    std::uint64_t dual_pool_entries{};
+    std::uint64_t dual_pool_ways{1};
     std::uint32_t seed{};
 };
 
 // Whether the dual-mode owner bypass runs (docs/protocol.md, Owner bypass).
 inline bool owner_bypass(const Config& config) {
     return config.mode == Mode::Dual && config.owner_bypass_entries != 0;
+}
+
+// Whether region entries are sectored (docs/protocol.md, Sectored region entries).
+inline bool sectored_region(const Config& config) {
+    return config.mode == Mode::Region && config.region_entry == RegionEntryFormat::Sectored;
+}
+
+// Whether dual mode merges line-entry victims (docs/protocol.md, Lazy merge).
+inline bool lazy_merge(const Config& config) {
+    return config.mode == Mode::Dual && config.dual_merge == DualMerge::Lazy;
+}
+
+// Whether one shared pool replaces dual mode's two tables (docs/protocol.md, Shared pool).
+inline bool dual_pool(const Config& config) {
+    return config.mode == Mode::Dual && config.dual_pool_entries != 0;
 }
 
 // Lines in agent's cache: CPUs are agents 0..cpu_agents-1, the rest accelerators.

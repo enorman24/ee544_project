@@ -1,0 +1,31 @@
+# The MGD-style dual variant (decision 0009) against line and plain dual mode on
+# workloads-v2.yml's workloads, seeds and grant. Full YAML, read only by
+# scripts/compare_modes.py. dual_merge is lazy merge on dual's two tables;
+# dual_pool and dual_pool_merge are the shared pool, the most whole 4-way sets
+# within all of each budget (docs/metrics.md, Dual variant storage: 116 slots of
+# 28 bits at x1). dual_line_shares adds dual_line25 and dual_line75, plain dual
+# mode with 25% and 75% of the budget for the line table: the fixed-split
+# control (plain dual is the 50% split). x0.125 is left out: a 25% share leaves
+# no line set there and a 75% share no region set.
+base_config: configs/workloads/workloads-small-plru.yml
+workloads:
+  - partitioned_reuse-small
+  - partitioned_reuse-small-mixed
+  - llm_serve_paged-small
+  - agentic_colocate-small
+  - taskq_steal-small
+  - embed_zipf-small
+  - flag_queue-small
+  - read_shared-small
+  - handoff-small
+seeds: [1, 2, 3]
+modes: [line, dual, dual_merge, dual_pool, dual_pool_merge]
+dual_line_shares: [25, 75]
+read_grants: [exclusive]
+budgets:
+  x2: 2
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+sufficient_threshold: 0.05
+full_check_every: 1000

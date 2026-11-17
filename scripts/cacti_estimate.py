@@ -96,7 +96,8 @@ def lookups(table, counters):
 
     This is exact for line and region mode. Dual mode searches its
     region table only when no line entry tracks the target, so there it is an
-    upper bound for the region table.
+    upper bound for the region table. The dual pool is one array whose demand
+    reads two sets (the line's and the region's); this counts one lookup each.
     """
     return counters["directory_demand_lookups"] + counters["directory_release_lookups"]
 

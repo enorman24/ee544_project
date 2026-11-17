@@ -82,7 +82,7 @@ MODEL_DPI_TEST_RUN = rm -rf $(MODEL_DPI_TEST_DIR) && mkdir -p $(MODEL_DPI_TEST_D
     traces="$$traces $$d/trace"; done && \
   DGC_DPI_TEST_TRACES="$$traces" DGC_DPI_TEST_DIR=$(MODEL_DPI_TEST_DIR) $(MODEL_DPI_TEST) $(MODEL_DPI_TEST_FILTER)
 
-# The replay test's bypass-properties group also replays random-tiny traces
+# The replay test's bypass-properties, sectored-properties and dual-variant-properties groups also replay random-tiny traces
 # (seeds 1-3 on two agents, 1-2 on four), generated fresh the same way.
 MODEL_REPLAY_TEST_DIR := $(MODEL_BUILD_DIR)/replay-test
 MODEL_REPLAY_TEST_RUN = rm -rf $(MODEL_REPLAY_TEST_DIR) && mkdir -p $(MODEL_REPLAY_TEST_DIR) && \

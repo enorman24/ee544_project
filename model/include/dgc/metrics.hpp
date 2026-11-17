@@ -123,7 +123,13 @@ struct BypassRevocations {
 struct BypassCounters {
     std::uint64_t bypassed_misses{}, bypass_grants{}, bypass_grants_refused{};
     BypassRevocations bypass_revocations;
-    std::uint64_t bypass_split_probes{}, bypass_sweep_probes{}, bypass_unseen_releases{}, bypass_table_evictions{};
+    std::uint64_t bypass_stale_probes{}, bypass_sweep_probes{}, bypass_unseen_releases{}, bypass_table_evictions{};
+};
+// The dual variant counters (docs/metrics.md, Dual variant counters), in
+// result-JSON order; all 0 with lazy merge and the pool off.
+struct DualVariantCounters {
+    std::uint64_t line_entry_merges{}, unmerged_single_sharer_victims{}, merged_line_upgrades{},
+        pool_peak_entries_live{}, region_entries_evicted_by_splits{}, line_entries_evicted_by_region_allocations{};
 };
 struct ModelOnlyCounters {
     DataMissCauses data_miss_causes;
@@ -131,6 +137,7 @@ struct ModelOnlyCounters {
     std::uint64_t bypass_eligible_lookups{};
     std::uint64_t owner_region_lookups{};
     BypassCounters bypass;
+    DualVariantCounters dual_variant;
 };
 
 // Flat result-JSON paths, such as data_miss_causes.cold, in result-JSON order.
@@ -163,10 +170,13 @@ private:
     bool owner_region(const Event&) const;
 
     Mode mode_;
+    bool sectored_; // Region mode with sectored entries: miss causes follow the line-entry rules.
+    bool pool_; // The dual shared pool: its peak counts both entry types together.
     ReadGrant read_grant_;
     std::uint64_t header_bytes_;
     std::uint64_t sweep_header_bytes_; // The header plus the sweep's R-bit exclusion mask.
     std::uint64_t line_bytes_;
+    std::uint64_t region_lines_;
     Counters counters_;
     V4Counters v4_;
     ModelOnlyCounters model_only_;
@@ -174,6 +184,11 @@ private:
     std::uint64_t region_entries_live_{};
     // Per agent, by line address; a line the agent never held has no entry.
     std::vector<std::unordered_map<std::uint64_t, LineChange>> line_changes_;
+    // Per agent, the lines whose line entry names it only because a bypass
+    // split of a GetS started M, {owner} while it held nothing. The value is
+    // true while a lazy merge has moved that registration into the presence
+    // bit of the agent's region entry, until a split moves it back.
+    std::vector<std::unordered_map<std::uint64_t, bool>> stale_owner_lines_;
 };
 
 } // namespace dgc

@@ -1,5 +1,8 @@
 #include "dgc/metrics.hpp"
 
+#include <algorithm>
+#include <iterator>
+
 namespace dgc {
 namespace {
 
@@ -137,10 +140,17 @@ std::vector<std::pair<std::string, std::uint64_t>> model_only_counter_values(con
             {"bypass.bypass_grants_refused", c.bypass.bypass_grants_refused},
             {"bypass.bypass_revocations.split", c.bypass.bypass_revocations.split},
             {"bypass.bypass_revocations.region_replacement", c.bypass.bypass_revocations.region_replacement},
-            {"bypass.bypass_split_probes", c.bypass.bypass_split_probes},
+            {"bypass.bypass_stale_probes", c.bypass.bypass_stale_probes},
             {"bypass.bypass_sweep_probes", c.bypass.bypass_sweep_probes},
             {"bypass.bypass_unseen_releases", c.bypass.bypass_unseen_releases},
-            {"bypass.bypass_table_evictions", c.bypass.bypass_table_evictions}};
+            {"bypass.bypass_table_evictions", c.bypass.bypass_table_evictions},
+            {"dual_variant.line_entry_merges", c.dual_variant.line_entry_merges},
+            {"dual_variant.unmerged_single_sharer_victims", c.dual_variant.unmerged_single_sharer_victims},
+            {"dual_variant.merged_line_upgrades", c.dual_variant.merged_line_upgrades},
+            {"dual_variant.pool_peak_entries_live", c.dual_variant.pool_peak_entries_live},
+            {"dual_variant.region_entries_evicted_by_splits", c.dual_variant.region_entries_evicted_by_splits},
+            {"dual_variant.line_entries_evicted_by_region_allocations",
+             c.dual_variant.line_entries_evicted_by_region_allocations}};
 }
 
 // The reference header: 5-bit opcode, 32-bit ID, source and destination of
@@ -149,12 +159,16 @@ std::vector<std::pair<std::string, std::uint64_t>> model_only_counter_values(con
 // bits before rounding.
 Metrics::Metrics(const Config& config)
     : mode_(config.mode),
+      sectored_(sectored_region(config)),
+      pool_(dual_pool(config)),
       read_grant_(config.read_grant),
       header_bytes_((5 + 32 + 2 * ceil_log2(config.agent_count + std::uint64_t{2}) + 32 + 1 + 7) / 8),
       sweep_header_bytes_((5 + 32 + 2 * ceil_log2(config.agent_count + std::uint64_t{2}) + 32 + 1 +
                            config.region_lines + 7) / 8),
       line_bytes_(config.line_bytes),
-      line_changes_(config.agent_count) {}
+      region_lines_(config.region_lines),
+      line_changes_(config.agent_count),
+      stale_owner_lines_(config.agent_count) {}
 
 void Metrics::reset() {
     counters_ = Counters{};
@@ -163,6 +177,7 @@ void Metrics::reset() {
     line_entries_live_ = 0;
     region_entries_live_ = 0;
     for (auto& changes : line_changes_) changes.clear();
+    for (auto& lines : stale_owner_lines_) lines.clear();
 }
 
 const Counters& Metrics::counters() const { return counters_; }
@@ -220,12 +235,13 @@ void Metrics::count_miss(const Event& e) {
 // every read gets S. With exclusive, a reader that finds no other agent
 // registered gets M, so S means another agent was registered: in the line
 // entry, as the owner of a present line that a dual split moves to a line
-// entry, or in the region entry. A region entry does not record lines, so the
-// other agents' caches tell whether one holds this line.
+// entry, or in the region entry. A coarse region entry does not record lines,
+// so the other agents' caches tell whether one holds this line; a sectored
+// entry's found_entry is the line's own bits, read as a line entry's.
 Metrics::LineChange Metrics::shared_fill(const Event& e) const {
     if (read_grant_ == ReadGrant::Shared) return LineChange::FilledSharedGrant;
     const auto others = e.found_entry ? e.found_entry->mask & ~(std::uint32_t{1} << e.agent) : 0;
-    if (mode_ == Mode::Region && others != 0) {
+    if (mode_ == Mode::Region && !sectored_ && others != 0) {
         for (std::uint32_t agent = 0; agent < line_changes_.size(); ++agent)
             if (((others >> agent) & 1) && holds(agent, e.line)) return LineChange::FilledSharerPresent;
         return LineChange::FilledRegionSharer;
@@ -241,10 +257,11 @@ Metrics::LineChange Metrics::shared_fill(const Event& e) const {
 // The requester's registration already allows the access and the lookup would
 // change no directory state, so a region permission buffer at the cache could
 // have skipped it. A dual owner's miss on a line whose presence bit is clear
-// sets the bit, which a later split uses, so it is not eligible. Line mode has
-// no region permission and software mode no lookups.
+// sets the bit, which a later split uses, so it is not eligible. Line mode and
+// sectored entries have no region permission, and software mode no lookups.
 bool Metrics::bypass_eligible(const Event& e) const {
     const auto requester = std::uint32_t{1} << e.agent;
+    if (sectored_) return false;
     if (mode_ == Mode::Region) {
         if (!e.found_entry) return false;
         const auto& entry = *e.found_entry;
@@ -257,7 +274,8 @@ bool Metrics::bypass_eligible(const Event& e) const {
 
 // A dual demand that takes the "Region entry owned by a" row, whatever the
 // target's presence bit says: what an owner bypass with conservative presence
-// could skip. An Upgrade always finds a line entry, so it never counts.
+// could skip. An Upgrade finds a line entry, so it counts only after a lazy
+// merge moved its S copy under a presence bit.
 bool Metrics::owner_region(const Event& e) const {
     return mode_ == Mode::Dual && !e.found_entry && e.found_region_owner == e.agent;
 }
@@ -265,6 +283,9 @@ bool Metrics::owner_region(const Event& e) const {
 void Metrics::observe(const StepResult& result) {
     auto& c = counters_;
     auto& bypass = model_only_.bypass;
+    auto& variant = model_only_.dual_variant;
+    // A hardware step's first event is its cache outcome.
+    const bool permission_miss = !result.events.empty() && result.events.front().kind == EventKind::PermissionMiss;
     switch (result.op) {
     case Op::Read: ++c.read_ops; break;
     case Op::Write: ++c.write_ops; break;
@@ -290,6 +311,10 @@ void Metrics::observe(const StepResult& result) {
             ++c.directory_demand_lookups;
             if (bypass_eligible(e)) ++model_only_.bypass_eligible_lookups;
             if (owner_region(e)) ++model_only_.owner_region_lookups;
+            // Only a lazy merge leaves an S copy under its owner's presence bit.
+            if (e.kind != EventKind::GetS && permission_miss && owner_region(e)) ++variant.merged_line_upgrades;
+            // The requester's own demand makes its registration real.
+            stale_owner_lines_.at(e.agent).erase(e.line);
             // A GetM or Upgrade always installs M. A GetS installs S unless a
             // GrantM follows; a forwarded GetS gets S in FwdData.
             line_changes_.at(e.agent)[e.line] = e.kind == EventKind::GetS ? shared_fill(e) : LineChange::FilledM;
@@ -332,19 +357,62 @@ void Metrics::observe(const StepResult& result) {
         case EventKind::DirectoryEvict:
             ++(e.table == DirectoryTable::Line ? c.line_directory_evictions
                                                : c.region_directory_evictions);
+            // The victim takes the allocation's cause; only the pool lets a
+            // dual allocation evict the other entry type.
+            if (mode_ == Mode::Dual && e.table == DirectoryTable::Region && e.cause == Cause::SplitReplacement)
+                ++variant.region_entries_evicted_by_splits;
+            if (mode_ == Mode::Dual && e.table == DirectoryTable::Line && e.cause == Cause::DirectoryReplacement)
+                ++variant.line_entries_evicted_by_region_allocations;
             [[fallthrough]];
         case EventKind::DirectoryFree: {
             auto& live = e.table == DirectoryTable::Line ? line_entries_live_ : region_entries_live_;
             if (live == 0) throw ModelError("metrics: freeing an empty directory");
             --live;
+            // A merged stale registration is a presence bit, so it ends with
+            // its dual region entry.
+            if (mode_ == Mode::Dual && e.table == DirectoryTable::Region)
+                for (auto& lines : stale_owner_lines_)
+                    for (auto mark = lines.begin(); mark != lines.end();) {
+                        const bool in_region = mark->first - e.line < region_lines_ * line_bytes_;
+                        mark = mark->second && in_region ? lines.erase(mark) : std::next(mark);
+                    }
             break;
         }
-        case EventKind::ProbeI: if (e.sweep) ++bypass.bypass_sweep_probes; break;
+        case EventKind::ProbeS: case EventKind::ProbeI:
+            if (e.sweep) {
+                ++bypass.bypass_sweep_probes;
+            } else if (stale_owner_lines_.at(e.agent).count(e.line)) {
+                ++bypass.bypass_stale_probes;
+                // A ProbeI removes the stale owner from the line entry.
+                if (e.kind == EventKind::ProbeI) stale_owner_lines_.at(e.agent).erase(e.line);
+            }
+            break;
         case EventKind::ProbeDone: if (e.empty_probe) ++v4_.empty_probe_targets; break;
         case EventKind::FwdData: ++v4_.forwarded_lines; break;
         case EventKind::SilentEviction: ++v4_.silent_evictions; break;
         case EventKind::Split: ++c.split_line_allocations; break;
-        case EventKind::PresenceTransfer: ++c.split_owner_transfers; break;
+        case EventKind::PresenceTransfer: {
+            ++c.split_owner_transfers;
+            // The split moves a merged stale registration back into a line entry.
+            const auto mark = stale_owner_lines_.at(e.agent).find(e.line);
+            if (mark != stale_owner_lines_.at(e.agent).end()) mark->second = false;
+            break;
+        }
+        case EventKind::LineMerge: {
+            ++variant.line_entry_merges;
+            // The owner stays registered, now by the presence bit.
+            const auto mark = stale_owner_lines_.at(e.agent).find(e.line);
+            if (mark != stale_owner_lines_.at(e.agent).end()) mark->second = true;
+            break;
+        }
+        case EventKind::UnmergedVictim: ++variant.unmerged_single_sharer_victims; break;
+        case EventKind::CommitAck:
+            // Published entries: a split's freed region entry and its new line
+            // entry never count together.
+            if (pool_)
+                variant.pool_peak_entries_live =
+                    std::max(variant.pool_peak_entries_live, line_entries_live_ + region_entries_live_);
+            break;
         case EventKind::BypassFill:
             // A bypass fill is the line's latest change, like a grant install.
             ++bypass.bypassed_misses;
@@ -356,7 +424,13 @@ void Metrics::observe(const StepResult& result) {
             ++(e.cause == Cause::Coherence ? bypass.bypass_revocations.split
                                            : bypass.bypass_revocations.region_replacement);
             break;
-        case EventKind::BypassSplitProbe: ++bypass.bypass_split_probes; break;
+        case EventKind::BypassSplitProbe:
+            ++bypass.bypass_stale_probes;
+            // A GetS split leaves the owner in the line entry; if it held
+            // nothing, the bypass alone keeps it there (at Commit, after the
+            // probe).
+            if (result.op == Op::Read && !holds(e.agent, e.line)) stale_owner_lines_.at(e.agent)[e.line] = false;
+            break;
         case EventKind::BypassUnseenRelease: ++bypass.bypass_unseen_releases; break;
         case EventKind::BypassTableEvict: ++bypass.bypass_table_evictions; break;
         default: break;

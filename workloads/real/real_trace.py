@@ -2,15 +2,18 @@
 """Trace a real program under Valgrind Lackey and convert it to trace v1.
 
 usage: real_trace.py --program NAME --config RUN.yml --seed N --out-dir DIR
-                     [--scalesim] [--cc CC] [--valgrind VALGRIND] -- PROGRAM_ARGS...
+                     [--scalesim] [--inputs DIR] [--cc CC] [--valgrind VALGRIND]
+                     -- PROGRAM_ARGS...
 
 Compiles workloads/real/NAME.c, runs it under `valgrind --tool=lackey
 --trace-mem=yes` with the log on a pipe (it is never stored), converts the log
 as it streams, and writes `trace`, `manifest.json` (`synthetic: false`), the
 binary `program` and its output `program.out` into DIR. With --scalesim, each
-accelerator phase is SCALE-Sim's DRAM traffic for the program's GEMM instead of
-the CPU running the kernel (scalesim_kernel.py). README.md gives the marker,
-placement, HANDOFF and SCALE-Sim rules. The converted trace goes through
+accelerator phase is SCALE-Sim's DRAM traffic for the program's GEMMs instead
+of the CPU running the kernel (scalesim_kernel.py). A program built on
+downloaded files (llama_decode) takes them from --inputs, checked against
+pinned hashes. README.md gives the marker, placement, HANDOFF, SCALE-Sim and
+input rules. The converted trace goes through
 dgtrace.TraceBuilder, which writes it as it is built and enforces the
 generators' handoff rules; the C++ parser stays the only trace reader. Exit 0
 on success (prints DIR), 1 on failure, with no file in DIR written.
@@ -30,7 +33,9 @@ import sys
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 GENERATORS = ROOT / "workloads" / "generators"
-sys.path.insert(0, str(GENERATORS))
+# Explicit, since `python -I` (used for programs with downloaded inputs) leaves
+# the script's own directory off the path.
+sys.path[:0] = [str(HERE), str(GENERATORS)]
 
 import generate  # noqa: E402
 from dgtrace import GenerationError, TraceBuilder, rng_stream  # noqa: E402
@@ -42,16 +47,43 @@ PAGE_BYTES = 4096
 # The trace format's seq limit; TraceBuilder writes records as it builds them.
 MAX_RECORDS = 1 << 32
 CFLAGS = ("-O2", "-g")
-DESCRIPTIONS = {
-    "gemm_pipeline": "CPU writes A and B, the kernel (run on the CPU, labeled accelerator) "
-                     "computes C = A x B, the CPU reduces C; repeated per batch",
-}
-# For --scalesim: the GEMM (M, N, K) that each accelerator phase runs, from the
-# program's arguments, and the description.
-SCALESIM_PROGRAMS = {
-    "gemm_pipeline": (lambda args: (int(args[0]),) * 3,
-                      "CPU writes A and B, SCALE-Sim's systolic array computes C = A x B (its "
-                      "DRAM traffic stands in for the kernel), the CPU reduces C; repeated per batch"),
+
+
+def gemm_pipeline_gemm(args):
+    """gemm_pipeline N: C = A x B, all N x N row-major."""
+    n = int(args[0])
+    return scalesim_kernel.Gemm(n, n, n, *(scalesim_kernel.row_major(name, n) for name in "ABC"))
+
+
+# Per program: its descriptions without and with --scalesim; for a program that
+# prints no GEMM markers, the GEMM every accelerator phase runs, from its
+# arguments; the downloaded files it is built from (README.md, Pinned inputs),
+# by SHA-256; and the libraries it links.
+PROGRAMS = {
+    "gemm_pipeline": {
+        "description": "CPU writes A and B, the kernel (run on the CPU, labeled accelerator) "
+                       "computes C = A x B, the CPU reduces C; repeated per batch",
+        "scalesim_description": "CPU writes A and B, SCALE-Sim's systolic array computes C = A x B "
+                                "(its DRAM traffic stands in for the kernel), the CPU reduces C; "
+                                "repeated per batch",
+        "gemm": gemm_pipeline_gemm,
+    },
+    "llama_decode": {
+        "description": "LLM token decode with llama2.c and stories260K: the CPU runs the embedding "
+                       "lookup, RMSnorm, RoPE, softmax, SwiGLU and sampling; the matrix "
+                       "multiplies and attention run on the CPU too, labeled accelerator; "
+                       "per token",
+        "scalesim_description": "LLM token decode with llama2.c and stories260K: the CPU runs the "
+                                "embedding lookup, RMSnorm, RoPE, softmax, SwiGLU and sampling; "
+                                "SCALE-Sim's DRAM traffic for each matrix multiply and attention "
+                                "GEMM stands in for the accelerator; per token",
+        "inputs": {
+            "run.c": "9c4f2d5c6ae01b71726d1cc37530d71e60bff0ec7cc012565f16a43c1ca658bd",
+            "stories260K.bin": "b0a507e7ad0f626624f17112325e66691f9076d622e1d3274d103d00299f2696",
+            "tok512.bin": "037cb335abb25d1fa9e8ecae30ed2a3a8ace9302862ebcdc05d51a6bbb10c312",
+        },
+        "libs": ("-lm",),
+    },
 }
 
 
@@ -77,14 +109,19 @@ def pieces(addr, size):
 class Converter:
     """Turns Lackey log lines into TraceBuilder records, one line at a time.
 
-    With `kernel`, a list of (op, buffer name, byte offset), each accelerator
-    phase is those records instead of the accesses Lackey logs in it.
+    With `accelerator` (a scalesim_kernel.Accelerator), each accelerator phase
+    is SCALE-Sim's records for its GEMMs instead of the accesses Lackey logs in
+    it. The GEMMs are the phase's GEMM markers, or `phase_gemm` at the start of
+    every accelerator phase for a program that prints none.
     """
 
-    def __init__(self, builder, kernel=None):
+    def __init__(self, builder, accelerator=None, phase_gemm=None):
         self.b = builder
-        self.kernel = kernel
+        self.accelerator = accelerator
+        self.phase_gemm = phase_gemm
         self.buffers = []        # in table order
+        self.named = {}          # name -> buffer
+        self.base_of = {}        # name -> model address, set by place()
         self.by_start = []       # sorted by real address
         self.starts = []
         self.agent = None        # running agent; None before the first PHASE
@@ -93,10 +130,15 @@ class Converter:
         self.windows = []
         self.open_window = None
         self.ended = False
+        # The running accelerator phase's latest GEMM, and the lines Lackey has
+        # seen the kernel read and write since it began, for check_kernel().
+        self.kernel_gemm = None
+        self.kernel_read, self.kernel_written = set(), set()
+        self.lines_of_gemm = {}  # Gemm -> (all lines, written lines)
         self.stats = {"instruction_fetches": 0, "accesses_in_buffers": 0,
                       "accesses_outside_buffers": 0, "accesses_after_end": 0,
                       "split_accesses": 0}
-        if kernel is not None:
+        if accelerator is not None:
             self.stats["accelerator_accesses_replaced"] = 0
 
     def line(self, text):
@@ -121,6 +163,8 @@ class Converter:
             self.declare(*args)
         elif command == "PHASE" and len(args) == 1:
             self.phase(self.agent_number(args[0]))
+        elif command == "GEMM" and len(args) == 15:
+            self.gemm_marker(args)
         elif command == "WINDOW" and len(args) == 2 and args[0] in ("BEGIN", "END"):
             self.window(*args)
         elif command == "END" and not args:
@@ -136,12 +180,13 @@ class Converter:
     def declare(self, name, address, size, owner):
         if self.agent is not None:
             raise GenerationError(f"buffer {name} declared after the first PHASE")
-        if any(buf.name == name for buf in self.buffers):
+        if name in self.named:
             raise GenerationError(f"duplicate buffer {name}")
         if not size.isdigit() or int(size) == 0:
             raise GenerationError(f"buffer {name} size {size} is not a positive integer")
         owner = None if owner == "shared" else self.agent_number(owner)
-        self.buffers.append(Buffer(name, int(address, 16), int(size), owner))
+        self.named[name] = Buffer(name, int(address, 16), int(size), owner)
+        self.buffers.append(self.named[name])
         self.by_start = sorted(self.buffers, key=lambda buf: buf.start)
         self.starts = [buf.start for buf in self.by_start]
 
@@ -164,6 +209,7 @@ class Converter:
                 raise GenerationError(f"buffer {buf.name} ({buf.size} B at model address "
                                       f"0x{buf.base:x}) does not fit memory_bytes "
                                       f"{self.b.memory_bytes}; use a larger configuration")
+            self.base_of[buf.name] = buf.base
             previous = buf
 
     def access(self, kind, addr, size):
@@ -171,10 +217,11 @@ class Converter:
             # Teardown, such as free() reusing a buffer for its own lists.
             self.stats["accesses_after_end"] += 1
             return
-        if self.kernel is not None and self.agent in self.b.accels:
-            # The kernel the CPU runs here; SCALE-Sim's records stand in for it.
+        # In an accelerator phase with SCALE-Sim, this is the kernel the CPU runs;
+        # SCALE-Sim's records stand in for it, and check_kernel() uses its lines.
+        replaced = self.accelerator is not None and self.agent in self.b.accels
+        if replaced:
             self.stats["accelerator_accesses_replaced"] += 1
-            return
         i = bisect.bisect_right(self.starts, addr) - 1
         buf = self.by_start[i] if i >= 0 and addr < self.by_start[i].end else None
         if buf is None:
@@ -182,7 +229,8 @@ class Converter:
             if following is not None and addr + size > following.start:
                 raise GenerationError(f"access 0x{addr:x} size {size} straddles the start "
                                       f"of buffer {following.name}")
-            self.stats["accesses_outside_buffers"] += 1
+            if not replaced:
+                self.stats["accesses_outside_buffers"] += 1
             return
         if addr + size > buf.end:
             raise GenerationError(f"access 0x{addr:x} size {size} straddles the end of "
@@ -192,6 +240,15 @@ class Converter:
         if buf.owner is not None and buf.owner != self.agent:
             raise GenerationError(f"agent {self.agent} accesses buffer {buf.name}, "
                                   f"private to agent {buf.owner}")
+        if self.agent in self.b.accels:
+            model = buf.base + addr - buf.start
+            lines = range(model - model % self.b.line_bytes, model + size, self.b.line_bytes)
+            if kind in "LM":
+                self.kernel_read.update(lines)
+            if kind in "SM":
+                self.kernel_written.update(lines)
+        if replaced:
+            return
         self.stats["accesses_in_buffers"] += 1
         parts = list(pieces(buf.base + addr - buf.start, size))
         if len(parts) > 1:
@@ -204,29 +261,88 @@ class Converter:
         if kind in "SM" and buf.owner is None:
             self.written.add(buf.name)
 
-    def emit_kernel(self):
-        """SCALE-Sim's records for the accelerator phase just begun."""
-        named = {buf.name: buf for buf in self.buffers}
-        size = scalesim_kernel.ELEMENT_BYTES
-        for op, name, offset in self.kernel:
-            buf = named.get(name)
+    def gemm_marker(self, args):
+        """DGC GEMM M N K, then buffer, offset, row stride and column stride for each
+        of A, B and C (README.md, GEMM markers)."""
+        if self.agent not in self.b.accels:
+            raise GenerationError("GEMM outside an accelerator phase")
+        m, n, k = (int(arg) for arg in args[:3])
+        a, b, c = (scalesim_kernel.Operand(name, int(offset), int(row_stride), int(col_stride))
+                   for name, offset, row_stride, col_stride in (args[3:7], args[7:11], args[11:]))
+        self.gemm(scalesim_kernel.Gemm(m, n, k, a, b, c))
+
+    def gemm(self, gemm):
+        """A GEMM of the running accelerator phase: check the previous one, check
+        that each operand lies inside its buffer and, with SCALE-Sim, add its
+        records."""
+        self.check_kernel()
+        scalesim_kernel.check_shape(gemm.m, gemm.n, gemm.k)
+        for operand, rows, columns, _ in scalesim_kernel.operands(gemm):
+            buf = self.named.get(operand.buffer)
             if buf is None:
-                raise GenerationError(f"SCALE-Sim's stream needs buffer {name}, which the "
+                raise GenerationError(f"a GEMM operand names buffer {operand.buffer}, which the "
                                       "program does not declare")
-            if offset + size > buf.size:
-                raise GenerationError(f"SCALE-Sim's GEMM does not fit buffer {name} "
-                                      f"({buf.size} B)")
             if buf.owner is not None and buf.owner != self.agent:
-                raise GenerationError(f"agent {self.agent} accesses buffer {name}, "
+                raise GenerationError(f"agent {self.agent} accesses buffer {buf.name}, "
                                       f"private to agent {buf.owner}")
+            if operand.offset < 0 or min(operand.row_stride, operand.col_stride) < 1:
+                raise GenerationError(f"GEMM operand in buffer {buf.name} needs offset >= 0 "
+                                      "and strides >= 1")
+            last = (operand.offset + (rows - 1) * operand.row_stride
+                    + (columns - 1) * operand.col_stride)
+            if (last + 1) * scalesim_kernel.ELEMENT_BYTES > buf.size:
+                raise GenerationError(f"GEMM does not fit buffer {buf.name} ({buf.size} B)")
+        self.kernel_gemm = gemm
+        if self.accelerator is None:
+            return
+        size = scalesim_kernel.ELEMENT_BYTES
+        for op, name, offset in self.accelerator.records(gemm, self.base_of):
             if op == "READ":
-                self.b.read(self.agent, buf.base + offset, size)
+                self.b.read(self.agent, self.base_of[name] + offset, size)
             else:
-                self.b.write(self.agent, buf.base + offset, size)
-                if buf.owner is None:
+                self.b.write(self.agent, self.base_of[name] + offset, size)
+                if self.named[name].owner is None:
                     self.written.add(name)
 
+    def gemm_lines(self, gemm):
+        """The lines a GEMM's operands lie in, and those of C alone."""
+        if gemm not in self.lines_of_gemm:
+            every, written = set(), set()
+            for operand, rows, columns, op in scalesim_kernel.operands(gemm):
+                base = self.base_of[operand.buffer]
+                lines = {address - address % self.b.line_bytes for address in
+                         (base + offset for offset in
+                          scalesim_kernel.byte_offsets(operand, rows, columns))}
+                every |= lines
+                if op == "WRITE":
+                    written |= lines
+            self.lines_of_gemm[gemm] = (every, written)
+        return self.lines_of_gemm[gemm]
+
+    def check_kernel(self):
+        """At the next GEMM and at the end of an accelerator phase: the latest
+        GEMM's operands must lie in exactly the lines the CPU's kernel touched
+        since it began, and C in the lines it wrote (README.md, GEMM markers)."""
+        touched = self.kernel_read | self.kernel_written
+        if self.kernel_gemm is not None:
+            every, written = self.gemm_lines(self.kernel_gemm)
+            for what, kernel, expected in (("writes", self.kernel_written, written),
+                                           ("touches", touched, every)):
+                if kernel != expected:
+                    m, n, k, *operands = self.kernel_gemm
+                    raise GenerationError(
+                        f"GEMM {m} x {n} x {k} on {', '.join(o.buffer for o in operands)}: the "
+                        f"kernel {what} {len(kernel)} lines, the GEMM {len(expected)} (they "
+                        f"differ first at line 0x{min(kernel ^ expected):x})")
+        elif self.accelerator is not None and touched:
+            raise GenerationError(f"the accelerator phase from seq {self.phases[-1]['first_seq']} "
+                                  "touches buffers before or without a GEMM for SCALE-Sim")
+        self.kernel_gemm = None
+        self.kernel_read, self.kernel_written = set(), set()
+
     def close_phase(self):
+        if self.agent in self.b.accels:
+            self.check_kernel()
         self.phases[-1]["end_seq"] = self.b.next_seq
 
     def phase(self, agent):
@@ -246,8 +362,8 @@ class Converter:
             self.close_phase()
         self.agent = agent
         self.phases.append({"agent": agent, "first_seq": self.b.next_seq})
-        if self.kernel is not None and agent in self.b.accels:
-            self.emit_kernel()
+        if self.phase_gemm is not None and agent in self.b.accels:
+            self.gemm(self.phase_gemm)
 
     def window(self, edge, name):
         if edge == "BEGIN":
@@ -286,17 +402,18 @@ class Converter:
         }
 
 
-def convert(log, line_bytes, memory_bytes, agent_count, cpu_agents, seed, out=None, kernel=None):
+def convert(log, line_bytes, memory_bytes, agent_count, cpu_agents, seed, out=None,
+            accelerator=None, phase_gemm=None):
     """Convert Lackey log lines; return (TraceBuilder, details for the manifest).
 
-    `out` and `kernel` go to TraceBuilder and Converter: without `out` the
-    builder keeps the records for render().
+    `out` goes to TraceBuilder, `accelerator` and `phase_gemm` to Converter:
+    without `out` the builder keeps the records for render().
     """
     if line_bytes > PAGE_BYTES:
         raise GenerationError(f"line_bytes above {PAGE_BYTES} is not supported")
     builder = TraceBuilder(line_bytes, memory_bytes, MAX_RECORDS, rng_stream(seed, 0),
                            agent_count, cpu_agents, out)
-    converter = Converter(builder, kernel)
+    converter = Converter(builder, accelerator, phase_gemm)
     number = 0
     try:
         for number, text in enumerate(log, 1):
@@ -369,6 +486,29 @@ def trace_program(binary, program_args, valgrind, output, convert_log):
     return argv, result
 
 
+def check_inputs(program, pinned, directory):
+    """Check the program's downloaded files in `directory` against their pinned
+    SHA-256 (README.md, Pinned inputs); return their hashes and sizes."""
+    if directory is None:
+        if pinned:
+            raise GenerationError(f"{program} needs --inputs, a directory with {', '.join(pinned)}")
+        return {}
+    if not pinned:
+        raise GenerationError(f"{program} takes no --inputs")
+    details = {}
+    for name, digest in pinned.items():
+        path = Path(directory) / name
+        try:
+            data = path.read_bytes()
+        except OSError as error:
+            raise GenerationError(f"input {path}: {error.strerror}") from error
+        if sha256(data) != digest:
+            raise GenerationError(f"input {path} has SHA-256 {sha256(data)}, not the pinned "
+                                  f"{digest}")
+        details[name] = {"sha256": digest, "bytes": len(data)}
+    return details
+
+
 def write_atomic(path, data):
     temporary = path.with_name(f".{path.name}.tmp")
     temporary.write_bytes(data)
@@ -385,12 +525,13 @@ def file_sha256(path):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--program", required=True, choices=sorted(DESCRIPTIONS))
+    parser.add_argument("--program", required=True, choices=sorted(PROGRAMS))
     parser.add_argument("--config", required=True)
     parser.add_argument("--seed", required=True, type=int)
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--scalesim", action="store_true",
                         help="accelerator phases from SCALE-Sim instead of the CPU's kernel")
+    parser.add_argument("--inputs", help="directory with the program's pinned downloaded files")
     parser.add_argument("--cc", default="cc")
     parser.add_argument("--valgrind", default="valgrind")
     parser.add_argument("program_args", nargs="*")
@@ -407,25 +548,29 @@ def main(argv=None):
         geometry = generate.geometry(config)
         agents = generate.agents_of(config)
         region_lines = generate.region_lines_of(config)
+        spec = PROGRAMS[args.program]
+        inputs = check_inputs(args.program, spec.get("inputs", {}), args.inputs)
+        include = [] if args.inputs is None else ["-I", str(Path(args.inputs).resolve())]
         out.mkdir(parents=True, exist_ok=True)
-        kernel = accelerator_model = None
-        pattern, description = args.program, DESCRIPTIONS[args.program]
+        accelerator = phase_gemm = None
+        pattern, description = args.program, spec["description"]
         comment = (f"Real program {args.program} traced with Valgrind Lackey; its accelerator "
                    "phases are the CPU running the kernel.")
         if args.scalesim:
-            if args.program not in SCALESIM_PROGRAMS:
-                raise GenerationError(f"--scalesim does not know {args.program}'s GEMM")
-            gemm_of, description = SCALESIM_PROGRAMS[args.program]
-            try:
-                m, n, k = gemm_of(args.program_args)
-            except (IndexError, ValueError) as error:
-                raise GenerationError(f"--scalesim reads {args.program}'s GEMM size from its "
-                                      "first argument") from error
-            kernel, accelerator_model = scalesim_kernel.run(m, n, k, geometry["line_bytes"], out)
-            pattern = f"{args.program}_scalesim"
+            if "gemm" in spec:
+                try:
+                    phase_gemm = spec["gemm"](args.program_args)
+                except (IndexError, ValueError) as error:
+                    raise GenerationError(f"--scalesim reads {args.program}'s GEMM size from its "
+                                          "first argument") from error
+                scalesim_kernel.check_shape(phase_gemm.m, phase_gemm.n, phase_gemm.k)
+            accelerator = scalesim_kernel.Accelerator(geometry["line_bytes"], out)
+            pattern, description = f"{args.program}_scalesim", spec["scalesim_description"]
             comment = (f"Real program {args.program}: CPU phases traced with Valgrind Lackey, "
                        "accelerator phases SCALE-Sim's DRAM traffic for its GEMM.")
-        compile_argv = [args.cc, *CFLAGS, "-o", str(binary), str(source)]
+        compile_flags = [*CFLAGS, *include]
+        compile_argv = [args.cc, *compile_flags, "-o", str(binary), str(source),
+                        *spec.get("libs", ())]
         compiled = subprocess.run(compile_argv, capture_output=True, text=True)
         if compiled.returncode != 0:
             raise GenerationError(f"compile failed:\n{compiled.stderr}")
@@ -438,7 +583,7 @@ def main(argv=None):
             tracer_argv, (builder, details) = trace_program(
                 binary, args.program_args, args.valgrind, output,
                 lambda log: convert(log, geometry["line_bytes"], geometry["memory_bytes"],
-                                    *agents, args.seed, trace_file, kernel))
+                                    *agents, args.seed, trace_file, accelerator, phase_gemm))
         now = datetime.datetime.now(datetime.timezone.utc)
         manifest = {
             "schema_version": 1,
@@ -459,10 +604,11 @@ def main(argv=None):
                 "source": str(source.relative_to(ROOT)),
                 "source_sha256": sha256(source.read_bytes()),
                 "binary_sha256": sha256(binary.read_bytes()),
-                "compile_argv": [args.cc, *CFLAGS],
+                "compile_argv": [args.cc, *compile_flags, *spec.get("libs", ())],
                 "compiler": command_version([args.cc, "--version"]),
                 "argv": [args.program, *args.program_args],
                 "output_sha256": sha256(program_out.read_bytes()),
+                **({"inputs": inputs} if inputs else {}),
             },
             "tracer": {"tool": "valgrind --tool=lackey --trace-mem=yes",
                        "version": command_version([args.valgrind, "--version"]),
@@ -477,8 +623,8 @@ def main(argv=None):
             "argv": [sys.argv[0], *(argv if argv is not None else sys.argv[1:])],
             "utc_time": now.isoformat(timespec="seconds"),
         }
-        if accelerator_model is not None:
-            manifest["accelerator_model"] = accelerator_model
+        if accelerator is not None:
+            manifest["accelerator_model"] = accelerator.details()
         os.replace(binary, out / "program")
         os.replace(program_out, out / "program.out")
         os.replace(trace, out / "trace")

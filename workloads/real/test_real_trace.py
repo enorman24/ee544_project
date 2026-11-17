@@ -43,10 +43,11 @@ VALGRIND = shutil.which("valgrind")
 SCALESIM = importlib.util.find_spec("scalesim") is not None
 
 
-def convert(*lines, agents=(2, 1), memory=MEMORY, kernel=None):
+def convert(*lines, agents=(2, 1), memory=MEMORY, accelerator=None, phase_gemm=None):
     """Convert Lackey log lines; marker lines are written without the **pid** prefix."""
     log = [f"**1** {text}\n" if text.startswith("DGC") else f"{text}\n" for text in lines]
-    return real_trace.convert(log, LINE, memory, *agents, 0, kernel=kernel)
+    return real_trace.convert(log, LINE, memory, *agents, 0, accelerator=accelerator,
+                              phase_gemm=phase_gemm)
 
 
 def records(builder):
@@ -203,26 +204,47 @@ GOLDEN_SCALESIM = {
 }
 
 
+Gemm, Operand, row_major = scalesim_kernel.Gemm, scalesim_kernel.Operand, scalesim_kernel.row_major
+
+
+def square_gemm(n, a="A", b="B", c="C"):
+    return Gemm(n, n, n, row_major(a, n), row_major(b, n), row_major(c, n))
+
+
 class ScalesimStreamTest(unittest.TestCase):
     def test_golden_snippet_becomes_known_accesses(self):
-        accesses, statistics = scalesim_kernel.line_accesses(GOLDEN_SCALESIM, 2, 2, 2, 8)
+        rows, statistics = scalesim_kernel.parse(GOLDEN_SCALESIM, 2, 2, 2)
+        accesses = scalesim_kernel.line_accesses(rows, square_gemm(2), 8, dict.fromkeys("ABC", 0))
         # Merged by cycle, ifmap before filter within one. Filter element 1 is
         # B[1][0] (byte 8) and element 2 is B[0][1] (byte 4), since SCALE-Sim's
         # filter is column-major; A's elements 0 and 1 share line 0, so one READ.
         self.assertEqual(accesses, [("READ", "A", 0), ("READ", "A", 8), ("READ", "B", 8),
                                     ("READ", "B", 4), ("READ", "A", 12), ("READ", "B", 0),
                                     ("READ", "B", 12), ("WRITE", "C", 0), ("WRITE", "C", 8)])
-        self.assertEqual(statistics, {
-            "ifmap": {"buffer": "A", "elements": 4, "padding_dropped": 2, "records": 3},
-            "filter": {"buffer": "B", "elements": 4, "padding_dropped": 1, "records": 4},
-            "ofmap": {"buffer": "C", "elements": 4, "padding_dropped": 0, "records": 2}})
+        self.assertEqual(statistics, {"ifmap": {"elements": 4, "padding_dropped": 2},
+                                      "filter": {"elements": 4, "padding_dropped": 1},
+                                      "ofmap": {"elements": 4, "padding_dropped": 0}})
 
-    def test_element_offsets_for_a_non_square_gemm(self):
-        # N = 3, K = 2: filter element n*K + k is B[k][n], at (k*N + n) * 4.
-        self.assertEqual([scalesim_kernel.element_offset("filter", i, 3, 2) for i in range(6)],
+    def test_lines_are_model_address_lines(self):
+        # With A at model address 4, the first row's elements 0, 1 and 2
+        # (addresses 4, 8 and 12) are in two 8-byte lines, not one and a half.
+        rows, _ = scalesim_kernel.parse(GOLDEN_SCALESIM, 2, 2, 2)
+        accesses = scalesim_kernel.line_accesses(rows, square_gemm(2), 8, {"A": 4, "B": 0, "C": 0})
+        self.assertEqual(accesses[:3], [("READ", "A", 0), ("READ", "A", 4), ("READ", "B", 8)])
+
+    def test_element_offsets(self):
+        # N = 3, K = 2, row-major: filter element n*K + k is B[k][n], at (k*N + n) * 4.
+        gemm = Gemm(1, 3, 2, row_major("A", 2), row_major("B", 3), row_major("C", 3))
+        self.assertEqual([scalesim_kernel.element_offset("filter", i, gemm) for i in range(6)],
                          [0, 12, 4, 16, 8, 20])
-        self.assertEqual([scalesim_kernel.element_offset(s, 5, 3, 2) for s in ("ifmap", "ofmap")],
+        gemm = gemm._replace(m=3)
+        self.assertEqual([scalesim_kernel.element_offset(s, 5, gemm) for s in ("ifmap", "ofmap")],
                          [20, 20])
+        # A matrix-vector product's weights W (N x K, row-major) are B = W^T, at
+        # row stride 1 and column stride K: filter element i is W's element i.
+        gemm = gemm._replace(b=Operand("W", 10, 1, 2))
+        self.assertEqual([scalesim_kernel.element_offset("filter", i, gemm) for i in range(6)],
+                         [4 * (10 + i) for i in range(6)])
 
     def test_stream_errors(self):
         for stream, text, message in (
@@ -232,20 +254,34 @@ class ScalesimStreamTest(unittest.TestCase):
                 ("ifmap", "0.0,10000000.5\n", "outside the operand"),
                 ("ofmap", "3.0,30000000.0\n2.0,30000001.0\n", "out of order")):
             with self.subTest(message=message), self.assertRaisesRegex(GenerationError, message):
-                scalesim_kernel.line_accesses(GOLDEN_SCALESIM | {stream: text}, 2, 2, 2, 8)
+                scalesim_kernel.parse(GOLDEN_SCALESIM | {stream: text}, 2, 2, 2)
+
+
+class FixedAccelerator:
+    """Stands in for scalesim_kernel.Accelerator: every GEMM gets the same records."""
+
+    def __init__(self, records):
+        self.fixed = records
+        self.gemms = []
+
+    def records(self, gemm, base_of):
+        self.gemms.append(gemm)
+        return self.fixed
 
 
 SPLICE_TABLE = ("DGC BUF A 0x10000 64 shared", "DGC BUF B 0x10040 64 shared",
                 "DGC BUF C 0x10080 64 shared", "DGC BUF own 0x10100 64 0")
+SPLICE_RECORDS = [("READ", "A", 0), ("READ", "B", 4), ("WRITE", "C", 8)]
 
 
 class SpliceTest(unittest.TestCase):
     def test_kernel_replaces_the_accelerator_phase(self):
+        accelerator = FixedAccelerator(SPLICE_RECORDS)
         builder, details = convert(
             *SPLICE_TABLE, "DGC PHASE 0", " S 00010000,4", " S 00010040,4", "DGC PHASE 1",
-            " L 00010000,4", " S 00010080,4", "DGC PHASE 0", " L 00010080,4", "DGC END",
-            kernel=[("READ", "A", 0), ("READ", "B", 4), ("WRITE", "C", 8)])
-        # The accelerator's two Lackey accesses are dropped; SCALE-Sim's records
+            " L 00010000,4", " L 00010040,4", " S 00010080,4", "DGC PHASE 0", " L 00010080,4",
+            "DGC END", accelerator=accelerator, phase_gemm=square_gemm(4))
+        # The accelerator's three Lackey accesses are dropped; SCALE-Sim's records
         # open its phase, and the HANDOFFs close each phase as before: A and B
         # to the accelerator, C (which only SCALE-Sim's stream writes) back.
         self.assertEqual([r[1:5] for r in records(builder)], [
@@ -256,14 +292,109 @@ class SpliceTest(unittest.TestCase):
         self.assertEqual([(p["agent"], p["first_seq"], p["end_seq"], p["handed_over"])
                           for p in details["phases"]],
                          [(0, 0, 4, ["A", "B"]), (1, 4, 8, ["C"]), (0, 8, 9, [])])
-        self.assertEqual(details["filter_statistics"]["accelerator_accesses_replaced"], 2)
+        self.assertEqual(details["filter_statistics"]["accelerator_accesses_replaced"], 3)
+        self.assertEqual(accelerator.gemms, [square_gemm(4)])
 
     def test_kernel_errors(self):
-        for kernel, message in (([("READ", "D", 0)], "does not declare"),
-                                ([("READ", "A", 64)], "does not fit buffer A"),
-                                ([("WRITE", "own", 0)], "private to agent 0")):
+        for gemm, message in ((square_gemm(4, a="D"), "does not declare"),
+                              (square_gemm(5), "does not fit buffer A"),
+                              (square_gemm(4, c="own"), "private to agent 0"),
+                              (square_gemm(4)._replace(b=Operand("B", -1, 4, 1)), "offset >= 0"),
+                              (square_gemm(4)._replace(c=Operand("C", 0, 4, 0)), "strides >= 1")):
             with self.subTest(message=message), self.assertRaisesRegex(GenerationError, message):
-                convert(*SPLICE_TABLE, "DGC PHASE 1", "DGC END", kernel=kernel)
+                convert(*SPLICE_TABLE, "DGC PHASE 1", "DGC END",
+                        accelerator=FixedAccelerator([]), phase_gemm=gemm)
+
+    def test_kernel_lines_must_match_the_gemm(self):
+        # The CPU's kernel never reads B, so the GEMM covers a line it did not touch.
+        with self.assertRaisesRegex(GenerationError, r"^log line 8: GEMM 4 x 4 x 4 on A, B, C: "
+                                                     r"the kernel touches 2 lines, the GEMM 3 "
+                                                     r"\(they differ first at line 0x40\)"):
+            convert(*SPLICE_TABLE, "DGC PHASE 1", " L 00010000,4", " S 00010080,4", "DGC END",
+                    accelerator=FixedAccelerator([]), phase_gemm=square_gemm(4))
+
+
+# q (one line), keys (two 128-byte rows of 32 floats) and att (one line), as in
+# llama_decode's attention: att[t] = q . keys[t][0..3], a 1 x 2 x 4 GEMM whose
+# B[i][t] is keys element t*32 + i.
+ATTENTION_TABLE = ("DGC BUF q 0x10000 64 shared", "DGC BUF keys 0x10040 256 shared",
+                   "DGC BUF att 0x10140 64 shared")
+ATTENTION_GEMM = "DGC GEMM 1 2 4 q 0 4 1 keys 0 1 32 att 0 2 1"
+ATTENTION_KERNEL = (" L 00010000,16", " L 00010040,16", " L 000100c0,16", " S 00010140,8")
+
+
+class GemmMarkerTest(unittest.TestCase):
+    def test_strided_gemm_matches_its_kernel(self):
+        builder, details = convert(*ATTENTION_TABLE, "DGC PHASE 1", ATTENTION_GEMM,
+                                   *ATTENTION_KERNEL, "DGC PHASE 0", "DGC END")
+        # Without SCALE-Sim the kernel's own accesses are the records.
+        self.assertEqual([r[2] for r in records(builder)], ["READ"] * 6 + ["WRITE", "HANDOFF"])
+        self.assertNotIn("accelerator_accesses_replaced", details["filter_statistics"])
+
+    def test_gemm_records_come_at_the_marker(self):
+        accelerator = FixedAccelerator([("READ", "keys", 128), ("WRITE", "att", 4)])
+        builder, _ = convert(*ATTENTION_TABLE, "DGC PHASE 1", ATTENTION_GEMM, *ATTENTION_KERNEL,
+                             "DGC PHASE 0", "DGC END", accelerator=accelerator)
+        self.assertEqual([r[1:5] for r in records(builder)], [
+            ["1", "READ", "0xc0", "4"], ["1", "WRITE", "0x144", "4"],
+            ["1", "HANDOFF", "0x140", "64"]])
+        self.assertEqual(accelerator.gemms, [Gemm(1, 2, 4, Operand("q", 0, 4, 1),
+                                                  Operand("keys", 0, 1, 32),
+                                                  Operand("att", 0, 2, 1))])
+
+    def test_gemm_errors(self):
+        wrong_row = (*ATTENTION_KERNEL[:2], " L 00010080,16", ATTENTION_KERNEL[3])
+        for lines, message, accelerator in (
+                (("DGC PHASE 1", ATTENTION_GEMM, *wrong_row), "differ first at line 0x80", None),
+                (("DGC PHASE 1", "DGC GEMM 1 2 4 q 0 4 1 nope 0 1 32 att 0 2 1"),
+                 "does not declare", None),
+                (("DGC PHASE 0", ATTENTION_GEMM), "outside an accelerator phase", None),
+                (("DGC PHASE 1", "DGC GEMM 1 2 x q 0 4 1 keys 0 1 32 att 0 2 1"),
+                 "invalid literal", None),
+                (("DGC PHASE 1", "DGC GEMM 1 2 4 q 0 4 1 keys 0 1 32 att 0 2"), "malformed", None),
+                (("DGC PHASE 1", "DGC GEMM 1 0 4 q 0 4 1 keys 0 1 32 att 0 2 1"), "needs 1 to",
+                 None),
+                (("DGC PHASE 1", "DGC GEMM 1 2 4 q 0 4 1 keys 0 1 64 att 0 2 1"),
+                 "does not fit buffer keys", None),
+                (("DGC PHASE 1", *ATTENTION_KERNEL), "without a GEMM for SCALE-Sim",
+                 FixedAccelerator([])),
+                (("DGC PHASE 1", ATTENTION_KERNEL[0], ATTENTION_GEMM, *ATTENTION_KERNEL[1:]),
+                 "before or without a GEMM", FixedAccelerator([]))):
+            with self.subTest(message=message), self.assertRaisesRegex(GenerationError, message):
+                convert(*ATTENTION_TABLE, *lines, "DGC PHASE 0", "DGC END", accelerator=accelerator)
+
+    def test_each_gemm_is_checked_against_its_own_accesses(self):
+        # y[0] = x . wa and y[1] = x . wb in one phase. A kernel that reads wb
+        # after the first marker and wa after the second touches the same lines
+        # over the phase, but not after each marker.
+        table = ("DGC BUF x 0x10000 64 shared", "DGC BUF wa 0x10040 64 shared",
+                 "DGC BUF wb 0x10080 64 shared", "DGC BUF y 0x100c0 64 shared")
+        first = "DGC GEMM 1 1 16 x 0 16 1 wa 0 1 1 y 0 1 1"
+        second = "DGC GEMM 1 1 16 x 0 16 1 wb 0 1 1 y 1 1 1"
+        convert(*table, "DGC PHASE 1", first, " L 00010000,8", " L 00010040,8", " S 000100c0,4",
+                second, " L 00010000,8", " L 00010080,8", " S 000100c4,4", "DGC PHASE 0",
+                "DGC END")
+        with self.assertRaisesRegex(GenerationError, r"^log line 10: GEMM 1 x 1 x 16 on x, wa, y: "
+                                                     r".*differ first at line 0x40"):
+            convert(*table, "DGC PHASE 1", first, " L 00010000,8", " L 00010080,8",
+                    " S 000100c0,4", second, " L 00010000,8", " L 00010040,8", " S 000100c4,4",
+                    "DGC PHASE 0", "DGC END")
+
+
+class InputsTest(TempDir):
+    def test_inputs_are_checked_against_their_pins(self):
+        (self.temp / "model.bin").write_bytes(b"weights")
+        pinned = {"model.bin": real_trace.sha256(b"weights")}
+        self.assertEqual(real_trace.check_inputs("p", pinned, self.temp),
+                         {"model.bin": {"sha256": pinned["model.bin"], "bytes": 7}})
+        self.assertEqual(real_trace.check_inputs("p", {}, None), {})
+        for pins, directory, message in (
+                (pinned, None, "p needs --inputs, a directory with model.bin"),
+                ({}, self.temp, "p takes no --inputs"),
+                ({"other.bin": pinned["model.bin"]}, self.temp, "No such file"),
+                ({"model.bin": "0" * 64}, self.temp, "not the pinned")):
+            with self.subTest(message=message), self.assertRaisesRegex(GenerationError, message):
+                real_trace.check_inputs("p", pins, directory)
 
 
 @unittest.skipUnless(CC and VALGRIND, "needs a C compiler (cc or gcc) and valgrind")
@@ -379,17 +510,83 @@ class ScalesimProgramTest(ProgramTest):
         self.assertEqual(manifest["pattern"], "gemm_pipeline_scalesim")
         self.assertEqual(manifest["tracer"]["tool"], "valgrind --tool=lackey --trace-mem=yes")
         model = manifest["accelerator_model"]
-        self.assertEqual((model["tool"], model["version"], model["gemm"]),
+        (gemm,) = model["gemms"]
+        self.assertEqual((model["tool"], model["version"], gemm["gemm"], gemm["instances"]),
                          ("SCALE-Sim", importlib.metadata.version("scalesim"),
-                          {"M": 8, "N": 8, "K": 8}))
+                          {"M": 8, "N": 8, "K": 8}, 2))
         self.assertEqual([(p["agent"], p["handed_over"]) for p in manifest["phases"]],
                          [(0, ["A", "B"]), (1, ["C"]), (0, [])] * 2)
         # Each accelerator phase is SCALE-Sim's records, then its one HANDOFF (C).
-        kernel_records = sum(s["records"] for s in model["streams"].values())
         for phase in manifest["phases"][1::3]:
-            self.assertEqual(phase["end_seq"] - phase["first_seq"], kernel_records + 1)
+            self.assertEqual(phase["end_seq"] - phase["first_seq"], gemm["records"] // 2 + 1)
         self.assertGreater(manifest["filter_statistics"]["accelerator_accesses_replaced"], 0)
         self.assertIn("SCALE-Sim", (self.out / "trace").read_text().splitlines()[0])
+
+
+LLAMA_INPUTS = os.environ.get("DGC_LLAMA_INPUTS")
+
+
+@unittest.skipUnless(LLAMA_INPUTS and CC and VALGRIND and SCALESIM,
+                     "needs DGC_LLAMA_INPUTS (make workload-test LLAMA_DIR=...), a C compiler, "
+                     "valgrind and SCALE-Sim")
+class LlamaProgramTest(TempDir):
+    """llama_decode for 2 tokens with --scalesim, traced once for every test."""
+
+    STEPS = 2
+    # Per token: one CPU phase, then per layer 5 accelerator phases each followed
+    # by a CPU phase, then the classifier's and the sampling's; GEMMs per layer:
+    # Q, K, V, one QK^T and one AV per head, the output projection, W1, W3, W2.
+    LAYERS, HEADS = 5, 8
+
+    @classmethod
+    def setUpClass(cls):
+        cls.out = Path(tempfile.mkdtemp(prefix="dgc-real-llama-")).resolve()
+        # stories260K needs more than workloads-small's 1 MB of memory.
+        small = (ROOT / "configs/workloads/workloads-small.yml").read_text()
+        cls.configs = {mode: cls.out / f"{mode}.yml" for mode in MODE_CONFIGS}
+        for mode, path in cls.configs.items():
+            path.write_text(small.replace("memory_bytes: 1048576", "memory_bytes: 2097152")
+                            .replace("mode: line", f"mode: {mode}"))
+        inputs = Path(LLAMA_INPUTS)
+        # Isolated (-I), since it reads the untrusted downloads.
+        cls.process = subprocess.run(
+            [sys.executable, "-I", str(HERE / "real_trace.py"), "--program", "llama_decode",
+             "--config", str(cls.configs["line"]), "--seed", "0", "--out-dir",
+             str(cls.out / "trace"), "--inputs", str(inputs), "--cc", CC, "--valgrind", VALGRIND,
+             "--scalesim", "--", str(inputs / "stories260K.bin"), str(inputs / "tok512.bin"),
+             str(cls.STEPS), "7"],
+            capture_output=True, text=True, env=dict(os.environ, PYTHONPATH=""))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.out)
+
+    def test_trace_and_manifest(self):
+        self.assertEqual(self.process.returncode, 0, self.process.stderr)
+        manifest = json.loads((self.out / "trace" / "manifest.json").read_text())
+        self.assertEqual(manifest["pattern"], "llama_decode_scalesim")
+        self.assertEqual(sorted(manifest["program"]["inputs"]),
+                         ["run.c", "stories260K.bin", "tok512.bin"])
+        phases = manifest["phases"]
+        self.assertEqual(len(phases), 1 + self.STEPS * (10 * self.LAYERS + 2))
+        self.assertEqual([p["agent"] for p in phases], [0, 1] * (len(phases) // 2) + [0])
+        gemms = manifest["accelerator_model"]["gemms"]
+        self.assertEqual(sum(g["instances"] for g in gemms),
+                         self.STEPS * ((7 + 2 * self.HEADS) * self.LAYERS + 1))
+        self.assertEqual(manifest["windows"][0]["end_seq"], manifest["records"])
+        self.assertTrue((self.out / "trace" / "program.out").read_text().startswith("Once upon"))
+
+    def test_replays_in_every_mode_with_the_manifest(self):
+        for mode, cfg in self.configs.items():
+            with self.subTest(mode=mode):
+                process = subprocess.run(
+                    [sys.executable, str(ROOT / "scripts/run_model.py"), "--binary", str(RUNNER),
+                     "--build-info", str(BUILD_INFO), "--config", str(cfg), "--trace",
+                     str(self.out / "trace" / "trace"), "--trace-manifest",
+                     str(self.out / "trace" / "manifest.json"), "--output-root",
+                     str(self.temp / "runs"), "--full-check-every", "1000"],
+                    capture_output=True, text=True, env=dict(os.environ, PYTHONPATH=""))
+                self.assertEqual(process.returncode, 0, process.stderr)
 
 
 if __name__ == "__main__":

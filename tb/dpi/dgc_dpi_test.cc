@@ -306,7 +306,9 @@ void handoff() {
         {"upgrade_grant", static_cast<std::uint64_t>(c.upgrade_grant)},
         {"clean_eviction", static_cast<std::uint64_t>(c.clean_eviction)},
         {"owner_bypass_entries", c.owner_bypass_entries}, {"owner_bypass_ways", c.owner_bypass_ways},
-        {"seed", c.seed}};
+        {"region_entry", static_cast<std::uint64_t>(c.region_entry)},
+        {"dual_merge", static_cast<std::uint64_t>(c.dual_merge)},
+        {"dual_pool_entries", c.dual_pool_entries}, {"dual_pool_ways", c.dual_pool_ways}, {"seed", c.seed}};
     for (const auto& f : fields) {
         unsigned long long field = ~0ULL;
         check(dgc_config_field(f.first.c_str(), &field) == 0 && field == f.second, "config field " + f.first);
@@ -1225,6 +1227,29 @@ void errors() {
         unsupported.replace(unsupported.find("mode: line"), 10, "mode: dual");
         const auto path = write_file("bypass.yml", unsupported);
         expect_fail(dgc_open(path.c_str(), handoff_trace.c_str(), &n), "owner_bypass_entries: the RTL runs only");
+    }
+    {
+        auto unsupported = text;
+        const std::string coarse = "region_entry: coarse";
+        unsupported.replace(unsupported.find(coarse), coarse.size(), "region_entry: sectored");
+        unsupported.replace(unsupported.find("mode: line"), 10, "mode: region");
+        const auto path = write_file("sectored.yml", unsupported);
+        expect_fail(dgc_open(path.c_str(), handoff_trace.c_str(), &n), "region_entry: the RTL runs only coarse");
+    }
+    {
+        auto unsupported = text;
+        unsupported.replace(unsupported.find("dual_merge: none"), 16, "dual_merge: lazy");
+        unsupported.replace(unsupported.find("mode: line"), 10, "mode: dual");
+        const auto path = write_file("merge.yml", unsupported);
+        expect_fail(dgc_open(path.c_str(), handoff_trace.c_str(), &n), "dual_merge: the RTL runs only none");
+    }
+    {
+        auto unsupported = text;
+        unsupported.replace(unsupported.find("dual_pool_entries: 0"), 20, "dual_pool_entries: 4");
+        unsupported.replace(unsupported.find("dual_pool_ways: 1"), 17, "dual_pool_ways: 4");
+        unsupported.replace(unsupported.find("mode: line"), 10, "mode: dual");
+        const auto path = write_file("pool.yml", unsupported);
+        expect_fail(dgc_open(path.c_str(), handoff_trace.c_str(), &n), "dual_pool_entries: the RTL runs only 0");
     }
     expect_fail(dgc_open(nullptr, handoff_trace.c_str(), &n), "null argument");
     // A failed open leaves no run, and later calls repeat its error.

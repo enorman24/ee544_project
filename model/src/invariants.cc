@@ -35,19 +35,32 @@ void validate_snapshot(const Config& c, const ModelSnapshot& s) {
     const auto unit_bytes = c.mode == Mode::Region ? region_bytes : c.line_bytes;
     const auto unit_base = [=](std::uint64_t line) { return line - line % unit_bytes; };
     const bool software = c.mode == Mode::Software;
-    // Software mode has no directory.
+    // Software mode has no directory. The dual pool's slots back both entry
+    // types, with one replacement state.
+    const bool pool = dual_pool(c);
     const auto capacity = software ? 0
-        : c.mode == Mode::Region ? c.directory_region_entries : c.directory_line_entries;
-    const auto directory_ways = c.mode == Mode::Region ? c.directory_region_ways : c.directory_line_ways;
+        : c.mode == Mode::Region ? c.directory_region_entries
+        : pool ? c.dual_pool_entries : c.directory_line_entries;
+    const auto directory_ways = c.mode == Mode::Region ? c.directory_region_ways
+        : pool ? c.dual_pool_ways : c.directory_line_ways;
     const auto directory_sets = capacity / directory_ways;
-    const auto region_sets = c.directory_region_entries / c.directory_region_ways;
+    const auto region_entries = pool ? c.dual_pool_entries : c.directory_region_entries;
+    const auto region_ways = pool ? c.dual_pool_ways : c.directory_region_ways;
+    const auto region_sets = region_entries / region_ways;
     require(s.directory.size() == capacity, "directory capacity mismatch");
     check_replacement(c, s.directory_replacement, s.directory.size(), directory_ways,
                       "directory replacement state size mismatch", "directory pointer out of bounds");
     if (c.mode == Mode::Dual) {
-        require(s.dual_regions.size() == c.directory_region_entries, "region table capacity mismatch");
-        check_replacement(c, s.dual_region_replacement, s.dual_regions.size(), c.directory_region_ways,
-                          "region table replacement state size mismatch", "region table pointer out of bounds");
+        require(s.dual_regions.size() == region_entries, "region table capacity mismatch");
+        if (pool) {
+            require(s.dual_region_replacement.next_way.empty() && s.dual_region_replacement.tree.empty(),
+                    "region table replacement state with the pool");
+            for (std::size_t index = 0; index < s.directory.size(); ++index)
+                require(!(s.directory[index].valid && s.dual_regions[index].valid), "pool slot holds two entries");
+        } else {
+            check_replacement(c, s.dual_region_replacement, s.dual_regions.size(), c.directory_region_ways,
+                              "region table replacement state size mismatch", "region table pointer out of bounds");
+        }
     } else {
         require(s.dual_regions.empty() && s.dual_region_replacement.next_way.empty() &&
                 s.dual_region_replacement.tree.empty(), "region table outside dual mode");
@@ -68,7 +81,7 @@ void validate_snapshot(const Config& c, const ModelSnapshot& s) {
         require(bypass || entry.bypass == BypassState::None, "bypass state with the owner bypass off");
         check_line(c, entry.base);
         require(entry.base % region_bytes == 0, "invalid aligned region address");
-        require(index / c.directory_region_ways == entry.base / region_bytes % region_sets,
+        require(index / region_ways == entry.base / region_bytes % region_sets,
                 "region entry is in the wrong set");
         require(regions.emplace(entry.base, &entry).second, "duplicate region tag");
         require(entry.owner < c.agent_count, "region owner names nonexistent agent");
@@ -98,11 +111,15 @@ void validate_snapshot(const Config& c, const ModelSnapshot& s) {
     } else {
         require(s.bypass_tables.empty(), "bypass tables with the owner bypass off");
     }
+    // Sectored entries hold per-line bits instead of a state and mask
+    // (docs/protocol.md, Sectored invariants).
+    const bool sectored = sectored_region(c);
     std::unordered_map<std::uint64_t, const DirectoryEntry*> directory(s.directory.size());
     for (std::size_t index = 0; index < s.directory.size(); ++index) {
         const auto& entry = s.directory[index];
         if (!entry.valid) {
-            require(entry.state == DirectoryState::U && entry.mask == 0, "invalid directory slot has permissions");
+            require(entry.state == DirectoryState::U && entry.mask == 0 && entry.lines.empty(),
+                    "invalid directory slot has permissions");
             continue;
         }
         check_line(c, entry.base);
@@ -111,6 +128,20 @@ void validate_snapshot(const Config& c, const ModelSnapshot& s) {
                 "directory entry is in the wrong set");
         require(directory.emplace(entry.base, &entry).second, "duplicate directory tag");
         require((entry.mask & ~valid_mask) == 0, "directory mask names nonexistent agent");
+        if (sectored) {
+            require(entry.state == DirectoryState::U && entry.mask == 0 && entry.lines.size() == c.region_lines,
+                    "sectored entry is not one mask and M bit per line");
+            bool tracks_a_line = false;
+            for (const auto& bits : entry.lines) {
+                require((bits.mask & ~valid_mask) == 0, "sectored line mask names nonexistent agent");
+                require(!bits.m || (bits.mask != 0 && (bits.mask & (bits.mask - 1)) == 0),
+                        "sectored M line needs one owner");
+                tracks_a_line = tracks_a_line || bits.mask != 0;
+            }
+            require(tracks_a_line, "sectored entry tracks no line");
+            continue;
+        }
+        require(entry.lines.empty(), "per-line bits outside a sectored entry");
         if (c.mode == Mode::Region)
             require(entry.mask != 0, "region entry has no registered agents");
         switch (entry.state) {
@@ -163,21 +194,33 @@ void validate_snapshot(const Config& c, const ModelSnapshot& s) {
             const auto found = directory.find(unit_base(line.line));
             if (found != directory.end()) {
                 const auto& entry = *found->second;
-                require((entry.mask & bit) != 0, "cached agent is not registered");
+                // A sectored copy is covered by its own line's bits.
+                auto state = entry.state;
+                auto mask = entry.mask;
+                if (sectored) {
+                    const auto& bits = entry.lines[(line.line - entry.base) / c.line_bytes];
+                    state = line_state(bits);
+                    mask = bits.mask;
+                }
+                require((mask & bit) != 0, "cached agent is not registered");
                 if (line.state == CacheState::M)
-                    require(entry.state == DirectoryState::M && entry.mask == bit, "M copy has conflicting directory permissions");
+                    require(state == DirectoryState::M && mask == bit, "M copy has conflicting directory permissions");
                 else
-                    require(!line.dirty && entry.state == DirectoryState::S, "S copy is dirty or has incompatible permissions");
+                    require(!line.dirty && state == DirectoryState::S, "S copy is dirty or has incompatible permissions");
             } else {
                 // Dual mode: without a line entry, the line must be its owner's present
                 // line, or any owner's line of a granted or revoked entry. regions is
                 // empty in the other modes, so this always fails there.
                 const auto region = regions.find(line.line - line.line % region_bytes);
+                const auto present = region != regions.end() &&
+                                     region->second->presence[(line.line - region->first) / c.line_bytes];
                 require(region != regions.end() && region->second->owner == agent &&
-                        (region->second->presence[(line.line - region->first) / c.line_bytes] ||
-                         region->second->bypass != BypassState::None),
+                        (present || region->second->bypass != BypassState::None),
                         "cache line has no directory coverage");
-                require(line.state == CacheState::M, "present line is not M");
+                // With lazy merge a set bit may cover the owner's S copy, clean
+                // as under a line entry; an unseen line is always M.
+                require(line.state == CacheState::M || (present && lazy_merge(c)), "present line is not M");
+                require(line.state == CacheState::M || !line.dirty, "S copy under a presence bit is dirty");
             }
             if (line.state == CacheState::M) require(exclusive.insert(line.line).second, "multiple M copies");
             if (line.dirty) require(dirty.insert(line.line).second, "multiple dirty holders");
@@ -195,12 +238,20 @@ void validate_snapshot(const Config& c, const ModelSnapshot& s) {
     // Registration is exact with notify. A silent clean eviction leaves the
     // agent registered, so with silent it is only covering, checked above. With
     // the owner bypass, a split's line entry may name an owner that holds
-    // nothing, so line entries are only covering too; presence bits stay exact,
-    // since the owner's release, a split, or a sweep clears each one.
+    // nothing, so line entries are only covering too. Presence bits stay exact,
+    // since the owner's release, a split, or a sweep clears each one, unless
+    // lazy merge is also on (below).
+    // A sectored entry's registration is exact per line, not per region.
     const bool exact = c.clean_eviction == CleanEviction::Notify;
-    if (exact && !bypass)
+    if (exact && sectored) {
+        for (const auto& item : directory)
+            for (std::size_t offset = 0; offset < item.second->lines.size(); ++offset)
+                require(item.second->lines[offset].mask == residents[item.first + offset * c.line_bytes],
+                        "registered agent does not hold the line");
+    } else if (exact && !bypass) {
         for (const auto& item : directory)
             require(item.second->mask == unit_residents[item.first], "registered agent has no cached line");
+    }
     for (const auto& item : regions)
         for (std::size_t offset = 0; offset < item.second->presence.size(); ++offset) {
             const auto line = item.first + offset * c.line_bytes;
@@ -209,7 +260,10 @@ void validate_snapshot(const Config& c, const ModelSnapshot& s) {
                 require(directory.count(line) == 0, "granted region has a line entry");
             if (!item.second->presence[offset]) continue;
             require(directory.count(line) == 0, "line has both a line entry and a presence bit");
-            if (exact) require((residents[line] >> item.second->owner) & 1, "present line is not held by its owner");
+            // With the bypass, a merge can move a split's registration of an
+            // owner that holds nothing into a presence bit.
+            if (exact && !(bypass && lazy_merge(c)))
+                require((residents[line] >> item.second->owner) & 1, "present line is not held by its owner");
         }
 }
 

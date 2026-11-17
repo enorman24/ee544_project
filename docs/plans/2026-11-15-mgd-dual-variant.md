@@ -2,6 +2,8 @@
 
 Status: draft for Elliot's review. Nothing here is accepted as specification
 or implemented. Model only.
+Elliot answered the open questions on 2026-11-15 ("Decisions" below); the
+rules are now in [0009](../decisions/0009-mgd-dual-variant.md).
 Covers [IMPROVEMENTS.md](../../IMPROVEMENTS.md#after-the-novelty-review) item
 47, which absorbs item 16. It would change the
 [protocol](../protocol.md#dual-grain-mode),

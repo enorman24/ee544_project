@@ -10,8 +10,10 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -792,6 +794,10 @@ void result_json() {
         "    \"clean_eviction\": \"notify\",\n"
         "    \"owner_bypass_entries\": 0,\n"
         "    \"owner_bypass_ways\": 1,\n"
+        "    \"region_entry\": \"coarse\",\n"
+        "    \"dual_merge\": \"none\",\n"
+        "    \"dual_pool_entries\": 0,\n"
+        "    \"dual_pool_ways\": 1,\n"
         "    \"seed\": 0\n"
         "  },\n"
         "  \"counters\": {\n"
@@ -903,10 +909,18 @@ void result_json() {
         "        \"split\": 0,\n"
         "        \"region_replacement\": 0\n"
         "      },\n"
-        "      \"bypass_split_probes\": 0,\n"
+        "      \"bypass_stale_probes\": 0,\n"
         "      \"bypass_sweep_probes\": 0,\n"
         "      \"bypass_unseen_releases\": 0,\n"
         "      \"bypass_table_evictions\": 0\n"
+        "    },\n"
+        "    \"dual_variant\": {\n"
+        "      \"line_entry_merges\": 0,\n"
+        "      \"unmerged_single_sharer_victims\": 0,\n"
+        "      \"merged_line_upgrades\": 0,\n"
+        "      \"pool_peak_entries_live\": 0,\n"
+        "      \"region_entries_evicted_by_splits\": 0,\n"
+        "      \"line_entries_evicted_by_region_allocations\": 0\n"
         "    }\n"
         "  }\n"
         "}\n";
@@ -2200,21 +2214,78 @@ Config bypass_config(const std::string& name, std::uint64_t entries = 4, std::ui
     return config;
 }
 
-// Hand-derived counts from workloads/tests/README.md (Owner bypass), made from
-// the specification before running the model. Every counter outside traffic is
-// 0 unless listed. Messages are per opcode over all causes, or "Opcode.cause";
-// "total.cause" sums one cause over every opcode. Links are messages, control,
-// payload and logical bytes. Every mismatch of a case is reported together.
-void bypass_trace_replay() {
-    using Links = std::map<std::string, std::array<std::uint64_t, 4>>;
-    struct Case {
-        const char* trace;
-        std::string label;
-        Config config;
-        std::map<std::string, std::uint64_t> counters;
-        std::map<std::string, std::uint64_t> messages;
-        Links links;
+// A hand-counted run of workloads/tests/<trace>-v1.trace. Every counter outside
+// traffic is 0 unless listed. Messages are per opcode over all causes, or
+// "Opcode.cause"; "total.cause" sums one cause over every opcode. Links are
+// messages, control, payload and logical bytes. Empty messages or links are
+// not checked; otherwise unlisted ones are 0.
+using Links = std::map<std::string, std::array<std::uint64_t, 4>>;
+struct HandCount {
+    const char* trace;
+    std::string label;
+    Config config;
+    std::map<std::string, std::uint64_t> counters;
+    std::map<std::string, std::uint64_t> messages;
+    Links links;
+};
+
+// Replays one hand count (invariants and scoreboard after every record) and
+// appends each mismatch to mismatches, so a case's mismatches are reported together.
+void compare_hand_count(const HandCount& test, std::string& mismatches) {
+    const auto context = std::string(test.trace) + " on " + test.label + ": ";
+    std::ifstream trace_file(std::string("workloads/tests/") + test.trace + "-v1.trace");
+    check(trace_file.is_open(), context + "cannot open the trace");
+    const auto records = parse_trace(trace_file, test.config);
+    const auto result = replay(test.config, records);
+    check_traffic_totals(test.config, result, context);
+    const auto compare = [&](const std::string& name, std::uint64_t expected, std::uint64_t actual) {
+        ++checks;
+        if (expected != actual)
+            mismatches += context + name + ": hand " + std::to_string(expected) + ", model " +
+                          std::to_string(actual) + "\n";
     };
+    const auto counters = scalar_counters(result);
+    for (const auto& item : counters) {
+        const auto found = test.counters.find(item.first);
+        compare(item.first, found == test.counters.end() ? 0 : found->second, item.second);
+    }
+    for (const auto& item : test.counters)
+        check(counters.count(item.first) == 1, context + "unknown counter " + item.first);
+    const auto& v = result.v4_counters;
+    if (!test.messages.empty()) {
+        for (std::size_t op = 0; op < opcode_count; ++op) {
+            const auto found = test.messages.find(opcode_names[op]);
+            compare(std::string("messages ") + opcode_names[op], found == test.messages.end() ? 0 : found->second,
+                    messages(v, static_cast<Opcode>(op)));
+        }
+        for (std::size_t cause = 0; cause < traffic_cause_count; ++cause) {
+            std::uint64_t total = 0;
+            for (std::size_t op = 0; op < opcode_count; ++op) {
+                const auto n = v.traffic_by_opcode[op][cause].messages;
+                total += n;
+                const auto found = test.messages.find(std::string(opcode_names[op]) + "." + traffic_cause_names[cause]);
+                if (found != test.messages.end()) compare(found->first, found->second, n);
+            }
+            const auto found = test.messages.find(std::string("total.") + traffic_cause_names[cause]);
+            if (found != test.messages.end()) compare(found->first, found->second, total);
+        }
+    }
+    if (!test.links.empty()) {
+        for (std::size_t link = 0; link < link_count; ++link) {
+            const auto& t = v.traffic_by_link[link];
+            const auto found = test.links.find(link_names[link]);
+            const auto want = found == test.links.end() ? std::array<std::uint64_t, 4>{} : found->second;
+            const std::array<std::uint64_t, 4> got{t.messages, t.control_bytes, t.payload_bytes, t.logical_bytes};
+            for (std::size_t i = 0; i < 4; ++i)
+                compare(std::string("link ") + link_names[link] + " [" + std::to_string(i) + "]", want[i], got[i]);
+        }
+    }
+}
+
+// Hand-derived counts from workloads/tests/README.md (Owner bypass), made from
+// the specification before running the model.
+void bypass_trace_replay() {
+    using Case = HandCount;
     auto small_caches = bypass_config("dual-default");
     small_caches.cpu_cache_lines = small_caches.accel_cache_lines = small_caches.cache_ways = 2;
     auto sweep16 = bypass_config("dual-small-e");
@@ -2251,7 +2322,7 @@ void bypass_trace_replay() {
         {"data_miss_causes.cold", 9}, {"data_miss_causes.directory_replacement", 3},
         {"peak_line_entries_live", 2}, {"peak_region_entries_live", 1}, {"bypass.bypassed_misses", 4},
         {"bypass.bypass_grants", 5}, {"bypass.bypass_grants_refused", 1}, {"bypass.bypass_revocations.split", 2},
-        {"bypass.bypass_revocations.region_replacement", 3}, {"bypass.bypass_split_probes", 1},
+        {"bypass.bypass_revocations.region_replacement", 3}, {"bypass.bypass_stale_probes", 1},
         {"bypass.bypass_sweep_probes", 5}};
     const std::map<std::string, std::uint64_t> sweep_messages{
         {"GetS", 7}, {"GetM", 1}, {"GrantS", 2}, {"GrantM", 6}, {"ProbeS", 2}, {"ProbeI", 5}, {"ProbeData", 4},
@@ -2267,7 +2338,7 @@ void bypass_trace_replay() {
         {"read_ops", 3}, {"write_ops", 3}, {"cache_read_hits", 2}, {"cache_data_misses", 3},
         {"cache_permission_misses", 1}, {"directory_demand_lookups", 4}, {"memory_line_reads", 4},
         {"split_line_allocations", 2}, {"empty_probe_targets", 3}, {"data_miss_causes.cold", 3},
-        {"bypass.bypass_grants", 1}, {"bypass.bypass_revocations.split", 1}, {"bypass.bypass_split_probes", 2},
+        {"bypass.bypass_grants", 1}, {"bypass.bypass_revocations.split", 1}, {"bypass.bypass_stale_probes", 3},
         {"peak_line_entries_live", 2}, {"peak_region_entries_live", 1}};
     auto split_write_shared = split_write, split_write_exclusive = split_write;
     split_write_shared["permission_miss_causes.shared_grant"] = 1;
@@ -2290,7 +2361,7 @@ void bypass_trace_replay() {
           {"directory_demand_lookups", 2}, {"memory_line_reads", 3}, {"memory_line_writes", 1},
           {"downgraded_lines", 1}, {"dirty_writeback_lines.coherence", 1}, {"split_line_allocations", 1},
           {"data_miss_causes.cold", 3}, {"bypass.bypassed_misses", 1}, {"bypass.bypass_grants", 1},
-          {"bypass.bypass_revocations.split", 1}, {"bypass.bypass_split_probes", 1},
+          {"bypass.bypass_revocations.split", 1}, {"bypass.bypass_stale_probes", 1},
           {"peak_line_entries_live", 1}, {"peak_region_entries_live", 1}},
          {{"GetS", 1}, {"GetM", 1}, {"GrantS", 1}, {"GrantM", 1}, {"ProbeS", 1}, {"ProbeData", 1}, {"ProbeDone", 1},
           {"Commit", 2}, {"CommitAck", 2}, {"MemRead", 3}, {"MemWrite", 1}, {"MemData", 3}, {"MemAck", 1}},
@@ -2301,7 +2372,7 @@ void bypass_trace_replay() {
           {"directory_demand_lookups", 2}, {"memory_line_reads", 2}, {"memory_line_writes", 1},
           {"downgraded_lines", 1}, {"dirty_writeback_lines.coherence", 1}, {"forwarded_lines", 1},
           {"split_line_allocations", 1}, {"data_miss_causes.cold", 3}, {"bypass.bypassed_misses", 1},
-          {"bypass.bypass_grants", 1}, {"bypass.bypass_revocations.split", 1}, {"bypass.bypass_split_probes", 1},
+          {"bypass.bypass_grants", 1}, {"bypass.bypass_revocations.split", 1}, {"bypass.bypass_stale_probes", 1},
           {"peak_line_entries_live", 1}, {"peak_region_entries_live", 1}},
          {{"GetS", 1}, {"GetM", 1}, {"GrantM", 1}, {"ProbeS", 1}, {"ProbeData", 1}, {"ProbeDone", 1},
           {"FwdData", 1}, {"Commit", 2}, {"CommitAck", 2}, {"MemRead", 2}, {"MemWrite", 1}, {"MemData", 2},
@@ -2319,7 +2390,7 @@ void bypass_trace_replay() {
           {"downgraded_lines", 1}, {"dirty_writeback_lines.coherence", 1}, {"split_line_allocations", 2},
           {"split_owner_transfers", 1}, {"empty_probe_targets", 1}, {"owner_region_lookups", 2},
           {"data_miss_causes.cold", 5}, {"bypass.bypass_grants", 1}, {"bypass.bypass_revocations.split", 1},
-          {"bypass.bypass_split_probes", 1}, {"peak_line_entries_live", 2}, {"peak_region_entries_live", 1}},
+          {"bypass.bypass_stale_probes", 1}, {"peak_line_entries_live", 2}, {"peak_region_entries_live", 1}},
          {{"GetS", 3}, {"GetM", 2}, {"GrantS", 2}, {"GrantM", 3}, {"ProbeS", 2}, {"ProbeData", 1}, {"ProbeDone", 2},
           {"Commit", 5}, {"CommitAck", 5}, {"MemRead", 5}, {"MemWrite", 1}, {"MemData", 5}, {"MemAck", 1}},
          {{"cache_to_directory", {13, 130, 64, 194}}, {"directory_to_cache", {12, 120, 320, 440}},
@@ -2332,7 +2403,7 @@ void bypass_trace_replay() {
           {"split_owner_transfers", 1}, {"empty_probe_targets", 2}, {"owner_region_lookups", 1},
           {"data_miss_causes.cold", 13}, {"data_miss_causes.coherence", 1}, {"peak_line_entries_live", 2},
           {"peak_region_entries_live", 3}, {"bypass.bypassed_misses", 3}, {"bypass.bypass_grants", 6},
-          {"bypass.bypass_revocations.split", 1}, {"bypass.bypass_split_probes", 3},
+          {"bypass.bypass_revocations.split", 1}, {"bypass.bypass_stale_probes", 3},
           {"bypass.bypass_unseen_releases", 2}},
          {{"GetS", 8}, {"GetM", 3}, {"PutS", 5}, {"PutM", 4}, {"GrantS", 2}, {"GrantM", 9}, {"ReleaseAck", 9},
           {"ProbeS", 2}, {"ProbeI", 2}, {"ProbeDone", 4}, {"Commit", 11}, {"CommitAck", 11}, {"MemRead", 14},
@@ -2351,7 +2422,7 @@ void bypass_trace_replay() {
           {"data_miss_causes.cold", 5}, {"data_miss_causes.directory_replacement", 1},
           {"peak_line_entries_live", 1}, {"peak_region_entries_live", 1}, {"bypass.bypass_grants", 2},
           {"bypass.bypass_grants_refused", 1}, {"bypass.bypass_revocations.split", 1},
-          {"bypass.bypass_revocations.region_replacement", 1}, {"bypass.bypass_split_probes", 1},
+          {"bypass.bypass_revocations.region_replacement", 1}, {"bypass.bypass_stale_probes", 1},
           {"bypass.bypass_sweep_probes", 2}},
          {{"GetS", 4}, {"GetM", 2}, {"GrantS", 1}, {"GrantM", 5}, {"ProbeS", 1}, {"ProbeI", 3}, {"ProbeData", 2},
           {"ProbeDone", 4}, {"Commit", 6}, {"CommitAck", 6}, {"MemRead", 6}, {"MemWrite", 2}, {"MemData", 6},
@@ -2364,7 +2435,7 @@ void bypass_trace_replay() {
           {"downgraded_lines", 1}, {"dirty_writeback_lines.coherence", 1}, {"split_line_allocations", 1},
           {"owner_region_lookups", 2}, {"data_miss_causes.cold", 7}, {"peak_line_entries_live", 1},
           {"peak_region_entries_live", 2}, {"bypass.bypassed_misses", 2}, {"bypass.bypass_grants", 4},
-          {"bypass.bypass_revocations.split", 1}, {"bypass.bypass_split_probes", 1},
+          {"bypass.bypass_revocations.split", 1}, {"bypass.bypass_stale_probes", 1},
           {"bypass.bypass_table_evictions", 3}},
          {{"GetS", 1}, {"GetM", 4}, {"GrantS", 1}, {"GrantM", 4}, {"ProbeS", 1}, {"ProbeData", 1}, {"ProbeDone", 1},
           {"Commit", 5}, {"CommitAck", 5}, {"MemRead", 7}, {"MemWrite", 1}, {"MemData", 7}, {"MemAck", 1}},
@@ -2377,7 +2448,7 @@ void bypass_trace_replay() {
           {"invalidated_lines.coherence", 1}, {"permission_only_grants", 1}, {"split_line_allocations", 1},
           {"data_miss_causes.cold", 3}, {"data_miss_causes.coherence", 1}, {"permission_miss_causes.coherence", 1},
           {"bypass.bypassed_misses", 1}, {"bypass.bypass_grants", 1}, {"bypass.bypass_revocations.split", 1},
-          {"bypass.bypass_split_probes", 1}, {"peak_line_entries_live", 1}, {"peak_region_entries_live", 1}},
+          {"bypass.bypass_stale_probes", 1}, {"peak_line_entries_live", 1}, {"peak_region_entries_live", 1}},
          {{"GetS", 2}, {"GetM", 1}, {"Upgrade", 1}, {"GrantS", 2}, {"GrantM", 2}, {"ProbeS", 2}, {"ProbeI", 1},
           {"ProbeData", 2}, {"ProbeDone", 3}, {"Commit", 4}, {"CommitAck", 4}, {"MemRead", 4}, {"MemWrite", 2},
           {"MemData", 4}, {"MemAck", 2}},
@@ -2388,7 +2459,7 @@ void bypass_trace_replay() {
           {"silent_evictions", 2}, {"invalidated_lines.cache_replacement", 2}, {"split_line_allocations", 2},
           {"split_owner_transfers", 1}, {"empty_probe_targets", 2}, {"data_miss_causes.cold", 6},
           {"bypass.bypassed_misses", 3}, {"bypass.bypass_grants", 1}, {"bypass.bypass_revocations.split", 1},
-          {"bypass.bypass_split_probes", 1}, {"peak_line_entries_live", 2}, {"peak_region_entries_live", 1}},
+          {"bypass.bypass_stale_probes", 1}, {"peak_line_entries_live", 2}, {"peak_region_entries_live", 1}},
          {{"GetS", 3}, {"GrantM", 1}, {"GrantS", 2}, {"ProbeS", 2}, {"ProbeDone", 2}, {"Commit", 3},
           {"CommitAck", 3}, {"MemRead", 6}, {"MemData", 6}},
          {{"cache_to_directory", {8, 80, 0, 80}}, {"directory_to_cache", {8, 80, 192, 272}},
@@ -2410,7 +2481,7 @@ void bypass_trace_replay() {
           {"directory_release_lookups", 1}, {"split_line_allocations", 1}, {"empty_probe_targets", 1},
           {"owner_region_lookups", 3}, {"data_miss_causes.cold", 7}, {"peak_line_entries_live", 1},
           {"peak_region_entries_live", 2}, {"bypass.bypassed_misses", 1}, {"bypass.bypass_grants", 2},
-          {"bypass.bypass_revocations.split", 1}, {"bypass.bypass_split_probes", 1}},
+          {"bypass.bypass_revocations.split", 1}, {"bypass.bypass_stale_probes", 1}},
          {{"GetS", 4}, {"GetM", 2}, {"PutM", 1}, {"GrantM", 6}, {"ProbeI", 1}, {"ProbeDone", 1}, {"Commit", 6},
           {"CommitAck", 6}, {"ReleaseAck", 1}, {"MemRead", 7}, {"MemData", 7}, {"MemWrite", 1}, {"MemAck", 1},
           {"total.coherence", 40}, {"total.cache_replacement", 4}},
@@ -2423,58 +2494,25 @@ void bypass_trace_replay() {
           {"dirty_writeback_lines.cache_replacement", 1}, {"invalidated_lines.cache_replacement", 2},
           {"split_line_allocations", 2}, {"empty_probe_targets", 1}, {"data_miss_causes.cold", 6},
           {"peak_line_entries_live", 2}, {"peak_region_entries_live", 2}, {"bypass.bypassed_misses", 2},
-          {"bypass.bypass_grants", 2}, {"bypass.bypass_revocations.split", 1}, {"bypass.bypass_split_probes", 2}},
+          {"bypass.bypass_grants", 2}, {"bypass.bypass_revocations.split", 1}, {"bypass.bypass_stale_probes", 2}},
          {{"GetS", 3}, {"GetM", 1}, {"PutM", 1}, {"PutS", 1}, {"GrantS", 2}, {"GrantM", 2}, {"ReleaseAck", 2},
           {"ProbeS", 2}, {"ProbeData", 1}, {"ProbeDone", 2}, {"Commit", 4}, {"CommitAck", 4}, {"MemRead", 6},
           {"MemWrite", 2}, {"MemData", 6}, {"MemAck", 2}, {"total.coherence", 35}, {"total.cache_replacement", 6}},
          {{"cache_to_directory", {13, 130, 128, 258}}, {"directory_to_cache", {12, 120, 256, 376}},
           {"directory_to_memory", {8, 80, 128, 208}}, {"memory_to_directory", {8, 80, 384, 464}}}},
+        {"owner-bypass-stale-probe", "dual-default", bypass_config("dual-default"),
+         {{"read_ops", 1}, {"write_ops", 2}, {"cache_data_misses", 2}, {"cache_permission_misses", 1},
+          {"directory_demand_lookups", 3}, {"memory_line_reads", 3}, {"split_line_allocations", 1},
+          {"empty_probe_targets", 2}, {"data_miss_causes.cold", 2}, {"permission_miss_causes.shared_grant", 1},
+          {"peak_line_entries_live", 1}, {"peak_region_entries_live", 1}, {"bypass.bypass_grants", 1},
+          {"bypass.bypass_revocations.split", 1}, {"bypass.bypass_stale_probes", 2}},
+         {{"GetS", 1}, {"GetM", 2}, {"GrantS", 1}, {"GrantM", 2}, {"ProbeS", 1}, {"ProbeI", 1}, {"ProbeDone", 2},
+          {"Commit", 3}, {"CommitAck", 3}, {"MemRead", 3}, {"MemData", 3}, {"total.coherence", 22}},
+         {{"cache_to_directory", {8, 80, 0, 80}}, {"directory_to_cache", {8, 80, 192, 272}},
+          {"directory_to_memory", {3, 30, 0, 30}}, {"memory_to_directory", {3, 30, 192, 222}}}},
     };
     std::string mismatches;
-    for (const auto& test : cases) {
-        const auto context = std::string(test.trace) + " on " + test.label + ": ";
-        std::ifstream trace_file(std::string("workloads/tests/") + test.trace + "-v1.trace");
-        CHECK(trace_file.is_open());
-        const auto records = parse_trace(trace_file, test.config);
-        const auto result = replay(test.config, records); // Invariants and scoreboard after every record.
-        const auto compare = [&](const std::string& name, std::uint64_t expected, std::uint64_t actual) {
-            ++checks;
-            if (expected != actual)
-                mismatches += context + name + ": hand " + std::to_string(expected) + ", model " +
-                              std::to_string(actual) + "\n";
-        };
-        for (const auto& item : scalar_counters(result)) {
-            const auto found = test.counters.find(item.first);
-            compare(item.first, found == test.counters.end() ? 0 : found->second, item.second);
-        }
-        for (const auto& item : test.counters)
-            check(scalar_counters(result).count(item.first) == 1, context + "unknown counter " + item.first);
-        const auto& v = result.v4_counters;
-        for (std::size_t op = 0; op < opcode_count; ++op) {
-            const auto found = test.messages.find(opcode_names[op]);
-            compare(std::string("messages ") + opcode_names[op], found == test.messages.end() ? 0 : found->second,
-                    messages(v, static_cast<Opcode>(op)));
-        }
-        for (std::size_t cause = 0; cause < traffic_cause_count; ++cause) {
-            std::uint64_t total = 0;
-            for (std::size_t op = 0; op < opcode_count; ++op) {
-                const auto n = v.traffic_by_opcode[op][cause].messages;
-                total += n;
-                const auto found = test.messages.find(std::string(opcode_names[op]) + "." + traffic_cause_names[cause]);
-                if (found != test.messages.end()) compare(found->first, found->second, n);
-            }
-            const auto found = test.messages.find(std::string("total.") + traffic_cause_names[cause]);
-            if (found != test.messages.end()) compare(found->first, found->second, total);
-        }
-        for (std::size_t link = 0; link < link_count; ++link) {
-            const auto& t = v.traffic_by_link[link];
-            const auto found = test.links.find(link_names[link]);
-            const auto want = found == test.links.end() ? std::array<std::uint64_t, 4>{} : found->second;
-            const std::array<std::uint64_t, 4> got{t.messages, t.control_bytes, t.payload_bytes, t.logical_bytes};
-            for (std::size_t i = 0; i < 4; ++i)
-                compare(std::string("link ") + link_names[link] + " [" + std::to_string(i) + "]", want[i], got[i]);
-        }
-    }
+    for (const auto& test : cases) compare_hand_count(test, mismatches);
     check(mismatches.empty(), "hand values differ:\n" + mismatches);
     // The README's note on table-capacity with four tags per agent.
     std::ifstream trace_file("workloads/tests/owner-bypass-table-capacity-v1.trace");
@@ -2489,7 +2527,8 @@ void bypass_trace_replay() {
 // small bypass tables. Each record is applied with the bypass off and on: the
 // read bytes must agree, and the bypass run passes the invariants and the full
 // scoreboard check after every record. Lookups plus bypassed misses equal the
-// misses. Summed over the generated traces alone (the directed bypass traces
+// misses. Under notify registration is exact but for the bypass, so every
+// empty non-sweep probe counts in bypass_stale_probes. Summed over the generated traces alone (the directed bypass traces
 // would satisfy it by themselves), every bypass counter must be nonzero, and
 // under notify some GetS must find an S line entry whose mask already names its
 // requester: only a split's owner that holds nothing can be in that row.
@@ -2525,6 +2564,8 @@ void bypass_properties() {
                 CoherenceModel off_model(off), on_model(on);
                 ByteScoreboard board(on);
                 Metrics metrics(on);
+                std::uint64_t empty_line_probes = 0; // Empty ProbeDones of non-sweep probes.
+                bool sweep_probe = false;
                 for (const auto& record : records) {
                     const auto expected = off_model.apply(record, false);
                     StepResult result;
@@ -2538,10 +2579,13 @@ void bypass_properties() {
                     check(result.read_bytes == expected.read_bytes, context + ": read bytes differ at seq " +
                           std::to_string(record.seq));
                     if (on.clean_eviction == CleanEviction::Notify)
-                        for (const auto& e : result.events)
+                        for (const auto& e : result.events) {
                             if (e.kind == EventKind::GetS && e.found_entry &&
                                 e.found_entry->state == DirectoryState::S && (e.found_entry->mask >> e.agent) & 1)
                                 ++sharer_rereads;
+                            if (e.kind == EventKind::ProbeS || e.kind == EventKind::ProbeI) sweep_probe = e.sweep;
+                            if (e.kind == EventKind::ProbeDone && e.empty_probe && !sweep_probe) ++empty_line_probes;
+                        }
                 }
                 const ReplayResult run{metrics.counters(), metrics.v4_counters(), records.size(), on_model.snapshot(),
                                        metrics.model_only_counters()};
@@ -2550,6 +2594,7 @@ void bypass_properties() {
                 const auto& b = run.model_only_counters->bypass;
                 check(c.cache_data_misses + c.cache_permission_misses == c.directory_demand_lookups + b.bypassed_misses,
                       context + ": lookups plus bypassed misses");
+                check(empty_line_probes <= b.bypass_stale_probes, context + ": an empty probe not counted as stale");
                 ++passed;
                 if (std::find(generated.begin(), generated.end(), trace_path) == generated.end()) continue;
                 total.bypassed_misses += b.bypassed_misses;
@@ -2557,22 +2602,1265 @@ void bypass_properties() {
                 total.bypass_grants_refused += b.bypass_grants_refused;
                 total.bypass_revocations.split += b.bypass_revocations.split;
                 total.bypass_revocations.region_replacement += b.bypass_revocations.region_replacement;
-                total.bypass_split_probes += b.bypass_split_probes;
+                total.bypass_stale_probes += b.bypass_stale_probes;
                 total.bypass_sweep_probes += b.bypass_sweep_probes;
                 total.bypass_unseen_releases += b.bypass_unseen_releases;
                 total.bypass_table_evictions += b.bypass_table_evictions;
             }
-    for (const auto& item : model_only_counter_values({{}, {}, 0, 0, total}))
+    for (const auto& item : model_only_counter_values({{}, {}, 0, 0, total, {}}))
         if (item.first.compare(0, 7, "bypass.") == 0)
             check(item.second > 0, "never exercised by the generated traces: " + item.first);
     check(sharer_rereads > 0, "no notify GetS from an agent already in its S line entry's mask");
     check(passed > 1000, "too few runs passed: " + std::to_string(passed) + ", skipped " + std::to_string(skipped));
 }
 
+Config config_file(const std::string& name) {
+    std::ifstream file(config_path(name));
+    check(file.is_open(), "cannot open " + config_path(name));
+    return parse_config(file);
+}
+Config sectored_config(Config config) {
+    config.region_entry = RegionEntryFormat::Sectored;
+    return config;
+}
+Config with_mode(Config config, Mode mode) {
+    config.mode = mode;
+    return config;
+}
+using Counts = std::map<std::string, std::uint64_t>;
+Counts with(Counts counts, const Counts& changes) {
+    for (const auto& item : changes) counts[item.first] = item.second;
+    return counts;
+}
+
+// Each record's events, applying the trace to a model with the scoreboard's full check.
+std::vector<StepResult> trace_steps(const Config& config, const std::string& trace) {
+    std::ifstream file("workloads/tests/" + trace + "-v1.trace");
+    check(file.is_open(), "cannot open " + trace);
+    CoherenceModel model(config);
+    ByteScoreboard board(config);
+    std::vector<StepResult> steps;
+    for (const auto& record : parse_trace(file, config)) {
+        steps.push_back(model.apply(record, false));
+        board.observe(record, steps.back(), model.snapshot(), true);
+    }
+    return steps;
+}
+std::vector<std::pair<std::uint32_t, std::uint64_t>> agent_lines(const StepResult& step, EventKind kind) {
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> found;
+    for (const auto& e : step.events)
+        if (e.kind == kind) found.emplace_back(e.agent, e.line);
+    return found;
+}
+
+// Hand-derived counts from workloads/tests/README.md (Sectored region), made
+// from the specification before the model had sectored entries. Each runs on
+// its config with region_entry: sectored. A "line" case is the README's line
+// column: the same config with mode: line, equal but for the table peaks. A
+// coarse column lists only some counters, so only those are checked.
+void sectored_trace_replay() {
+    const auto sectored = [](const std::string& name) { return sectored_config(config_file(name)); };
+    const auto line = [](const std::string& name) { return with_mode(config_file(name), Mode::Line); };
+    auto silent_exclusive = config_file("region-silent");
+    silent_exclusive.read_grant = ReadGrant::Exclusive;
+    const Counts unused{{"read_ops", 1}, {"write_ops", 4}, {"cache_read_hits", 1}, {"cache_write_hits", 1},
+                        {"cache_data_misses", 3}, {"directory_demand_lookups", 3}, {"memory_line_reads", 3},
+                        {"data_miss_causes.cold", 3}, {"peak_region_entries_live", 1}};
+    const Counts neighbor{{"read_ops", 1}, {"write_ops", 4}, {"cache_write_hits", 1}, {"cache_data_misses", 3},
+                          {"cache_permission_misses", 1}, {"directory_demand_lookups", 4}, {"memory_line_reads", 4},
+                          {"memory_line_writes", 1}, {"dirty_writeback_lines.coherence", 1}, {"downgraded_lines", 1},
+                          {"invalidated_lines.coherence", 1}, {"data_miss_causes.cold", 3},
+                          {"permission_miss_causes.coherence", 1}, {"peak_region_entries_live", 1}};
+    const Counts no_promotion{{"read_ops", 3}, {"write_ops", 2}, {"cache_data_misses", 3},
+                              {"cache_permission_misses", 2}, {"directory_demand_lookups", 5},
+                              {"memory_line_reads", 5}, {"invalidated_lines.coherence", 1},
+                              {"data_miss_causes.cold", 3}, {"permission_miss_causes.shared_grant", 2},
+                              {"peak_region_entries_live", 1}};
+    const auto no_promotion_permission = with(no_promotion, {{"memory_line_reads", 3}, {"permission_only_grants", 2}});
+    const Counts grant_shared{{"read_ops", 2}, {"write_ops", 4}, {"cache_write_hits", 1}, {"cache_data_misses", 3},
+                              {"cache_permission_misses", 2}, {"directory_demand_lookups", 5},
+                              {"memory_line_reads", 5}, {"memory_line_writes", 1},
+                              {"dirty_writeback_lines.coherence", 1}, {"downgraded_lines", 1},
+                              {"invalidated_lines.coherence", 1}, {"data_miss_causes.cold", 3},
+                              {"permission_miss_causes.shared_grant", 2}, {"peak_region_entries_live", 1}};
+    const auto grant_exclusive = with(grant_shared, {{"cache_write_hits", 2}, {"cache_permission_misses", 1},
+                                                     {"directory_demand_lookups", 4}, {"memory_line_reads", 4},
+                                                     {"permission_miss_causes.shared_grant", 0},
+                                                     {"permission_miss_causes.sharer_present", 1}});
+    const Counts releases{{"read_ops", 10}, {"write_ops", 2}, {"cache_data_misses", 12},
+                          {"directory_demand_lookups", 12}, {"memory_line_reads", 12},
+                          {"directory_release_lookups", 8}, {"memory_line_writes", 2}, {"downgraded_lines", 1},
+                          {"invalidated_lines.cache_replacement", 8}, {"dirty_writeback_lines.coherence", 1},
+                          {"dirty_writeback_lines.cache_replacement", 1}, {"data_miss_causes.cold", 11},
+                          {"data_miss_causes.cache_replacement", 1}, {"peak_region_entries_live", 2}};
+    const Counts replacement{{"read_ops", 3}, {"write_ops", 1}, {"cache_data_misses", 4},
+                             {"directory_demand_lookups", 4}, {"memory_line_reads", 4}, {"memory_line_writes", 1},
+                             {"dirty_writeback_lines.directory_replacement", 1},
+                             {"invalidated_lines.directory_replacement", 3}, {"region_directory_evictions", 2},
+                             {"data_miss_causes.cold", 3}, {"data_miss_causes.directory_replacement", 1},
+                             {"peak_region_entries_live", 1}};
+    const Counts forward{{"read_ops", 2}, {"write_ops", 4}, {"cache_write_hits", 1}, {"cache_data_misses", 5},
+                         {"directory_demand_lookups", 5}, {"memory_line_reads", 2}, {"memory_line_writes", 2},
+                         {"downgraded_lines", 2}, {"invalidated_lines.coherence", 1},
+                         {"dirty_writeback_lines.coherence", 2}, {"forwarded_lines", 3}, {"data_miss_causes.cold", 4},
+                         {"data_miss_causes.coherence", 1}, {"peak_region_entries_live", 1}};
+    const Counts silent{{"read_ops", 5}, {"write_ops", 1}, {"cache_read_hits", 2}, {"cache_data_misses", 4},
+                        {"directory_demand_lookups", 4}, {"memory_line_reads", 4},
+                        {"invalidated_lines.cache_replacement", 1}, {"silent_evictions", 1},
+                        {"empty_probe_targets", 1}, {"data_miss_causes.cold", 4}, {"peak_region_entries_live", 1}};
+    const Counts silent_excl{{"read_ops", 6}, {"write_ops", 1}, {"cache_data_misses", 6},
+                             {"cache_permission_misses", 1}, {"directory_demand_lookups", 7}, {"memory_line_reads", 7},
+                             {"invalidated_lines.cache_replacement", 3}, {"silent_evictions", 3},
+                             {"empty_probe_targets", 2}, {"data_miss_causes.cold", 5},
+                             {"data_miss_causes.cache_replacement", 1}, {"permission_miss_causes.sharer_present", 1},
+                             {"peak_region_entries_live", 1}};
+    const Counts sharers{{"read_ops", 4}, {"write_ops", 3}, {"cache_write_hits", 1}, {"cache_data_misses", 5},
+                         {"cache_permission_misses", 1}, {"directory_demand_lookups", 6}, {"memory_line_reads", 6},
+                         {"memory_line_writes", 1}, {"dirty_writeback_lines.coherence", 1}, {"downgraded_lines", 1},
+                         {"invalidated_lines.coherence", 2}, {"data_miss_causes.cold", 4},
+                         {"data_miss_causes.coherence", 1}, {"permission_miss_causes.shared_grant", 1},
+                         {"peak_region_entries_live", 1}};
+    const auto line_peak = [](const Counts& counts, std::uint64_t peak) {
+        return with(counts, {{"peak_region_entries_live", 0}, {"peak_line_entries_live", peak}});
+    };
+    const Counts no_promotion_default_messages{
+        {"GetS", 3}, {"GetM", 2}, {"GrantS", 3}, {"GrantM", 2}, {"ProbeI", 1}, {"ProbeDone", 1}, {"Commit", 5},
+        {"CommitAck", 5}, {"MemRead", 5}, {"MemData", 5}, {"total.coherence", 32}};
+    const Links no_promotion_default_links{
+        {"cache_to_directory", {11, 110, 0, 110}}, {"directory_to_cache", {11, 110, 320, 430}},
+        {"directory_to_memory", {5, 50, 0, 50}}, {"memory_to_directory", {5, 50, 320, 370}}};
+    const Counts no_promotion_permission_messages{
+        {"GetS", 3}, {"Upgrade", 2}, {"GrantS", 3}, {"GrantM", 2}, {"ProbeI", 1}, {"ProbeDone", 1}, {"Commit", 5},
+        {"CommitAck", 5}, {"MemRead", 3}, {"MemData", 3}, {"total.coherence", 28}};
+    const Links no_promotion_permission_links{
+        {"cache_to_directory", {11, 110, 0, 110}}, {"directory_to_cache", {11, 110, 192, 302}},
+        {"directory_to_memory", {3, 30, 0, 30}}, {"memory_to_directory", {3, 30, 192, 222}}};
+    const Counts forward_messages{
+        {"GetS", 2}, {"GetM", 3}, {"GrantM", 2}, {"ProbeS", 2}, {"ProbeI", 1}, {"ProbeData", 2}, {"ProbeDone", 3},
+        {"FwdData", 3}, {"Commit", 5}, {"CommitAck", 5}, {"MemRead", 2}, {"MemData", 2}, {"MemWrite", 2},
+        {"MemAck", 2}, {"total.coherence", 36}};
+    const Links forward_links{
+        {"cache_to_directory", {15, 150, 128, 278}}, {"directory_to_cache", {10, 100, 128, 228}},
+        {"cache_to_cache", {3, 30, 192, 222}}, {"directory_to_memory", {4, 40, 128, 168}},
+        {"memory_to_directory", {4, 40, 128, 168}}};
+    const Counts silent_messages{
+        {"GetS", 3}, {"GetM", 1}, {"GrantS", 3}, {"GrantM", 1}, {"ProbeI", 1}, {"ProbeDone", 1}, {"Commit", 4},
+        {"CommitAck", 4}, {"MemRead", 4}, {"MemData", 4}, {"total.coherence", 26}};
+    const Links silent_links{
+        {"cache_to_directory", {9, 90, 0, 90}}, {"directory_to_cache", {9, 90, 256, 346}},
+        {"directory_to_memory", {4, 40, 0, 40}}, {"memory_to_directory", {4, 40, 256, 296}}};
+    const Counts silent_exclusive_messages{
+        {"GetS", 6}, {"GetM", 1}, {"GrantS", 1}, {"GrantM", 6}, {"ProbeS", 1}, {"ProbeI", 1}, {"ProbeDone", 2},
+        {"Commit", 7}, {"CommitAck", 7}, {"MemRead", 7}, {"MemData", 7}, {"total.coherence", 46}};
+    const Links silent_exclusive_links{
+        {"cache_to_directory", {16, 160, 0, 160}}, {"directory_to_cache", {16, 160, 448, 608}},
+        {"directory_to_memory", {7, 70, 0, 70}}, {"memory_to_directory", {7, 70, 448, 518}}};
+    const std::vector<HandCount> cases{
+        {"sectored-unused-line", "region-default", sectored("region-default"), unused, {}, {}},
+        {"sectored-unused-line", "region-default, line", line("region-default"), line_peak(unused, 3), {}, {}},
+        {"sectored-read-dirty-neighbor", "region-default", sectored("region-default"), neighbor, {}, {}},
+        {"sectored-read-dirty-neighbor", "region-default, line", line("region-default"), line_peak(neighbor, 2),
+         {}, {}},
+        {"sectored-no-promotion", "region-default", sectored("region-default"), no_promotion,
+         no_promotion_default_messages, no_promotion_default_links},
+        {"sectored-no-promotion", "region-default, line", line("region-default"), line_peak(no_promotion, 2),
+         no_promotion_default_messages, no_promotion_default_links},
+        {"sectored-no-promotion", "region-permission", sectored("region-permission"), no_promotion_permission,
+         no_promotion_permission_messages, no_promotion_permission_links},
+        {"sectored-no-promotion", "region-permission, line", line("region-permission"),
+         line_peak(no_promotion_permission, 2), no_promotion_permission_messages, no_promotion_permission_links},
+        {"sectored-unused-line-grant", "region-default", sectored("region-default"), grant_shared, {}, {}},
+        {"sectored-unused-line-grant", "region-default, line", line("region-default"), line_peak(grant_shared, 2),
+         {}, {}},
+        {"sectored-unused-line-grant", "region-exclusive", sectored("region-exclusive"), grant_exclusive, {}, {}},
+        {"sectored-unused-line-grant", "region-exclusive, line", line("region-exclusive"),
+         line_peak(grant_exclusive, 2), {}, {}},
+        {"sectored-releases", "region-evict", sectored("region-evict"), releases, {}, {}},
+        {"sectored-releases", "region-evict, line", line("region-evict"), line_peak(releases, 4), {}, {}},
+        {"sectored-entry-replacement", "region-one-entry", sectored("region-one-entry"), replacement,
+         {{"GetS", 3}, {"GetM", 1}, {"GrantS", 3}, {"GrantM", 1}, {"ProbeI", 3}, {"ProbeData", 1}, {"ProbeDone", 3},
+          {"Commit", 4}, {"CommitAck", 4}, {"MemRead", 4}, {"MemData", 4}, {"MemWrite", 1}, {"MemAck", 1},
+          {"ProbeI.directory_replacement", 3}, {"ProbeData.directory_replacement", 1},
+          {"ProbeDone.directory_replacement", 3}, {"MemWrite.directory_replacement", 1},
+          {"MemAck.directory_replacement", 1}, {"total.directory_replacement", 9}, {"total.coherence", 24}},
+         {}},
+        {"sectored-forward", "region-forward", sectored("region-forward"), forward, forward_messages, forward_links},
+        {"sectored-forward", "region-forward, line", line("region-forward"), line_peak(forward, 2), forward_messages,
+         forward_links},
+        {"sectored-silent", "region-silent", sectored("region-silent"), silent, silent_messages, silent_links},
+        {"sectored-silent", "region-silent, line", line("region-silent"), line_peak(silent, 3), silent_messages,
+         silent_links},
+        {"sectored-silent-exclusive", "region-silent, exclusive", sectored_config(silent_exclusive), silent_excl,
+         silent_exclusive_messages, silent_exclusive_links},
+        {"sectored-silent-exclusive", "region-silent, exclusive, line", with_mode(silent_exclusive, Mode::Line),
+         line_peak(silent_excl, 4), silent_exclusive_messages, silent_exclusive_links},
+        {"sectored-three-sharers", "region-a4", sectored("region-a4"), sharers, {}, {}},
+        {"sectored-three-sharers", "region-a4, line", line("region-a4"), line_peak(sharers, 2), {}, {}},
+    };
+    // Test 10: the region traces with sectored entries; counters not listed are 0.
+    const auto region = [&](const char* trace, const char* config, Counts counts) {
+        return HandCount{trace, config, sectored(config), std::move(counts), {}, {}};
+    };
+    const std::vector<HandCount> replayed{
+        region("region-read-sharing", "region-default",
+               {{"read_ops", 2}, {"cache_data_misses", 2}, {"directory_demand_lookups", 2}, {"memory_line_reads", 2},
+                {"peak_region_entries_live", 1}, {"data_miss_causes.cold", 2}}),
+        region("region-collateral-downgrade", "region-default",
+               {{"read_ops", 3}, {"write_ops", 1}, {"cache_data_misses", 4}, {"directory_demand_lookups", 4},
+                {"memory_line_reads", 4}, {"memory_line_writes", 1}, {"downgraded_lines", 1},
+                {"dirty_writeback_lines.coherence", 1}, {"peak_region_entries_live", 1},
+                {"data_miss_causes.cold", 4}}),
+        region("region-false-invalidation", "region-default",
+               {{"read_ops", 3}, {"write_ops", 1}, {"cache_data_misses", 3}, {"cache_permission_misses", 1},
+                {"directory_demand_lookups", 4}, {"memory_line_reads", 4}, {"invalidated_lines.coherence", 1},
+                {"peak_region_entries_live", 1}, {"data_miss_causes.cold", 3},
+                {"permission_miss_causes.shared_grant", 1}}),
+        region("region-upgrade-promotion", "region-default",
+               {{"read_ops", 2}, {"write_ops", 2}, {"cache_data_misses", 2}, {"cache_permission_misses", 2},
+                {"directory_demand_lookups", 4}, {"memory_line_reads", 4}, {"peak_region_entries_live", 1},
+                {"data_miss_causes.cold", 2}, {"permission_miss_causes.shared_grant", 2}}),
+        region("region-owner-miss", "region-default",
+               {{"read_ops", 1}, {"write_ops", 2}, {"cache_data_misses", 2}, {"cache_permission_misses", 1},
+                {"directory_demand_lookups", 3}, {"memory_line_reads", 3}, {"peak_region_entries_live", 1},
+                {"data_miss_causes.cold", 2}, {"permission_miss_causes.shared_grant", 1}}),
+        region("region-release", "region-evict",
+               {{"read_ops", 5}, {"write_ops", 2}, {"cache_data_misses", 7}, {"directory_demand_lookups", 7},
+                {"directory_release_lookups", 3}, {"memory_line_reads", 7},
+                {"invalidated_lines.cache_replacement", 3}, {"peak_region_entries_live", 2},
+                {"data_miss_causes.cold", 7}}),
+        region("region-table-evict", "region-evict",
+               {{"read_ops", 4}, {"write_ops", 1}, {"cache_data_misses", 5}, {"directory_demand_lookups", 5},
+                {"memory_line_reads", 5}, {"memory_line_writes", 1}, {"invalidated_lines.directory_replacement", 3},
+                {"dirty_writeback_lines.directory_replacement", 1}, {"region_directory_evictions", 2},
+                {"peak_region_entries_live", 2}, {"data_miss_causes.cold", 4},
+                {"data_miss_causes.directory_replacement", 1}}),
+        region("region-boundary", "region-default",
+               {{"read_ops", 2}, {"write_ops", 2}, {"cache_data_misses", 4}, {"directory_demand_lookups", 4},
+                {"memory_line_reads", 4}, {"memory_line_writes", 2}, {"downgraded_lines", 2},
+                {"dirty_writeback_lines.coherence", 2}, {"peak_region_entries_live", 2},
+                {"data_miss_causes.cold", 4}}),
+        region("region-last-dirty-release", "region-one-slot",
+               {{"read_ops", 3}, {"write_ops", 2}, {"cache_data_misses", 4}, {"cache_permission_misses", 1},
+                {"directory_demand_lookups", 5}, {"directory_release_lookups", 2}, {"memory_line_reads", 5},
+                {"memory_line_writes", 2}, {"downgraded_lines", 1}, {"invalidated_lines.cache_replacement", 2},
+                {"dirty_writeback_lines.coherence", 1}, {"dirty_writeback_lines.cache_replacement", 1},
+                {"peak_region_entries_live", 1}, {"data_miss_causes.cold", 4},
+                {"permission_miss_causes.shared_grant", 1}}),
+        region("region-write-miss-promotion", "region-default",
+               {{"read_ops", 3}, {"write_ops", 2}, {"cache_data_misses", 4}, {"cache_permission_misses", 1},
+                {"directory_demand_lookups", 5}, {"memory_line_reads", 5}, {"memory_line_writes", 1},
+                {"downgraded_lines", 1}, {"dirty_writeback_lines.coherence", 1}, {"peak_region_entries_live", 1},
+                {"data_miss_causes.cold", 4}, {"permission_miss_causes.shared_grant", 1}}),
+        region("region-reverse-dirty", "region-default",
+               {{"read_ops", 4}, {"write_ops", 4}, {"cache_read_hits", 2}, {"cache_data_misses", 5},
+                {"cache_permission_misses", 1}, {"directory_demand_lookups", 6}, {"memory_line_reads", 6},
+                {"memory_line_writes", 1}, {"downgraded_lines", 1}, {"dirty_writeback_lines.coherence", 1},
+                {"peak_region_entries_live", 1}, {"data_miss_causes.cold", 5},
+                {"permission_miss_causes.shared_grant", 1}}),
+        region("region-requester-victim", "region-one-entry",
+               {{"read_ops", 3}, {"write_ops", 2}, {"cache_data_misses", 5}, {"directory_demand_lookups", 5},
+                {"memory_line_reads", 5}, {"memory_line_writes", 2}, {"invalidated_lines.directory_replacement", 3},
+                {"dirty_writeback_lines.directory_replacement", 2}, {"region_directory_evictions", 2},
+                {"peak_region_entries_live", 1}, {"data_miss_causes.cold", 4},
+                {"data_miss_causes.directory_replacement", 1}}),
+        region("region-sets-conflict", "region-sets-rr",
+               {{"read_ops", 9}, {"cache_read_hits", 1}, {"cache_data_misses", 8}, {"directory_demand_lookups", 8},
+                {"memory_line_reads", 8}, {"directory_release_lookups", 2},
+                {"invalidated_lines.cache_replacement", 2}, {"invalidated_lines.directory_replacement", 2},
+                {"region_directory_evictions", 1}, {"peak_region_entries_live", 4}, {"data_miss_causes.cold", 7},
+                {"data_miss_causes.cache_replacement", 1}}),
+        region("region-sets-conflict", "region-sets-plru",
+               {{"read_ops", 9}, {"cache_read_hits", 2}, {"cache_data_misses", 7}, {"directory_demand_lookups", 7},
+                {"memory_line_reads", 7}, {"directory_release_lookups", 1},
+                {"invalidated_lines.cache_replacement", 1}, {"invalidated_lines.directory_replacement", 1},
+                {"region_directory_evictions", 1}, {"peak_region_entries_live", 4}, {"data_miss_causes.cold", 7}}),
+    };
+    std::string mismatches;
+    for (const auto& test : cases) compare_hand_count(test, mismatches);
+    for (const auto& test : replayed) compare_hand_count(test, mismatches);
+    // The coarse columns, for contrast: only the counters they list.
+    const std::vector<std::pair<const char*, Counts>> coarse{
+        {"sectored-unused-line",
+         {{"cache_read_hits", 0}, {"cache_write_hits", 0}, {"cache_data_misses", 5}, {"directory_demand_lookups", 5},
+          {"memory_line_reads", 5}, {"memory_line_writes", 3}, {"dirty_writeback_lines.coherence", 3},
+          {"invalidated_lines.coherence", 3}, {"false_invalidated_lines", 3}, {"peak_region_entries_live", 1}}},
+        {"sectored-read-dirty-neighbor",
+         {{"cache_write_hits", 1}, {"cache_data_misses", 3}, {"cache_permission_misses", 1},
+          {"directory_demand_lookups", 4}, {"memory_line_reads", 4}, {"memory_line_writes", 2},
+          {"dirty_writeback_lines.coherence", 2}, {"downgraded_lines", 2}, {"collateral_downgraded_lines", 1},
+          {"invalidated_lines.coherence", 1}, {"false_invalidated_lines", 1}}},
+        {"sectored-no-promotion",
+         {{"cache_write_hits", 1}, {"cache_data_misses", 3}, {"cache_permission_misses", 1},
+          {"directory_demand_lookups", 4}, {"memory_line_reads", 4}, {"invalidated_lines.coherence", 1}}}};
+    for (const auto& item : coarse) {
+        const auto config = config_file("region-default");
+        std::ifstream trace_file(std::string("workloads/tests/") + item.first + "-v1.trace");
+        const auto counters = scalar_counters(replay(config, parse_trace(trace_file, config)));
+        for (const auto& want : item.second)
+            if (counters.at(want.first) != want.second)
+                mismatches += std::string(item.first) + " on region-default, coarse: " + want.first + ": hand " +
+                              std::to_string(want.second) + ", model " + std::to_string(counters.at(want.first)) + "\n";
+    }
+    check(mismatches.empty(), "hand values differ:\n" + mismatches);
+
+    // Probe order and scope, and the replacement walk after seq 2.
+    const auto sharer_steps = trace_steps(sectored("region-a4"), "sectored-three-sharers");
+    CHECK((agent_lines(sharer_steps.at(4), EventKind::ProbeI) ==
+           std::vector<std::pair<std::uint32_t, std::uint64_t>>{{1, 0x1000}, {2, 0x1000}}));
+    const auto victim_steps = trace_steps(sectored("region-one-entry"), "sectored-entry-replacement");
+    CHECK((agent_lines(victim_steps.at(2), EventKind::ProbeI) ==
+           std::vector<std::pair<std::uint32_t, std::uint64_t>>{{0, 0x1000}, {1, 0x1000}}));
+    CHECK((agent_lines(victim_steps.at(2), EventKind::Invalidate) ==
+           std::vector<std::pair<std::uint32_t, std::uint64_t>>{{0, 0x1000}, {1, 0x1040}}));
+    Metrics after_seq2(sectored("region-one-entry"));
+    for (std::size_t seq = 0; seq <= 2; ++seq) after_seq2.observe(victim_steps.at(seq));
+    const auto& c = after_seq2.counters();
+    CHECK(c.invalidated_lines.directory_replacement == 2 && c.dirty_writeback_lines.directory_replacement == 1 &&
+          c.region_directory_evictions == 1 && c.false_invalidated_lines == 0);
+    // The forwarded GetM's probe covers G0 alone, so the dirty G1 stays put.
+    const auto forward_steps = trace_steps(sectored("region-forward"), "sectored-forward");
+    CHECK((agent_lines(forward_steps.at(2), EventKind::ProbeI) ==
+           std::vector<std::pair<std::uint32_t, std::uint64_t>>{{0, 0x1000}}));
+    CHECK(count(forward_steps.at(2), EventKind::ProbeData) == 0 && count(forward_steps.at(2), EventKind::FwdData) == 1);
+    // rr's victim P names the accel for P0 and P1; plru's victim Q names the CPU for Q1.
+    const auto rr_steps = trace_steps(sectored("region-sets-rr"), "region-sets-conflict");
+    CHECK((agent_lines(rr_steps.at(8), EventKind::ProbeI) ==
+           std::vector<std::pair<std::uint32_t, std::uint64_t>>{{1, 0x1300}}));
+    CHECK((agent_lines(rr_steps.at(8), EventKind::Invalidate) ==
+           std::vector<std::pair<std::uint32_t, std::uint64_t>>{{1, 0x1300}, {1, 0x1340}}));
+    const auto plru_steps = trace_steps(sectored("region-sets-plru"), "region-sets-conflict");
+    CHECK((agent_lines(plru_steps.at(8), EventKind::ProbeI) ==
+           std::vector<std::pair<std::uint32_t, std::uint64_t>>{{0, 0x1500}}));
+}
+
+// The caches of two runs agree slot by slot, replacement state included.
+bool same_caches(const ModelSnapshot& a, const ModelSnapshot& b) {
+    if (a.caches.size() != b.caches.size()) return false;
+    for (std::size_t agent = 0; agent < a.caches.size(); ++agent) {
+        const auto& x = a.caches[agent];
+        const auto& y = b.caches[agent];
+        if (x.replacement.next_way != y.replacement.next_way || x.replacement.tree != y.replacement.tree ||
+            x.slots.size() != y.slots.size())
+            return false;
+        for (std::size_t slot = 0; slot < x.slots.size(); ++slot) {
+            const auto& p = x.slots[slot];
+            const auto& q = y.slots[slot];
+            if (p.state != q.state || p.dirty != q.dirty || p.line != q.line || p.data != q.data) return false;
+        }
+    }
+    return true;
+}
+
+// Every counter of two runs, traffic included, but for the pool's peak, which
+// a run on two tables never counts. The shared counters come separately so the
+// caller can first clear or rename the table peaks.
+bool same_counts(const Counters& a, const Counters& b, const Metrics& run_a, const Metrics& run_b) {
+    const auto model_only = [](const Metrics& run) {
+        auto values = model_only_counter_values(run.model_only_counters());
+        values.erase(std::remove_if(values.begin(), values.end(), [](const std::pair<std::string, std::uint64_t>& v) {
+            return v.first == "dual_variant.pool_peak_entries_live";
+        }), values.end());
+        return values;
+    };
+    const auto& x = run_a.v4_counters();
+    const auto& y = run_b.v4_counters();
+    const auto same = [](const TrafficCounts& p, const TrafficCounts& q) {
+        return p.messages == q.messages && p.control_bytes == q.control_bytes && p.payload_bytes == q.payload_bytes &&
+               p.logical_bytes == q.logical_bytes;
+    };
+    for (std::size_t op = 0; op < opcode_count; ++op)
+        for (std::size_t cause = 0; cause < traffic_cause_count; ++cause)
+            if (!same(x.traffic_by_opcode[op][cause], y.traffic_by_opcode[op][cause])) return false;
+    for (std::size_t link = 0; link < link_count; ++link)
+        if (!same(x.traffic_by_link[link], y.traffic_by_link[link])) return false;
+    return fields(a) == fields(b) && x.invalidated_lines_software == y.invalidated_lines_software &&
+           x.dirty_writeback_lines_software == y.dirty_writeback_lines_software &&
+           x.forwarded_lines == y.forwarded_lines && x.permission_only_grants == y.permission_only_grants &&
+           x.silent_evictions == y.silent_evictions && x.empty_probe_targets == y.empty_probe_targets &&
+           model_only(run_a) == model_only(run_b);
+}
+
+std::uint64_t power_of_two_at_least(std::uint64_t n) {
+    std::uint64_t p = 1;
+    while (p < n) p *= 2;
+    return p;
+}
+
+// The probes a record sends, in order. Line and region probes compare equal
+// when they name the same line, as a REGION probe does at R = 1.
+std::vector<std::tuple<EventKind, std::uint32_t, std::uint64_t, Cause>> probes(const StepResult& step) {
+    std::vector<std::tuple<EventKind, std::uint32_t, std::uint64_t, Cause>> found;
+    for (const auto& e : step.events)
+        if (e.kind == EventKind::ProbeS || e.kind == EventKind::ProbeI)
+            found.emplace_back(e.kind, e.agent, e.line, e.cause);
+    return found;
+}
+
+// Runs a trace on two configurations side by side, checking after every record
+// that the read bytes, probe order, caches and counters agree; adjust(a, b) first
+// edits copies of the two runs' shared counters. Returns false, running nothing, if
+// the trace does not fit the first config or the first run fails (a negative
+// test). Each run passes the invariants and the full scoreboard check.
+bool lockstep(const std::string& trace_path, const Config& first, const Config& second, const std::string& context,
+              const std::function<void(Counters&, Counters&)>& adjust) {
+    std::ifstream trace_file(trace_path);
+    std::vector<TraceRecord> records;
+    try {
+        records = parse_trace(trace_file, first);
+        replay(first, records);
+    } catch (const std::exception&) {
+        return false;
+    }
+    CoherenceModel a(first), b(second);
+    ByteScoreboard board_a(first), board_b(second);
+    Metrics metrics_a(first), metrics_b(second);
+    for (const auto& record : records) {
+        const auto at = context + " seq " + std::to_string(record.seq);
+        StepResult x, y;
+        try {
+            x = a.apply(record, false);
+            board_a.observe(record, x, a.snapshot(), true);
+            y = b.apply(record, false);
+            board_b.observe(record, y, b.snapshot(), true);
+        } catch (const std::exception& e) {
+            throw std::runtime_error(at + ": " + e.what());
+        }
+        metrics_a.observe(x);
+        metrics_b.observe(y);
+        auto counters_a = metrics_a.counters(), counters_b = metrics_b.counters();
+        adjust(counters_a, counters_b);
+        check(x.read_bytes == y.read_bytes, at + ": read bytes differ");
+        check(probes(x) == probes(y), at + ": probe order differs");
+        check(same_caches(a.snapshot(), b.snapshot()), at + ": caches differ");
+        check(same_counts(counters_a, counters_b, metrics_a, metrics_b), at + ": counters differ");
+    }
+    return true;
+}
+
+// Sectored region properties (docs/protocol.md, Sectored invariants) on every
+// test trace and the generated random traces (DGC_REPLAY_TEST_TRACES):
+// - every region config with sectored entries (2 and 4 agents, every option,
+//   small tables), and region-silent with read_grant: exclusive: the invariants
+//   and full scoreboard after every record; no demand probe, invalidation or
+//   downgrade outside its target line; a cached line goes from S to M only by
+//   its own record's grant; the counters 0010 makes 0 are 0. Summed over the
+//   runs, replacements, empty probes, forwarded lines, Upgrades, sharer_present
+//   misses and an owner's miss on its own M line (row "M, a") must all occur;
+// - line equivalence with no replacement: each such run with fully associative
+//   tables that hold every unit the trace touches equals a line-mode run after
+//   every record, probe order included, but for the two table peaks, and
+//   neither run evicts;
+// - line equivalence at R = 1: every line config run sectored with
+//   region_lines 1 and the line table's entries and ways equals the line run
+//   after every record, the line table's peak and evictions under the region names;
+// - region_entry is inactive outside region mode: every line, dual and
+//   software config run with sectored equals its coarse run after every record.
+void sectored_properties() {
+    const char* generated_env = std::getenv("DGC_REPLAY_TEST_TRACES");
+    check(generated_env != nullptr && *generated_env != '\0', "DGC_REPLAY_TEST_TRACES names no generated traces");
+    auto traces = files("workloads/tests", ".trace");
+    std::istringstream words(generated_env);
+    for (std::string path; words >> path;) traces.push_back(path);
+    std::vector<std::pair<std::string, Config>> region_configs;
+    for (const auto& path : files("configs/region", ".yml")) {
+        std::ifstream config_file(path);
+        region_configs.emplace_back(path, parse_config(config_file));
+    }
+    auto silent_exclusive = config_file("region-silent");
+    silent_exclusive.read_grant = ReadGrant::Exclusive;
+    region_configs.emplace_back(config_path("region-silent") + " with read_grant: exclusive", silent_exclusive);
+    std::map<std::string, std::uint64_t> total;
+    std::uint64_t passed = 0, equivalent = 0, single_line = 0;
+    for (const auto& trace_path : traces) {
+        for (const auto& item : region_configs) {
+            std::ifstream trace_file(trace_path);
+            const auto& coarse = item.second;
+            const auto config = sectored_config(coarse);
+            const auto context = trace_path + " on " + item.first + ", sectored";
+            std::vector<TraceRecord> records;
+            try {
+                records = parse_trace(trace_file, coarse);
+                replay(coarse, records);
+            } catch (const std::exception&) {
+                continue; // Too many agents for the config, or a negative test.
+            }
+            CoherenceModel model(config);
+            ByteScoreboard board(config);
+            Metrics metrics(config);
+            std::set<std::uint64_t> lines, regions;
+            for (const auto& record : records) {
+                const auto at = context + " seq " + std::to_string(record.seq);
+                const auto before = model.snapshot().caches;
+                StepResult result;
+                try {
+                    result = model.apply(record, false);
+                    board.observe(record, result, model.snapshot(), true);
+                    metrics.observe(result);
+                } catch (const std::exception& e) {
+                    throw std::runtime_error(at + ": " + e.what());
+                }
+                const auto line = record.address - record.address % config.line_bytes;
+                lines.insert(line);
+                regions.insert(line - line % (config.line_bytes * config.region_lines));
+                for (const auto& e : result.events) {
+                    if ((e.kind == EventKind::ProbeS || e.kind == EventKind::ProbeI || e.kind == EventKind::Invalidate ||
+                         e.kind == EventKind::Downgrade) && e.cause == Cause::Coherence)
+                        check(e.line == e.target_line, at + ": a demand reached beyond its target line");
+                    if ((e.kind == EventKind::GetS || e.kind == EventKind::GetM) && e.found_entry &&
+                        e.found_entry->state == DirectoryState::M && e.found_entry->mask == (1u << e.agent))
+                        ++total["owner misses on its own M line"];
+                }
+                const auto& after = model.snapshot().caches;
+                for (std::uint32_t agent = 0; agent < config.agent_count; ++agent)
+                    for (std::size_t slot = 0; slot < after[agent].slots.size(); ++slot)
+                        if (before[agent].slots[slot].state == CacheState::S &&
+                            after[agent].slots[slot].state == CacheState::M &&
+                            before[agent].slots[slot].line == after[agent].slots[slot].line)
+                            check(record.agent == agent && line == after[agent].slots[slot].line,
+                                  at + ": a line went from S to M without its own grant");
+            }
+            const ReplayResult run{metrics.counters(), metrics.v4_counters(), records.size(), model.snapshot(),
+                                   metrics.model_only_counters()};
+            check_traffic_totals(config, run, context);
+            const auto counters = scalar_counters(run);
+            for (const auto* zero : {"false_invalidated_lines", "collateral_downgraded_lines",
+                                     "data_miss_causes.false_invalidation", "permission_miss_causes.collateral_downgrade",
+                                     "permission_miss_causes.region_sharer", "bypass_eligible_lookups",
+                                     "owner_region_lookups", "peak_line_entries_live", "line_directory_evictions",
+                                     "split_line_allocations", "split_owner_transfers"})
+                check(counters.at(zero) == 0, context + ": " + zero + " is not 0");
+            for (const auto* name : {"region_directory_evictions", "empty_probe_targets", "forwarded_lines",
+                                     "permission_only_grants", "permission_miss_causes.sharer_present",
+                                     "data_miss_causes.directory_replacement"})
+                total[name] += counters.at(name);
+            ++passed;
+
+            auto big = config;
+            big.directory_region_entries = big.directory_region_ways = power_of_two_at_least(regions.size());
+            auto line_mode = with_mode(coarse, Mode::Line);
+            line_mode.directory_line_entries = line_mode.directory_line_ways = power_of_two_at_least(lines.size());
+            check(lockstep(trace_path, big, line_mode, context + " against line mode",
+                           [](Counters& a, Counters& b) {
+                               check(a.region_directory_evictions == 0 && b.line_directory_evictions == 0,
+                                     "a fully associative table evicted");
+                               a.peak_region_entries_live = b.peak_line_entries_live = 0;
+                           }),
+                  context + ": the fully associative run failed");
+            ++equivalent;
+        }
+    }
+    for (const auto& item : total) check(item.second > 0, "never exercised: " + item.first);
+    for (const auto& trace_path : traces)
+        for (auto config_path : files("configs/line", ".yml")) {
+            std::ifstream config_file(config_path);
+            const auto line_mode = parse_config(config_file);
+            auto one_line = sectored_config(with_mode(line_mode, Mode::Region));
+            one_line.region_lines = 1;
+            one_line.directory_region_entries = line_mode.directory_line_entries;
+            one_line.directory_region_ways = line_mode.directory_line_ways;
+            const auto moved = [](Counters& line_counters, Counters&) {
+                line_counters.peak_region_entries_live = line_counters.peak_line_entries_live;
+                line_counters.region_directory_evictions = line_counters.line_directory_evictions;
+                line_counters.peak_line_entries_live = line_counters.line_directory_evictions = 0;
+            };
+            if (lockstep(trace_path, line_mode, one_line, trace_path + " on " + config_path + " against R = 1", moved))
+                ++single_line;
+        }
+    // Outside region mode. Of the counters sectored entries change, only
+    // bypass_eligible_lookups is ever nonzero there (dual under silent), so
+    // some such run must have it.
+    std::vector<std::string> inactive_configs{"configs/default.yml"};
+    for (const auto* mode : {"line", "dual", "software"}) {
+        const auto more = files(std::string("configs/") + mode, ".yml");
+        inactive_configs.insert(inactive_configs.end(), more.begin(), more.end());
+    }
+    std::uint64_t inactive = 0, bypass_eligible = 0;
+    for (const auto& trace_path : files("workloads/tests", ".trace"))
+        for (const auto& config_path : inactive_configs) {
+            std::ifstream config_file(config_path);
+            const auto coarse = parse_config(config_file);
+            if (!lockstep(trace_path, coarse, sectored_config(coarse), trace_path + " on " + config_path + " sectored",
+                          [](Counters&, Counters&) {}))
+                continue;
+            ++inactive;
+            if (coarse.mode == Mode::Dual && coarse.clean_eviction == CleanEviction::Silent) {
+                std::ifstream trace_file(trace_path);
+                bypass_eligible +=
+                    replay(coarse, parse_trace(trace_file, coarse)).model_only_counters->bypass_eligible_lookups;
+            }
+        }
+    check(bypass_eligible > 0, "no bypass-eligible lookup in a dual run with sectored set");
+    check(passed > 1000 && equivalent == passed && single_line > 1000 && inactive > 1000,
+          "too few runs passed: " + std::to_string(passed) + " sectored, " + std::to_string(single_line) +
+              " at R = 1, " + std::to_string(inactive) + " outside region mode");
+}
+
 // Every miss has exactly one cause, on every test trace and every run
 // configuration. Pairs the model rejects (an agent count the trace does not
 // fit, software-mode traces without handoffs, the negative tests) are skipped,
 // unless the metrics layer raised the error.
+Config merge_on(Config config) {
+    config.dual_merge = DualMerge::Lazy;
+    return config;
+}
+Config with_pool(Config config, std::uint64_t entries, std::uint64_t ways) {
+    config.dual_pool_entries = entries;
+    config.dual_pool_ways = ways;
+    return config;
+}
+
+// Only the listed scalar counters of a run, for the README's partial columns.
+void compare_listed(const std::string& trace, const std::string& label, const Config& config, const Counts& want,
+                    std::string& mismatches) {
+    std::ifstream file("workloads/tests/" + trace + "-v1.trace");
+    check(file.is_open(), "cannot open " + trace);
+    const auto counters = scalar_counters(replay(config, parse_trace(file, config)));
+    for (const auto& item : want)
+        if (counters.at(item.first) != item.second)
+            mismatches += trace + " on " + label + ": " + item.first + ": hand " + std::to_string(item.second) +
+                          ", model " + std::to_string(counters.at(item.first)) + "\n";
+}
+
+// The stale-owner mark behind bypass_stale_probes through a lazy merge
+// (docs/metrics.md, Dual variant counters), on dual-small-l with merge, the
+// bypass, and a 1-line accel cache. Expected values come from the spec, not
+// from a README hand count. G0 0x1000 and K0 0x1200 share the CPU's set 0.
+// Seq 0-1: the CPU gets G and H granted (G0, H0). Seq 2: the accel's read of
+// G1 splits granted G with G1's bit clear; the CPU holds no G1, so the probe
+// is stale (1) and the CPU stays registered for G1 only by that split. Seq 3:
+// the accel releases G1 (S, {CPU}) and reads H0, a split whose victim, G1's
+// entry, merges into revoked G: the mark moves into G1's bit.
+// - Continues: seq 4, the accel reads G1 again: a split of the merged bit, so
+//   its ProbeS to the CPU, which holds nothing, counts once (2).
+// - Ends: seq 4, the CPU's read of K0 replaces G0, whose last-line release
+//   frees G and with it the mark; seq 5 re-grants G (G2); seq 6, the accel's
+//   read of G1 splits granted G with the bit clear: its probe counts once (2),
+//   not twice.
+// - Ends at a replacement (two region slots): seq 4, the accel's read of M0
+//   releases H0 and sweeps revoked G (the CPU's G0 goes; G1 holds nothing):
+//   the mark ends with G. Seq 5, the CPU's read of G2 sweeps revoked H, where
+//   the CPU holds only the masked H0 (an empty target), and re-grants G. Seq 6,
+//   the accel's read of G1 splits G with the bit clear (2, not 3); its victim,
+//   H0's entry, S, {CPU}, has no region entry left, so it is probed.
+void merged_stale_owner() {
+    auto config = merge_on(config_file("dual-small-l"));
+    config.accel_cache_lines = config.cache_ways = 1;
+    config.owner_bypass_entries = config.owner_bypass_ways = 4;
+    auto two_regions = config;
+    two_regions.directory_region_entries = two_regions.directory_region_ways = 2;
+    const std::string start = "DGTRACE 1\n0 0 READ 0x1000 8 - -\n1 0 READ 0x1100 8 - -\n"
+                              "2 1 READ 0x1040 8 - -\n3 1 READ 0x1100 8 - -\n";
+    struct Run {
+        std::string name, records;
+        Config config;
+        std::uint64_t empty_probes, merges, sweeps;
+    };
+    const std::vector<Run> runs{
+        {"continues", start + "4 1 READ 0x1040 8 - -\n", config, 2, 2, 0},
+        {"ends when freed", start + "4 0 READ 0x1200 8 - -\n5 0 READ 0x1080 8 - -\n6 1 READ 0x1040 8 - -\n",
+         config, 2, 2, 0},
+        {"ends when replaced", start + "4 1 READ 0x1300 8 - -\n5 0 READ 0x1080 8 - -\n6 1 READ 0x1040 8 - -\n",
+         two_regions, 3, 1, 2}};
+    for (const auto& run : runs) {
+        std::istringstream text(run.records);
+        const auto result = replay(run.config, parse_trace(text, run.config));
+        const auto& b = result.model_only_counters->bypass;
+        const auto& v = result.model_only_counters->dual_variant;
+        check(b.bypass_stale_probes == 2 && result.v4_counters.empty_probe_targets == run.empty_probes &&
+                  v.line_entry_merges == run.merges && b.bypass_sweep_probes == run.sweeps,
+              "merged stale owner, " + run.name + ": stale probes " + std::to_string(b.bypass_stale_probes) +
+                  ", empty probes " + std::to_string(result.v4_counters.empty_probe_targets) + ", merges " +
+                  std::to_string(v.line_entry_merges) + ", sweeps " + std::to_string(b.bypass_sweep_probes));
+    }
+}
+
+// The pool's touch order (docs/protocol.md, Shared pool: a demand touches the
+// region entry, then the line entry), on dual-default with a 4-slot one-set pool
+// under tree_plru. Hand-derived from the spec; ways fill in order while one is
+// invalid. Seq 0-2: G in way 0 (G0, G1 present), H in way 1 (H0). Seq 3: the
+// accel's read of G1 splits G (touch way 0) and takes free way 2 for G1's line
+// entry; G keeps G0. Seq 4: K in way 3. Seq 5: the
+// CPU's H1 sets H's bit and touches way 1, so the tree points at way 2. Seq 6:
+// the CPU's write of G1 finds G's entry and G1's line entry: touching way 0
+// then way 2 leaves the tree at way 1 (touching only way 2 would leave it at
+// way 0). Seq 7: the accel's read of M0 replaces H, two present lines, so
+// invalidated_lines.directory_replacement is 2 (1 if G were the victim).
+void pool_touch_order() {
+    auto config = with_pool(config_file("dual-default"), 4, 4);
+    config.replacement = Replacement::TreePlru;
+    std::istringstream text("DGTRACE 1\n0 0 READ 0x1000 8 - -\n1 0 READ 0x1040 8 - -\n2 0 READ 0x1100 8 - -\n"
+                            "3 1 READ 0x1040 8 - -\n4 1 READ 0x1200 8 - -\n5 0 READ 0x1140 8 - -\n"
+                            "6 0 WRITE 0x1040 8 0x1 -\n7 1 READ 0x1300 8 - -\n");
+    const auto counters = scalar_counters(replay(config, parse_trace(text, config)));
+    check(counters.at("invalidated_lines.directory_replacement") == 2 &&
+              counters.at("region_directory_evictions") == 1 && counters.at("line_directory_evictions") == 0,
+          "pool touch order: directory_replacement invalidations " +
+              std::to_string(counters.at("invalidated_lines.directory_replacement")) + ", hand 2");
+}
+
+// The stale-owner mark behind bypass_stale_probes with merge and the bypass
+// (the first also with the pool). Regression values from the model under the
+// current reading of docs/metrics.md (Dual variant counters), not independent
+// hand counts: in the first, a split of a merged line moves the mark back into
+// a line entry, so it no longer ends with the region entry; in the second,
+// freeing one region entry ends only the merged marks in that region.
+void merged_stale_owner_regressions() {
+    auto transfer = merge_on(with_pool(config_file("dual-small-l"), 8, 2));
+    transfer.line_bytes = 8;
+    transfer.cpu_cache_lines = 4;
+    transfer.accel_cache_lines = transfer.cache_ways = 1;
+    transfer.directory_line_entries = transfer.directory_line_ways = 4;
+    auto other_regions = merge_on(config_file("dual-small-l"));
+    other_regions.region_lines = 8;
+    other_regions.cpu_cache_lines = other_regions.accel_cache_lines = other_regions.cache_ways = 4;
+    for (auto* config : {&transfer, &other_regions}) {
+        config->replacement = Replacement::TreePlru;
+        config->upgrade_grant = UpgradeGrant::Permission;
+        config->owner_bypass_entries = 8;
+        config->owner_bypass_ways = 4;
+    }
+    const std::vector<std::tuple<std::string, Config, std::string, std::uint64_t>> runs{
+        {"split of a merged line", transfer,
+         "DGTRACE 1\n0 0 WRITE 0x420 8 0x533a2c7df0cd64a9 -\n1 0 WRITE 0x448 8 0x23db6bee624bccc9 -\n"
+         "2 1 READ 0x428 8 - -\n3 1 READ 0x430 8 - -\n4 1 READ 0x448 8 - -\n5 1 READ 0x428 8 - -\n"
+         "6 1 READ 0x448 8 - -\n7 0 WRITE 0x438 8 0xf2769c7f12f4dc90 -\n", 4},
+        {"free of another region", other_regions,
+         "DGTRACE 1\n0 0 READ 0x1c30 8 - -\n1 1 READ 0x1c40 8 - -\n2 1 READ 0x1ff8 8 - -\n3 1 READ 0x1e28 8 - -\n"
+         "4 0 READ 0x2638 8 - -\n5 1 WRITE 0x1e68 8 0x4cb43ba733ca95eb -\n6 0 READ 0x22e8 8 - -\n"
+         "7 1 READ 0x1c10 8 - -\n8 0 READ 0x2048 8 - -\n9 1 READ 0x1c58 8 - -\n", 2}};
+    for (const auto& run : runs) {
+        std::istringstream text(std::get<2>(run));
+        const auto result = replay(std::get<1>(run), parse_trace(text, std::get<1>(run)));
+        const auto stale = result.model_only_counters->bypass.bypass_stale_probes;
+        check(stale == std::get<3>(run), "merged stale owner, " + std::get<0>(run) + ": stale probes " +
+                                              std::to_string(stale) + ", regression " +
+                                              std::to_string(std::get<3>(run)));
+    }
+}
+
+// Hand-derived counts from workloads/tests/README.md (Dual variant), made from
+// the specification before the model had the lazy merge or the pool.
+void dual_variant_trace_replay() {
+    const auto small_l = merge_on(config_file("dual-small-l"));
+    auto one_line_accel = small_l;
+    one_line_accel.accel_cache_lines = one_line_accel.cache_ways = 1;
+    auto forward = small_l;
+    forward.dirty_transfer = DirtyTransfer::Forward;
+    auto permission = one_line_accel;
+    permission.upgrade_grant = UpgradeGrant::Permission;
+    auto small_cpu = small_l;
+    small_cpu.cpu_cache_lines = small_cpu.cache_ways = 2;
+    auto one_region = small_l;
+    one_region.directory_region_entries = one_region.directory_region_ways = 1;
+    auto silent = merge_on(config_file("dual-silent"));
+    silent.directory_line_entries = silent.directory_line_ways = 1;
+    auto revoked = one_region;
+    revoked.owner_bypass_entries = revoked.owner_bypass_ways = 4;
+    const auto pool8 = with_pool(config_file("dual-default"), 8, 8);
+    const auto pool4 = with_pool(config_file("dual-default"), 4, 4);
+    auto pool4_plru = pool4;
+    pool4_plru.replacement = Replacement::TreePlru;
+    const auto sets = with_pool(config_file("dual-default"), 8, 2);
+    auto sets_plru = sets;
+    sets_plru.replacement = Replacement::TreePlru;
+    auto pool_bypass = pool4;
+    pool_bypass.owner_bypass_entries = pool_bypass.owner_bypass_ways = 4;
+
+    const Counts modified{{"read_ops", 3}, {"write_ops", 4}, {"cache_data_misses", 6}, {"cache_permission_misses", 1},
+        {"directory_demand_lookups", 7}, {"memory_line_reads", 7}, {"memory_line_writes", 3}, {"downgraded_lines", 3},
+        {"dirty_writeback_lines.coherence", 3}, {"invalidated_lines.coherence", 1},
+        {"invalidated_lines.split_replacement", 2}, {"split_line_allocations", 3}, {"split_owner_transfers", 3},
+        {"line_directory_evictions", 2}, {"peak_line_entries_live", 1}, {"peak_region_entries_live", 2},
+        {"data_miss_causes.cold", 5}, {"data_miss_causes.coherence", 1}, {"permission_miss_causes.coherence", 1},
+        {"owner_region_lookups", 1}, {"dual_variant.line_entry_merges", 1}};
+    const Counts modified_messages{{"GetS", 3}, {"GetM", 4}, {"GrantS", 3}, {"GrantM", 4}, {"ProbeS", 3},
+        {"ProbeI", 3}, {"ProbeData", 3}, {"ProbeDone", 6}, {"Commit", 7}, {"CommitAck", 7}, {"MemRead", 7},
+        {"MemWrite", 3}, {"MemData", 7}, {"MemAck", 3}, {"total.coherence", 59}, {"total.split_replacement", 4}};
+    const Counts written{{"read_ops", 4}, {"write_ops", 4}, {"cache_read_hits", 1}, {"cache_data_misses", 6},
+        {"cache_permission_misses", 1}, {"directory_demand_lookups", 7}, {"directory_release_lookups", 2},
+        {"memory_line_reads", 7}, {"memory_line_writes", 3}, {"downgraded_lines", 3},
+        {"dirty_writeback_lines.coherence", 3}, {"invalidated_lines.cache_replacement", 2},
+        {"invalidated_lines.split_replacement", 1}, {"split_line_allocations", 3}, {"split_owner_transfers", 3},
+        {"line_directory_evictions", 2}, {"peak_line_entries_live", 1}, {"peak_region_entries_live", 2},
+        {"data_miss_causes.cold", 5}, {"data_miss_causes.cache_replacement", 1},
+        {"permission_miss_causes.coherence", 1}, {"owner_region_lookups", 2}, {"bypass_eligible_lookups", 1},
+        {"dual_variant.line_entry_merges", 1}, {"dual_variant.unmerged_single_sharer_victims", 1},
+        {"dual_variant.merged_line_upgrades", 1}};
+    const Counts written_messages{{"GetS", 3}, {"GetM", 4}, {"PutS", 2}, {"GrantS", 3}, {"GrantM", 4},
+        {"ReleaseAck", 2}, {"ProbeS", 3}, {"ProbeI", 1}, {"ProbeData", 3}, {"ProbeDone", 4}, {"Commit", 7},
+        {"CommitAck", 7}, {"MemRead", 7}, {"MemWrite", 3}, {"MemData", 7}, {"MemAck", 3}, {"total.coherence", 57},
+        {"total.cache_replacement", 4}, {"total.split_replacement", 2}};
+    const Counts skip{{"read_ops", 8}, {"cache_data_misses", 8}, {"directory_demand_lookups", 8},
+        {"memory_line_reads", 8}, {"downgraded_lines", 1}, {"invalidated_lines.split_replacement", 3},
+        {"split_line_allocations", 3}, {"split_owner_transfers", 1}, {"line_directory_evictions", 1},
+        {"region_directory_evictions", 1}, {"peak_line_entries_live", 2}, {"peak_region_entries_live", 3},
+        {"data_miss_causes.cold", 8}, {"owner_region_lookups", 1}, {"dual_variant.pool_peak_entries_live", 4},
+        {"dual_variant.region_entries_evicted_by_splits", 1}};
+    const Counts skip_messages{{"GetS", 8}, {"GrantS", 4}, {"GrantM", 4}, {"ProbeS", 1}, {"ProbeI", 3},
+        {"ProbeDone", 4}, {"Commit", 8}, {"CommitAck", 8}, {"MemRead", 8}, {"MemData", 8}, {"total.coherence", 50},
+        {"total.split_replacement", 6}};
+    const Links skip_links{{"cache_to_directory", {20, 200, 0, 200}}, {"directory_to_cache", {20, 200, 512, 712}},
+                           {"directory_to_memory", {8, 80, 0, 80}}, {"memory_to_directory", {8, 80, 512, 592}}};
+    const std::vector<HandCount> cases{
+        {"dual-variant-merge-shared", "dual-small-l, 1-line accel", one_line_accel,
+         {{"read_ops", 3}, {"write_ops", 3}, {"cache_read_hits", 1}, {"cache_data_misses", 5},
+          {"directory_demand_lookups", 5}, {"directory_release_lookups", 1}, {"memory_line_reads", 5},
+          {"memory_line_writes", 2}, {"downgraded_lines", 2}, {"dirty_writeback_lines.coherence", 2},
+          {"invalidated_lines.cache_replacement", 1}, {"split_line_allocations", 2}, {"split_owner_transfers", 2},
+          {"line_directory_evictions", 1}, {"peak_line_entries_live", 1}, {"peak_region_entries_live", 2},
+          {"data_miss_causes.cold", 5}, {"owner_region_lookups", 1}, {"dual_variant.line_entry_merges", 1}},
+         {{"GetS", 2}, {"GetM", 3}, {"PutS", 1}, {"GrantS", 2}, {"GrantM", 3}, {"ReleaseAck", 1}, {"ProbeS", 2},
+          {"ProbeData", 2}, {"ProbeDone", 2}, {"Commit", 5}, {"CommitAck", 5}, {"MemRead", 5}, {"MemWrite", 2},
+          {"MemData", 5}, {"MemAck", 2}, {"total.coherence", 40}, {"total.cache_replacement", 2}},
+         {{"cache_to_directory", {15, 150, 128, 278}}, {"directory_to_cache", {13, 130, 320, 450}},
+          {"directory_to_memory", {7, 70, 128, 198}}, {"memory_to_directory", {7, 70, 320, 390}}}},
+        {"dual-variant-merged-s-probe", "dual-small-l, 1-line accel", one_line_accel,
+         {{"read_ops", 4}, {"write_ops", 3}, {"cache_read_hits", 1}, {"cache_data_misses", 6},
+          {"directory_demand_lookups", 6}, {"directory_release_lookups", 2}, {"memory_line_reads", 6},
+          {"memory_line_writes", 2}, {"downgraded_lines", 2}, {"dirty_writeback_lines.coherence", 2},
+          {"invalidated_lines.cache_replacement", 2}, {"invalidated_lines.split_replacement", 1},
+          {"split_line_allocations", 3}, {"split_owner_transfers", 3}, {"line_directory_evictions", 2},
+          {"peak_line_entries_live", 1}, {"peak_region_entries_live", 2}, {"data_miss_causes.cold", 5},
+          {"data_miss_causes.cache_replacement", 1}, {"owner_region_lookups", 1},
+          {"dual_variant.line_entry_merges", 1}, {"dual_variant.unmerged_single_sharer_victims", 1}},
+         {{"GetS", 3}, {"GetM", 3}, {"PutS", 2}, {"GrantS", 3}, {"GrantM", 3}, {"ReleaseAck", 2}, {"ProbeS", 3},
+          {"ProbeI", 1}, {"ProbeData", 2}, {"ProbeDone", 4}, {"Commit", 6}, {"CommitAck", 6}, {"MemRead", 6},
+          {"MemWrite", 2}, {"MemData", 6}, {"MemAck", 2}, {"total.coherence", 48}, {"total.cache_replacement", 4},
+          {"total.split_replacement", 2}},
+         {{"cache_to_directory", {20, 200, 128, 328}}, {"directory_to_cache", {18, 180, 384, 564}},
+          {"directory_to_memory", {8, 80, 128, 208}}, {"memory_to_directory", {8, 80, 384, 464}}}},
+        {"dual-variant-merge-modified", "dual-small-l", small_l, modified, modified_messages,
+         {{"cache_to_directory", {23, 230, 192, 422}}, {"directory_to_cache", {20, 200, 448, 648}},
+          {"directory_to_memory", {10, 100, 192, 292}}, {"memory_to_directory", {10, 100, 448, 548}}}},
+        {"dual-variant-merge-modified", "dual-small-l, forward", forward,
+         with(modified, {{"memory_line_reads", 4}, {"forwarded_lines", 3}}),
+         with(modified_messages, {{"GrantS", 0}, {"MemRead", 4}, {"MemData", 4}, {"FwdData", 3},
+                                  {"total.coherence", 53}}),
+         {{"cache_to_directory", {23, 230, 192, 422}}, {"directory_to_cache", {17, 170, 256, 426}},
+          {"cache_to_cache", {3, 30, 192, 222}}, {"directory_to_memory", {7, 70, 192, 262}},
+          {"memory_to_directory", {7, 70, 256, 326}}}},
+        {"dual-variant-merged-write", "dual-small-l, 1-line accel", one_line_accel, written, written_messages,
+         {{"cache_to_directory", {23, 230, 192, 422}}, {"directory_to_cache", {20, 200, 448, 648}},
+          {"directory_to_memory", {10, 100, 192, 292}}, {"memory_to_directory", {10, 100, 448, 548}}}},
+        {"dual-variant-merged-write", "dual-small-l, 1-line accel, permission", permission,
+         with(written, {{"memory_line_reads", 6}, {"permission_only_grants", 1}}),
+         with(written_messages, {{"GetM", 3}, {"Upgrade", 1}, {"MemRead", 6}, {"MemData", 6},
+                                 {"total.coherence", 55}}),
+         {{"cache_to_directory", {23, 230, 192, 422}}, {"directory_to_cache", {20, 200, 384, 584}},
+          {"directory_to_memory", {9, 90, 192, 282}}, {"memory_to_directory", {9, 90, 384, 474}}}},
+        {"dual-variant-no-merge", "dual-small-l", small_l,
+         {{"read_ops", 4}, {"write_ops", 7}, {"cache_data_misses", 11}, {"directory_demand_lookups", 11},
+          {"memory_line_reads", 11}, {"memory_line_writes", 6}, {"downgraded_lines", 2},
+          {"invalidated_lines.coherence", 2}, {"invalidated_lines.split_replacement", 6},
+          {"dirty_writeback_lines.coherence", 4}, {"dirty_writeback_lines.split_replacement", 2},
+          {"split_line_allocations", 5}, {"split_owner_transfers", 4}, {"line_directory_evictions", 4},
+          {"peak_line_entries_live", 1}, {"peak_region_entries_live", 2}, {"data_miss_causes.cold", 9},
+          {"data_miss_causes.coherence", 1}, {"data_miss_causes.split_replacement", 1}, {"owner_region_lookups", 1},
+          {"dual_variant.unmerged_single_sharer_victims", 2}},
+         {{"GetS", 4}, {"GetM", 7}, {"GrantS", 3}, {"GrantM", 8}, {"ProbeS", 2}, {"ProbeI", 8}, {"ProbeData", 6},
+          {"ProbeDone", 10}, {"Commit", 11}, {"CommitAck", 11}, {"MemRead", 11}, {"MemWrite", 6}, {"MemData", 11},
+          {"MemAck", 6}, {"total.coherence", 86}, {"total.split_replacement", 18}, {"ProbeI.split_replacement", 6},
+          {"ProbeData.split_replacement", 2}, {"ProbeDone.split_replacement", 6}, {"MemWrite.split_replacement", 2},
+          {"MemAck.split_replacement", 2}},
+         {{"cache_to_directory", {38, 380, 384, 764}}, {"directory_to_cache", {32, 320, 704, 1024}},
+          {"directory_to_memory", {17, 170, 384, 554}}, {"memory_to_directory", {17, 170, 704, 874}}}},
+        {"dual-variant-merge-same-region", "dual-small-l", small_l,
+         {{"read_ops", 5}, {"write_ops", 3}, {"cache_read_hits", 1}, {"cache_data_misses", 6},
+          {"cache_permission_misses", 1}, {"directory_demand_lookups", 7}, {"memory_line_reads", 7},
+          {"memory_line_writes", 3}, {"downgraded_lines", 3}, {"dirty_writeback_lines.coherence", 3},
+          {"invalidated_lines.coherence", 1}, {"invalidated_lines.split_replacement", 2},
+          {"split_line_allocations", 3}, {"split_owner_transfers", 3}, {"line_directory_evictions", 2},
+          {"peak_line_entries_live", 1}, {"peak_region_entries_live", 1}, {"data_miss_causes.cold", 5},
+          {"data_miss_causes.coherence", 1}, {"permission_miss_causes.coherence", 1}, {"owner_region_lookups", 2},
+          {"dual_variant.line_entry_merges", 1}},
+         {{"GetS", 4}, {"GetM", 3}, {"GrantS", 3}, {"GrantM", 4}, {"ProbeS", 3}, {"ProbeI", 3}, {"ProbeData", 3},
+          {"ProbeDone", 6}, {"Commit", 7}, {"CommitAck", 7}, {"MemRead", 7}, {"MemWrite", 3}, {"MemData", 7},
+          {"MemAck", 3}, {"total.coherence", 59}, {"total.split_replacement", 4}},
+         {{"cache_to_directory", {23, 230, 192, 422}}, {"directory_to_cache", {20, 200, 448, 648}},
+          {"directory_to_memory", {10, 100, 192, 292}}, {"memory_to_directory", {10, 100, 448, 548}}}},
+        {"dual-variant-merged-release", "dual-small-l, 2-line CPU cache", small_cpu,
+         {{"read_ops", 5}, {"write_ops", 3}, {"cache_read_hits", 1}, {"cache_data_misses", 6},
+          {"cache_permission_misses", 1}, {"directory_demand_lookups", 7}, {"directory_release_lookups", 1},
+          {"memory_line_reads", 7}, {"memory_line_writes", 3}, {"downgraded_lines", 2},
+          {"invalidated_lines.coherence", 1}, {"invalidated_lines.cache_replacement", 1},
+          {"dirty_writeback_lines.coherence", 2}, {"dirty_writeback_lines.cache_replacement", 1},
+          {"split_line_allocations", 2}, {"split_owner_transfers", 2}, {"line_directory_evictions", 1},
+          {"peak_line_entries_live", 1}, {"peak_region_entries_live", 2}, {"data_miss_causes.cold", 5},
+          {"data_miss_causes.coherence", 1}, {"permission_miss_causes.coherence", 1}, {"owner_region_lookups", 1},
+          {"dual_variant.line_entry_merges", 1}},
+         {{"GetS", 4}, {"GetM", 3}, {"PutM", 1}, {"GrantS", 2}, {"GrantM", 5}, {"ReleaseAck", 1}, {"ProbeS", 2},
+          {"ProbeI", 1}, {"ProbeData", 2}, {"ProbeDone", 3}, {"Commit", 7}, {"CommitAck", 7}, {"MemRead", 7},
+          {"MemWrite", 3}, {"MemData", 7}, {"MemAck", 3}, {"total.coherence", 54}, {"total.cache_replacement", 4}},
+         {{"cache_to_directory", {20, 200, 192, 392}}, {"directory_to_cache", {18, 180, 448, 628}},
+          {"directory_to_memory", {10, 100, 192, 292}}, {"memory_to_directory", {10, 100, 448, 548}}}},
+        {"dual-variant-merged-replace", "dual-small-l, 1 region slot", one_region,
+         {{"read_ops", 6}, {"write_ops", 4}, {"cache_read_hits", 1}, {"cache_data_misses", 8},
+          {"cache_permission_misses", 1}, {"directory_demand_lookups", 9}, {"memory_line_reads", 9},
+          {"memory_line_writes", 4}, {"downgraded_lines", 2}, {"invalidated_lines.coherence", 1},
+          {"invalidated_lines.directory_replacement", 3}, {"dirty_writeback_lines.coherence", 2},
+          {"dirty_writeback_lines.directory_replacement", 2}, {"split_line_allocations", 2},
+          {"split_owner_transfers", 2}, {"line_directory_evictions", 1}, {"region_directory_evictions", 2},
+          {"peak_line_entries_live", 1}, {"peak_region_entries_live", 1}, {"data_miss_causes.cold", 6},
+          {"data_miss_causes.directory_replacement", 2}, {"permission_miss_causes.coherence", 1},
+          {"owner_region_lookups", 3}, {"dual_variant.line_entry_merges", 1}},
+         {{"GetS", 5}, {"GetM", 4}, {"GrantS", 2}, {"GrantM", 7}, {"ProbeS", 2}, {"ProbeI", 4}, {"ProbeData", 4},
+          {"ProbeDone", 6}, {"Commit", 9}, {"CommitAck", 9}, {"MemRead", 9}, {"MemWrite", 4}, {"MemData", 9},
+          {"MemAck", 4}, {"total.coherence", 66}, {"total.directory_replacement", 12},
+          {"ProbeI.directory_replacement", 3}, {"ProbeData.directory_replacement", 2},
+          {"ProbeDone.directory_replacement", 3}, {"MemWrite.directory_replacement", 2},
+          {"MemAck.directory_replacement", 2}},
+         {{"cache_to_directory", {28, 280, 256, 536}}, {"directory_to_cache", {24, 240, 576, 816}},
+          {"directory_to_memory", {13, 130, 256, 386}}, {"memory_to_directory", {13, 130, 576, 706}}}},
+        {"dual-variant-merge-silent", "dual-silent, 1 line slot", silent,
+         {{"read_ops", 7}, {"write_ops", 1}, {"cache_data_misses", 8}, {"directory_demand_lookups", 8},
+          {"directory_release_lookups", 1}, {"memory_line_reads", 8}, {"memory_line_writes", 1},
+          {"downgraded_lines", 1}, {"silent_evictions", 3}, {"invalidated_lines.cache_replacement", 4},
+          {"invalidated_lines.split_replacement", 2}, {"dirty_writeback_lines.cache_replacement", 1},
+          {"split_line_allocations", 3}, {"split_owner_transfers", 2}, {"empty_probe_targets", 1},
+          {"line_directory_evictions", 2}, {"peak_line_entries_live", 1}, {"peak_region_entries_live", 4},
+          {"data_miss_causes.cold", 8}, {"dual_variant.line_entry_merges", 1}},
+         {{"GetS", 7}, {"GetM", 1}, {"PutM", 1}, {"GrantS", 3}, {"GrantM", 5}, {"ReleaseAck", 1}, {"ProbeS", 2},
+          {"ProbeI", 2}, {"ProbeDone", 4}, {"Commit", 8}, {"CommitAck", 8}, {"MemRead", 8}, {"MemWrite", 1},
+          {"MemData", 8}, {"MemAck", 1}, {"total.coherence", 52}, {"total.cache_replacement", 4},
+          {"total.split_replacement", 4}},
+         {{"cache_to_directory", {21, 210, 64, 274}}, {"directory_to_cache", {21, 210, 512, 722}},
+          {"directory_to_memory", {9, 90, 64, 154}}, {"memory_to_directory", {9, 90, 512, 602}}}},
+        {"dual-variant-merge-revoked", "dual-small-l, bypass, 1 region slot", revoked,
+         {{"read_ops", 6}, {"write_ops", 2}, {"cache_data_misses", 7}, {"cache_permission_misses", 1},
+          {"directory_demand_lookups", 7}, {"memory_line_reads", 8}, {"memory_line_writes", 2},
+          {"downgraded_lines", 2}, {"invalidated_lines.coherence", 1}, {"invalidated_lines.directory_replacement", 3},
+          {"dirty_writeback_lines.coherence", 1}, {"dirty_writeback_lines.directory_replacement", 1},
+          {"split_line_allocations", 2}, {"split_owner_transfers", 1}, {"line_directory_evictions", 1},
+          {"region_directory_evictions", 2}, {"peak_line_entries_live", 1}, {"peak_region_entries_live", 1},
+          {"data_miss_causes.cold", 6}, {"data_miss_causes.directory_replacement", 1},
+          {"permission_miss_causes.coherence", 1}, {"owner_region_lookups", 1}, {"dual_variant.line_entry_merges", 1},
+          {"bypass.bypassed_misses", 1}, {"bypass.bypass_grants", 2}, {"bypass.bypass_grants_refused", 1},
+          {"bypass.bypass_revocations.split", 1}, {"bypass.bypass_revocations.region_replacement", 1},
+          {"bypass.bypass_stale_probes", 1}, {"bypass.bypass_sweep_probes", 2}},
+         {{"GetS", 6}, {"GetM", 1}, {"GrantS", 2}, {"GrantM", 5}, {"ProbeS", 2}, {"ProbeI", 3}, {"ProbeData", 2},
+          {"ProbeDone", 5}, {"Commit", 7}, {"CommitAck", 7}, {"MemRead", 8}, {"MemWrite", 2}, {"MemData", 8},
+          {"MemAck", 2}, {"total.coherence", 53}, {"total.directory_replacement", 7}},
+         {{"cache_to_directory", {21, 210, 128, 338}}, {"directory_to_cache", {19, 190, 448, 638}},
+          {"directory_to_memory", {10, 100, 128, 228}}, {"memory_to_directory", {10, 100, 512, 612}}}},
+        {"dual-variant-pool-regions", "dual-default, 8-slot pool", pool8,
+         {{"read_ops", 9}, {"cache_read_hits", 1}, {"cache_data_misses", 8}, {"directory_demand_lookups", 8},
+          {"memory_line_reads", 8}, {"peak_region_entries_live", 8}, {"data_miss_causes.cold", 8},
+          {"dual_variant.pool_peak_entries_live", 8}},
+         {{"GetS", 8}, {"GrantM", 8}, {"Commit", 8}, {"CommitAck", 8}, {"MemRead", 8}, {"MemData", 8},
+          {"total.coherence", 48}},
+         {{"cache_to_directory", {16, 160, 0, 160}}, {"directory_to_cache", {16, 160, 512, 672}},
+          {"directory_to_memory", {8, 80, 0, 80}}, {"memory_to_directory", {8, 80, 512, 592}}}},
+        {"dual-variant-pool-lines", "dual-default, 8-slot pool", pool8,
+         {{"read_ops", 6}, {"write_ops", 6}, {"cache_data_misses", 12}, {"directory_demand_lookups", 12},
+          {"memory_line_reads", 12}, {"memory_line_writes", 6}, {"downgraded_lines", 6},
+          {"dirty_writeback_lines.coherence", 6}, {"split_line_allocations", 6}, {"split_owner_transfers", 6},
+          {"peak_line_entries_live", 6}, {"peak_region_entries_live", 3}, {"data_miss_causes.cold", 12},
+          {"owner_region_lookups", 3}, {"dual_variant.pool_peak_entries_live", 6}},
+         {{"GetS", 6}, {"GetM", 6}, {"GrantS", 6}, {"GrantM", 6}, {"ProbeS", 6}, {"ProbeData", 6}, {"ProbeDone", 6},
+          {"Commit", 12}, {"CommitAck", 12}, {"MemRead", 12}, {"MemWrite", 6}, {"MemData", 12}, {"MemAck", 6},
+          {"total.coherence", 102}},
+         {{"cache_to_directory", {36, 360, 384, 744}}, {"directory_to_cache", {30, 300, 768, 1068}},
+          {"directory_to_memory", {18, 180, 384, 564}}, {"memory_to_directory", {18, 180, 768, 948}}}},
+        {"dual-variant-pool-skip", "dual-default, 4-slot pool", pool4, skip, skip_messages, skip_links},
+        {"dual-variant-pool-skip", "dual-default, 4-slot pool, tree_plru", pool4_plru,
+         with(skip, {{"invalidated_lines.split_replacement", 1}, {"invalidated_lines.directory_replacement", 2},
+                     {"split_line_allocations", 2}, {"dual_variant.line_entries_evicted_by_region_allocations", 1}}),
+         with(skip_messages, {{"GrantS", 3}, {"GrantM", 5}, {"total.split_replacement", 2},
+                              {"total.directory_replacement", 4}}),
+         skip_links},
+        {"dual-variant-pool-cross-type", "dual-default, 4-slot pool", pool4,
+         {{"read_ops", 8}, {"write_ops", 2}, {"cache_data_misses", 10}, {"directory_demand_lookups", 10},
+          {"memory_line_reads", 10}, {"memory_line_writes", 2}, {"downgraded_lines", 1},
+          {"invalidated_lines.directory_replacement", 5}, {"invalidated_lines.split_replacement", 1},
+          {"dirty_writeback_lines.directory_replacement", 2}, {"split_line_allocations", 2},
+          {"split_owner_transfers", 1}, {"line_directory_evictions", 1}, {"region_directory_evictions", 3},
+          {"peak_line_entries_live", 1}, {"peak_region_entries_live", 4}, {"data_miss_causes.cold", 8},
+          {"data_miss_causes.directory_replacement", 1}, {"data_miss_causes.split_replacement", 1},
+          {"owner_region_lookups", 1}, {"dual_variant.pool_peak_entries_live", 4},
+          {"dual_variant.region_entries_evicted_by_splits", 1},
+          {"dual_variant.line_entries_evicted_by_region_allocations", 1}},
+         {{"GetS", 8}, {"GetM", 2}, {"GrantS", 2}, {"GrantM", 8}, {"ProbeS", 1}, {"ProbeI", 6}, {"ProbeData", 2},
+          {"ProbeDone", 7}, {"Commit", 10}, {"CommitAck", 10}, {"MemRead", 10}, {"MemWrite", 2}, {"MemData", 10},
+          {"MemAck", 2}, {"total.coherence", 62}, {"total.directory_replacement", 16}, {"total.split_replacement", 2}},
+         {{"cache_to_directory", {29, 290, 128, 418}}, {"directory_to_cache", {27, 270, 640, 910}},
+          {"directory_to_memory", {12, 120, 128, 248}}, {"memory_to_directory", {12, 120, 640, 760}}}},
+        {"dual-variant-pool-sets", "dual-default, 8-slot 2-way pool", sets,
+         {{"read_ops", 7}, {"write_ops", 5}, {"cache_data_misses", 11}, {"cache_permission_misses", 1},
+          {"directory_demand_lookups", 12}, {"memory_line_reads", 12}, {"memory_line_writes", 5},
+          {"downgraded_lines", 5}, {"dirty_writeback_lines.coherence", 5}, {"invalidated_lines.coherence", 1},
+          {"split_line_allocations", 4}, {"split_owner_transfers", 4}, {"peak_line_entries_live", 4},
+          {"peak_region_entries_live", 1}, {"data_miss_causes.cold", 10}, {"data_miss_causes.coherence", 1},
+          {"permission_miss_causes.shared_grant", 1}, {"owner_region_lookups", 4},
+          {"dual_variant.pool_peak_entries_live", 5}},
+         {{"GetS", 7}, {"GetM", 5}, {"GrantS", 5}, {"GrantM", 7}, {"ProbeS", 5}, {"ProbeI", 1}, {"ProbeData", 5},
+          {"ProbeDone", 6}, {"Commit", 12}, {"CommitAck", 12}, {"MemRead", 12}, {"MemWrite", 5}, {"MemData", 12},
+          {"MemAck", 5}, {"total.coherence", 99}},
+         {{"cache_to_directory", {35, 350, 320, 670}}, {"directory_to_cache", {30, 300, 768, 1068}},
+          {"directory_to_memory", {17, 170, 320, 490}}, {"memory_to_directory", {17, 170, 768, 938}}}},
+        {"dual-variant-pool-sets-plru", "dual-default, 8-slot 2-way pool, tree_plru", sets_plru,
+         {{"read_ops", 3}, {"write_ops", 4}, {"cache_read_hits", 1}, {"cache_data_misses", 5},
+          {"cache_permission_misses", 1}, {"directory_demand_lookups", 6}, {"memory_line_reads", 6},
+          {"memory_line_writes", 3}, {"downgraded_lines", 1}, {"dirty_writeback_lines.coherence", 1},
+          {"invalidated_lines.coherence", 1}, {"invalidated_lines.directory_replacement", 2},
+          {"dirty_writeback_lines.directory_replacement", 2}, {"split_line_allocations", 1},
+          {"split_owner_transfers", 1}, {"region_directory_evictions", 1}, {"peak_line_entries_live", 1},
+          {"peak_region_entries_live", 1}, {"data_miss_causes.cold", 5}, {"permission_miss_causes.coherence", 1},
+          {"owner_region_lookups", 2}, {"dual_variant.pool_peak_entries_live", 2}},
+         {{"GetS", 2}, {"GetM", 4}, {"GrantS", 1}, {"GrantM", 5}, {"ProbeS", 1}, {"ProbeI", 3}, {"ProbeData", 3},
+          {"ProbeDone", 4}, {"Commit", 6}, {"CommitAck", 6}, {"MemRead", 6}, {"MemWrite", 3}, {"MemData", 6},
+          {"MemAck", 3}, {"total.coherence", 43}, {"total.directory_replacement", 10}},
+         {{"cache_to_directory", {19, 190, 192, 382}}, {"directory_to_cache", {16, 160, 384, 544}},
+          {"directory_to_memory", {9, 90, 192, 282}}, {"memory_to_directory", {9, 90, 384, 474}}}},
+        {"dual-variant-pool-merge", "dual-default, 4-slot pool, merge", merge_on(pool4),
+         {{"read_ops", 3}, {"write_ops", 5}, {"cache_read_hits", 1}, {"cache_data_misses", 6},
+          {"cache_permission_misses", 1}, {"directory_demand_lookups", 7}, {"memory_line_reads", 7},
+          {"memory_line_writes", 1}, {"downgraded_lines", 1}, {"dirty_writeback_lines.coherence", 1},
+          {"invalidated_lines.coherence", 1}, {"split_line_allocations", 1}, {"split_owner_transfers", 1},
+          {"line_directory_evictions", 1}, {"peak_line_entries_live", 1}, {"peak_region_entries_live", 4},
+          {"data_miss_causes.cold", 6}, {"permission_miss_causes.coherence", 1}, {"dual_variant.line_entry_merges", 1},
+          {"dual_variant.pool_peak_entries_live", 4}, {"dual_variant.line_entries_evicted_by_region_allocations", 1}},
+         {{"GetS", 2}, {"GetM", 5}, {"GrantS", 1}, {"GrantM", 6}, {"ProbeS", 1}, {"ProbeI", 1}, {"ProbeData", 1},
+          {"ProbeDone", 2}, {"Commit", 7}, {"CommitAck", 7}, {"MemRead", 7}, {"MemWrite", 1}, {"MemData", 7},
+          {"MemAck", 1}, {"total.coherence", 49}},
+         {{"cache_to_directory", {17, 170, 64, 234}}, {"directory_to_cache", {16, 160, 448, 608}},
+          {"directory_to_memory", {8, 80, 64, 144}}, {"memory_to_directory", {8, 80, 448, 528}}}},
+        {"dual-variant-pool-merge-unpublished", "dual-default, 4-slot pool, merge", merge_on(pool4),
+         {{"read_ops", 4}, {"write_ops", 4}, {"cache_data_misses", 7}, {"cache_permission_misses", 1},
+          {"directory_demand_lookups", 8}, {"memory_line_reads", 8}, {"memory_line_writes", 2},
+          {"downgraded_lines", 1}, {"dirty_writeback_lines.coherence", 1},
+          {"dirty_writeback_lines.directory_replacement", 1}, {"invalidated_lines.coherence", 1},
+          {"invalidated_lines.directory_replacement", 1}, {"split_line_allocations", 1}, {"split_owner_transfers", 1},
+          {"line_directory_evictions", 1}, {"peak_line_entries_live", 1}, {"peak_region_entries_live", 4},
+          {"data_miss_causes.cold", 6}, {"data_miss_causes.directory_replacement", 1},
+          {"permission_miss_causes.coherence", 1}, {"owner_region_lookups", 1},
+          {"dual_variant.unmerged_single_sharer_victims", 1}, {"dual_variant.pool_peak_entries_live", 4},
+          {"dual_variant.line_entries_evicted_by_region_allocations", 1}},
+         {{"GetS", 4}, {"GetM", 4}, {"GrantS", 1}, {"GrantM", 7}, {"ProbeS", 1}, {"ProbeI", 2}, {"ProbeData", 2},
+          {"ProbeDone", 3}, {"Commit", 8}, {"CommitAck", 8}, {"MemRead", 8}, {"MemWrite", 2}, {"MemData", 8},
+          {"MemAck", 2}, {"total.coherence", 55}, {"total.directory_replacement", 5}},
+         {{"cache_to_directory", {21, 210, 128, 338}}, {"directory_to_cache", {19, 190, 512, 702}},
+          {"directory_to_memory", {10, 100, 128, 228}}, {"memory_to_directory", {10, 100, 512, 612}}}},
+        {"dual-variant-pool-bypass-split", "dual-default, 4-slot pool, bypass", pool_bypass,
+         {{"read_ops", 6}, {"write_ops", 1}, {"cache_data_misses", 7}, {"directory_demand_lookups", 6},
+          {"memory_line_reads", 7}, {"memory_line_writes", 1}, {"invalidated_lines.split_replacement", 2},
+          {"invalidated_lines.directory_replacement", 1}, {"dirty_writeback_lines.split_replacement", 1},
+          {"split_line_allocations", 1}, {"empty_probe_targets", 1}, {"region_directory_evictions", 2},
+          {"peak_line_entries_live", 1}, {"peak_region_entries_live", 4}, {"data_miss_causes.cold", 6},
+          {"data_miss_causes.split_replacement", 1}, {"dual_variant.pool_peak_entries_live", 4},
+          {"dual_variant.region_entries_evicted_by_splits", 1}, {"bypass.bypassed_misses", 1},
+          {"bypass.bypass_grants", 5}, {"bypass.bypass_revocations.split", 1},
+          {"bypass.bypass_revocations.region_replacement", 2}, {"bypass.bypass_stale_probes", 1},
+          {"bypass.bypass_sweep_probes", 2}},
+         {{"GetS", 6}, {"GrantS", 1}, {"GrantM", 5}, {"ProbeS", 1}, {"ProbeI", 2}, {"ProbeData", 1}, {"ProbeDone", 3},
+          {"Commit", 6}, {"CommitAck", 6}, {"MemRead", 7}, {"MemWrite", 1}, {"MemData", 7}, {"MemAck", 1},
+          {"total.coherence", 40}, {"total.split_replacement", 5}, {"total.directory_replacement", 2}},
+         {{"cache_to_directory", {16, 160, 64, 224}}, {"directory_to_cache", {15, 150, 384, 534}},
+          {"directory_to_memory", {8, 80, 64, 144}}, {"memory_to_directory", {8, 80, 448, 528}}}},
+        {"dual-variant-pool-bypass-grant", "dual-default, 4-slot pool, bypass", pool_bypass,
+         {{"read_ops", 8}, {"write_ops", 1}, {"cache_data_misses", 9}, {"directory_demand_lookups", 6},
+          {"memory_line_reads", 9}, {"memory_line_writes", 1}, {"downgraded_lines", 1},
+          {"invalidated_lines.directory_replacement", 3}, {"dirty_writeback_lines.directory_replacement", 1},
+          {"split_line_allocations", 1}, {"line_directory_evictions", 1}, {"region_directory_evictions", 1},
+          {"peak_line_entries_live", 1}, {"peak_region_entries_live", 4}, {"data_miss_causes.cold", 8},
+          {"data_miss_causes.directory_replacement", 1}, {"dual_variant.pool_peak_entries_live", 4},
+          {"dual_variant.line_entries_evicted_by_region_allocations", 1}, {"bypass.bypassed_misses", 3},
+          {"bypass.bypass_grants", 5}, {"bypass.bypass_revocations.split", 1}, {"bypass.bypass_stale_probes", 1},
+          {"bypass.bypass_sweep_probes", 1}},
+         {{"GetS", 5}, {"GetM", 1}, {"GrantS", 1}, {"GrantM", 5}, {"ProbeS", 1}, {"ProbeI", 3}, {"ProbeData", 1},
+          {"ProbeDone", 4}, {"Commit", 6}, {"CommitAck", 6}, {"MemRead", 9}, {"MemWrite", 1}, {"MemData", 9},
+          {"MemAck", 1}, {"total.coherence", 44}, {"total.directory_replacement", 9}},
+         {{"cache_to_directory", {17, 170, 64, 234}}, {"directory_to_cache", {16, 160, 384, 544}},
+          {"directory_to_memory", {10, 100, 64, 164}}, {"memory_to_directory", {10, 100, 576, 676}}}},
+        {"dual-variant-pool-bypass-refused", "dual-default, 4-slot pool, bypass", pool_bypass,
+         {{"read_ops", 8}, {"write_ops", 1}, {"cache_data_misses", 9}, {"directory_demand_lookups", 7},
+          {"memory_line_reads", 9}, {"memory_line_writes", 1}, {"downgraded_lines", 2},
+          {"invalidated_lines.directory_replacement", 3}, {"dirty_writeback_lines.directory_replacement", 1},
+          {"split_line_allocations", 2}, {"line_directory_evictions", 1}, {"region_directory_evictions", 1},
+          {"peak_line_entries_live", 2}, {"peak_region_entries_live", 3}, {"data_miss_causes.cold", 8},
+          {"data_miss_causes.directory_replacement", 1}, {"owner_region_lookups", 1},
+          {"dual_variant.pool_peak_entries_live", 4}, {"dual_variant.line_entries_evicted_by_region_allocations", 1},
+          {"bypass.bypassed_misses", 2}, {"bypass.bypass_grants", 3}, {"bypass.bypass_grants_refused", 1},
+          {"bypass.bypass_revocations.split", 1}, {"bypass.bypass_stale_probes", 2}, {"bypass.bypass_sweep_probes", 1}},
+         {{"GetS", 6}, {"GetM", 1}, {"GrantS", 2}, {"GrantM", 5}, {"ProbeS", 2}, {"ProbeI", 3}, {"ProbeData", 1},
+          {"ProbeDone", 5}, {"Commit", 7}, {"CommitAck", 7}, {"MemRead", 9}, {"MemWrite", 1}, {"MemData", 9},
+          {"MemAck", 1}, {"total.coherence", 50}, {"total.directory_replacement", 9}},
+         {{"cache_to_directory", {20, 200, 64, 264}}, {"directory_to_cache", {19, 190, 448, 638}},
+          {"directory_to_memory", {10, 100, 64, 164}}, {"memory_to_directory", {10, 100, 576, 676}}}},
+    };
+    std::string mismatches;
+    for (const auto& test : cases) compare_hand_count(test, mismatches);
+    // The README's merge-off notes, only the counters they name.
+    auto shared_off = one_line_accel, silent_off = silent, pool_off = pool4;
+    shared_off.dual_merge = silent_off.dual_merge = pool_off.dual_merge = DualMerge::None;
+    compare_listed("dual-variant-merge-shared", "merge off", shared_off,
+                   {{"directory_demand_lookups", 6}, {"cache_read_hits", 0}, {"cache_data_misses", 6},
+                    {"data_miss_causes.cold", 5}, {"data_miss_causes.split_replacement", 1}, {"memory_line_reads", 6},
+                    {"owner_region_lookups", 2}, {"invalidated_lines.split_replacement", 1},
+                    {"dual_variant.line_entry_merges", 0}},
+                   mismatches);
+    compare_listed("dual-variant-merge-silent", "merge off", silent_off,
+                   {{"empty_probe_targets", 1}, {"split_line_allocations", 2}, {"dual_variant.line_entry_merges", 0}},
+                   mismatches);
+    compare_listed("dual-variant-pool-merge", "merge off", with_pool(config_file("dual-default"), 4, 4),
+                   {{"invalidated_lines.directory_replacement", 1}, {"dirty_writeback_lines.directory_replacement", 1},
+                    {"data_miss_causes.directory_replacement", 1}, {"dual_variant.line_entry_merges", 0}},
+                   mismatches);
+    {
+        std::ifstream file("workloads/tests/dual-variant-merge-shared-v1.trace");
+        const auto v = replay(shared_off, parse_trace(file, shared_off)).v4_counters;
+        std::uint64_t total = 0;
+        for (std::size_t op = 0; op < opcode_count; ++op) total += messages(v, static_cast<Opcode>(op));
+        check(total == 50 && messages(v, Opcode::ProbeI) == 1 && messages(v, Opcode::ProbeDone) == 3 &&
+                  messages(v, Opcode::GetS) == 3 && messages(v, Opcode::GrantM) == 4 &&
+                  messages(v, Opcode::Commit) == 6 && messages(v, Opcode::MemRead) == 6,
+              "dual-variant-merge-shared, merge off: messages differ from the README");
+    }
+    // Pool against two tables: these runs replace no entry, so each equals a
+    // two-table run with room for everything but for the pool's peak.
+    const std::vector<std::tuple<const char*, Config, Config>> equal{
+        {"dual-variant-pool-regions", pool8,
+         [] { auto c = config_file("dual-default"); c.directory_region_entries = c.directory_region_ways = 8; return c; }()},
+        {"dual-variant-pool-lines", pool8, config_file("dual-default")},
+        {"dual-variant-pool-sets", sets, config_file("dual-default")}};
+    for (const auto& item : equal) {
+        const auto trace = std::string("workloads/tests/") + std::get<0>(item) + "-v1.trace";
+        check(lockstep(trace, std::get<1>(item), std::get<2>(item), trace + ", pool against two tables",
+                       [](Counters&, Counters&) {}),
+              trace + ": did not run");
+    }
+    check(mismatches.empty(), "hand values differ:\n" + mismatches);
+    {
+        // The result JSON's dual_variant object carries each counter under its
+        // own name: the README's merge-shared counts, where only the merge is 1.
+        std::ifstream file("workloads/tests/dual-variant-merge-shared-v1.trace");
+        std::ostringstream out;
+        write_result_json(out, one_line_accel, replay(one_line_accel, parse_trace(file, one_line_accel)));
+        check(out.str().find("    \"dual_variant\": {\n"
+                             "      \"line_entry_merges\": 1,\n"
+                             "      \"unmerged_single_sharer_victims\": 0,\n"
+                             "      \"merged_line_upgrades\": 0,\n"
+                             "      \"pool_peak_entries_live\": 0,\n"
+                             "      \"region_entries_evicted_by_splits\": 0,\n"
+                             "      \"line_entries_evicted_by_region_allocations\": 0\n"
+                             "    }\n") != std::string::npos,
+              "dual-variant-merge-shared: result JSON dual_variant object");
+    }
+    merged_stale_owner();
+    merged_stale_owner_regressions();
+    pool_touch_order();
+}
+
+// Dual variant properties (docs/protocol.md, Variant invariants) on every test
+// trace and the generated random traces (DGC_REPLAY_TEST_TRACES), on every dual
+// config (2 and 4 agents, every option, small tables), bypass off and on (two
+// tags in two ways), each with lazy merge, a 4-slot 2-way pool, and both with
+// an 8-slot 4-way pool:
+// - the invariants and the full scoreboard after every record, read data
+//   equal to the run with the options off, and the misses equal to lookups
+//   plus bypassed misses;
+// - merge on against merge off: a merge run that replaces no line entry
+//   equals the merge-off run after every record;
+// - pool against two tables: with fully associative tables holding every unit
+//   the trace touches, neither replaces an entry, and the runs are equal after
+//   every record but for the pool's peak.
+// Summed over the generated traces, every dual_variant counter is nonzero, and
+// each equality runs more than 100 times.
+void dual_variant_properties() {
+    const char* generated_env = std::getenv("DGC_REPLAY_TEST_TRACES");
+    check(generated_env != nullptr && *generated_env != '\0', "DGC_REPLAY_TEST_TRACES names no generated traces");
+    auto traces = files("workloads/tests", ".trace");
+    std::vector<std::string> generated;
+    std::istringstream words(generated_env);
+    for (std::string path; words >> path;) generated.push_back(path);
+    traces.insert(traces.end(), generated.begin(), generated.end());
+    DualVariantCounters total;
+    std::uint64_t passed = 0, merge_equal = 0, pool_equal = 0;
+    for (const auto& trace_path : traces)
+        for (const auto& config_path : files("configs/dual", ".yml"))
+            for (const std::uint64_t tags : {0, 2}) {
+                std::ifstream config_file(config_path), trace_file(trace_path);
+                auto off = parse_config(config_file);
+                off.owner_bypass_entries = tags;
+                off.owner_bypass_ways = tags == 0 ? 1 : tags;
+                const auto context = trace_path + " on " + config_path + " with " + std::to_string(tags) + " tags";
+                std::vector<TraceRecord> records;
+                try {
+                    records = parse_trace(trace_file, off);
+                    replay(off, records);
+                } catch (const std::exception&) {
+                    continue; // Too many agents for the config, or a negative test.
+                }
+                const std::vector<std::pair<std::string, Config>> variants{
+                    {"merge", merge_on(off)}, {"pool", with_pool(off, 4, 2)}, {"both", merge_on(with_pool(off, 8, 4))}};
+                for (const auto& variant : variants) {
+                    const auto& on = variant.second;
+                    const auto at = context + ", " + variant.first;
+                    CoherenceModel off_model(off), on_model(on);
+                    ByteScoreboard board(on);
+                    Metrics metrics(on);
+                    for (const auto& record : records) {
+                        const auto expected = off_model.apply(record, false);
+                        StepResult result;
+                        try {
+                            result = on_model.apply(record, false);
+                            board.observe(record, result, on_model.snapshot(), true);
+                            metrics.observe(result);
+                        } catch (const std::exception& e) {
+                            throw std::runtime_error(at + ": " + e.what());
+                        }
+                        check(result.read_bytes == expected.read_bytes,
+                              at + ": read bytes differ at seq " + std::to_string(record.seq));
+                    }
+                    const ReplayResult run{metrics.counters(), metrics.v4_counters(), records.size(),
+                                           on_model.snapshot(), metrics.model_only_counters()};
+                    check_traffic_totals(on, run, at);
+                    const auto& c = run.counters;
+                    check(c.cache_data_misses + c.cache_permission_misses ==
+                              c.directory_demand_lookups + run.model_only_counters->bypass.bypassed_misses,
+                          at + ": lookups plus bypassed misses");
+                    ++passed;
+                    if (variant.first == "merge" && c.line_directory_evictions == 0) {
+                        check(lockstep(trace_path, off, on, at + " against merge off", [](Counters&, Counters&) {}),
+                              at + ": merge equality did not run");
+                        ++merge_equal;
+                    }
+                    if (std::find(generated.begin(), generated.end(), trace_path) == generated.end()) continue;
+                    const auto& v = run.model_only_counters->dual_variant;
+                    total.line_entry_merges += v.line_entry_merges;
+                    total.unmerged_single_sharer_victims += v.unmerged_single_sharer_victims;
+                    total.merged_line_upgrades += v.merged_line_upgrades;
+                    total.pool_peak_entries_live += v.pool_peak_entries_live;
+                    total.region_entries_evicted_by_splits += v.region_entries_evicted_by_splits;
+                    total.line_entries_evicted_by_region_allocations += v.line_entries_evicted_by_region_allocations;
+                }
+                // Room for every line and region the trace touches.
+                std::set<std::uint64_t> lines, regions;
+                for (const auto& record : records) {
+                    lines.insert(record.address - record.address % off.line_bytes);
+                    regions.insert(record.address - record.address % (off.line_bytes * off.region_lines));
+                }
+                auto two_tables = off;
+                two_tables.directory_line_entries = two_tables.directory_line_ways = power_of_two_at_least(lines.size());
+                two_tables.directory_region_entries = two_tables.directory_region_ways =
+                    power_of_two_at_least(regions.size());
+                const auto size = power_of_two_at_least(std::max<std::uint64_t>(2, lines.size() + regions.size()));
+                const auto pool = with_pool(off, size, size);
+                check(lockstep(trace_path, two_tables, pool, context + ", pool against two tables",
+                               [](Counters&, Counters&) {}),
+                      context + ": pool equality did not run");
+                const auto counters = replay(pool, records).counters;
+                check(counters.line_directory_evictions == 0 && counters.region_directory_evictions == 0,
+                      context + ": the fully associative pool replaced an entry");
+                ++pool_equal;
+            }
+    for (const auto& item : model_only_counter_values({{}, {}, 0, 0, {}, total}))
+        if (item.first.compare(0, 13, "dual_variant.") == 0)
+            check(item.second > 0, "never exercised by the generated traces: " + item.first);
+    check(passed > 1000 && merge_equal > 100 && pool_equal > 100,
+          "too few runs: " + std::to_string(passed) + " passed, " + std::to_string(merge_equal) +
+              " merge equalities, " + std::to_string(pool_equal) + " pool equalities");
+}
+
 void miss_cause_sums() {
     std::vector<std::string> configs{"configs/default.yml"};
     for (const auto* mode : {"line", "region", "dual", "software"}) {
@@ -2655,7 +3943,9 @@ int main(int argc, char** argv) {
         {"pointers", directed_pointers}, {"eof", directed_eof}, {"sets-traces", sets_trace_replay},
         {"option-traces", option_trace_replay}, {"software-traces", software_trace_replay},
         {"miss-cause-traces", miss_cause_trace_replay}, {"miss-cause-sums", miss_cause_sums},
-        {"bypass-traces", bypass_trace_replay}, {"bypass-properties", bypass_properties}};
+        {"bypass-traces", bypass_trace_replay}, {"bypass-properties", bypass_properties},
+        {"sectored-traces", sectored_trace_replay}, {"sectored-properties", sectored_properties},
+        {"dual-variant-traces", dual_variant_trace_replay}, {"dual-variant-properties", dual_variant_properties}};
     unsigned ran = 0;
     for (const auto& test : tests) {
         if (argc == 2 && test.first != argv[1]) continue;

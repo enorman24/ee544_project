@@ -1,0 +1,17 @@
+# Dual variant pool with the owner bypass: as pool-bypass-grant, but a second
+# line entry of G stays in the pool, so the grant is refused. Config:
+# dual-default.yml plus dual_pool_entries: 4, dual_pool_ways: 4 (one set),
+# owner_bypass_entries: 4 and owner_bypass_ways: 4.
+# Regions: G 0x1000 (lines 0x1000 to 0x10c0), H 0x1100, K 0x1200.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 0 READ 0x1040 8 0x0 -
+2 0 READ 0x1080 8 0x0 -
+3 1 READ 0x1040 8 0x0 -
+4 1 READ 0x1080 8 0x0 -
+5 0 READ 0x1100 8 0x0 -
+6 0 READ 0x1200 8 0x0 -
+7 0 READ 0x10c0 8 0x0 -
+8 0 READ 0x1000 8 0x1111111111111111 -

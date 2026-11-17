@@ -25,6 +25,12 @@
 - [0008: Owner bypass](0008-owner-bypass.md) — accepted, implemented in the model: a dual region's
   owner skips the directory on its own misses, using the region entry as the
   permission; model only, with a masked REGION probe as the sweep.
+- [0009: MGD-style dual variant](0009-mgd-dual-variant.md) — accepted,
+  implemented in the model: two dual-mode options, MGD's lazy merge and one shared pool for
+  line and region entries, with a fixed-split sweep as the control; model only.
+- [0010: Sectored region entries](0010-sectored-region.md) — accepted,
+  implemented in the model: a region-mode option that keeps one tag per region but a sharer
+  mask and M bit per line, the equal-bit control for dual mode; model only.
 
 Use `NNNN-short-title.md` for decisions that affect multiple components. Record:
 

@@ -1,0 +1,15 @@
+# Dual variant: the victim is a line entry of the region being split, so the
+# merge sets one bit while the split clears another. Config: dual-small-l.yml
+# plus dual_merge: lazy. 8-line caches.
+# Region G 0x1000 (lines 0x1000, 0x1040, 0x1080).
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 0 WRITE 0x1040 8 0x2222222222222222 -
+2 1 READ 0x1040 8 0x2222222222222222 -
+3 0 WRITE 0x1040 8 0x5555555555555555 -
+4 1 READ 0x1000 8 0x1111111111111111 -
+5 0 READ 0x1080 8 0x0 -
+6 0 READ 0x1040 8 0x5555555555555555 -
+7 1 READ 0x1040 8 0x5555555555555555 -

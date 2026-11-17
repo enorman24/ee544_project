@@ -62,6 +62,143 @@ class TrackingBitsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             cm.budget_capacities(dict(base, owner_bypass_entries=64, owner_bypass_ways=64), "dual_bypass_charged", 16)
 
+    def test_sectored_storage(self):
+        # docs/metrics.md, Sectored region storage: 1 + 24 + 4 * (2 + 1) = 37 bits per one-set entry,
+        # 4 * 37 = 148 for region-default against 116 coarse; outside region mode the field is inactive.
+        sectored = dict(DEFAULT, mode="region", region_entry="sectored")
+        self.assertEqual(cm.tracking_bits(sectored), 148)
+        self.assertEqual(cm.tracking_bits(dict(sectored, region_entry="coarse")), 116)
+        self.assertEqual(cm.tracking_bits(dict(sectored, mode="dual")), 616)
+        # The headline sizes, A = 5 and R = 16, one set: tag 32 - log2(64 * 16) = 22, so 1 + 22 + 16 * 6 = 119.
+        headline = cm.read_flat_config(ROOT / "configs/workloads/workloads-headline.yml")
+        one_set = dict(headline, mode="region", region_entry="sectored", directory_region_entries=1,
+                       directory_region_ways=1)
+        self.assertEqual(cm.tracking_bits(one_set), 119)
+
+    def test_pool_storage(self):
+        # docs/metrics.md, Dual variant storage, one-set slots: 2 + max(26 + 2 + 2, 24 + 1 + 4) = 32 at
+        # A = 2, R = 4, and 2 + max(26 + 2 + 5, 22 + 3 + 16) = 43 at the headline sizes. Merge adds no bits.
+        pool = dict(DEFAULT, mode="dual", dual_pool_entries=8, dual_pool_ways=8)
+        self.assertEqual(cm.tracking_bits(pool), 8 * 32)
+        self.assertEqual(cm.tracking_bits(dict(DEFAULT, mode="dual", dual_merge="lazy")), 616)
+        headline = cm.read_flat_config(ROOT / "configs/workloads/workloads-headline.yml")
+        self.assertEqual(cm.pool_slot_bits(dict(headline, mode="dual"), 1), 43)
+        # With the bypass g = 2 widens the region body: 2 + max(30, 24 + 1 + 4 + 2) = 33
+        # (workloads/tests/README.md, Pool and the owner bypass).
+        self.assertEqual(cm.tracking_bits(dict(pool, dual_pool_entries=4, dual_pool_ways=4, owner_bypass_entries=4,
+                                               owner_bypass_ways=4)), 132)
+        # Four sets of two drop two bits of each tag: 2 + max(24 + 2 + 2, 22 + 1 + 4) = 30.
+        self.assertEqual(cm.tracking_bits(dict(pool, dual_pool_ways=2)), 240)
+        # One CACTI array: tag T'_L and the rest of the slot.
+        self.assertEqual([(t["name"], t["entries"], t["ways"], t["tag_bits"], t["other_bits"])
+                          for t in cm.directory_tables(dict(pool, dual_pool_ways=2))], [("pool", 8, 2, 24, 6)])
+        # The pool is inactive outside dual mode.
+        self.assertEqual(cm.tracking_bits(dict(pool, mode="line")), 496)
+        with self.assertRaises(ValueError):
+            cm.tracking_bits(dict(pool, dual_pool_ways=1))
+
+    def test_pool_and_share_sizes_table(self):
+        # docs/metrics.md, Dual variant storage: the workloads-v2 budgets and the headline x1.
+        base = cm.read_flat_config(ROOT / "configs/workloads/workloads-small-plru.yml")
+        for factor, budget, line, dual, pool, slot, share25, share75 in (
+                (2, 6400, 256, (116, 128), 236, 27, (56, 192), (184, 56)),
+                (1, 3328, 128, (56, 64), 116, 28, (28, 96), (92, 28)),
+                (0.5, 1728, 64, (28, 32), 56, 29, (12, 48), (44, 12)),
+                (0.25, 896, 32, (12, 16), 28, 30, (4, 24), (20, 4))):
+            with self.subTest(factor):
+                entries = cm.budget_line_entries(base, factor)
+                self.assertEqual(entries, line)
+                sizes = {}
+                for mode in ("dual", "dual_pool", "dual_pool_merge", "dual_line25", "dual_line50", "dual_line75"):
+                    bits, config = cm.budget_capacities(base, mode, entries)
+                    self.assertEqual(bits, budget)
+                    self.assertLessEqual(cm.tracking_bits(config), budget)
+                    sizes[mode] = config
+                for mode in ("dual_pool", "dual_pool_merge"):
+                    config = sizes[mode]
+                    self.assertEqual((config["dual_pool_entries"], config["dual_pool_ways"]), (pool, 4))
+                    self.assertEqual(cm.pool_slot_bits(config, pool // 4), slot)
+                for mode, want in (("dual", dual), ("dual_line25", share25), ("dual_line50", dual),
+                                   ("dual_line75", share75)):
+                    config = sizes[mode]
+                    self.assertEqual((config["directory_line_entries"], config["directory_region_entries"]), want, mode)
+                # dual_line50 selects exactly dual's tables.
+                self.assertEqual(sizes["dual_line50"], sizes["dual"])
+        # At x0.125 a 25% share leaves no 4-way line set and a 75% share no region set.
+        entries = cm.budget_line_entries(base, 0.125)
+        for mode in ("dual_line25", "dual_line75"):
+            with self.assertRaises(ValueError):
+                cm.budget_capacities(base, mode, entries)
+        headline = cm.read_flat_config(ROOT / "configs/workloads/workloads-headline.yml")
+        bits, config = cm.budget_capacities(headline, "dual_pool", cm.budget_line_entries(headline, 1))
+        self.assertEqual((bits, config["dual_pool_entries"], cm.pool_slot_bits(config, config["dual_pool_entries"]
+                                                                                // config["dual_pool_ways"])),
+                         (753664, 22832, 33))
+        # A budget that leaves no set of the pool stops the experiment.
+        with self.assertRaises(ValueError):
+            cm.largest_pool(dict(base, mode="dual"), 4, 100)
+
+    def test_pool_and_share_edges(self):
+        # docs/metrics.md, Dual variant storage, on default.yml (A = 2, R = 4).
+        dual = dict(DEFAULT, mode="dual")
+        # Two sets of four 31-bit slots fill 248 bits exactly, and fit.
+        self.assertEqual(cm.largest_pool(dual, 4, 248), (8, 4))
+        # A fully associative pool needs two 32-bit slots; a pool needs two ways.
+        self.assertEqual(cm.largest_pool(dual, None, 64), (2, 2))
+        with self.assertRaisesRegex(ValueError, "two slots"):
+            cm.largest_pool(dual, None, 63)
+        with self.assertRaisesRegex(ValueError, "at least 2 ways"):
+            cm.largest_pool(dual, 1, 10000)
+        # The pool takes the base line table's ways, not the region table's. L = 16 in four
+        # 4-way sets: B = 16 * 29 = 464. Four pool sets of 30-bit slots need 480; three sets
+        # keep one index bit, so 31-bit slots: 12 slots, 372 bits.
+        base = dict(DEFAULT, directory_line_ways=4, directory_region_ways=2)
+        bits, config = cm.budget_capacities(base, "dual_pool", 16)
+        self.assertEqual((bits, config["dual_pool_entries"], config["dual_pool_ways"]), (464, 12, 4))
+        # dual_line25 at L = 9: B = 279. The line table is the largest within
+        # floor(25 * 279 / 100) = 69 bits, two 31-bit entries; the region table the largest
+        # within floor(75 * 279 / 100) = 209, six 30-bit entries (B - 69 = 210 would fit seven).
+        bits, config = cm.budget_capacities(DEFAULT, "dual_line25", 9)
+        self.assertEqual((bits, config["directory_line_entries"], config["directory_region_entries"]), (279, 2, 6))
+
+    def test_sectored_entry_size_on_each_config(self):
+        # workloads/tests/README.md, Sectored region, "Entry size on each config": stored tag,
+        # entry bits, sectored total, lines covered and coarse total.
+        for names, tag, entry, total, covered, coarse in (
+                (("default", "permission", "exclusive", "forward", "silent"), 24, 37, 148, 16, 116),
+                (("evict",), 24, 37, 74, 8, 58), (("one-entry",), 24, 37, 37, 4, 29),
+                (("a4",), 24, 45, 180, 16, 124), (("sets-rr", "sets-plru"), 23, 36, 144, 16, 112)):
+            for name in names:
+                with self.subTest(name):
+                    config = cm.read_flat_config(ROOT / f"configs/region/region-{name}.yml")
+                    sectored = dict(config, region_entry="sectored")
+                    table = cm.directory_tables(sectored)[0]
+                    self.assertEqual((table["tag_bits"], table["tag_bits"] + table["other_bits"],
+                                      cm.tracking_bits(sectored), table["entries"] * config["region_lines"],
+                                      cm.tracking_bits(config)), (tag, entry, total, covered, coarse))
+
+    def test_sectored_sizes_table(self):
+        # docs/metrics.md, Sectored region storage: line L, coarse region E, and sectored E with its
+        # entry bits at each listed budget, by the selection rule.
+        plru = cm.read_flat_config(ROOT / "configs/workloads/workloads-small-plru.yml")
+        a4 = cm.read_flat_config(ROOT / "configs/line/line-sets-a4.yml")
+        headline = cm.read_flat_config(ROOT / "configs/workloads/workloads-headline.yml")
+        for base, factor, bits, line, region, entries, entry_bits in (
+                (plru, 1, 3328, 128, 136, 100, 33), (plru, 0.125, 464, 16, 16, 12, 36),
+                (a4, 1, 1440, 48, 48, 32, 42), (headline, 1, 753664, 32768, 39664, 6784, 111)):
+            with self.subTest(base=base["agent_count"], factor=factor):
+                line_entries = cm.budget_line_entries(base, factor)
+                budget, line_config = cm.budget_capacities(base, "line", line_entries)
+                _, coarse = cm.budget_capacities(base, "region", line_entries)
+                _, config = cm.budget_capacities(base, "region_sectored", line_entries)
+                table = cm.directory_tables(config)[0]
+                self.assertEqual((budget, line_config["directory_line_entries"], coarse["directory_region_entries"],
+                                  config["directory_region_entries"], table["tag_bits"] + table["other_bits"]),
+                                 (bits, line, region, entries, entry_bits))
+                self.assertEqual((config["mode"], config["region_entry"], coarse["region_entry"]),
+                                 ("region", "sectored", "coarse"))
+                self.assertLessEqual(cm.tracking_bits(config), budget)
+
     def test_inactive_table_costs_nothing(self):
         for field, mode in (("directory_region_entries", "line"), ("directory_line_entries", "region")):
             for entries in (1, 9, 1000):
@@ -313,11 +450,115 @@ class ExpansionTest(unittest.TestCase):
         with self.assertRaises(ValueError):  # Four tags per agent leave the charged half budget 24 bits.
             cm.expand(dict(experiment, owner_bypass_entries=4, owner_bypass_ways=4), DEFAULT)
 
+    def test_sectored_mode_expands_to_region_configs(self):
+        # Budget 496 at L = 16: 13 sectored entries of 37 bits (481); 248 at L = 8: 6 (222).
+        runs = cm.expand(self.experiment(modes=["region", "region_sectored"]), DEFAULT)
+        by_budget = {(r["budget"], r["mode"]): r for r in runs}
+        for budget, entries in (("full", 13), ("half", 6)):
+            config = by_budget[budget, "region_sectored"]["config"]
+            self.assertEqual((config["mode"], config["region_entry"], config["directory_region_entries"]),
+                             ("region", "sectored", entries))
+            self.assertEqual(by_budget[budget, "region"]["config"]["region_entry"], "coarse")
+        outcome = fake_outcome("region", 1, 100)
+        outcome["run"]["mode"] = "region_sectored"
+        outcome["result"]["configuration"] = by_budget["full", "region_sectored"]["config"]
+        row = cm.raw_row(outcome)
+        self.assertEqual((row["mode"], row["E"], row["lines_covered"], row["tracking_bits"]),
+                         ("region_sectored", 13, 52, 481))
+        self.assertEqual(cm.raw_row(fake_outcome("region", 1, 100))["lines_covered"], "")
+        # The summary's L / E cell names the lines covered.
+        rows = [row]
+        markdown = cm.summary_markdown("demo", "cmd", rows, cm.summarize(rows), [], 0.05, [])
+        self.assertIn("| - / 13 (52 lines covered) |", markdown)
+
+    def test_variant_modes_expand_to_dual_configs(self):
+        # Budget 496 at L = 16 on default.yml (one-set tables): the pool takes all of it in
+        # 32-bit slots, 15 slots; dual_merge has dual's tables; dual_line<p> comes after the
+        # listed modes, and only the variant modes turn an option on.
+        experiment = self.experiment(modes=["line", "dual", "dual_merge", "dual_pool", "dual_pool_merge"],
+                                     dual_line_shares=[25, 50])
+        runs = cm.expand(experiment, dict(DEFAULT, owner_bypass_entries=4, owner_bypass_ways=4))
+        self.assertEqual([r["mode"] for r in runs[:7]],
+                         ["line", "dual", "dual_merge", "dual_pool", "dual_pool_merge", "dual_line25", "dual_line50"])
+        by_mode = {r["mode"]: r["config"] for r in runs[:7]}
+        for mode, merge, pool in (("dual", "none", 0), ("dual_merge", "lazy", 0), ("dual_pool", "none", 15),
+                                  ("dual_pool_merge", "lazy", 15), ("dual_line25", "none", 0),
+                                  ("dual_line50", "none", 0)):
+            config = by_mode[mode]
+            self.assertEqual((config["mode"], config["dual_merge"], config["dual_pool_entries"],
+                              config["owner_bypass_entries"]), ("dual", merge, pool, 0), mode)
+        self.assertEqual(by_mode["dual_pool"]["dual_pool_ways"], 15)
+        self.assertEqual(cm.tracking_bits(by_mode["dual_pool"]), 15 * 32)
+        for mode in ("dual_merge", "dual_line50"):
+            self.assertEqual({k: by_mode[mode][k] for k in ("directory_line_entries", "directory_region_entries")},
+                             {k: by_mode["dual"][k] for k in ("directory_line_entries", "directory_region_entries")})
+        # raw.csv names P for a pool and leaves L and E blank.
+        outcome = fake_outcome("dual", 1, 100)
+        outcome["run"]["mode"] = "dual_pool"
+        outcome["result"]["configuration"] = by_mode["dual_pool"]
+        row = cm.raw_row(outcome)
+        self.assertEqual((row["L"], row["E"], row["P"], row["tracking_bits"]), ("", "", 15, 480))
+        rows = [row]
+        markdown = cm.summary_markdown("demo", "cmd", rows, cm.summarize(rows), [], 0.05, [])
+        self.assertIn("| P 15 | 480 |", markdown)
+
+    def test_only_the_variant_modes_run_the_variant(self):
+        # A base with merge and the pool on changes no other mode: line, region, plain dual,
+        # the fixed splits and the bypass modes run with both off.
+        base = dict(DEFAULT, dual_merge="lazy", dual_pool_entries=8, dual_pool_ways=4)
+        modes = list(cm.MODES) + list(cm.BYPASS_MODES) + list(cm.VARIANT_MODES)
+        experiment = self.experiment(modes=modes, owner_bypass_entries=1, owner_bypass_ways=1, dual_line_shares=[25])
+        runs = cm.expand(experiment, base)
+        self.assertIn("dual_line25", {r["mode"] for r in runs})
+        for run in runs:
+            config, mode = run["config"], run["mode"]
+            self.assertEqual(config["dual_merge"], "lazy" if mode in ("dual_merge", "dual_pool_merge") else "none",
+                             mode)
+            if mode in ("dual_pool", "dual_pool_merge"):
+                self.assertGreater(config["dual_pool_entries"], 0, mode)
+            else:
+                self.assertEqual((config["dual_pool_entries"], config["dual_pool_ways"]), (0, 1), mode)
+
+    def test_variant_summary(self):
+        runs = {r["mode"]: r["config"] for r in cm.expand(
+            self.experiment(modes=["dual", "dual_pool"], dual_line_shares=[25]), DEFAULT) if r["budget"] == "full"}
+
+        def row(mode, pool_peak=0):
+            outcome = fake_outcome("dual", 1, 100)
+            outcome["run"]["mode"] = mode
+            outcome["result"]["configuration"] = runs[mode]
+            outcome["result"]["model_only_counters"]["dual_variant"]["pool_peak_entries_live"] = pool_peak
+            return cm.raw_row(outcome)
+        # The pool's peak over capacity is its own peak over P, 12 / 15, not the line peak's.
+        self.assertEqual(cm.summarize([row("dual_pool", 12)])[0]["peak_pool_over_capacity_median"], 12 / 15)
+        # A fixed split alone beside plain dual still gets the dual variant table.
+        rows = [row("dual"), row("dual_line25")]
+        markdown = cm.summary_markdown("demo", "cmd", rows, cm.summarize(rows), [], 0.05, [])
+        self.assertIn("Dual variant:", markdown)
+        self.assertIn("| dual_line25 |", markdown.split("Dual variant:")[1])
+
+    def test_only_the_sectored_mode_runs_sectored(self):
+        # A base saying sectored, with an owner bypass, changes no other mode, and the
+        # sectored mode drops the bypass, which is inactive outside dual mode.
+        base = dict(DEFAULT, region_entry="sectored", owner_bypass_entries=4, owner_bypass_ways=4)
+        modes = list(cm.MODES) + ["dual_bypass", "region_sectored"]
+        experiment = self.experiment(modes=modes, owner_bypass_entries=1, owner_bypass_ways=1)
+        for run in cm.expand(experiment, base):
+            config = run["config"]
+            self.assertEqual(config["region_entry"], "sectored" if run["mode"] == "region_sectored" else "coarse",
+                             run["mode"])
+            if run["mode"] == "region_sectored":
+                self.assertEqual((config["owner_bypass_entries"], config["owner_bypass_ways"]), (0, 1))
+        # The field is inactive outside region mode, so a dual result saying sectored covers no lines.
+        outcome = fake_outcome("dual", 1, 100)
+        outcome["result"]["configuration"] = dict(outcome["result"]["configuration"], region_entry="sectored")
+        self.assertEqual(cm.raw_row(outcome)["lines_covered"], "")
+
     def test_flat_config_text_is_flat_subset(self):
         run = cm.expand(self.experiment(), DEFAULT)[1]
         lines = cm.flat_config_text(run).splitlines()
         self.assertTrue(all(FLAT_LINE.match(line) for line in lines), lines)
-        self.assertEqual(len([l for l in lines if not l.startswith("#")]), 21)
+        self.assertEqual(len([l for l in lines if not l.startswith("#")]), 25)
         self.assertEqual(cm.yaml.safe_load(cm.flat_config_text(run)), run["config"])
 
     def test_experiment_files_load(self):
@@ -332,8 +573,11 @@ class ExpansionTest(unittest.TestCase):
     def test_new_experiment_files_load(self):
         # 9 workloads x 3 seeds x (5 budgets x 3 directory modes + 1 software run).
         # workloads-v2-bypass: 9 workloads x 3 seeds x 3 budgets x 3 dual variants.
+        # The sectored files: 4 directory modes and no software run.
+        # workloads-v2-variant: 4 budgets x (5 listed modes + 2 fixed splits).
         for name, runs in (("workloads-v2", 9 * 3 * 16), ("agents4-tiny", 5 * 3 * 13),
-                           ("workloads-v2-bypass", 9 * 3 * 9)):
+                           ("workloads-v2-bypass", 9 * 3 * 9), ("workloads-v2-sectored", 9 * 3 * 5 * 4),
+                           ("agents4-tiny-sectored", 5 * 3 * 4 * 4), ("workloads-v2-variant", 9 * 3 * 4 * 7)):
             with self.subTest(name):
                 experiment = cm.load_experiment(ROOT / f"configs/experiments/{name}.yml")
                 base = cm.read_flat_config(ROOT / experiment["base_config"])
@@ -367,7 +611,11 @@ class ExpansionTest(unittest.TestCase):
                            ("bad seeds", good.replace("seeds: [1]", "seeds: []")),
                            ("bypass mode without a table", good.replace("[line, region, dual]", "[dual_bypass]")),
                            ("bypass entries not a multiple of ways",
-                            good + "owner_bypass_entries: 3\nowner_bypass_ways: 2\n")):
+                            good + "owner_bypass_entries: 3\nowner_bypass_ways: 2\n"),
+                           ("line share of 0", good + "dual_line_shares: [0]\n"),
+                           ("line share of 100", good + "dual_line_shares: [100]\n"),
+                           ("line share not a list", good + "dual_line_shares: 25\n"),
+                           ("fixed-split mode listed", good.replace("[line, region, dual]", "[dual_line25]"))):
             with self.subTest(name):
                 path = directory / "bad.yml"
                 path.write_text(text)
@@ -420,8 +668,11 @@ def model_only_counters(**data_causes):
                                        "sharer_present": 0, "region_sharer": 0},
             "bypass_eligible_lookups": 20, "owner_region_lookups": 30,
             "bypass": {"bypassed_misses": 0, "bypass_grants": 0, "bypass_grants_refused": 0,
-                       "bypass_revocations": {"split": 0, "region_replacement": 0}, "bypass_split_probes": 0,
-                       "bypass_sweep_probes": 0, "bypass_unseen_releases": 0, "bypass_table_evictions": 0}}
+                       "bypass_revocations": {"split": 0, "region_replacement": 0}, "bypass_stale_probes": 0,
+                       "bypass_sweep_probes": 0, "bypass_unseen_releases": 0, "bypass_table_evictions": 0},
+            "dual_variant": {"line_entry_merges": 0, "unmerged_single_sharer_victims": 0, "merged_line_upgrades": 0,
+                             "pool_peak_entries_live": 0, "region_entries_evicted_by_splits": 0,
+                             "line_entries_evicted_by_region_allocations": 0}}
 
 
 class AggregationTest(unittest.TestCase):

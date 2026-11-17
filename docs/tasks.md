@@ -5,6 +5,66 @@ Milestone dates come from [the proposal](proposal.md).
 
 ## Now
 
+- [x] **Overnight run 2026-11-15/16**, all items finished (morning summary
+  in Done) (Claude orchestrates from
+  `prompt_overnight.md`; items A-I). Start: `git status` showed only the three
+  expected local files (`docs/subagents.md`, `prompt_overnight.md`,
+  `results/README.md`). Item I scheduled with CronCreate (`3 6 16 11 *`,
+  one-shot, job `ac6d58f8`), confirmed with CronList: next run 6:03 a.m.
+  2026-11-16 (session-only). Frozen HEAD runner:
+  `~/claude-scratch/ee544/reference/frozen_model_runner_8354660`.
+  - *Reference RTL run* (Claude): done, see Done.
+  - *H, R3 llama2.c decode*: done, see Done; five questions under Blocked.
+  - *A, counter fix*: done, see Done; three questions under Blocked.
+  - *B, specs*: done, see Done; two questions under Blocked.
+  - *C2, 0009 hand traces*: done, see Done. Handed to D4 (it owns 0009):
+    correct 0009's test text for tests 2, 3, 6, 7, 14, 15 from the README's
+    "Where these traces go beyond 0009's wording", fold in `merged-s-probe`,
+    add a stale-owner-through-merge test, peaks counted at Commit
+    ("published"), then drop the README subsection.
+  - *C1, 0010 hand traces*: done, see Done.
+  - *D1, sectored model*: done, see Done; three questions under Blocked.
+  - *D2, review of D1*: done, see Done.
+  - *D3*: done, see Done.
+  - *D4, MGD-style dual variant (0009) in the model* (Opus, high): owns
+    `model/`, `tb/dpi/dgc_dpi*.cc`, every run config (three new off-value
+    fields), `configs/experiments/` (the variant experiment),
+    `scripts/compare_modes.py`, `run_model.py`, `cacti_estimate.py` and
+    tests, 0009 (test text from C2's list, status) and its implementation
+    sentences in the three specs, the Dual variant section of
+    `workloads/tests/README.md`; runs `make rtl-test`. Off-value base
+    `~/claude-scratch/ee544/reference/frozen_model_runner_postD3`. Done,
+    see Done; five questions under Blocked.
+  - *D5, review of D4* (Fable, high; read-only, files only under
+    `~/claude-scratch/ee544/d5-review/`): done, see Done.
+  - *D6, tests for D5's findings* (Opus, medium): owns
+    `model/src/invariants.cc` (one `require` and a comment),
+    `model/include/dgc/coherence_model.hpp` (comment),
+    `model/tests/coherence_model_test.cc`, `replay_test.cc`, its README,
+    `scripts/test_compare_modes.py`, `test_model_runner.py`; scratch
+    `~/claude-scratch/ee544/d6/`; runs `make rtl-test` once. Done, see Done.
+    Then Claude built `~/claude-scratch/ee544/reference/model-postD6` (rc 0;
+    runner copied to `frozen_model_runner_postD6`).
+  - *E-runs, comparisons* (Opus, medium): owns only `~/claude-scratch/ee544/e/`;
+    `make compare` on `workloads-v2`, `-bypass`, `-sectored`, `-variant`
+    (COMPARE_JOBS=4, model build `model-postD6`), sectored at headline sizes
+    (scratch experiment), the R2 `gemm_pipeline 32 4` trace in every mode
+    and variant. Done, see Done. *E-write* (Sonnet, high; owns only
+    `results/README.md`): done, see Done.
+  - *G, RTL at the headline sizes* (Opus, medium): owns only
+    `~/claude-scratch/ee544/g/` plus the repo build/run directories `make
+    sim` writes; holds the RTL lock. Done, see Done; three questions under
+    Blocked. All items finished; morning summary is the newest Done entry.
+  - *F, RTL latency across modes* (Opus, medium): owns new
+    `scripts/rtl_latency.py` and its test, a `make rtl-latency` target
+    (Makefile, `make help`, README line), `scripts/README.md` line,
+    `rtl_test.py` only if needed, the new "RTL latency across modes"
+    section of `results/README.md`; scratch `~/claude-scratch/ee544/f-latency/`;
+    holds the RTL lock. Started now because D4 ran D's last `make rtl-test`
+    (D6 changes tests and docs only). Done, see Done; three questions under
+    Blocked.
+  - *I, concurrency plan*: done, see Done; six questions in the plan.
+
 - [ ] **Owner bypass, model stage**: done (see Done); open: the `silent`
   run, the three missing peak values in the hand-trace README, the RTL
   decision. (0008 accepted 2026-11-15; two agents started 2026-11-15):
@@ -100,15 +160,15 @@ The ranked future work is in [IMPROVEMENTS.md](../IMPROVEMENTS.md#after-the-nove
 (items 33–46) and the [direction after the novelty review](plans/2026-11-15-novelty-direction.md).
 
 - [ ] Round 3 (items 33–38): in progress, see Now.
-- [ ] Owner bypass (39), model only: 0008 accepted; model stage in progress
-  (see Now).
-- [ ] MGD-style dual variant (47, chosen 2026-11-15), model only, after the
-  owner bypass: shared pool plus lazy merge beside today's dual mode; spec
-  and decision record first.
-- [ ] Sectored region entries (42, chosen 2026-11-15), model only, after
-  the owner bypass: a region-mode variant with per-line sharer and M bits,
-  the equal-bit test of tag sharing vs private regions; spec and decision
-  record first.
+- [ ] Owner bypass (39), model only: model stage done and `workloads-v2`
+  and R2 results written (overnight). Open: whether its table bits count
+  in the budget, the R2 `dual_bypass` diagnosis, and the RTL decision.
+- [ ] MGD-style dual variant (47), model only: implemented, reviewed and
+  run on `workloads-v2` and R2 (overnight D4-D6, E). Open: the
+  `agents4-tiny` and headline-size variant runs (sizes question 2), plots.
+- [ ] Sectored region entries (42), model only: implemented, reviewed and
+  run on `workloads-v2`, `agents4-tiny` and the headline sizes (overnight
+  D1-D3, E). Open: plots.
 - [ ] Directed trace for region-mode permission misses caused by
   coherence, and the exclusive-grant case (only property-tested today),
   after the bypass agent is done with the model tests.
@@ -126,8 +186,10 @@ The ranked future work is in [IMPROVEMENTS.md](../IMPROVEMENTS.md#after-the-nove
   to its candidate.
 - [ ] Real access streams (items 22 and 24, chosen by Elliot): R1-R4 in
   the [direction plan](plans/2026-11-15-novelty-direction.md#order). R1
-  done and accepted; next R2 (SCALE-Sim). R4 includes real traces in `make
-  compare` (`compare_modes.py` assumes synthetic today).
+  done and accepted; R2 (SCALE-Sim) done, waiting for Elliot to accept its
+  rules and the venv change; R3 (llama2.c decode) done overnight, five
+  questions under Blocked. Next R4: real traces in `make compare`
+  (`compare_modes.py` assumes synthetic today).
 - [ ] Move the RTL latency fields' writing from `tb/dpi/dgc_dpi.cc` into
   `model/src/result.cc` (Elliot, 2026-11-15), after the bypass agent is done
   with `model/`; then `make rtl-test`.
@@ -136,7 +198,8 @@ The ranked future work is in [IMPROVEMENTS.md](../IMPROVEMENTS.md#after-the-nove
   (confirmed 2026-11-15): set `configs/workloads/workloads-headline.yml` to
   row 14's `dirty_transfer: forward` and `upgrade_grant: permission`; replay
   with `--full-check-every 1000`; elaborate the RTL at the headline set
-  counts; bigger presets (the faster data check now allows them). When
+  counts (tried overnight by G: needs the SVA decision under Blocked);
+  bigger presets (the faster data check now allows them). When
   Elliot next edits 0007: row 2's "inactive" becomes "unused but
   validated", and the Consequences power-of-two line follows rows 4 and 10.
 - [ ] Repository simplification items 2 and 3 (decided 2026-11-15, see the
@@ -148,8 +211,8 @@ The ranked future work is in [IMPROVEMENTS.md](../IMPROVEMENTS.md#after-the-nove
 - [ ] Review and accept the latency rules in
   [metrics](metrics.md#latency-and-software-maintenance) (still review draft).
   This gates latency fields in RTL results for every mode; the proposal lists
-  latency as a comparison metric. The testbench counts cycles per record only
-  for its watchdog and reports none; the model reports none.
+  latency as a comparison metric. The RTL reports `latency_cycles` and `make
+  rtl-latency` tabulates it per mode (overnight F); the model reports none.
 - [ ] Joydeep reviews 0007 rows 1, 8 and 15 (Elliot arranges it).
 
 ## Later — planned protocol evolution (not v1)
@@ -168,6 +231,170 @@ and [protocol.md](protocol.md#planned-evolution).
 
 ## Blocked / needs decision
 
+- **RTL at the headline sizes** (overnight G, 2026-11-16; nothing waits on
+  it until a headline RTL run is wanted):
+  1. How to build it: the per-slot and per-set SVA (about 375k assertions
+     at line x1) keeps `vcs1` compiling past 45 minutes (9.7 GB). Suggest a
+     define (`SYNTHESIS` or a new `DGC_NO_SLOT_SVA`) for headline runs only;
+     the regression keeps every assertion and the model comparison still
+     checks every record. Other side: the headline run then has weaker
+     internal checks; or rewrite the per-slot checks as one procedural loop
+     of immediate assertions (an RTL change to re-verify).
+  2. About 39 ms per record at x1 even without the SVA (the testbench
+     reports every slot and entry per record; the full 704,493-record trace
+     would take ~7.6 h). Suggest RTL runs a cut of a few thousand to tens
+     of thousands of records; the model runs the whole trace. Other side: a
+     report interval like the model's `WORKLOAD_FULL_CHECK_EVERY`
+     (testbench and adapter change).
+  3. D6's new invariant (a merged S copy under a set presence bit must be
+     clean) has no sentence in 0009 or `docs/protocol.md`. Suggest one line
+     in 0009's merge rules (a merge takes only S copies, which are clean).
+     Other side: leave it implied by the merge eligibility rule.
+  4. Non-power-of-two set counts (x1 region 2,479 sets; dual 942 and 713),
+     which `docs/protocol.md` says RTL tests avoid, passed at 1/8, 1/4 and
+     x1. Suggest accepting them and updating that sentence. Other side:
+     round RTL configs to power-of-two sets.
+
+- **Results write-up follow-ups** (overnight E-write, 2026-11-16; none
+  blocks):
+  1. Do the owner bypass's 736 table bits count against the budget? Suggest
+     reporting both, as now (0008 row 13 keeps them beside the caches).
+     Other side: charging them is the honest equal-storage comparison (it
+     turns `partitioned_reuse` x0.5 from 68 into 456 misses per 1,000; a
+     smaller bypass table was never tried).
+  2. Move `e/experiments/headline-sectored.yml` into `configs/experiments/`
+     so it can be regenerated? Suggest yes (cheap to rerun). Other side:
+     one more experiment file to keep accurate.
+  3. Diagnose R2's `dual_bypass` (542 coherence-caused misses vs dual's 366)
+     before citing it? Suggest yes. Other side: the README already flags it
+     as unexplained.
+
+- **Comparison follow-ups** (overnight E-runs, 2026-11-16; none blocks):
+  1. R2 was generated with `REAL_CONFIG=configs/workloads/workloads-small-plru.yml`
+     (the workloads-v2 base) instead of the default; the generator reads only
+     fields equal in both, so only the manifest's config hash differs. Keep
+     (names the replay's base). Other side: the default matches the README.
+  2. R2 counters cover the whole trace, cold start included (`steady`
+     window from seq 9029). Suggest also reporting the steady window.
+     Other side: whole-run totals keep it comparable with the other runs.
+  3. `dual_bypass_charged` was added to R2 (2,508 bits left for tables, not
+     equal storage with dual). Keep beside `dual_bypass`. Other side: drop
+     it from a single-budget table to avoid confusion.
+  4. `plot_results.py` omits region_sectored and every bypass and variant
+     mode (also sectored follow-up 2). Suggest extending its mode list.
+     Other side: separate per-experiment figures keep the main ones readable.
+
+- **0009 review follow-ups** (overnight D5, 2026-11-16; none blocks):
+  1. Reject duplicates in `dual_line_shares` (and `modes`, `seeds`) in
+     `load_experiment`? Suggest yes: `[25, 25]` gives two runs with one
+     `run_id`. Other side: nothing is known to break downstream.
+  2. A spec-only hand count for the stale-mark-through-merge cases (0009
+     test 17 and D5's two traces)? Suggest yes if bypass-with-merge
+     results will be reported: the values came from the implementer, and
+     D5's recount shares its reading. Other side: the planned variant
+     experiment has bypass off.
+
+- **`make rtl-latency` placement** (overnight F, 2026-11-16; none blocks):
+  1. Its test runs in `estimate-test`, not `model-test` (`model/model.mk`
+     was outside F's files). Suggest also adding it to `model-test` after
+     `test_cacti_estimate.py`. Other side: leave it, though `estimate-test`
+     now covers a script that is not an estimate.
+  2. `tb/sim/README.md` does not mention the target. Suggest one line next
+     to `make rtl-test`. Other side: README.md and `scripts/README.md`
+     already describe it.
+  3. Default experiment `mode-compare-tiny.yml` (7 presets). Keep (matches
+     the model comparison). Other side: a new experiment with all 12
+     RTL-proven tiny presets shows more coherence-driven latency.
+
+- **MGD-style variant follow-ups** (overnight D4, 2026-11-16; implemented as
+  the suggestion, none blocks):
+  1. A none region entry holding a merged stale bit, when replaced, sends a
+     per-bit ProbeI to the owner that counts once in `bypass_stale_probes`
+     and ends the mark. Keep (suggested): same as a replaced line entry.
+     Other side: it is a replacement probe, not a demand probe.
+  2. CACTI lookups for the pool: one read per demand (code and docstring).
+     Suggest stating it in `metrics.md` "Area and energy estimate". Other
+     side: two reads (line set and region set) is closer to the energy spent.
+  3. `P`, `peak_pool_over_capacity` and the `dual_variant` per-1,000 columns
+     now appear in every experiment's CSVs. Keep (zeros elsewhere). Other
+     side: wider CSVs for experiments without the variant.
+  4. `dual_line<p>` modes come only from `dual_line_shares`; listing
+     `dual_line25` under `modes` is rejected. Keep (one way). Other side:
+     naming a mode directly is the more obvious spelling.
+
+- **Concurrency plan, six questions** (overnight I, 2026-11-16; proposed,
+  nothing waits on them now): in
+  [the plan](plans/2026-11-16-concurrency.md#open-questions-for-elliot),
+  each with a recommendation and the other side (reference for overlapping
+  runs; racy v2 traces; arbitration; keeping the split freeze; what an
+  overlapping run reports; busy until Commit vs unblock at the grant).
+  Accepting it needs a decision record, and Joydeep should hear of it
+  (scope).
+
+- **Sectored region follow-ups** (overnight D1, 2026-11-16; none blocks):
+  1. Saved region-mode results from before 0010 make `cacti_estimate.py`
+     fail (`directory_tables` reads `config["region_entry"]`). Suggest keep
+     (the `owner_bypass_entries` precedent; rerun old results). Other side:
+     treat a missing key as coarse so old results still load.
+  2. `plot_results.py` plots only line, region and dual, so `region_sectored`
+     rows are silently left out. Suggest giving it a style when E runs.
+     Other side: keep figures to three modes, sectored in tables only.
+  3. `dgc_cfg_sv` emits no SV constant for `region_entry`. Suggest keep (it
+     is rejected unless coarse, like the bypass fields). Other side: emit and
+     check it in `pkg_check`.
+
+- **`bypass_stale_probes` edges** (overnight A, 2026-11-15; implemented as
+  the first option of each, nothing waits on them):
+  1. Line-table victim probes to a stale owner count. Keep (suggested):
+     "every probe" covers them and a resync would save them. Other side: their
+     cause is `split_replacement`, so a split-only reading of resync cost
+     omits them. (C2 raised the same question independently from the spec;
+     its 0009 traces avoid the case, so none of its counts depends on it.)
+  2. Sweeps stay out (in `bypass_sweep_probes`). Keep (suggested): they have
+     their own counter and are replacement probes. Other side: a sweep of a
+     lingering entry whose owner holds nothing is also bypass-only and a
+     resync would save it; today it shows only in `empty_probe_targets`.
+  3. An owner that really held the line at the split counts only at the
+     split. Keep (suggested): its later registration is real. Other side:
+     without the bypass the split would have moved a set presence bit
+     instead of probing at all.
+
+- **Sizes for the new variants' extra runs** (overnight B, 2026-11-15; neither
+  blocks the model work; E ran question 1's suggestion; for question 2 it
+  ran `workloads-v2` only, so the `agents4-tiny` and headline-size variant
+  runs are not done):
+  1. 0010's one headline-size run (A = 5, R = 16): which workload and
+     budget? Suggest `flag_queue-headline` and `random-headline`, one seed,
+     modes line, region, region_sectored, dual, at x1 and x0.25: at x1 the
+     sectored table (6,784 entries) exceeds every headline footprint (about
+     4,096 regions, arithmetic), so x1 alone may replace nothing. Other side:
+     one workload at x1 is the literal answer and cheapest; the size table
+     already shows the cost scaling.
+  2. Run 0009's variant beyond `workloads-v2`? Suggest `workloads-v2` first,
+     then `agents4-tiny` at x2-x0.5 and the headline sizes with 0010's run
+     (the pool's padding matters only there: 33-bit slot vs 23-bit line
+     entry). Other side: `workloads-v2` alone answers the review's question.
+
+- **R3 (llama2.c decode), five questions** (overnight H, 2026-11-15; R3
+  itself works with a scratch config):
+  1. Accept the proposed GEMM markers, pinned inputs and LLM-decode rules
+     (`workloads/real/README.md`)? Suggest yes; other side: markers mean
+     editing the program, where R2's `PROGRAMS` table entry does not (but a
+     table does not scale to per-position attention shapes).
+  2. Add `configs/workloads/workloads-small-2m.yml` (`workloads-small` with
+     `memory_bytes: 2097152`) so `make llama-trace` has a default config?
+     Suggest yes; other side: no new config, pass one each time (the weights
+     alone exceed 1 MB, so the model cannot shrink to fit).
+  3. Elementwise ops on the CPU (now) or fused into the accelerator? Suggest
+     CPU for now (follows the task's split, honest about SCALE-Sim's scope);
+     other side: real accelerators fuse them, which would cut 50 of 52 phase
+     changes per token and changes the sharing story and software mode.
+  4. Commit llama2.c-derived code: answered yes by Elliot (2026-11-16);
+     `workloads/real/llama_decode.c` is staged.
+  5. R2's manifest `accelerator_model` is now a `gemms` list: acceptable?
+     Suggest yes (trace bytes unchanged, nothing reads it); other side: keep
+     the old keys when there is one shape (a special case).
+
 - **Project framing (Elliot deferred it on 2026-11-15 for one to two weeks,
   until the owner-bypass results are in).** Proposal: an equal-storage
   re-evaluation of line, region and dual-grain directories plus software
@@ -179,6 +406,492 @@ and [protocol.md](protocol.md#planned-evolution).
   [novelty review](plans/2026-11-15-novelty-review/1-synthesis.md).
 
 ## Done
+
+- 2026-11-16 — **Staged the overnight work** (Claude, on Elliot's word: all
+  configs, the listed Markdown, and `llama_decode.c`, which answers R3
+  question 4 as yes). `git add` by explicit path (a broad `git add -u` was
+  refused by the permission check): 147 files. Not staged: `docs/subagents.md`,
+  `prompt_overnight.md`, `results/README.md`. Nothing committed.
+
+- 2026-11-16 — **Overnight run: morning summary** (Claude; items A-I of
+  `prompt_overnight.md`, all finished; details in the entries below).
+  - *Finished, with checks*: reference RTL run 955/955. H: R3 llama2.c
+    decode traces (stories260K) work. A: `bypass_stale_probes` equals hand
+    counts; off values 0 differences; RTL 0 differences. B: specs 0010 and
+    0009 accepted under the overnight rule (no departures). C1, C2: 10 and
+    21 hand-counted traces. D1: sectored region entries, every hand count
+    matched, RTL 955/955 0 differences. D2: review, 18.6M fuzz records, 0
+    failures. D3: survivors caught but 2 harmless, `make model-test` rc 0.
+    D4: MGD-style variant, all 21 hand traces matched, off values 0
+    differences, RTL 955/955 0 differences. D5: review, 93.5M fuzz records,
+    0 failures, no correctness bug. D6: in-scope survivors caught, one new
+    invariant, `make model-test` rc 0 (9,433,426 checks), RTL 955/955 0
+    differences, cycles 0 differ. F: `make rtl-latency` 252/252. E: 1,987
+    compare runs and 12 R2 replays rc 0; `results/README.md` updated, 23
+    numbers cross-checked; the 0009 variant ran on `workloads-v2` only (the
+    `agents4-tiny` and headline-size variant runs B suggested were not run).
+    G: line and dual x1 do not build with the RTL's per-slot SVA (stopped at
+    45 minutes; region x1 not tried); in a scratch copy with
+    `+define+SYNTHESIS` all three pass 3,000 records at x1 (dual also
+    30,000), but with no directory evictions, so table replacement was not
+    exercised at x1. I: concurrency plan written. Checks on the final tree:
+    D6's `make model-test` and `make rtl-test` (after the last source
+    change); Claude's `taskset -c 24-31 make workload-test` rc 0 and `make
+    estimate-test` rc 0; `make check` rc 0 (70 docs, 1,020 links). Claude
+    also set IMPROVEMENTS items 42 and 47 to "implemented in the model".
+  - *Uncommitted*: 150 paths, nothing staged. Proposed staging (source and
+    test traces): `Makefile`, `model/model.mk`,
+    `model/include/dgc/{coherence_model,config,metrics}.hpp`,
+    `model/src/{coherence_model,config,invariants,metrics,result}.cc`,
+    `model/tests/{cfg_sv_test,coherence_model_test,parser_test,replay_test}.cc`,
+    `tb/dpi/dgc_dpi.cc`, `tb/dpi/dgc_dpi_test.cc`, `tb/sim/vcs.mk`,
+    `scripts/{cacti_estimate,compare_modes,run_model,rtl_latency}.py`,
+    `scripts/test_{cacti_estimate,compare_modes,model_runner,rtl_latency}.py`,
+    `workloads/workloads.mk`,
+    `workloads/real/{real_trace,scalesim_kernel,test_real_trace}.py`, the 32
+    new `workloads/tests/*.trace` (21 `dual-variant-*`, 10 `sectored-*`,
+    `owner-bypass-stale-probe-v1`). Hold `workloads/real/llama_decode.c`
+    until R3 question 4 (llama2.c-derived code). Configs, Elliot's choice:
+    the 59 modified `configs/**/*.yml` (off values for `region_entry`,
+    `dual_merge`, `dual_pool_entries`, `dual_pool_ways`), new
+    `configs/experiments/{workloads-v2-sectored,workloads-v2-variant,agents4-tiny-sectored}.yml`,
+    and `tb/sim/pkg_check/{agents16,sets,wide}.yml`; the model reads every
+    field, so source without the config edits fails the tests. Markdown,
+    Elliot's choice: `README.md`, `IMPROVEMENTS.md`, `configs/README.md`,
+    `scripts/README.md`, `model/include/README.md`, `model/tests/README.md`,
+    `workloads/real/README.md`, `workloads/tests/README.md`,
+    `docs/{README,protocol,configuration,metrics,tasks}.md`,
+    `docs/decisions/{README,0008-owner-bypass}.md`, new
+    `docs/decisions/0009-mgd-dual-variant.md` and `0010-sectored-region.md`,
+    `docs/plans/2026-11-15-{mgd-dual-variant,sectored-region}.md`, new
+    `docs/plans/2026-11-16-concurrency.md`. Local, never staged:
+    `docs/subagents.md`, `prompt_overnight.md`, `results/README.md`. Also
+    left by G: about 11 GB under `build/vcs-nodebug/line_trace/` (ignored).
+  - *Tokens* (subagents, from completion notices): H 294,425; A 214,652; B
+    340,456; C1 302,292; C2 417,196; D1 458,850; D2 421,629; D3 196,209; I
+    276,769; D4 574,985; D5 368,717; F 183,686; D6 276,152; E-runs 142,393;
+    E-write 187,106; G 166,286. Total 4,821,803 (Fable 1,407,571, 29%),
+    plus Claude's own orchestration, which no notice reports. Over the
+    expected 3-4 million: D4 and the two reviews were the largest.
+  - *Pending decisions*: 39 under Blocked (40 numbered items, the plot
+    question listed twice; includes the deferred project framing); none
+    blocks anything running. First three: "Results write-up follow-ups" 1
+    (bypass table bits in the budget), "RTL at the headline sizes" 1
+    (headline build without per-slot SVA), "R3 (llama2.c decode)" 4
+    (committing llama2.c-derived code).
+
+- 2026-11-16 — **RTL at the row-14 headline sizes** (overnight G; Opus,
+  medium; exploration, no fixes; files in `~/claude-scratch/ee544/g/`).
+  Configs at x1 (budget 753,664 bits; 5 agents, 8-way caches, 16-way
+  tables, `tree_plru`, exclusive, forward, permission, notify): line L
+  32,768; region E 39,664; dual L 15,072 / E 11,408. `dgc_cfg_sv` accepts
+  all three; the RTL subset rejects only row 14's `clean_eviction: silent`.
+  Repo as is (`make sim-build TEST=line_trace`, `SIM_DEBUG=0`, `taskset -c
+  24-31`, `timeout 2700`): line x1 and dual x1 rc 124 at 45 minutes, no
+  `simv`, `vcs1` at 9.7 and 8.4 GB, VCS `WARN_MAX_SVA` (>16,384 assertions)
+  in `dgc_line_cache.sv:43` and `dgc_line_dir.sv:63`; region x1 not tried
+  (projected ~3 h). Compile time grows about 3x per doubling (1/8: 186-327
+  s; 1/4: 557-1,089 s). `make sim` 3,000 records of `random-headline` seed
+  1 with full SVA: PASS in all three modes at 1/8 and 1/4. Scratch repo copy
+  with `+define+SYNTHESIS` (RTL SVA off; bound checks and model comparison
+  stay): x1 compiles in 7.6 s, 3,000 records PASS in all three modes, dual
+  30,000 records PASS (39 ms per record; no directory evictions at that
+  length). Left in the repo: about 11 GB of builds under
+  `build/vcs-nodebug/line_trace/` (two incomplete), and `runs/line_trace/`
+  replaced. It briefly wrote three configs into `configs/` (wrong working
+  directory) and moved them out; Claude checked `git status configs/`:
+  unchanged. VCS itself puts its temporary compile files under `/tmp`.
+
+- 2026-11-16 — **Results write-up of the variants** (overnight E-write;
+  Sonnet, high; `results/README.md` only, local). New section "Variants and
+  a real trace (model only)" before the RTL latency section: run table,
+  owner bypass (x1, x0.5, x2 lookups and stale probes), lazy merge, pool
+  and the 25/50/75 control with smallest sufficient budgets, sectored on
+  `workloads-v2` and at headline sizes, R2 in 12 modes, a plots note; small
+  edits to the intro, Terms, Findings item 1, Regenerating, Limitations and
+  a status note above the candidates table. Framing unchanged. Cross-checked
+  20 numbers against `raw.csv`, 3 against `summary.csv`, R2 against
+  `result.json`, all matching. `make check` rc 0 (70 docs, 1,020 links).
+  Noted: RUNS.md's "false invalidations" are lines removed, not the misses
+  they cause; the RTL latency section cites Git `8354660` while Findings
+  cites `635baf9`.
+
+- 2026-11-16 — **Comparisons with every variant** (overnight E-runs; Opus,
+  medium; model only, output in `~/claude-scratch/ee544/e/`, record in
+  `e/RUNS.md`). Model build `~/claude-scratch/ee544/reference/model-postD6`
+  (38 inputs hashed equal to the tree, not rebuilt). `taskset -c 24-31 make
+  compare COMPARE_JOBS=4 COMPARE_EXPERIMENT=…`: `workloads-v2` 432/432
+  (20.8 s; `summary.csv` equals the repo's `results/workloads-v2/` in every
+  shared column), `-bypass` 243/243, `-sectored` 540/540, `-variant`
+  756/756, scratch `e/experiments/headline-sectored.yml` (flag_queue- and
+  random-headline, seed 1, x1 and x0.25) 16/16 (61.7 s); all rc 0. R2:
+  `make real-trace` `gemm_pipeline 32 4` with `REAL_SCALESIM=1` (36,116
+  records), then `make model-run` in 12 modes from the x1 configs of
+  `handoff-small` seed 1, all rc 0, table `e/r2-table.md`. `make plots` rc 0
+  for all five; the plots omit region_sectored and every bypass and variant
+  mode. R2 at x1, coherence-caused misses per 1,000 records: line 10.11,
+  region 2.83, region_sectored 2.66, dual 10.14, dual_merge 9.94, dual_pool
+  3.79, dual_pool_merge 3.74, dual_line25 14.57, dual_line75 10.83,
+  dual_bypass 15.01, software 2.66 (one real trace, modeled accelerator).
+
+- 2026-11-16 — **Tests for the 0009 review's findings** (overnight D6; Opus,
+  medium; no behavior change). `invariants.cc`: a merged S copy under a set
+  presence bit must be clean (new `require`); comments fixed there and in
+  `coherence_model.hpp`. `coherence_model_test.cc`: new group
+  `dual-variant-invariants` (i01, i03, i04, i05, i07, i08 and the new
+  require, each next to a snapshot that validates). `replay_test.cc`:
+  `pool_touch_order` (m22; expected `directory_replacement` 2 derived by
+  hand from 0009's touch rule before running), `merged_stale_owner_regressions`
+  (x09, x12; regression values, not hand counts), exact `dual_variant` JSON
+  for merge-shared (r01). `test_compare_modes.py`: pool and share edges
+  (y06-y09, y13 from `metrics.md`'s floor rule), variant modes only (y14,
+  y26), variant summary (y21, y23). `model/tests/README.md` updated. Every
+  in-scope survivor killed in a scratch copy (`~/claude-scratch/ee544/d6/`).
+  `taskset -c 24-31 make model-test` rc 0 (core 34 groups, replay 37 groups,
+  9,433,426 checks); `make check` rc 0; `make rtl-test` 955/955,
+  `compare_rtl_runs.py` vs `reference/rtl-runs/8354660` 947 files 0
+  differences, `compare_cycles.py` vs D4's run 625,642 lines 0 differ; off
+  values vs `frozen_model_runner_postD4` 0 differences (the same 198 runs
+  fail identically on both sides, `.err` byte-identical).
+
+- 2026-11-16 — **Review of the MGD-style variant** (overnight D5; Fable,
+  high; read-only, files under `~/claude-scratch/ee544/d5-review/`, index
+  `RESULTS.txt`). No correctness bug, no spec/code mismatch; every pool and
+  fixed-split size row in `metrics.md` and the 756-run count re-derived by
+  hand. Reproduced D4's `make model-test` numbers (37 groups, 9,433,419
+  checks) from a scratch build. Fuzzer (dual only, one-step spec oracle,
+  data checked against last-write memory): 240,000 configs / 62.4M records,
+  plus 120,000 / 31.1M with the model's scoreboard, plus pool vs two tables
+  3.2M compared, all 0 failures; off values vs `frozen_model_runner_postD3`
+  6,000 configs, 0 differences; `compare_modes.py` sizes 17,167 cases, 0.
+  Mutants: C++ 61, 13 survive (10 missing tests, 3 harmless or unreachable);
+  Python 31, 12 survive (8 missing tests, y13 a one-bit rounding case, 3
+  harmless). Low findings: a merged S copy is never required clean
+  (unreachable, 93.5M records); missing tests for pool touch order, the
+  stale mark through a merge, `dual_variant` JSON values, six negative
+  invariant cases and eight `compare_modes.py` paths; two stale comments.
+  Handed to D6.
+
+- 2026-11-16 — **RTL latency across modes** (overnight F; Opus, medium).
+  New `scripts/rtl_latency.py` (reuses `rtl_test.py`'s pool, locks and
+  pinning; configs from `compare_modes.expand` on
+  `configs/experiments/mode-compare-tiny.yml`; modes outside the RTL subset
+  skipped and named; a group counts only if every mode passed) and
+  `scripts/test_rtl_latency.py` (5 tests, in `estimate-test`); `make
+  rtl-latency` in `tb/sim/vcs.mk` (`RTL_LATENCY_EXPERIMENT`,
+  `RTL_LATENCY_SEEDS`, `RTL_LATENCY_OUT`), `make help`, README and
+  `scripts/README.md` lines; new "RTL latency across modes" section in
+  `results/README.md`. `rtl_test.py` unchanged, so `make rtl-test` not
+  rerun. Commands: `make model-build` up to date; `dgc_cfg_sv` accepted all
+  12 configs; `make sim TEST=line_trace SIM_DEBUG=0 SEED=1` on the 17-way
+  region config PASS (replaced `runs/line_trace/`); `taskset -c 24-31 make
+  rtl-latency RTL_LATENCY_OUT=~/claude-scratch/ee544/f-latency/run`: 12/12
+  simv builds (52 s, into `build/vcs-nodebug/line_trace/`), 252/252 cases
+  (142 s), rc 0; `test_rtl_latency.py` 5 OK; `make estimate-test` OK; `make
+  check` OK (70 docs, 1,010 links). Finding (synthetic, this RTL's timing):
+  means differ little (all seven, full budget, reads: line 5.6, region 5.8,
+  dual 5.7 cycles) because hits dominate; region mode's max doubles (74 vs
+  43) because one region ProbeS writes back every dirty line before the
+  first GrantS. Table in `~/claude-scratch/ee544/f-latency/run/latency.md`.
+
+- 2026-11-16 — **MGD-style dual variant (0009) in the model** (overnight D4;
+  Opus, high). New fields `dual_merge` (`none|lazy`), `dual_pool_entries`,
+  `dual_pool_ways` (25 fields; off values `none`, 0, 1 added to all 62 run
+  configs after `region_entry`); DPI and `validate_rtl_subset` reject lazy
+  and a pool. Pool: `directory` and `dual_regions` share P slots, one valid
+  entry per slot, one replacement state per set; `evict_line_entry` (merge
+  check, `LineMerge`/`UnmergedVictim`) and `evict_region_entry`; a split's
+  own region entry is skipped (round-robin) or an error (tree-PLRU); merged
+  S copies answered from the owner's region entry. New `dual_variant`
+  counters (pool peak sampled at CommitAck); stale-owner mark kept through a
+  merge. `compare_modes.py`: modes `dual_merge`, `dual_pool`,
+  `dual_pool_merge`, key `dual_line_shares` (`dual_line<p>`), pool slot = 1 +
+  max(line, dual region entry), `P` column, "Dual variant" table. New
+  `configs/experiments/workloads-v2-variant.yml` (756 runs). 0009 status
+  "accepted, implemented"; tests 2, 3, 6, 7, 9, 14, 15 corrected, new 16
+  (`merged-s-probe`) and 17 (stale mark through merge, records in
+  `replay_test.cc`, derived from the spec before running, no separate hand
+  count); spec status and rule sentences in `protocol.md`,
+  `configuration.md`, `metrics.md`; README "beyond 0009's wording"
+  subsection removed. Checks: all 21 hand traces (26 configs) match on every
+  counter, message and link. Off values: `model_baseline.sh` with
+  `frozen_model_runner_postD3` vs the new runner, `compare_rtl_runs.py
+  --allow-added dual_merge,dual_pool_entries,dual_pool_ways,dual_variant`:
+  5,841 files, 0 value differences in the 5,643 that run (198 fail
+  identically on both sides). `make model-test` rc 0 (37 groups, 9,433,419
+  checks; two earlier attempts failed: a source edit during the build, two
+  stale "22 fields" asserts); `make workload-test` rc 0; `make check` rc 0
+  (70 docs, 1,009 links). `make model-build` then `make rtl-test` 955/955;
+  `compare_rtl_runs.py` vs `reference/rtl-runs/8354660` 947 files, 0
+  differences; `compare_cycles.py` 625,642 lines, 0 differ (run copied to
+  `~/claude-scratch/ee544/d4/rtl-run/`). Smoke (synthetic, one seed, model
+  only): read_shared and flag_queue at x1, x0.5, all 7 modes, 28/28 ran, in
+  `~/claude-scratch/ee544/d4/smoke/`. Then Claude built
+  `~/claude-scratch/ee544/reference/frozen_model_runner_postD4`
+  (`make MODEL_BUILD_DIR=… model-build` rc 0).
+
+- 2026-11-16 — **Tests for the sectored review's findings** (overnight D3;
+  Opus, medium; tests and README only, no behavior change). `replay_test.cc`:
+  `lockstep` also compares probe order (kind, agent, line, cause) after every
+  record; `sectored-properties` adds region-silent with `read_grant:
+  exclusive` (requires the "M, a" re-read at least once) and replays every
+  test trace on `default.yml` and every line, dual and software config with
+  `region_entry: sectored`, equal to coarse after every record (≥1000 runs;
+  requires a dual silent run with bypass-eligible lookups).
+  `coherence_model_test.cc`: two negative invariant cases; `parser_test.cc`:
+  out-of-range enum; `test_compare_modes.py`: only `region_sectored` runs
+  sectored (base config sectored + bypass), exact summary cell; README seq-6
+  victim order fixed. Mutants (scratch copy, D2's generator): C++ 2 of 52
+  survive (`cfg_field_order`, harmless; `rel_no_unregistered_error`,
+  unreachable throw), Python 0 of 14; previously caught ones still caught.
+  `taskset -c 24-31 make model-test` rc 0 (replay 35 groups, 3,964,293
+  checks); `test_compare_modes.py` 56 OK; `make check` rc 0. Its wait loop
+  `until ! pgrep -f "make model-test"` matched itself and hung about 7.5 h
+  after the tests had passed; Claude killed it (08:30). Then Claude built
+  `~/claude-scratch/ee544/reference/frozen_model_runner_postD3` for D4.
+
+- 2026-11-16 — **Concurrency plan** (overnight I; Fable, high; docs only;
+  launched by the 6:03 a.m. cron job): new
+  `docs/plans/2026-11-16-concurrency.md` (proposed). One operation per agent
+  still, a blocking directory with per-line busy state until Commit;
+  transient states with message sequences and races; trace version 2 with
+  dependencies (one parser); checking permitted outcomes for overlapping
+  runs (exact per-record comparison kept for v1); records ordered by the
+  clock edge where each cache performs its access (not 0002's acceptance
+  order); three places in today's line cache RTL that break under overlap
+  (release payload and ProbeData/FwdData read from the arrays until the
+  handshake; holder stays M until ProbeData on a forwarded GetS); owner
+  bypass: the bypass read vs revoke race is not covered by the freeze (fix
+  B1, cache side) and a stale PutM of an unseen line needs one ProbeDone bit
+  (B2), both recorded only; splits freeze the directory; RTL changes; SVA and
+  random tests; seven steps, about 17-20 days. Sources not read this run:
+  claims about the Primer, CHI, gem5, SGI Origin and HSC are labeled
+  [recalled] and need checking before quoting. `make check`: 70 documents,
+  1,006 links.
+
+- 2026-11-16 — **Review of the sectored implementation: no correctness
+  bug** (overnight D2; Fable, high; read-only). Evidence in
+  `~/claude-scratch/ee544/d2-review/`. Fuzzers with a one-step oracle written
+  from the spec (directory bits, caches, memory, read bytes, event order,
+  counters, miss causes), its own invariant checker, and line equivalence:
+  20,000 + 40,000 + 4,000 (R = 32, 64) seeds, 18.6M records, 0 failures.
+  HEAD vs working-tree differential (line, coarse region, dual with and
+  without bypass; field set to sectored outside region mode on odd seeds):
+  40,000 seeds, 8.96M records, identical. Runner comparison 6,372 pairs, 0
+  differences; `dgc_cfg_sv` output byte-identical for 60 configs; all 62
+  configs gained exactly the one line. Mutants: C++ 52, 45 caught, 7 survive;
+  Python 14, 9 caught, 5 survive. Findings (tests unless noted): (1) no run in
+  line/dual/software mode with the field set (`alloc_lines_any_mode`,
+  `met_sectored_any_mode` survive); (2) `compare_modes.py` forcing plain
+  `region` to coarse untested; (3) summary.md "(N lines covered)" untested;
+  (4) two invariant clauses lack negative tests; (5) probe order, the "M, a"
+  re-read and stale `sharer_present` rest on one directed check each; (6)
+  tooling: `tracking_bits` KeyError on pre-0010 region results; (7) tooling:
+  `plot_results.py` omits `region_sectored` (and the bypass modes); (8)
+  cleanup: an unreachable throw, untested enum range check, README seq-6
+  victim order. Not reproduced: `make rtl-test` (read D1's log; no `rtl/`
+  change). Timing on `random-headline`: working tree 3-6% slower than HEAD,
+  not attributed (includes the counter change).
+
+- 2026-11-16 — **Sectored region entries (0010) in the model** (overnight
+  D1; Opus, high). `region_entry: coarse | sectored` (22 fields; RTL subset,
+  DPI and `dgc_cfg_sv` reject `sectored`). Model: `RegionEntryFormat`,
+  per-line `LineBits {mask, m}` in a valid sectored entry; demand reads the
+  target line's bits as a line entry and runs the line transition (LINE
+  probes, no promotion); release clears the releaser's bit and the line's M
+  bit, ignores the last-line bit, frees when every mask is empty;
+  replacement sends one REGION ProbeI to the union of masks in agent order;
+  sectored invariants; miss causes by the line-entry rule; `bypass_eligible`
+  0 when sectored. All 59 configs and 3 `tb/sim/pkg_check/` configs gain
+  `region_entry: coarse`; new `configs/experiments/workloads-v2-sectored.yml`
+  (540 runs) and `agents4-tiny-sectored.yml` (240 runs); `compare_modes.py`
+  mode `region_sectored`, table kind `sectored_region`, raw.csv
+  `lines_covered`; `run_model.py`, `cacti_estimate.py`, tests; spec sentences
+  (22 fields, coarse-only wording) and 0010 status "accepted, implemented".
+  Hand counts: every listed counter of the ten sectored traces, their line
+  and coarse columns, traffic, test 10's 14 runs, the size tables: all match,
+  no disagreement. Checks (CPUs 24-31): `replay_test sectored-properties`
+  PASS, 1,950,972 checks (invariants and scoreboard every record; line
+  equivalence without replacement and at R = 1, >1000 runs each);
+  `make model-test` rc 0 (35 replay groups, 3,338,039 checks);
+  `test_compare_modes.py` 55 OK; `make workload-test` rc 0; `make check` rc 0
+  (69 documents, 984 links). Off values vs `frozen_model_runner_postA`:
+  4,838 common files 0 value differences (added key `region_entry` only),
+  178 runs fail identically on both sides; C2's 17 later traces checked
+  separately on configs without the field: 1,003 files, 0 differences.
+  `make model-build` then `make rtl-test`: 955/955; `compare_rtl_runs.py
+  --allow-added region_entry` vs the reference: 947 files, 0 differences;
+  `compare_cycles.py`: 625,642 lines, 0 differ (run in
+  `~/claude-scratch/ee544/d1/rtl-run/`). Smoke (2 workloads, seed 1, x1 and
+  x0.125, 4 modes, 16/16 OK; synthetic, one seed, not results): sectored has 0
+  false invalidations; on `llm_serve_paged` it falls back towards line mode's
+  coherence misses (315.6 line, 229.3 coarse, 314.4 sectored at x1),
+  consistent with 0010's prediction that coarse region's lead there comes
+  from promotion. Claude then fixed two stale lines (tests README "no config
+  has the field"; decisions index status).
+
+- 2026-11-15 — **0009 hand-counted traces** (overnight C2; Sonnet, high;
+  spec only, never read or ran the model). 21 new
+  `workloads/tests/dual-variant-*-v1.trace` (0009's 15 tests as 20 traces:
+  merge-shared, merge-modified, merged-write, no-merge, merge-same-region,
+  merged-release, merged-replace, merge-silent, merge-revoked, pool-regions,
+  pool-lines, pool-skip, pool-cross-type, pool-sets, pool-sets-plru,
+  pool-merge, pool-merge-unpublished, pool-bypass-split, pool-bypass-grant,
+  pool-bypass-refused; plus `merged-s-probe`, a rule no listed test reached)
+  and a "Dual variant" section at the end of `workloads/tests/README.md`
+  (configs as "existing config plus fields", counters incl. `dual_variant`
+  and bypass objects, per-opcode and per-link traffic). Tally script in its
+  scratchpad adds up the hand lists and checks identities (Commit = lookups,
+  ProbeDone = probes, MemWrite = PutM + ProbeData): no warnings. No spec
+  contradiction blocked a count. Where 0009's test text omits required work
+  (counts include it): test 3 has a second unmerged single-sharer victim;
+  test 7 has three silent evictions and probes a two-sharer victim (the
+  ownership-change path checks out; no other path found); test 2 under
+  `forward` sends FwdData and ProbeData; tests 14/15 revoke and count a stale
+  probe; tree_plru walks diverge from round_robin. The parser has not read
+  the traces yet. `make check`: 69 documents, 977 links.
+
+- 2026-11-15 — **`bypass_stale_probes` counter, stale-probe trace,
+  `silent` bypass run** (overnight A; Opus, medium). `bypass_split_probes`
+  renamed `bypass_stale_probes` and widened (Elliot's answer): split probes as
+  before, plus each later non-sweep probe of a line to an owner a GetS split
+  registered while it held nothing (until the owner's own demand or a ProbeI
+  removes it); sweeps stay in `bypass_sweep_probes`. Metrics code only (a
+  per-agent line set); no model state or behavior changed. Files:
+  `model/include/dgc/metrics.hpp`, `model/src/metrics.cc`, `result.cc`,
+  `model/tests/replay_test.cc` (split-write 2 → 3; new case; new property:
+  under `notify` every empty non-sweep probe is counted stale),
+  `model/tests/README.md`, `scripts/run_model.py`, `compare_modes.py`
+  ("stale probes" column) and their tests, new
+  `workloads/tests/owner-bypass-stale-probe-v1.trace` and README,
+  `docs/metrics.md` (the counter's row and one bullet), 0008 rows 4 and 12,
+  the review answer, and the `silent` result. Hand count = model: new trace
+  `bypass_stale_probes` 2 (old 1), `empty_probe_targets` 2, 22 messages;
+  only split-write changed among existing traces, as predicted. Checks
+  (`taskset -c 24-31`): `make model-test` rc 0 on the third try (two failed
+  with "model build inputs changed during the build" while B edited specs),
+  33 groups, 1,176,772 checks; `test_model_runner.py` 21/21 (rerun after the
+  same race), `test_compare_modes.py` 51 OK; `make workload-test` rc 0 (97
+  OK, 2 skipped); `make check` rc 0. Off values: `model_baseline.sh` with the
+  frozen `8354660` runner and the new build, 8,142 files each;
+  `compare_rtl_runs.py --rename bypass_split_probes=bypass_stale_probes`: 0
+  differences (118 rejected trace/config pairs identical on both sides; no
+  config turns the bypass on). Bypass-on: workloads-v2 `notify` rerun vs the
+  earlier `raw.csv`: only `result_path` and the counter differ; it changed in
+  91 of 243 rows (bypass modes only), never decreased. `make rtl-test`:
+  first try 708/955 (B's doc edits rebuilt the model mid-run; simv link
+  failures), then `make model-build` and rerun: 955/955;
+  `compare_rtl_runs.py` vs the reference 947 files 0 differences;
+  `compare_cycles.py` 955 logs, 625,642 lines, 0 differ (run in
+  `~/claude-scratch/ee544/counter-fix/rtl-run/`). `silent` run
+  (`~/claude-scratch/ee544/bypass-silent/`, 243/243, table in `table.md`):
+  without last-line releases, more region entries linger, so more misses
+  bypass (handoff x2 bypassed lookups 56% vs 49%, net messages saved +307 vs
+  +244 per 1,000 records) but stale probes (20 vs 5) and sweeps (12 vs 0)
+  rise; llm_serve_paged loses under both (−34 / −264 at x2 / x0.5);
+  partitioned_reuse, taskq_steal, flag_queue, read_shared equal under both.
+  The wider counter matters most on llm_serve_paged (19 vs old 14 at x2, 58
+  vs 38 at x0.5). Then Claude built a post-rename frozen runner
+  (`~/claude-scratch/ee544/reference/frozen_model_runner_postA`).
+
+- 2026-11-15 — **0010 hand-counted traces** (overnight C1; Sonnet, high;
+  spec only, never read or ran the model). Ten new
+  `workloads/tests/sectored-*-v1.trace` (unused-line, read-dirty-neighbor,
+  no-promotion, unused-line-grant, releases, entry-replacement, forward,
+  silent, silent-exclusive, three-sharers) and a "Sectored region" section of
+  `workloads/tests/README.md` with per-record reasoning, counters, line-mode
+  columns for the line-equivalence check, entry sizes (37 bits, 148 total on
+  `region-default.yml`), and test 10: the twelve `region-*-v1` traces
+  replayed sectored (eight change a counter; `region-last-dirty-release`
+  loses its false invalidation) and `region-sets-conflict-v1` (equal to
+  coarse). Three traces add records beyond 0010's lists to check data end to
+  end. Cross-checked with a throwaway spec simulator (its scratchpad). It
+  found three wording slips in 0010's test list; Claude fixed them in 0010
+  (test 6 totals 3 and 2 with seq 3; test 8 exclusive `empty_probe_targets`
+  2, since GetM probes the whole mask; test 10 sets-conflict equals coarse)
+  and removed the README's now-stale "differ from 0010's wording"
+  subsection. For D1: `region-silent.yml` with `read_grant: exclusive` is
+  given as config text in the README (not in `configs/`). `make check`: 69
+  documents, 927 links.
+
+- 2026-11-15 — **Specs 0010 (sectored region) and 0009 (MGD-style dual
+  variant)** (overnight B; Fable, high; docs only). Both accepted under the
+  spec-to-code permission ("Departures from Elliot's answers / correctness
+  problems: none"), sections marked "accepted, not yet implemented". New
+  `docs/decisions/0010-sectored-region.md` and `0009-mgd-dual-variant.md`;
+  index; `docs/protocol.md` "Sectored region entries" and "Dual variant: lazy
+  merge and shared pool" (state, rules, invariants incl. 0010's "Line
+  equivalence", message sequences) with pointer clauses;
+  `docs/configuration.md` fields `region_entry: coarse | sectored`,
+  `dual_merge` (off `none`), `dual_pool_entries` (off `0`), `dual_pool_ways`
+  (off `1`), before `seed`, RTL rejects all non-off values;
+  `docs/metrics.md` sectored counters and storage (`E * (1 + T'_R + R * (A +
+  1))`, mode `region_sectored`), dual-variant counters and storage (modes
+  `dual_merge`, `dual_pool`, `dual_pool_merge`), the fixed-split control as
+  experiment key `dual_line_shares` (mode `dual_line<p>`, 50 = `dual`; at
+  x0.125 the 25/75 shares leave no set, so the sweep is x2-x0.25);
+  IMPROVEMENTS 42/47 status, 28 marked partly covered (dual split only); plan
+  pointers. Hand traces asked for: 10 (0010), 15 (0009). Details filled
+  without departing (each listed in the records). Found: with merge + bypass
+  the stale-owner mark behind `bypass_stale_probes` survives a merge, so
+  0009 requires it to end when the region entry holding the merged bit is
+  freed or replaced (0009 implementer's work). Plan test 7 (merge under
+  `silent`) needs an ownership change; reasoning, not a run. Each record's
+  Consequences lists accepted sentences to adjust on implementation (e.g.
+  "all 21 effective fields"). `make check`: 69 documents, 927 links; anchors
+  in touched files checked, 0 bad.
+
+- 2026-11-15 — **R3: llama2.c decode traces** (overnight H; Opus, high).
+  `make llama-trace LLAMA_DIR=... LLAMA_CONFIG=...` traces 8 tokens
+  (`LLAMA_STEPS`, sampler seed 7) of llama2.c with **stories260K** (not
+  stories15M: decode reads every weight per token, ~0.9 records per weight
+  read, so 15M would give ~13M records per token): 1,860,798 records, 57 MB,
+  ~25 s; trace hash reproducible. CPU phases (Lackey): token logic, RMSnorm,
+  RoPE, softmax, SwiGLU, sampling; accelerator phases (SCALE-Sim): every
+  matmul and attention as per-head GEMMs (52 phases, 116 GEMMs per token).
+  New `workloads/real/llama_decode.c` (includes pinned `run.c` with
+  `-DTESTING`; restates `forward()` with markers; MIT notice); text matches
+  stock `run.c` for seeds 7 and 123 at 32 steps. `scalesim_kernel.py`
+  (strided `Operand`/`Gemm`, one SCALE-Sim run per shape), `real_trace.py`
+  (`PROGRAMS` table, `DGC GEMM` marker, `--inputs` with pinned SHA-256, a
+  per-GEMM check that operand lines equal the lines Lackey saw; the manifest's
+  `accelerator_model` is now a `gemms` list, R2 too), `test_real_trace.py`
+  (25 → 34 tests, llama end-to-end opt-in via `DGC_LLAMA_INPUTS`), README
+  sections (GEMM markers, Pinned inputs, LLM decode; proposed),
+  `workloads.mk` `llama-trace`, one line each in `Makefile` help and
+  `README.md`. Downloads (untrusted, in `~/claude-scratch/ee544/r3/download/`,
+  all MIT): `run.c` at llama2.c `350e04fe`, `stories260K.bin` (1,056,540 B),
+  `tok512.bin`; hashes in the README. Checks: `test_real_trace.py` 34 OK;
+  `make workload-test` (scratch build dirs) rc 0, 97 OK (2 skipped) + 34 OK,
+  generator hashes pass (a first try failed with "build inputs changed during
+  the build: docs/metrics.md" while B was editing; retry passed); R1/R2 trace
+  sha256 unchanged; `make check` rc 0, 69 documents, 897 links (a first try
+  failed on links to 0009 before B wrote it); `make model-run` in line, region
+  and dual rc 0, equal to the frozen HEAD runner. Config: `workloads-small`
+  with `memory_bytes: 2097152` (scratch copy; weights alone are 1,040,128 B).
+  Data misses line / dual / region: 139,783 / 140,364 / 141,300;
+  directory-replacement misses 0 / 2,855 / 11,808; region false-invalidated
+  lines 773. About 87% are capacity misses (each token streams the model
+  through 64-line caches); dual is worse than line here (2,855
+  directory-replacement misses from its 32-entry region directory while
+  weights stream), unlike R2. SCALE-Sim's one record per line per cycle row
+  gives ~0.85 records per weight element (vs 1/16 for line-sized bursts),
+  inflating records and hits, not misses. Claude added `llama_decode.c` to the
+  real-trace row of `docs/README.md` "Change these together".
+
+- 2026-11-15 — **Overnight reference RTL run** (Claude): `make rtl-test` at
+  `8354660` (clean tree apart from the three local files): exit 0, 104 simv
+  builds, 955 cases, 0 did not pass, 436 s; saved to
+  `~/claude-scratch/ee544/reference/rtl-runs/8354660/` (`run.log` there is the
+  regression's own). `compare_cycles.py` reference vs itself: 955 logs,
+  625,642 cycle lines, 0 differ. `compare_results.py` is tied to the
+  `20c7b8e` baseline (its 0007 transform flags the configuration field order
+  of all 947 results even against itself), so Claude wrote
+  `~/claude-scratch/ee544/scripts/compare_rtl_runs.py` (every base key equal
+  in the new file, optional `--rename`, added keys listed): reference vs
+  itself 0 differences. No RTL `result.json` carries `bypass_split_probes`.
+  Frozen HEAD model runner built with `MODEL_BUILD_DIR` in scratch:
+  `~/claude-scratch/ee544/reference/frozen_model_runner_8354660`.
 
 - 2026-11-15 — **Staged for Elliot's commit** (Claude, on request): `git add
   -A`, then unstaged `docs/subagents.md`, `prompt_overnight.md` (private)

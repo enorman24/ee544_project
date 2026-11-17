@@ -1,0 +1,14 @@
+# Dual variant pool: touch order under tree_plru. Config: dual-default.yml plus
+# dual_pool_entries: 8, dual_pool_ways: 2 (four sets) and replacement: tree_plru.
+# Region 0x4100 (lines 0x4100, 0x4140, 0x4180) and the line 0x4140 share set 1;
+# region 0x4500 also maps to set 1.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x4100 8 0x1111111111111111 -
+1 0 WRITE 0x4140 8 0x2222222222222222 -
+2 1 READ 0x4140 8 0x2222222222222222 -
+3 0 WRITE 0x4180 8 0x3333333333333333 -
+4 0 WRITE 0x4140 8 0x4444444444444444 -
+5 1 READ 0x4500 8 0x0 -
+6 0 READ 0x4140 8 0x4444444444444444 -

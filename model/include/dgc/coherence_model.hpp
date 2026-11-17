@@ -15,9 +15,10 @@ public:
 
 enum class CacheState { I, S, M };
 enum class DirectoryState { U, S, M };
-// Dual-mode line-table victims are SplitReplacement; DirectoryReplacement covers
-// every other directory victim. Software is software mode's memory traffic and
-// its HANDOFF flushes and invalidations.
+// A directory victim takes its allocation's cause: SplitReplacement for a dual
+// split's line entry (in the shared pool its victim may be a region entry),
+// DirectoryReplacement for every other allocation. Software is software mode's
+// memory traffic and its HANDOFF flushes and invalidations.
 enum class Cause { Coherence, CacheReplacement, DirectoryReplacement, SplitReplacement, Software };
 enum class DataSource { None, Memory, Cache };
 // Region mode's single table is the region table; dual mode has both.
@@ -48,7 +49,13 @@ enum class EventKind {
     // owner release accepted with the presence bit clear. BypassTableEvict: a
     // valid tag dropped from a full bypass-table set; its line is the region base.
     BypassFill, BypassGrant, BypassGrantRefused, BypassRevoke, BypassSplitProbe, BypassUnseenRelease,
-    BypassTableEvict
+    BypassTableEvict,
+    // Lazy merge bookkeeping, not messages; each names the victim line entry's
+    // one sharer and its line, and its DirectoryEvict follows. LineMerge: the
+    // victim was folded into the sharer's published region entry instead of
+    // probed. UnmergedVictim: no published region entry of the sharer covers
+    // the line, so the victim was probed.
+    LineMerge, UnmergedVictim
 };
 
 struct TransactionKey {
@@ -56,11 +63,24 @@ struct TransactionKey {
     std::uint32_t id{};
 };
 
+// One line of a sectored region entry: U is an empty mask with M clear, S a
+// nonempty mask with M clear, M one mask bit with M set.
+struct LineBits {
+    std::uint32_t mask{};
+    bool m{};
+};
+inline DirectoryState line_state(const LineBits& bits) {
+    return bits.m ? DirectoryState::M : bits.mask != 0 ? DirectoryState::S : DirectoryState::U;
+}
+
 struct DirectoryEntry {
     bool valid{}; // Invalid and valid U are distinct.
     std::uint64_t base{}; // Base address of the tracked unit, which is one line in line and dual modes.
     DirectoryState state{DirectoryState::U};
     std::uint32_t mask{};
+    // A valid sectored region entry's R lines in address order, its only state:
+    // state stays U and mask 0. Empty in every other entry and in invalid slots.
+    std::vector<LineBits> lines;
 };
 
 struct Event {
@@ -78,7 +98,8 @@ struct Event {
     // victim is released first, which can change or free that entry; the lookup
     // comes before any directory replacement, allocation or split. found_entry
     // is the line- or region-mode entry for the target's unit (in dual mode, its
-    // line entry); found_region_owner is the owner of a dual region entry for the
+    // line entry; with sectored entries, the target line's bits as a line entry
+    // for that line); found_region_owner is the owner of a dual region entry for the
     // target's region, and found_region_present that entry's presence bit for
     // the target.
     std::optional<DirectoryEntry> found_entry{};
@@ -136,8 +157,9 @@ struct CacheSnapshot {
 // gone, but unseen lines may remain.
 enum class BypassState { None, Granted, Revoked };
 
-// Dual mode: a set presence bit means the owner holds that line in M and no
-// line entry tracks it, so the entry needs no state or sharer mask.
+// Dual mode: a set presence bit means the owner holds that line in M (with
+// lazy merge, in S or M) and no line entry tracks it, so the entry needs no
+// state or sharer mask.
 struct RegionEntry {
     bool valid{};
     std::uint64_t base{};
@@ -158,13 +180,16 @@ struct BypassTable {
 };
 
 // Tables index sets by unit number mod sets: the line number in caches and the
-// line table, the region number in the region table.
+// line table, the region number in the region table. With the dual shared pool,
+// directory and dual_regions are the pool's two entry types: each has the
+// pool's P slots, slot i holds a valid entry in at most one of them, and
+// directory_replacement is the pool's one state per set.
 struct ModelSnapshot {
     std::vector<CacheSnapshot> caches; // One per agent.
     std::vector<DirectoryEntry> directory; // The line table in dual mode.
     ReplacementState directory_replacement;
     std::vector<RegionEntry> dual_regions; // Empty outside dual mode.
-    ReplacementState dual_region_replacement; // Empty outside dual mode.
+    ReplacementState dual_region_replacement; // Empty outside dual mode and with the pool.
     std::map<std::uint64_t, Bytes> memory; // Absent lines contain zeroes.
     // One per agent. Wraps at 2^32, like the RTL's counter; no trace comes close.
     std::vector<std::uint32_t> next_transaction_id;
@@ -209,8 +234,11 @@ private:
     bool failed_{true};
 
     std::uint64_t unit_base(std::uint64_t line) const;
+    std::uint64_t unit_lines() const;
     std::uint64_t region_base(std::uint64_t line) const;
     std::size_t directory_ways() const;
+    std::size_t region_ways() const;
+    ReplacementState& region_replacement();
     std::size_t directory_set(std::uint64_t unit) const;
     std::size_t region_set(std::uint64_t base) const;
     std::size_t find_directory(std::uint64_t unit) const;
@@ -228,14 +256,16 @@ private:
               DirectoryTable table = DirectoryTable::Line) const;
     Bytes memory_read(const Transaction&, StepResult&);
     void writeback(const CacheLine&, std::uint32_t agent, const Transaction&, StepResult&);
-    std::optional<Bytes> probe(std::uint32_t agent, std::uint64_t unit, bool invalidate,
+    std::optional<Bytes> probe(std::uint32_t agent, std::uint64_t base, std::uint64_t lines, bool invalidate,
                                const Transaction&, StepResult&);
     void clear_presence(RegionEntry&, std::uint64_t line, const Transaction&, StepResult&);
     void free_region(RegionEntry&, const Transaction&, StepResult&);
     void sweep(const RegionEntry& victim, const Transaction&, StepResult&);
     void release(std::uint32_t agent, std::size_t slot, StepResult&);
     std::size_t allocate_cache(std::uint32_t agent, std::uint64_t line, StepResult&);
-    std::size_t allocate_directory(const Transaction&, StepResult&);
+    void evict_line_entry(std::size_t index, Cause, const Transaction&, StepResult&);
+    void evict_region_entry(std::size_t index, Cause, const Transaction&, StepResult&);
+    std::size_t allocate_directory(const Transaction&, std::size_t keep, StepResult&);
     std::size_t allocate_region(const Transaction&, StepResult&);
     void access(CacheLine&, const TraceRecord&, StepResult&);
     void bypass_fill(const TraceRecord&, std::size_t index, std::size_t tag, StepResult&);

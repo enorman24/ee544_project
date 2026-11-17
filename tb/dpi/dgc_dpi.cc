@@ -580,7 +580,9 @@ int dgc_config_field(const char* name, unsigned long long* value) {
             {"upgrade_grant", static_cast<std::uint64_t>(c.upgrade_grant)},
             {"clean_eviction", static_cast<std::uint64_t>(c.clean_eviction)},
             {"owner_bypass_entries", c.owner_bypass_entries}, {"owner_bypass_ways", c.owner_bypass_ways},
-            {"seed", c.seed}};
+            {"region_entry", static_cast<std::uint64_t>(c.region_entry)},
+            {"dual_merge", static_cast<std::uint64_t>(c.dual_merge)},
+            {"dual_pool_entries", c.dual_pool_entries}, {"dual_pool_ways", c.dual_pool_ways}, {"seed", c.seed}};
         const auto found = fields.find(name);
         if (found == fields.end()) throw Failure(std::string("unknown config field ") + name);
         *value = found->second;

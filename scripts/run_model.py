@@ -30,13 +30,15 @@ CONFIG_FIELDS = {
     "cache_ways": int, "directory_line_entries": int, "directory_line_ways": int,
     "directory_region_entries": int, "directory_region_ways": int, "replacement": str,
     "read_grant": str, "dirty_transfer": str, "upgrade_grant": str, "clean_eviction": str,
-    "owner_bypass_entries": int, "owner_bypass_ways": int, "seed": int,
+    "owner_bypass_entries": int, "owner_bypass_ways": int, "region_entry": str,
+    "dual_merge": str, "dual_pool_entries": int, "dual_pool_ways": int, "seed": int,
 }
 # Allowed values of the word fields other than mode.
 CONFIG_WORDS = {
     "replacement": ("round_robin", "tree_plru"), "read_grant": ("shared", "exclusive"),
     "dirty_transfer": ("memory", "forward"), "upgrade_grant": ("data", "permission"),
-    "clean_eviction": ("notify", "silent"),
+    "clean_eviction": ("notify", "silent"), "region_entry": ("coarse", "sectored"),
+    "dual_merge": ("none", "lazy"),
 }
 COUNTERS = [
     "read_ops", "write_ops", "handoff_ops", "cache_read_hits", "cache_write_hits",
@@ -59,10 +61,14 @@ LINKS = ["cache_to_directory", "directory_to_cache", "cache_to_cache", "director
 TRAFFIC_COUNTS = ["messages", "control_bytes", "payload_bytes", "logical_bytes"]
 # The model_only_counters object, which RTL results do not have.
 MODEL_ONLY_COUNTERS = ["data_miss_causes", "permission_miss_causes", "bypass_eligible_lookups",
-                       "owner_region_lookups", "bypass"]
+                       "owner_region_lookups", "bypass", "dual_variant"]
+# The lazy merge and shared pool counters of model_only_counters.dual_variant.
+DUAL_VARIANT_COUNTERS = ["line_entry_merges", "unmerged_single_sharer_victims", "merged_line_upgrades",
+                         "pool_peak_entries_live", "region_entries_evicted_by_splits",
+                         "line_entries_evicted_by_region_allocations"]
 # The owner bypass counters of model_only_counters.bypass; bypass_revocations is an object.
 BYPASS_COUNTERS = ["bypassed_misses", "bypass_grants", "bypass_grants_refused", "bypass_revocations",
-                   "bypass_split_probes", "bypass_sweep_probes", "bypass_unseen_releases", "bypass_table_evictions"]
+                   "bypass_stale_probes", "bypass_sweep_probes", "bypass_unseen_releases", "bypass_table_evictions"]
 BYPASS_REVOCATIONS = ["split", "region_replacement"]
 DATA_MISS_CAUSES = ["cold", "cache_replacement", "coherence", "false_invalidation", "directory_replacement",
                     "split_replacement", "software"]
@@ -148,6 +154,9 @@ def check_model_only(model_only, counters):
             or not all(map(count, bypass["bypass_revocations"].values()))
             or not all(count(v) for k, v in bypass.items() if k != "bypass_revocations")):
         raise RunFailure("result", "model_only_counters.bypass: expected the owner bypass counters")
+    variant = model_only["dual_variant"]
+    if not isinstance(variant, dict) or list(variant) != DUAL_VARIANT_COUNTERS or not all(map(count, variant.values())):
+        raise RunFailure("result", "model_only_counters.dual_variant: expected the dual variant counters")
 
 
 def check_result(result):

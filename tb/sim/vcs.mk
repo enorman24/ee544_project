@@ -190,6 +190,17 @@ rtl-test:
 	  $(if $(RTL_TEST_MODE),--mode $(RTL_TEST_MODE)) $(if $(RTL_TEST_SEEDS),--seeds $(RTL_TEST_SEEDS)) \
 	  $(if $(RTL_TEST_FILTER),--filter '$(RTL_TEST_FILTER)') $(if $(RTL_TEST_OUT),--out '$(RTL_TEST_OUT)')
 
+# RTL latency across modes (scripts/rtl_latency.py): the experiment's presets on
+# the line, region and dual RTL at make compare's equal-storage capacities, in
+# rtl-test's pool and under its locks; latency.md and latency.csv go to RTL_LATENCY_OUT.
+RTL_LATENCY_EXPERIMENT ?= configs/experiments/mode-compare-tiny.yml
+RTL_LATENCY_SEEDS ?= 1,2,3
+RTL_LATENCY_OUT ?= runs/rtl-latency
+.PHONY: rtl-latency
+rtl-latency:
+	@$(PYTHON) scripts/rtl_latency.py --experiment '$(RTL_LATENCY_EXPERIMENT)' --seeds $(RTL_LATENCY_SEEDS) \
+	  --case-jobs $(RTL_TEST_CASE_JOBS) --out '$(RTL_LATENCY_OUT)'
+
 view:
 	@test -f $(SIM_RUN_DIR)/$(WAVE_FILE) || { echo "No $(SIM_RUN_DIR)/$(WAVE_FILE); run make sim TEST=$(TEST) first" >&2; exit 1; }
 	@test -f $(SIM_RUN_DIR)/simv.path || { echo "No $(SIM_RUN_DIR)/simv.path; rerun make sim TEST=$(TEST)" >&2; exit 1; }

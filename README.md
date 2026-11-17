@@ -113,14 +113,16 @@ RTL_TEST_TIER=smoke make rtl-test   # 6 RTL cases against the model; needs VCS a
 | `make workload-fetch` | Download and verify the real input data (a matrix and a graph) for the `spmv` and `bfs` presets into `workloads/data/` |
 | `make workload-test` | Test the generators and the real-trace converter (`WORKLOAD_SLOW=1` adds the small presets); `make model-test` also runs it |
 | `make real-trace` | Compile a real program (`REAL_PROGRAM=gemm_pipeline`, `REAL_ARGS="32 4"`), trace it under Valgrind Lackey and write a `synthetic: false` trace and manifest into `REAL_TRACE_DIR`; `REAL_SCALESIM=1` takes the accelerator phases from SCALE-Sim instead (default directory `runs/real/gemm_pipeline-scalesim`); see [`workloads/real/`](workloads/real/README.md) |
+| `make llama-trace LLAMA_DIR=... LLAMA_CONFIG=...` | Trace `LLAMA_STEPS` (default 8) tokens of LLM decode with llama2.c and the stories260K model, accelerator GEMMs from SCALE-Sim, into `runs/real/llama_decode-scalesim`; `LLAMA_DIR` holds the pinned downloads; see [LLM decode](workloads/real/README.md#llm-decode) |
 | `make workload-run WORKLOAD_PRESET=gemm-tiny` | Generate a synthetic trace and replay it in the model; `WORKLOAD_FULL_CHECK_EVERY=N` runs the full check every N records (default 1) |
 | `make compare` | Compare line, region, and dual modes on the model at equal tracking bits (`COMPARE_EXPERIMENT=`, `COMPARE_JOBS=` 1 to 8); writes `results/<experiment>/`, see [`configs/`](configs/README.md#experiments) |
 | `make plots` | Plot a comparison's `summary.csv` into `results/<experiment>/plots/` (`PLOT_RESULTS=results/<experiment>`) |
 | `make latency-estimate RESULTS="runs/model/<run>/result.json ..."` | Print a modeled latency estimate (additive, with a coefficient sweep) from saved results and `configs/experiments/latency-coefficients.yml`; never written into `result.json` |
 | `make cacti-estimate RESULTS="runs/model/<run>/result.json ..."` | Print a CACTI estimate of directory-table area, energy per access, and leakage at 22 nm (`CACTI_TECH_NM=`); builds CACTI first |
-| `make estimate-test` | Test the latency and CACTI estimate scripts |
+| `make estimate-test` | Test the latency and CACTI estimate scripts and `rtl_latency.py`'s table |
 | `make sim TEST=line_trace` | Run the line/region/dual RTL against the model on one trace |
 | `make rtl-test` | Run the full RTL regression, up to 8 jobs at once (2 simulations, `RTL_TEST_CASE_JOBS=`); logs go to `runs/rtl-test/`. `RTL_TEST_TIER=core` or `smoke` runs a subset into `runs/rtl-test-subset/`; see [`tb/sim/`](tb/sim/README.md) |
+| `make rtl-latency` | Replay the tiny presets of `configs/experiments/mode-compare-tiny.yml` through the line, region and dual RTL at `make compare`'s equal-storage capacities, in the regression's pool (memory-timing seeds 1-3), and tabulate `latency_cycles` per workload, mode and operation into `runs/rtl-latency/latency.md` (`RTL_LATENCY_OUT=`, `RTL_LATENCY_EXPERIMENT=`, `RTL_LATENCY_SEEDS=`) |
 | `make quick` | Run the checks the changed files call for (docs, lint, model tests, the core RTL tier); not a substitute for `make rtl-test` |
 | `make view TEST=line_trace` | Open the waveform in Verdi |
 | `make sv-lint`, `make sv-format-check` | Check SystemVerilog style with Verible |

@@ -39,7 +39,7 @@ Rows 1-5 are Elliot's choices; the rest are rules the plan fixes.
 | 1 | Scope | Dual mode, model only. The RTL and DPI reject a nonzero `owner_bypass_entries`. The recently-split filter is deferred | Model and RTL together: 4-5 more days before knowing whether the bypass pays |
 | 2 | Grant state | Two bits per dual region entry: none, granted, revoked | One bit (granted or not): a revoked entry must still be treated as possibly holding unseen lines, so it would have to stay "granted" and be re-granted wrongly, or be swept at once |
 | 3 | Sweep | Replacing a granted or revoked victim sends one REGION-scope ProbeI to the owner with an R-bit exclusion mask of the lines a line entry tracks. The owner handles it as a region-mode REGION probe, keeping masked lines. The mask counts in that probe's header bytes. None victims keep the per-present-line LINE probes | One LINE ProbeI per region line, skipping lines a line entry tracks (the plan body): R messages for a granted victim, most of them empty. A REGION probe without a mask: invalidates lines that line entries track |
-| 4 | Resync | None. A lingering entry (owner holds nothing, bits empty) stays until replacement; measure `bypass_split_probes` and add a resync only if the cost is large | A message by which the owner reports its held lines, letting the entry be freed or turned back to none |
+| 4 | Resync | None. A lingering entry (owner holds nothing, bits empty) stays until replacement; measure `bypass_stale_probes` and add a resync only if the cost is large | A message by which the owner reports its held lines, letting the entry be freed or turned back to none |
 | 5 | Link class | Bypass MemRead and MemData count on the existing memory links with cause `coherence`, as software mode's do | A new cache-to-memory link class and latency coefficient |
 | 6 | Agent table | Per agent, `owner_bypass_entries` entries in `owner_bypass_ways` ways, set = region number mod sets; valid bit and region tag only; follows `replacement`; capacity victims are dropped silently | HSC's buffer is inclusive of its cache (evicting an entry evicts its lines): more traffic, no safety gain here, since a missing tag only sends misses to the directory |
 | 7 | Grant | At a "Neither" allocation, grant when bypass is on and no line entry tracks any of the R lines (R line-table searches). The GrantM carries a grant bit; granted at Commit. Re-grant at the owner's next directory miss on its granted entry | Grant without the line-table check: unsafe, since line entries outlive region entries (protocol example) |
@@ -47,7 +47,7 @@ Rows 1-5 are Elliot's choices; the rest are rules the plan fixes.
 | 9 | Releases | An owner release with no line entry in a granted or revoked entry is accepted whatever its bit. Such an entry is not freed when its bits empty; an owner release it handles with the last-line bit set frees it, and the owner drops its tag | Free on empty bits, as today: lets another agent get M beside the owner's unseen dirty line (protocol example) |
 | 10 | Split revocation | A split of a granted or revoked entry starts the line entry M, {owner} whatever the bit, probes with a revoke bit if granted, publishes revoked, and never frees the region entry | Probe only on a set bit, as today: reads stale memory when the target is an unseen dirty line |
 | 11 | Invariants | Coverage by line entry, set bit, or the owner's granted or revoked entry; covering registration even under `notify`; only none entries must keep a set bit; a tag implies a granted entry owned by its holder; a granted region has no line entries | — |
-| 12 | Counters | A `bypass` object last in `model_only_counters`: `bypassed_misses`, `bypass_grants`, `bypass_grants_refused`, `bypass_revocations` (`split`, `region_replacement`), `bypass_split_probes`, `bypass_sweep_probes`, `bypass_unseen_releases`, `bypass_table_evictions` | New `diagnostics_v5` counters: would force an RTL change for a model-only feature |
+| 12 | Counters | A `bypass` object last in `model_only_counters`: `bypassed_misses`, `bypass_grants`, `bypass_grants_refused`, `bypass_revocations` (`split`, `region_replacement`), `bypass_stale_probes`, `bypass_sweep_probes`, `bypass_unseen_releases`, `bypass_table_evictions` | New `diagnostics_v5` counters: would force an RTL change for a model-only feature |
 | 13 | Storage | g = 2 bits per dual region entry in tracking_bits; the agent tables reported separately as `bypass_table_bits`, plus one equal-budget variant that charges them | Charge the agent tables always: they are cache-side state, which tracking_bits excludes for caches too |
 
 ### Standard practice or project simplification
@@ -98,7 +98,16 @@ Rows 1-5 are Elliot's choices; the rest are rules the plan fixes.
 - **Experiments:** hold caches, traces, seeds and options equal; run `notify`
   and `silent`; show probe messages and `empty_probe_targets` beside lookups.
   Under `tree_plru`, bypassed misses do not touch the region entry, so watch
-  `region_directory_evictions` of granted entries.
+  `region_directory_evictions` of granted entries. Under `silent`
+  (workloads-v2, 16 tags in 4 ways, medians of 3 seeds) most workloads match
+  `notify`. handoff gains most (net messages saved per 1,000 records +307
+  against +244 at x2): a silently dropped bypassed line sends no last-line
+  release, so its entry and tag are not freed and more misses bypass (56% of
+  dual lookups against 49%), but more entries linger, so `bypass_stale_probes`
+  (20 against 5 per 1,000) and sweeps (12 against 0) rise. llm_serve_paged
+  loses more (−34 against −15). Plain dual already has empty probes under
+  `silent`, so there `bypass_stale_probes`, not `empty_probe_targets`,
+  measures the bypass's probe cost.
 - **Off values:** with `owner_bypass_entries: 0`, every existing trace and
   config matches today's runner once the new fields and the `bypass` object
   are removed.
@@ -145,7 +154,8 @@ Elliot, 2026-11-15, on the spec's open questions:
 - A REGION-scope ProbeI alone implies the tag drop; sweeps carry no revoke
   bit: accepted. Revisit only if dual mode ever sends REGION probes for
   another purpose (MGD's merge would not: it sends no message).
-- After the implementation review: `bypass_split_probes` missed probes from a
-  line-entry demand to a stale owner. It is to be widened to every probe sent
-  to an owner only because of the bypass and renamed `bypass_stale_probes`,
-  which decides the resync (row 4). Not yet implemented.
+- After the implementation review: the clear-bit split count missed probes
+  from a line-entry demand to a stale owner. It is widened to every
+  line-scope probe sent to an owner only because of the bypass and renamed
+  `bypass_stale_probes` ([metrics](../metrics.md#owner-bypass-counters)),
+  which decides the resync (row 4).

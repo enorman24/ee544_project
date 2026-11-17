@@ -12,12 +12,12 @@ namespace {
 
 bool power_of_two(std::uint64_t n) { return n != 0 && (n & (n - 1)) == 0; }
 
-const std::array<std::string, 21> fields{
+const std::array<std::string, 25> fields{
     "mode", "memory_bytes", "line_bytes", "region_lines", "agent_count", "cpu_agents",
     "cpu_cache_lines", "accel_cache_lines", "cache_ways", "directory_line_entries",
     "directory_line_ways", "directory_region_entries", "directory_region_ways", "replacement",
     "read_grant", "dirty_transfer", "upgrade_grant", "clean_eviction", "owner_bypass_entries",
-    "owner_bypass_ways", "seed"};
+    "owner_bypass_ways", "region_entry", "dual_merge", "dual_pool_entries", "dual_pool_ways", "seed"};
 
 // Each entry count is a positive multiple of its ways; tree_plru needs power-of-two ways.
 void check_ways(const Config& c, const std::string& ways_field, std::uint64_t ways,
@@ -60,6 +60,14 @@ void validate_config(const Config& c) {
     case CleanEviction::Notify: case CleanEviction::Silent: break;
     default: throw InputError("clean_eviction: unsupported value");
     }
+    switch (c.region_entry) {
+    case RegionEntryFormat::Coarse: case RegionEntryFormat::Sectored: break;
+    default: throw InputError("region_entry: unsupported value");
+    }
+    switch (c.dual_merge) {
+    case DualMerge::None: case DualMerge::Lazy: break;
+    default: throw InputError("dual_merge: unsupported value");
+    }
     // At most 2^31, so addresses and HANDOFF byte counts both fit 32 bits.
     if (!power_of_two(c.memory_bytes) || c.memory_bytes > (std::uint64_t{1} << 31))
         throw InputError("memory_bytes: expected power of two at most 2^31");
@@ -85,12 +93,19 @@ void validate_config(const Config& c) {
                c.directory_region_entries);
     // 0 entries (off) is a multiple of any ways.
     check_ways(c, "owner_bypass_ways", c.owner_bypass_ways, "owner_bypass_entries", c.owner_bypass_entries);
+    check_ways(c, "dual_pool_ways", c.dual_pool_ways, "dual_pool_entries", c.dual_pool_entries);
+    // A split keeps the region entry it splits and needs another slot in its set.
+    if (c.dual_pool_entries != 0 && c.dual_pool_ways < 2)
+        throw InputError("dual_pool_ways: must be at least 2 with the pool on");
 }
 
 void validate_rtl_subset(const Config& c) {
     if (c.mode == Mode::Software) throw InputError("mode: the RTL runs only line, region, and dual modes");
     if (c.clean_eviction != CleanEviction::Notify) throw InputError("clean_eviction: the RTL runs only notify");
     if (c.owner_bypass_entries != 0) throw InputError("owner_bypass_entries: the RTL runs only 0 (no owner bypass)");
+    if (c.region_entry != RegionEntryFormat::Coarse) throw InputError("region_entry: the RTL runs only coarse");
+    if (c.dual_merge != DualMerge::None) throw InputError("dual_merge: the RTL runs only none");
+    if (c.dual_pool_entries != 0) throw InputError("dual_pool_entries: the RTL runs only 0 (no shared pool)");
 }
 
 Config parse_config(std::istream& input) {
@@ -173,6 +188,8 @@ Config parse_config(std::istream& input) {
     c.directory_region_ways = integer("directory_region_ways");
     c.owner_bypass_entries = integer("owner_bypass_entries");
     c.owner_bypass_ways = integer("owner_bypass_ways");
+    c.dual_pool_entries = integer("dual_pool_entries");
+    c.dual_pool_ways = integer("dual_pool_ways");
     c.seed = static_cast<std::uint32_t>(integer("seed", max32));
     try {
         c.mode = static_cast<Mode>(choice("mode", {"line", "region", "dual", "software"}));
@@ -181,6 +198,8 @@ Config parse_config(std::istream& input) {
         c.dirty_transfer = static_cast<DirtyTransfer>(choice("dirty_transfer", {"memory", "forward"}));
         c.upgrade_grant = static_cast<UpgradeGrant>(choice("upgrade_grant", {"data", "permission"}));
         c.clean_eviction = static_cast<CleanEviction>(choice("clean_eviction", {"notify", "silent"}));
+        c.region_entry = static_cast<RegionEntryFormat>(choice("region_entry", {"coarse", "sectored"}));
+        c.dual_merge = static_cast<DualMerge>(choice("dual_merge", {"none", "lazy"}));
         validate_config(c);
     } catch (const InputError& e) {
         const std::string message(e.what());

@@ -20,6 +20,16 @@ REAL_CONFIG ?= configs/workloads/workloads-small.yml
 REAL_SEED ?= 0
 REAL_SCALESIM ?= 0
 REAL_TRACE_DIR ?= runs/real/$(REAL_PROGRAM)$(if $(filter 1,$(REAL_SCALESIM)),-scalesim)
+# make llama-trace: LLM decode with llama2.c. LLAMA_DIR holds the pinned run.c,
+# stories260K.bin and tok512.bin, and LLAMA_CONFIG needs memory_bytes of at least
+# 2 MiB (workloads/real/README.md, LLM decode); neither has a default. LLAMA_DIR
+# also turns on the llama tests in workload-test. LLAMA_SCALESIM=0 keeps the CPU's kernels.
+LLAMA_DIR ?=
+LLAMA_CONFIG ?=
+LLAMA_STEPS ?= 8
+LLAMA_SAMPLER_SEED ?= 7
+LLAMA_SCALESIM ?= 1
+LLAMA_TRACE_DIR ?= runs/real/llama_decode$(if $(filter 1,$(LLAMA_SCALESIM)),-scalesim)
 
 # User values reach recipes as exported variables quoted "$$VAR" (see model.mk).
 workload-gen workload-run: export DGC_WL_PRESET = workloads/generators/presets/$(WORKLOAD_PRESET).yml
@@ -36,13 +46,19 @@ real-trace: export DGC_REAL_ARGS = $(REAL_ARGS)
 real-trace: export DGC_REAL_CONFIG = $(REAL_CONFIG)
 real-trace: export DGC_REAL_SEED = $(REAL_SEED)
 real-trace: export DGC_REAL_TRACE_DIR = $(REAL_TRACE_DIR)
-real-trace: export DGC_CC = $(CC)
-real-trace: export DGC_VALGRIND = $(VALGRIND)
+real-trace llama-trace: export DGC_CC = $(CC)
+real-trace llama-trace: export DGC_VALGRIND = $(VALGRIND)
+llama-trace workload-test: export DGC_LLAMA_INPUTS = $(LLAMA_DIR)
+llama-trace: export DGC_LLAMA_CONFIG = $(LLAMA_CONFIG)
+llama-trace: export DGC_LLAMA_STEPS = $(LLAMA_STEPS)
+llama-trace: export DGC_LLAMA_SAMPLER_SEED = $(LLAMA_SAMPLER_SEED)
+llama-trace: export DGC_REAL_SEED = $(REAL_SEED)
+llama-trace: export DGC_LLAMA_TRACE_DIR = $(LLAMA_TRACE_DIR)
 
 WORKLOAD_GENERATE = $(PYTHON) workloads/generators/generate.py --preset "$$DGC_WL_PRESET" \
   --config "$$DGC_WL_CONFIG" --seed "$$DGC_WL_SEED" --out-root "$$DGC_WL_ROOT"
 
-.PHONY: workload-fetch workload-gen workload-run workload-test real-trace
+.PHONY: workload-fetch workload-gen workload-run workload-test real-trace llama-trace
 # Download the pinned input data for the spmv and bfs presets into workloads/data/.
 workload-fetch: | $(VENV)/.installed
 	$(PYTHON) workloads/generators/realdata.py
@@ -72,3 +88,15 @@ real-trace: | $(VENV)/.installed
 	  --config "$$DGC_REAL_CONFIG" --seed "$$DGC_REAL_SEED" --out-dir "$$DGC_REAL_TRACE_DIR" \
 	  $(if $(filter 1,$(REAL_SCALESIM)),--scalesim) \
 	  --cc "$$DGC_CC" --valgrind "$$DGC_VALGRIND" -- $$DGC_REAL_ARGS
+
+# Decode LLAMA_STEPS tokens (sampler seed LLAMA_SAMPLER_SEED) under Lackey into
+# LLAMA_TRACE_DIR, with the accelerator's GEMMs from SCALE-Sim. The downloads are
+# untrusted, so Python runs isolated (-I).
+llama-trace: | $(VENV)/.installed
+	@test -n "$$DGC_LLAMA_INPUTS" -a -n "$$DGC_LLAMA_CONFIG" || { echo "llama-trace: set" \
+	  "LLAMA_DIR and LLAMA_CONFIG (workloads/real/README.md, LLM decode)" >&2; exit 2; }
+	$(PYTHON) -I workloads/real/real_trace.py --program llama_decode --inputs "$$DGC_LLAMA_INPUTS" \
+	  --config "$$DGC_LLAMA_CONFIG" --seed "$$DGC_REAL_SEED" --out-dir "$$DGC_LLAMA_TRACE_DIR" \
+	  $(if $(filter 1,$(LLAMA_SCALESIM)),--scalesim) \
+	  --cc "$$DGC_CC" --valgrind "$$DGC_VALGRIND" -- "$$DGC_LLAMA_INPUTS/stories260K.bin" \
+	  "$$DGC_LLAMA_INPUTS/tok512.bin" "$$DGC_LLAMA_STEPS" "$$DGC_LLAMA_SAMPLER_SEED"

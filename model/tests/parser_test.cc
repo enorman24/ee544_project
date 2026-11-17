@@ -26,7 +26,8 @@ const std::string config_text =
     "directory_line_entries: 16\ndirectory_line_ways: 16\n"
     "directory_region_entries: 4\ndirectory_region_ways: 4\nreplacement: round_robin\n"
     "read_grant: shared\ndirty_transfer: memory\nupgrade_grant: data\nclean_eviction: notify\n"
-    "owner_bypass_entries: 0\nowner_bypass_ways: 1\nseed: 0\n";
+    "owner_bypass_entries: 0\nowner_bypass_ways: 1\nregion_entry: coarse\n"
+    "dual_merge: none\ndual_pool_entries: 0\ndual_pool_ways: 1\nseed: 0\n";
 
 std::string changed(const std::string& key, const std::string& value, std::string text = config_text) {
     const auto begin = text.find(key + ": ");
@@ -70,6 +71,8 @@ void handoff_parsing() {
     CHECK(cfg.dirty_transfer == dgc::DirtyTransfer::Memory && cfg.upgrade_grant == dgc::UpgradeGrant::Data);
     CHECK(cfg.clean_eviction == dgc::CleanEviction::Notify);
     CHECK(cfg.owner_bypass_entries == 0 && cfg.owner_bypass_ways == 1);
+    CHECK(cfg.region_entry == dgc::RegionEntryFormat::Coarse && !dgc::sectored_region(cfg));
+    CHECK(cfg.dual_merge == dgc::DualMerge::None && cfg.dual_pool_entries == 0 && cfg.dual_pool_ways == 1);
     std::ifstream input("workloads/tests/producer-consumer-v1.trace");
     CHECK(input.is_open());
     const auto rows = dgc::parse_trace(input, cfg);
@@ -126,6 +129,19 @@ void config_valid_forms() {
     CHECK(cfg.owner_bypass_entries == 12 && cfg.owner_bypass_ways == 4 && !dgc::owner_bypass(cfg));
     CHECK(dgc::owner_bypass(config(changed("mode", "dual", changed("owner_bypass_entries", "1")))));
     CHECK(!dgc::owner_bypass(config(changed("mode", "dual", changed("owner_bypass_ways", "3")))));
+    // region_entry is inactive outside region mode, but still parsed.
+    cfg = config(changed("region_entry", "sectored"));
+    CHECK(cfg.region_entry == dgc::RegionEntryFormat::Sectored && !dgc::sectored_region(cfg));
+    CHECK(dgc::sectored_region(config(changed("mode", "region", changed("region_entry", "sectored")))));
+    // The dual variant fields are inactive outside dual mode, but still parsed;
+    // the pool needs two ways only when it is on.
+    cfg = config(changed("dual_merge", "lazy", changed("dual_pool_ways", "4", changed("dual_pool_entries", "8"))));
+    CHECK(cfg.dual_merge == dgc::DualMerge::Lazy && cfg.dual_pool_entries == 8 && cfg.dual_pool_ways == 4);
+    CHECK(!dgc::lazy_merge(cfg) && !dgc::dual_pool(cfg));
+    cfg = config(changed("mode", "dual", changed("dual_merge", "lazy", changed("dual_pool_ways", "2",
+                                                                                 changed("dual_pool_entries", "2")))));
+    CHECK(dgc::lazy_merge(cfg) && dgc::dual_pool(cfg));
+    CHECK(config(changed("dual_pool_ways", "3")).dual_pool_entries == 0);
     // accel_cache_lines is still validated when every agent is a CPU.
     rejects([] { config(changed("accel_cache_lines", "0", changed("cpu_agents", "2"))); }, "accel_cache_lines");
 }
@@ -173,16 +189,22 @@ void config_semantic_rejections() {
         {"directory_region_ways", "0"}, {"directory_region_ways", "3"},
         {"replacement", "lru"}, {"replacement", "1"}, {"dirty_transfer", "other"},
         {"upgrade_grant", "other"}, {"clean_eviction", "other"}, {"owner_bypass_ways", "0"},
-        {"owner_bypass_entries", "word"}};
+        {"owner_bypass_entries", "word"}, {"region_entry", "other"}, {"region_entry", "1"},
+        {"dual_merge", "eager"}, {"dual_merge", "0"}, {"dual_pool_entries", "none"}, {"dual_pool_ways", "0"}};
     for (const auto& item : cases)
         rejects([&] { config(changed(item.first, item.second)); }, item.first);
     rejects([] { config(changed("owner_bypass_entries", "3", changed("owner_bypass_ways", "2"))); },
             "owner_bypass_entries: must be a multiple of owner_bypass_ways");
+    rejects([] { config(changed("dual_pool_entries", "6", changed("dual_pool_ways", "4"))); },
+            "dual_pool_entries: must be a multiple of dual_pool_ways");
+    rejects([] { config(changed("dual_pool_entries", "4")); }, "dual_pool_ways: must be at least 2");
     // tree_plru needs power-of-two ways in every cache and table, active or not.
-    for (const auto& ways : {"cache_ways", "directory_line_ways", "directory_region_ways", "owner_bypass_ways"}) {
+    for (const auto& ways : {"cache_ways", "directory_line_ways", "directory_region_ways", "owner_bypass_ways",
+                             "dual_pool_ways"}) {
         const std::string entries = ways == std::string("cache_ways") ? "cpu_cache_lines" :
             ways == std::string("directory_line_ways") ? "directory_line_entries" :
-            ways == std::string("directory_region_ways") ? "directory_region_entries" : "owner_bypass_entries";
+            ways == std::string("directory_region_ways") ? "directory_region_entries" :
+            ways == std::string("owner_bypass_ways") ? "owner_bypass_entries" : "dual_pool_entries";
         auto text = changed(entries, "6", changed(ways, "3"));
         if (entries == "cpu_cache_lines") text = changed("accel_cache_lines", "6", text);
         CHECK(config(text).replacement == dgc::Replacement::RoundRobin);
@@ -206,6 +228,12 @@ void config_semantic_rejections() {
     cfg = config();
     cfg.clean_eviction = static_cast<dgc::CleanEviction>(99);
     rejects([&] { dgc::validate_config(cfg); }, "clean_eviction");
+    cfg = config();
+    cfg.region_entry = static_cast<dgc::RegionEntryFormat>(99);
+    rejects([&] { dgc::validate_config(cfg); }, "region_entry");
+    cfg = config();
+    cfg.dual_merge = static_cast<dgc::DualMerge>(99);
+    rejects([&] { dgc::validate_config(cfg); }, "dual_merge");
 }
 
 void encoding_and_line_endings() {
@@ -222,7 +250,7 @@ void encoding_and_line_endings() {
         rejects([&] { config(std::string(prefix) + config_text); }, "line 1");
     auto lone_cr = config_text;
     lone_cr.back() = '\r';
-    rejects([&] { config(lone_cr); }, "line 21");
+    rejects([&] { config(lone_cr); }, "line 25");
     rejects([] { trace("DGTRACE 1\r"); }, "line 1");
     rejects([] { trace(u8"# café\nDGTRACE 1\n"); }, "line 1");
 }

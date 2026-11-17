@@ -1,0 +1,15 @@
+# Dual variant pool with the owner bypass: a split evicts another region's
+# granted entry. Config: dual-default.yml plus dual_pool_entries: 4,
+# dual_pool_ways: 4 (one set), owner_bypass_entries: 4 and owner_bypass_ways: 4.
+# Regions: G 0x1000 (lines 0x1000, 0x1040), H 0x1100, K 0x1200 (lines 0x1200,
+# 0x1240), M 0x1300.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1100 8 0x0 -
+2 0 READ 0x1200 8 0x0 -
+3 0 READ 0x1300 8 0x0 -
+4 0 WRITE 0x1040 8 0x2222222222222222 -
+5 1 READ 0x1240 8 0x0 -
+6 0 READ 0x1040 8 0x2222222222222222 -

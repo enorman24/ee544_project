@@ -60,12 +60,17 @@ SilentEviction then Invalidate, both `cache_replacement` with no transaction key
 The owner bypass adds bookkeeping events, none of them messages (each is
 described in the header): BypassFill after a bypass read's MemRead and MemData,
 BypassGrant after the GrantM that carries the grant bit, BypassGrantRefused,
-BypassRevoke (cause `coherence` for a split, `directory_replacement` for a
-region victim), BypassSplitProbe, BypassUnseenRelease and BypassTableEvict. A
+BypassRevoke (cause `coherence` for a split, the allocation's replacement cause
+for a region victim), BypassSplitProbe, BypassUnseenRelease and BypassTableEvict. A
 sweep is a ProbeI with `sweep` set at the region base; a demand's
 `found_region_bypassed` says its region entry was granted or revoked. With the
 bypass on, each `RegionEntry` has its `bypass` state and the snapshot one
 `BypassTable` per agent (empty otherwise).
+Lazy merge adds LineMerge (a line-entry victim folded into its sharer's region
+entry, no message) and UnmergedVictim (a one-sharer victim probed instead),
+each before the victim's DirectoryEvict. With the shared pool, `directory` and
+`dual_regions` are the pool's two entry types, both P slots long, at most one
+valid per slot, with `directory_replacement` the pool's replacement state.
 These are synchronous events, not cycle counts.
 
 `InputError` rejects malformed/out-of-order records before mutation. Internal

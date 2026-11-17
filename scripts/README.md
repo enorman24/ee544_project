@@ -47,6 +47,10 @@ RTL tools:
   machine), and reports PASS or FAIL per case. Logs, `summary.json`, `run.log`
   and repro traces go to `runs/rtl-test/`, or for a tier or filter to
   `runs/rtl-test-subset/`. See [tb/sim/](../tb/sim/README.md).
+- `rtl_latency.py`: `make rtl-latency`, an experiment's presets on the line, region
+  and dual RTL at `compare_modes.py`'s equal-storage capacities, run in
+  `rtl_test.py`'s pool under its locks, with `latency_cycles` tabulated per workload,
+  mode and operation; `test_rtl_latency.py` tests its table (`make estimate-test`).
 - `quick_check.py`: `make quick`, the checks that the changed files call for,
   pinned to 8 CPUs like the regression.
 - `test_rtl_test.py`: tests for both without VCS: the pool's governor on fake

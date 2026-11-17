@@ -1,0 +1,12 @@
+# Sectored region entries: no promotion. Use configs/region/region-default.yml
+# and region-permission.yml, each with region_entry: sectored. Region G is 0x1000
+# (G0 0x1000, G1 0x1040). The CPU's write to G0 does not make its S copy of G1
+# writable, so the write to G1 is a second permission miss.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1040 8 0x0 -
+2 1 READ 0x1000 8 0x0 -
+3 0 WRITE 0x1000 8 0x1111111111111111 -
+4 0 WRITE 0x1040 8 0x2222222222222222 -
