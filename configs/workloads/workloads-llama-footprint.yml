@@ -1,0 +1,33 @@
+# workloads-small-plru-2m.yml with each cache sized to its agent's footprint in the
+# llama2.c decode trace (workloads/real/README.md, LLM decode), the base of
+# configs/experiments/real-traces-llama-footprint.yml. The CPU touches 248 lines
+# (activations, RMSnorm weights, sampling) and the accelerator 16,447 (almost all
+# weights, read once per token), so 256 and 16,384 lines (1 MiB), each rounded to a
+# power of two: after the first token the weights mostly stay cached, and coherence
+# rather than the agents' own replacement drives the misses. 16-way caches (a 1 MiB
+# fully associative cache is not realistic); the directory tables stay 4-way.
+mode: line
+memory_bytes: 2097152
+line_bytes: 64
+region_lines: 4
+agent_count: 2
+cpu_agents: 1
+cpu_cache_lines: 256
+accel_cache_lines: 16384
+cache_ways: 16
+directory_line_entries: 16640
+directory_line_ways: 4
+directory_region_entries: 4160
+directory_region_ways: 4
+replacement: tree_plru
+read_grant: shared
+dirty_transfer: memory
+upgrade_grant: data
+clean_eviction: notify
+owner_bypass_entries: 0
+owner_bypass_ways: 1
+region_entry: coarse
+dual_merge: none
+dual_pool_entries: 0
+dual_pool_ways: 1
+seed: 0

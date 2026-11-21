@@ -652,8 +652,8 @@ def fake_outcome(mode, seed, lookups, workload="w", grant="exclusive", budget="f
     run = {"workload": workload, "seed": seed, "mode": mode, "read_grant": grant, "budget": budget,
            "budget_factor": 1, "budget_bits": 496, "run_id": f"{workload}.s{seed}.{budget}.{grant}.{mode}"}
     return {"run": run, "result_path": ROOT / f"runs/fake/{run['run_id']}/result.json",
-            "trace": {"manifest": {"pattern": "p", "preset": {"sha256": "ab"}, "trace": {"sha256": f"cd{seed}"},
-                                   "trace_statistics": STATS}},
+            "trace": {"manifest": {"synthetic": True, "pattern": "p", "preset": {"sha256": "ab"},
+                                   "trace": {"sha256": f"cd{seed}"}, "trace_statistics": STATS}},
             "result": {"backend": "model", "completed_records": 1007, "configuration": config,
                        "counters": counters, "model_only_counters": model_only_counters(),
                        "provenance": {"full_check_every": 1000}}}
@@ -840,7 +840,7 @@ class SoftwareColumnTest(unittest.TestCase):
 
 class SmallestSufficientTest(unittest.TestCase):
     def sweep(self, misses, mode="line", grant="exclusive"):
-        return [{"workload": "w", "mode": mode, "read_grant": grant, "budget": f"x{factor}",
+        return [{"workload": "w", "synthetic": True, "mode": mode, "read_grant": grant, "budget": f"x{factor}",
                  "budget_factor": factor, "seeds": 1, "coherence_caused_misses_per_1k_median": value}
                 for factor, value in misses.items()]
 
@@ -884,6 +884,15 @@ class SmallestSufficientTest(unittest.TestCase):
         self.assertEqual([(e["smallest_sufficient_budget"], e["smallest_sufficient_incomplete"])
                           for e in entries], [("", "x1: 1 of 2 seeds")] * 2 + [("", "x2: 1 of 2 seeds")])
 
+    def test_a_real_trace_needs_one_run_per_budget(self):
+        # The experiment has 3 seeds, but a real trace runs once.
+        entries = self.sweep({2: 100, 1: 104, 0.5: 200})
+        for entry in entries:
+            entry["synthetic"] = False
+        cm.mark_smallest_sufficient(entries, 0.05, {"x2": 2, "x1": 1, "x0.5": 0.5}, 3)
+        self.assertEqual({(e["smallest_sufficient_budget"], e["smallest_sufficient_incomplete"]) for e in entries},
+                         {("x1", "")})
+
     def test_zero_reference_and_zero_threshold(self):
         self.assertEqual(self.smallest({2: 0, 1: 0, 0.5: 0.5}), "x1")
         self.assertEqual(self.smallest({2: 10, 1: 10, 0.5: 10.5}, threshold=0), "x1")
@@ -891,7 +900,7 @@ class SmallestSufficientTest(unittest.TestCase):
     def test_sweeps_are_per_mode_and_grant(self):
         entries = (self.sweep({2: 10, 1: 30}) + self.sweep({2: 10, 1: 10}, mode="region")
                    + self.sweep({2: 10, 1: 10}, grant="shared")
-                   + [{"workload": "w", "mode": "software", "read_grant": "", "budget": "",
+                   + [{"workload": "w", "synthetic": True, "mode": "software", "read_grant": "", "budget": "",
                        "budget_factor": "", "coherence_caused_misses_per_1k_median": 1}])
         cm.mark_smallest_sufficient(entries, 0.05)
         self.assertEqual([e["smallest_sufficient_budget"] for e in entries],
@@ -967,6 +976,166 @@ class SummaryColumnsTest(unittest.TestCase):
         self.assertIn("| exclusive | no answer (quarter missing) | no answer (half missing; quarter missing) |",
                       markdown)
         self.assertNotIn("vs line", markdown)
+
+
+GOLDEN_TRACE = ROOT / "workloads/real/golden.trace"
+
+
+def write_real_trace(root, name="gemm_pipeline-scalesim", **manifest):
+    """A real trace directory: the hand-written golden trace and a manifest made for DEFAULT."""
+    directory = root / name
+    directory.mkdir(parents=True)
+    shutil.copyfile(GOLDEN_TRACE, directory / "trace")
+    fields = {"synthetic": False, "pattern": "gemm_pipeline_scalesim", "seed": 5,
+              "geometry": {"line_bytes": 64, "memory_bytes": 65536}, "agents": {"agent_count": 2, "cpu_agents": 1},
+              "buffers": [{"base": 64, "bytes": 4096}],
+              "trace": {"sha256": cm.hashlib.sha256(GOLDEN_TRACE.read_bytes()).hexdigest()},
+              "trace_statistics": STATS} | manifest
+    (directory / "manifest.json").write_text(cm.json.dumps({k: v for k, v in fields.items() if v is not None}))
+    return directory
+
+
+def real_outcome(mode, lookups, workload="r", pattern="gemm_pipeline_scalesim", budget="full"):
+    outcome = fake_outcome(mode, 5, lookups, workload=workload, budget=budget)
+    outcome["trace"] = {"manifest": {"synthetic": False, "pattern": pattern, "trace": {"sha256": "ef"},
+                                     "trace_statistics": STATS}}
+    return outcome
+
+
+class RealTraceTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="dgc-compare-test-"))
+        self.addCleanup(shutil.rmtree, self.root)
+
+    def experiment(self, **override):
+        return ExpansionTest.experiment(self, **{"workloads": [], "real_traces": ["gemm_pipeline-scalesim"],
+                                                 "modes": ["line", "region", "dual", "software"],
+                                                 "read_grants": ["exclusive"]} | override)
+
+    def test_runs_once_per_mode_and_budget(self):
+        write_real_trace(self.root)
+        real = cm.load_real_traces(["gemm_pipeline-scalesim"], self.root, DEFAULT)
+        runs = cm.expand(self.experiment(), DEFAULT, real)
+        # 2 budgets x 3 directory modes and one software run, all under the manifest's seed 5,
+        # whatever the experiment's seeds [1, 2] say.
+        self.assertEqual(len(runs), 2 * 3 + 1)
+        self.assertEqual({(r["workload"], r["seed"], r["config"]["seed"]) for r in runs},
+                         {("gemm_pipeline-scalesim", 5, 5)})
+        self.assertEqual(runs[-1]["run_id"], "gemm_pipeline-scalesim.s5.software")
+        self.assertEqual(real["gemm_pipeline-scalesim"]["manifest"]["pattern"], "gemm_pipeline_scalesim")
+
+    def test_mixed_experiment(self):
+        write_real_trace(self.root)
+        real = cm.load_real_traces(["gemm_pipeline-scalesim"], self.root, DEFAULT)
+        runs = cm.expand(self.experiment(workloads=["handoff-tiny", "random-tiny"]), DEFAULT, real)
+        counts = {w: len([r for r in runs if r["workload"] == w]) for w in dict.fromkeys(r["workload"] for r in runs)}
+        # Synthetic: 2 seeds x 6 hardware runs, plus software for handoff only; the real trace last.
+        self.assertEqual(counts, {"handoff-tiny": 14, "random-tiny": 12, "gemm_pipeline-scalesim": 7})
+
+    def test_fails_before_any_run(self):
+        cases = (("missing", {}, "make real-trace REAL_SCALESIM=1"),
+                 ("synthetic", {"synthetic": True}, "synthetic: false"),
+                 ("no synthetic field", {"synthetic": None}, "synthetic: false"),
+                 ("line size", {"geometry": {"line_bytes": 32, "memory_bytes": 65536}}, "line_bytes 32"),
+                 ("agents", {"agents": {"agent_count": 3, "cpu_agents": 1}}, "agent_count 3"),
+                 ("cpus", {"agents": {"agent_count": 2, "cpu_agents": 2}}, "cpu_agents 2"),
+                 ("memory", {"buffers": [{"base": 64, "bytes": 65536}]}, "beyond the base config's memory_bytes"),
+                 ("hash", {"trace": {"sha256": "00"}}, "SHA-256"))
+        for index, (name, manifest, message) in enumerate(cases):
+            with self.subTest(name):
+                root = self.root / str(index)
+                if name != "missing":
+                    write_real_trace(root, **manifest)
+                with self.assertRaisesRegex(ValueError, message):
+                    cm.load_real_traces(["gemm_pipeline-scalesim"], root, DEFAULT)
+        (self.root / "0/gemm_pipeline-scalesim").mkdir(parents=True)  # no manifest.json
+        with self.assertRaisesRegex(ValueError, "make llama-trace"):
+            cm.load_real_traces(["gemm_pipeline-scalesim"], self.root / "0", DEFAULT)
+
+    def test_missing_trace_stops_main_before_the_work_directory_goes(self):
+        # In a child, so this process keeps its CPUs and priority.
+        path = self.root / "real-only.yml"
+        path.write_text("base_config: configs/default.yml\nreal_traces: [nope]\nseeds: [1]\nmodes: [line]\n"
+                        "read_grants: [exclusive]\nbudgets: {full: 1}\nfull_check_every: 1000\n")
+        keep = self.root / "work/real-only/keep"
+        keep.parent.mkdir(parents=True)
+        keep.write_text("")
+        result = subprocess.run(
+            [sys.executable, "scripts/compare_modes.py", "--experiment", str(path), "--binary", "x",
+             "--build-info", "x", "--work-root", str(self.root / "work"), "--real-trace-root", str(self.root)],
+            cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("real trace nope", result.stderr)
+        self.assertTrue(keep.is_file())
+
+    def test_experiment_keys(self):
+        good = ("base_config: configs/default.yml\nseeds: [1]\nmodes: [line]\nread_grants: [exclusive]\n"
+                "budgets: {full: 1}\nfull_check_every: 1000\n")
+        path = self.root / "e.yml"
+        path.write_text(good + "real_traces: [gemm_pipeline-scalesim]\n")
+        self.assertEqual(cm.load_experiment(path)["workloads"], [])
+        for name, extra in (("neither", ""), ("empty lists", "workloads: []\nreal_traces: []\n"),
+                            ("a path", "real_traces: [a/b]\n"), ("dot dot", "real_traces: ['..']\n"),
+                            ("twice", "workloads: [handoff-tiny]\nreal_traces: [handoff-tiny]\n")):
+            with self.subTest(name):
+                path.write_text(good + extra)
+                with self.assertRaises(ValueError):
+                    cm.load_experiment(path)
+        # The committed file: x2 to x0.5, every mode once per budget, plus software, per trace.
+        experiment = cm.load_experiment(ROOT / "configs/experiments/real-traces.yml")
+        base = cm.read_flat_config(ROOT / experiment["base_config"])
+        fake = {name: {"manifest": {"seed": 0}} for name in experiment["real_traces"]}
+        self.assertEqual(len(cm.expand(experiment, base, fake)), 2 * (3 * 11 + 1))
+
+    def test_rows_labels_and_outputs(self):
+        outcomes = ([fake_outcome(mode, seed, 100) for seed in (1, 2, 3) for mode in ("line", "region")]
+                    + [real_outcome(mode, 100) for mode in ("line", "region")]
+                    + [real_outcome("line", 100, workload="k", pattern="gemm_pipeline")])
+        row = cm.raw_row(outcomes[-3])
+        self.assertEqual((row["synthetic"], row["pattern"], row["preset_sha256"], row["seed"]),
+                         (False, "gemm_pipeline_scalesim", "", 5))
+        self.assertEqual(list(row), list(cm.raw_row(outcomes[0])))  # one set of raw.csv columns
+        directory = self.root / "out"
+        build_info = self.root / "build.json"
+        build_info.write_text("{}")
+        experiment = cm.OPTIONAL_EXPERIMENT_KEYS | {
+            "workloads": ["w"], "real_traces": ["r", "k"], "seeds": [1, 2, 3], "modes": ["line", "region"],
+            "read_grants": ["exclusive"], "budgets": {"full": 1}, "full_check_every": 1000}
+        args = type("Args", (), {"build_info": str(build_info), "original_binary": "model_runner", "jobs": 1})()
+        cm.write_results(directory, ROOT / "configs/experiments/mode-compare-tiny.yml", experiment, outcomes,
+                         "cmd", args, {"started": "now", "wall": 1})
+        with open(directory / "raw.csv", newline="") as handle:
+            raw = list(csv.DictReader(handle))
+        self.assertEqual([r["synthetic"] for r in raw], ["True"] * 6 + ["False"] * 3)
+        with open(directory / "summary.csv", newline="") as handle:
+            summary = {(r["workload"], r["mode"]): r for r in csv.DictReader(handle)}
+        real = summary["r", "line"]
+        self.assertEqual((real["synthetic"], real["seeds"], real["smallest_sufficient_budget"],
+                          real["smallest_sufficient_incomplete"]), ("False", "1", "full", ""))
+        self.assertEqual(summary["w", "line"]["synthetic"], "True")
+        details = cm.json.loads((directory / "run-details.json").read_text())
+        self.assertEqual(details["synthetic"], {"w": True, "r": False, "k": False})
+        markdown = (directory / "summary.md").read_text()
+        self.assertNotIn("Synthetic workloads,", markdown)
+        self.assertIn("synthetic workloads (w: generated traces", markdown)
+        self.assertIn("real-program traces (r, k: one run per configuration", markdown)
+        sections = dict(zip(("w", "r", "k"), markdown.split("\n## ")[1:]))
+        self.assertIn("Trace statistics (median over seeds,", sections["w"])
+        self.assertNotIn("Real trace", sections["w"])
+        for name, accelerator in (("r", "SCALE-Sim's modeled DRAM traffic for the same GEMMs"),
+                                  ("k", "the CPU running the kernel (not accelerator dataflow)")):
+            label = sections[name].split("\n\n")[1]
+            self.assertTrue(label.startswith("Real trace (`synthetic: false`): the CPU program `gemm_pipeline` "
+                                             "traced with Valgrind Lackey"), label)
+            for words in (accelerator, "seed 5", "declared buffers", "cold start included"):
+                self.assertIn(words, label)
+            self.assertIn("Trace statistics (4-line regions)", sections[name])
+
+    def test_synthetic_opening_unchanged(self):
+        rows = [cm.raw_row(fake_outcome("line", 1, 100))]
+        markdown = cm.summary_markdown("demo", "cmd", rows, cm.summarize(rows), [], 0.05, [])
+        self.assertIn("\n\nSynthetic workloads, model only (`backend: model`); not application executions. "
+                      "Counts are per 1,000 READ+WRITE records, median over seeds. Tracking bits", markdown)
 
 
 class JobsTest(unittest.TestCase):

@@ -92,6 +92,16 @@ class PlotResultsTest(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "tracking_bits"):
                 run_main(tmp)
 
+    def test_label_follows_the_synthetic_column(self):
+        rows = fake_rows()
+        self.assertEqual(pr.data_label(rows), pr.SYNTHETIC_LABEL)  # no column: synthetic
+        for row in rows:
+            row["synthetic"] = "False" if row["workload"] == "w2" else "True"
+        self.assertIn("except the real-program traces w2", pr.data_label(rows))
+        for row in rows:
+            row["synthetic"] = "False"
+        self.assertTrue(pr.data_label(rows).startswith("Real-program traces, model only"))
+
     def test_unknown_miss_budget_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             write_summary(Path(tmp))

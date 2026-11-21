@@ -27,16 +27,20 @@ COMPARE_EXPERIMENT ?= configs/experiments/mode-compare.yml
 COMPARE_JOBS ?= 4
 COMPARE_WORK_ROOT ?= runs/compare
 COMPARE_RESULTS_ROOT ?= results
+# An experiment's real_traces are directories here, made by make real-trace or make llama-trace.
+COMPARE_REAL_ROOT ?= runs/real
 
 compare: export DGC_COMPARE_EXPERIMENT = $(COMPARE_EXPERIMENT)
 compare: export DGC_COMPARE_WORK_ROOT = $(COMPARE_WORK_ROOT)
 compare: export DGC_COMPARE_RESULTS_ROOT = $(COMPARE_RESULTS_ROOT)
+compare: export DGC_COMPARE_REAL_ROOT = $(COMPARE_REAL_ROOT)
 compare: export DGC_MODEL_RUNNER = $(MODEL_RUNNER)
 compare: export DGC_MODEL_BUILD_INFO = $(MODEL_RUNNER_INFO)
 compare: $(MODEL_RUNNER_INFO) | $(VENV)/.installed
 	$(PYTHON) scripts/compare_modes.py --experiment "$$DGC_COMPARE_EXPERIMENT" \
 	  --binary "$$DGC_MODEL_RUNNER" --build-info "$$DGC_MODEL_BUILD_INFO" --jobs $(COMPARE_JOBS) \
-	  --work-root "$$DGC_COMPARE_WORK_ROOT" --results-root "$$DGC_COMPARE_RESULTS_ROOT"
+	  --work-root "$$DGC_COMPARE_WORK_ROOT" --results-root "$$DGC_COMPARE_RESULTS_ROOT" \
+	  --real-trace-root "$$DGC_COMPARE_REAL_ROOT"
 
 # Figures from a comparison's summary.csv (scripts/plot_results.py), written to
 # $(PLOT_RESULTS)/plots/.
@@ -87,7 +91,7 @@ help:
 	  'make workload-test'     'Test generators and real traces (WORKLOAD_SLOW=1 adds small presets)' \
 	  'make real-trace'        'Trace REAL_PROGRAM under Valgrind into REAL_TRACE_DIR (REAL_ARGS=, REAL_SCALESIM=1)' \
 	  'make llama-trace'       'Trace llama2.c LLM decode into LLAMA_TRACE_DIR (LLAMA_DIR=, LLAMA_CONFIG=, LLAMA_STEPS=)' \
-	  'make compare'           'Compare modes on the model (COMPARE_EXPERIMENT=, COMPARE_JOBS=)' \
+	  'make compare'           'Compare modes on the model (COMPARE_EXPERIMENT=, COMPARE_JOBS=, COMPARE_REAL_ROOT=)' \
 	  'make plots'             'Plot a comparison (PLOT_RESULTS=results/<experiment>)' \
 	  'make latency-estimate'  'Modeled latency from RESULTS="result.json ..." (LATENCY_COEFFICIENTS=)' \
 	  'make cacti-estimate'    'CACTI area and energy from RESULTS="result.json ..." (CACTI_TECH_NM=)' \

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Compare line, region, dual, and software modes on synthetic workloads (model only).
+"""Compare line, region, dual, and software modes on synthetic and real traces (model only).
 
 usage: compare_modes.py --experiment FILE.yml --binary RUNNER --build-info INFO.json
                         [--jobs N] [--work-root DIR] [--results-root DIR]
+                        [--real-trace-root DIR]
 
 The experiment file (full YAML, read only here; see configs/experiments/) is
 expanded into one flat run configuration per workload, seed, budget, read grant,
@@ -10,6 +11,14 @@ and directory mode, plus one software-mode run per workload and seed, which has
 no directory and no active read grant. Each (workload, seed) trace is generated
 once and replayed in every configuration through scripts/run_model.py. Runs that
 fail keep their failure.json under the work directory and stay out of every table.
+
+The experiment's real_traces name real-program traces (workloads/real/README.md)
+by their directory under --real-trace-root (default runs/real, where make
+real-trace and make llama-trace write). They are never built here: a missing
+trace, a manifest without synthetic: false, or one made for another line size,
+agent count or memory size stops the experiment before any run. A real trace's
+address stream is fixed, so it runs once per configuration, under its manifest's
+write-value seed, not once per experiment seed.
 
 Capacities follow docs/metrics.md (storage budgets): the budget B is the
 tracking_bits of line mode with L = factor * (all agents' cached lines), rounded
@@ -66,10 +75,9 @@ CONFIG_FIELDS = ("mode", "memory_bytes", "line_bytes", "region_lines", "agent_co
                  "replacement", "read_grant", "dirty_transfer", "upgrade_grant", "clean_eviction",
                  "owner_bypass_entries", "owner_bypass_ways", "region_entry", "dual_merge",
                  "dual_pool_entries", "dual_pool_ways", "seed")
-EXPERIMENT_KEYS = {"base_config", "workloads", "seeds", "modes", "read_grants", "budgets",
-                   "full_check_every"}
+EXPERIMENT_KEYS = {"base_config", "seeds", "modes", "read_grants", "budgets", "full_check_every"}
 OPTIONAL_EXPERIMENT_KEYS = {"sufficient_threshold": 0.05, "owner_bypass_entries": 0, "owner_bypass_ways": 1,
-                            "dual_line_shares": []}
+                            "dual_line_shares": [], "workloads": [], "real_traces": []}
 MODES = ("line", "region", "dual")  # the modes with a directory, so a storage budget
 # Dual mode with the owner bypass (docs/metrics.md, Owner bypass storage), as the
 # experiment's owner_bypass_entries and owner_bypass_ways. Both count g = 2 bits
@@ -445,10 +453,16 @@ def load_experiment(path):
     if set(BYPASS_MODES) & set(experiment["modes"]) and entries == 0:
         raise ValueError(f"{path}: {' and '.join(BYPASS_MODES)} need owner_bypass_entries")
     choices("read_grants", READ_GRANTS)
-    workloads = experiment["workloads"]
-    if not isinstance(workloads, list) or not workloads or not all(
+    workloads, real = experiment["workloads"], experiment["real_traces"]
+    if not isinstance(workloads, list) or not all(
             isinstance(w, str) and (PRESETS / f"{w}.yml").is_file() for w in workloads):
         raise ValueError(f"{path}: workloads must be preset names under {PRESETS}")
+    if not isinstance(real, list) or not all(isinstance(r, str) and r and Path(r).name == r
+                                             and r not in (".", "..") for r in real):
+        raise ValueError(f"{path}: real_traces must be directory names under the real trace root")
+    names = workloads + real
+    if not names or len(set(names)) != len(names):
+        raise ValueError(f"{path}: needs workloads or real_traces, each name once")
     budgets = experiment["budgets"]
     if not isinstance(budgets, dict) or not budgets or not all(
             isinstance(k, str) and positive_number(v) for k, v in budgets.items()):
@@ -467,22 +481,63 @@ def has_software_trace(workload):
     return preset["pattern"] not in NO_SOFTWARE_PATTERNS
 
 
-def expand(experiment, base):
+def load_real_traces(names, root, base):
+    """Each named real trace as {name: {trace, manifest_path, manifest}}, checked against the
+    base config so that a mismatch stops the experiment before any run (run_model.py checks
+    each run again)."""
+    traces = {}
+    for name in names:
+        directory = root / name
+        trace, manifest_path = directory / "trace", directory / "manifest.json"
+        if not (trace.is_file() and manifest_path.is_file()):
+            raise ValueError(
+                f"real trace {name}: {directory} lacks trace or manifest.json. compare does not build "
+                "real traces; make one with `make real-trace REAL_SCALESIM=1 REAL_TRACE_DIR=...` or `make "
+                "llama-trace LLAMA_DIR=... LLAMA_CONFIG=... LLAMA_TRACE_DIR=...` (workloads/real/README.md)")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest.get("synthetic") is not False:
+            raise ValueError(f"real trace {name}: {manifest_path} does not say synthetic: false")
+        made_for = {"line_bytes": manifest["geometry"]["line_bytes"],
+                    "agent_count": manifest["agents"]["agent_count"],
+                    "cpu_agents": manifest["agents"]["cpu_agents"]}
+        for field, value in made_for.items():
+            if value != base[field]:
+                raise ValueError(f"real trace {name} was made for {field} {value}; the base config has "
+                                 f"{base[field]}")
+        # Every record lies in a buffer (a HANDOFF in its whole lines), and the model
+        # needs each record to fit memory_bytes.
+        end = max(b["base"] + b["bytes"] for b in manifest["buffers"])
+        if end > base["memory_bytes"]:
+            raise ValueError(f"real trace {name} reaches byte {end}, beyond the base config's memory_bytes "
+                             f"{base['memory_bytes']}")
+        if hashlib.sha256(trace.read_bytes()).hexdigest() != manifest["trace"]["sha256"]:
+            raise ValueError(f"real trace {name}: {trace} does not match its manifest's SHA-256")
+        traces[name] = {"trace": trace, "manifest_path": manifest_path, "manifest": manifest}
+    return traces
+
+
+def expand(experiment, base, real=None):
     """One entry per run, in the order workload, seed, budget, read grant, mode.
 
     Each (workload, seed) ends with its software run, if the experiment has software
     mode and the workload a software trace: no budget or read grant applies there, so
-    those fields are blank, and its inactive fields keep the base values.
+    those fields are blank, and its inactive fields keep the base values. real is
+    load_real_traces' result; the real traces come after the synthetic workloads.
     """
     experiment = OPTIONAL_EXPERIMENT_KEYS | experiment
     hardware_modes = ([m for m in experiment["modes"] if m != SOFTWARE]
                       + [f"{LINE_SHARE}{p}" for p in experiment["dual_line_shares"]])
     bypass_base = dict(base, owner_bypass_entries=experiment["owner_bypass_entries"],
                        owner_bypass_ways=experiment["owner_bypass_ways"])
+    software = SOFTWARE in experiment["modes"]
+    sources = [(w, experiment["seeds"], software and has_software_trace(w)) for w in experiment["workloads"]]
+    # A real trace runs once, under its write-value seed (the model only records the
+    # config seed). Its HANDOFFs are built in (workloads/real/README.md, HANDOFFs), so
+    # software mode stays correct on it.
+    sources += [(name, [trace["manifest"]["seed"]], software) for name, trace in (real or {}).items()]
     runs = []
-    for workload in experiment["workloads"]:
-        software = SOFTWARE in experiment["modes"] and has_software_trace(workload)
-        for seed in experiment["seeds"]:
+    for workload, seeds, has_software in sources:
+        for seed in seeds:
             for label, factor in experiment["budgets"].items():
                 line_entries = budget_line_entries(base, factor)
                 for grant in experiment["read_grants"]:
@@ -500,7 +555,7 @@ def expand(experiment, base):
                             "budget_bits": budget,
                             "config": {field: config[field] for field in CONFIG_FIELDS},
                         })
-            if software:
+            if has_software:
                 config = dict(base, mode=SOFTWARE, seed=seed)
                 runs.append({
                     "run_id": f"{workload}.s{seed}.{SOFTWARE}", "workload": workload,
@@ -562,13 +617,14 @@ def run_one(run, trace, args, full_check_every, work):
     return outcome
 
 
-def run_experiment(experiment, runs, base_config_path, args, work):
+def run_experiment(experiment, runs, base_config_path, args, work, real):
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         pairs = [(w, s) for w in experiment["workloads"] for s in experiment["seeds"]]
         traces = dict(zip(pairs, pool.map(
             lambda pair: generate_trace(*pair, base_config_path, work), pairs)))
-        print(f"generated {len(traces)} traces; running {len(runs)} configurations "
-              f"with {args.jobs} jobs", flush=True)
+        traces.update({(name, trace["manifest"]["seed"]): trace for name, trace in real.items()})
+        print(f"generated {len(pairs)} traces, read {len(real)} real ones; running {len(runs)} "
+              f"configurations with {args.jobs} jobs", flush=True)
         futures = [pool.submit(run_one, run, traces[(run["workload"], run["seed"])], args,
                                experiment["full_check_every"], work) for run in runs]
         outcomes = []
@@ -602,14 +658,14 @@ def raw_row(outcome):
     """One raw.csv row: run description, counters as the model reported them, trace statistics.
 
     Blank fields are inactive: L or E for a table the mode lacks, and the budget and
-    read grant of a software run.
+    read grant of a software run, and the preset hash of a real trace, which has none.
     """
     run, result, manifest = outcome["run"], outcome["result"], outcome["trace"]["manifest"]
     config = result["configuration"]
     mode = config["mode"]
     row = {
-        "workload": run["workload"], "pattern": manifest["pattern"],
-        "preset_sha256": manifest["preset"]["sha256"], "seed": run["seed"],
+        "workload": run["workload"], "synthetic": manifest["synthetic"], "pattern": manifest["pattern"],
+        "preset_sha256": manifest["preset"]["sha256"] if manifest["synthetic"] else "", "seed": run["seed"],
         # The run's mode names a bypass variant; its configuration says dual.
         "mode": run["mode"], "read_grant": run["read_grant"], "budget": run["budget"],
         "budget_factor": run["budget_factor"], "budget_bits": run["budget_bits"],
@@ -668,7 +724,8 @@ def spread(values):
 
 def summarize(rows, threshold=OPTIONAL_EXPERIMENT_KEYS["sufficient_threshold"], budgets=None, seeds=None):
     """Median, min, and max over seeds per (workload, mode, grant, budget), plus ratios to line
-    mode and the smallest sufficient budget.
+    mode and the smallest sufficient budget. A real trace has one run per group, so its
+    median, min and max are that run's.
 
     A software group has a blank grant and budget, so it has no line-mode counterpart and
     blank ratios; summary.md compares it with line mode at each budget. budgets (label to
@@ -681,7 +738,8 @@ def summarize(rows, threshold=OPTIONAL_EXPERIMENT_KEYS["sufficient_threshold"], 
     summary = {}
     for key, members in groups.items():
         numbers = [derived(row) for row in members]
-        entry = {"workload": key[0], "mode": key[1], "read_grant": key[2], "budget": key[3],
+        entry = {"workload": key[0], "synthetic": members[0]["synthetic"], "mode": key[1],
+                 "read_grant": key[2], "budget": key[3],
                  "budget_factor": members[0]["budget_factor"], "seeds": len(members),
                  "tracking_bits": members[0]["tracking_bits"],
                  "bypass_table_bits": members[0]["bypass_table_bits"]}
@@ -710,12 +768,13 @@ def mark_smallest_sufficient(entries, threshold, budgets=None, seeds=None):
     budget is sufficient too, so one lucky small budget below an insufficient one does not
     count (docs/metrics.md, comparison summaries).
     A sweep that lacks a budget (all its runs failed) or has a budget with fewer than
-    `seeds` seeds has no answer: a blank, with smallest_sufficient_incomplete naming those
-    budgets. Without budgets, each sweep's own budgets are expected; seeds defaults to the
-    most seeds of any entry. Software entries have no budget and get a blank.
+    `seeds` seeds (one for a real trace) has no answer: a blank, with
+    smallest_sufficient_incomplete naming those budgets. Without budgets, each sweep's own
+    budgets are expected; seeds defaults to the most seeds of any synthetic entry. Software
+    entries have no budget and get a blank.
     """
     if seeds is None:
-        seeds = max((e["seeds"] for e in entries if e["mode"] != SOFTWARE), default=0)
+        seeds = max((e["seeds"] for e in entries if e["mode"] != SOFTWARE and e["synthetic"]), default=0)
     sweeps = {}
     for entry in entries:
         entry["smallest_sufficient_budget"] = ""
@@ -726,9 +785,10 @@ def mark_smallest_sufficient(entries, threshold, budgets=None, seeds=None):
     for sweep in sweeps.values():
         found = {e["budget"]: e["seeds"] for e in sweep}
         expected = budgets or {e["budget"]: e["budget_factor"] for e in sweep}
-        incomplete = [f"{label} missing" if label not in found else f"{label}: {found[label]} of {seeds} seeds"
+        wanted = seeds if sweep[0]["synthetic"] else 1
+        incomplete = [f"{label} missing" if label not in found else f"{label}: {found[label]} of {wanted} seeds"
                       for label in sorted(expected, key=expected.get, reverse=True)
-                      if found.get(label, 0) < seeds]
+                      if found.get(label, 0) < wanted]
         if incomplete:
             for entry in sweep:
                 entry["smallest_sufficient_incomplete"] = "; ".join(incomplete)
@@ -772,11 +832,34 @@ def table(heads, rows):
             + ["| " + " | ".join(str(c) for c in cells) + " |" for cells in rows] + [""])
 
 
+def real_trace_label(row):
+    """A real trace's label in summary.md (docs/metrics.md, Comparison discipline)."""
+    accelerator = ("SCALE-Sim's modeled DRAM traffic for the same GEMMs (a simulated accelerator, not a "
+                   "traced one)" if row["pattern"].endswith("_scalesim") else
+                   "the CPU running the kernel (not accelerator dataflow)")
+    return (f"Real trace (`synthetic: false`): the CPU program `{row['pattern'].removesuffix('_scalesim')}` "
+            f"traced with Valgrind Lackey, whose accelerator phases are {accelerator}. Write values are seeded "
+            f"(seed {row['seed']}), and only accesses to the program's declared buffers are kept "
+            "([real traces](../../workloads/real/README.md)). The trace is fixed, so each configuration runs "
+            "once: no spread over seeds. Counters cover the whole trace, cold start included; the manifest's "
+            "measurement windows are not used.")
+
+
 def summary_markdown(experiment_name, command, rows, summary, failures, threshold, no_software):
+    synthetic = list(dict.fromkeys(r["workload"] for r in rows if r["synthetic"]))
+    real = list(dict.fromkeys(r["workload"] for r in rows if not r["synthetic"]))
+    if real:
+        kinds = ([f"synthetic workloads ({', '.join(synthetic)}: generated traces, not application "
+                  "executions; median over seeds)"] if synthetic else [])
+        kinds.append(f"real-program traces ({', '.join(real)}: one run per configuration, labeled in their sections)")
+        opening = (f"Model only (`backend: model`), on {' and '.join(kinds)}. Counts are per 1,000 READ+WRITE "
+                   "records.")
+    else:
+        opening = ("Synthetic workloads, model only (`backend: model`); not application executions. "
+                   "Counts are per 1,000 READ+WRITE records, median over seeds.")
     text = [
         f"# Mode comparison: {experiment_name}", "",
-        "Synthetic workloads, model only (`backend: model`); not application executions. "
-        "Counts are per 1,000 READ+WRITE records, median over seeds. Tracking bits are "
+        opening + " Tracking bits are "
         "provisioned storage of the active tables "
         "([metrics](../../docs/metrics.md#configured-metadata-storage)). "
         "Min, max, and ratios to line mode are in summary.csv.", "",
@@ -812,9 +895,12 @@ def summary_markdown(experiment_name, command, rows, summary, failures, threshol
         medians = ", ".join(
             f"{name.replace('_', ' ')} {fmt(statistics.median(r[f'trace_{name}'] for r in stats.values()))}"
             for name in TRACE_STAT_HEADLINE)
-        text += [f"## {workload}", "",
-                 f"Trace statistics (median over seeds, {next(iter(stats.values()))['trace_region_lines']}-line "
-                 f"regions): {medians}.", ""]
+        first = next(iter(stats.values()))
+        text += [f"## {workload}", ""]
+        if not first["synthetic"]:
+            text += [real_trace_label(first), ""]
+        text += [f"Trace statistics ({'median over seeds, ' if first['synthetic'] else ''}"
+                 f"{first['trace_region_lines']}-line regions): {medians}.", ""]
         headline, causes = [], []
         for entry in entries:
             sample = raw_by_key[(workload, entry["mode"], entry["read_grant"], entry["budget"])]
@@ -963,7 +1049,8 @@ def write_results(results_dir, experiment_path, experiment, outcomes, command, a
     details = {
         "experiment": {"name": name, "path": str(experiment_path),
                        "sha256": hashlib.sha256(Path(experiment_path).read_bytes()).hexdigest()},
-        "command": command, "backend": "model", "synthetic": True,
+        "command": command, "backend": "model",
+        "synthetic": {w: True for w in experiment["workloads"]} | {r: False for r in experiment["real_traces"]},
         "full_check_every": experiment["full_check_every"], "jobs": args.jobs,
         "runs": len(outcomes), "completed": len(successes), "failures": failures,
         "started_utc": timing["started"], "wall_seconds": round(timing["wall"], 1),
@@ -986,6 +1073,7 @@ def main(argv=None):
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--work-root", default="runs/compare")
     parser.add_argument("--results-root", default="results")
+    parser.add_argument("--real-trace-root", default="runs/real")
     args = parser.parse_args(argv)
     # Each job runs one single-threaded generator or model process: at most 8 of
     # them, on the same 8 CPUs as the RTL regression, so the two together stay
@@ -997,10 +1085,15 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     command = shlex.join(["python", "scripts/compare_modes.py", *argv])
 
-    experiment = load_experiment(args.experiment)
-    base_config_path = ROOT / experiment["base_config"]
-    base = read_flat_config(base_config_path)
-    runs = expand(experiment, base)  # before anything is deleted: a budget may be too small
+    try:
+        experiment = load_experiment(args.experiment)
+        base_config_path = ROOT / experiment["base_config"]
+        base = read_flat_config(base_config_path)
+        # Before anything is deleted: a real trace may be missing, or a budget too small.
+        real = load_real_traces(experiment["real_traces"], Path(args.real_trace_root), base)
+        runs = expand(experiment, base, real)
+    except ValueError as error:
+        sys.exit(f"compare_modes.py: {error}")
     name = Path(args.experiment).stem
     work = Path(args.work_root).resolve() / name
     shutil.rmtree(work, ignore_errors=True)  # generated output only; runs are never reused
@@ -1018,7 +1111,7 @@ def main(argv=None):
 
     started = datetime.datetime.now(datetime.timezone.utc)
     clock = time.monotonic()
-    outcomes = run_experiment(experiment, runs, base_config_path, args, work)
+    outcomes = run_experiment(experiment, runs, base_config_path, args, work, real)
     timing = {"started": started.isoformat(timespec="seconds"), "wall": time.monotonic() - clock}
     completed, failures = write_results(Path(args.results_root) / name, Path(args.experiment),
                                         experiment, outcomes, command, args, timing)

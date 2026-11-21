@@ -1,0 +1,29 @@
+# Every mode on the two real-program traces (workloads/real/README.md), with
+# workloads-v2's caches (64 lines per agent) and grant. Full YAML, read only by
+# scripts/compare_modes.py. The traces are directories under COMPARE_REAL_ROOT
+# (default runs/real); build them first with
+#   make real-trace REAL_SCALESIM=1 REAL_CONFIG=configs/workloads/workloads-small-plru-2m.yml
+#   make llama-trace LLAMA_DIR=<downloads> LLAMA_CONFIG=configs/workloads/workloads-small-plru-2m.yml
+# Each trace runs once per configuration, under its manifest's write-value seed,
+# so seeds is unused here. Each budget is the tracking_bits of line mode with
+# L = factor * 128 cached lines. The bypass tables are workloads-v2-bypass.yml's
+# (16 entries in 4 ways, 736 bits), and dual_line_shares adds dual_line25 and
+# dual_line75 as in workloads-v2-variant.yml. Budgets stop at x0.5: below it
+# dual_bypass_charged has no set, and at x0.125 neither fixed split does.
+base_config: configs/workloads/workloads-small-plru-2m.yml
+real_traces:
+  - gemm_pipeline-scalesim
+  - llama_decode-scalesim
+seeds: [1, 2, 3]
+modes: [line, region, region_sectored, dual, dual_bypass, dual_bypass_charged, dual_merge, dual_pool,
+        dual_pool_merge, software]
+dual_line_shares: [25, 75]
+owner_bypass_entries: 16
+owner_bypass_ways: 4
+read_grants: [exclusive]
+budgets:
+  x2: 2
+  x1: 1
+  x0.5: 0.5
+sufficient_threshold: 0.05
+full_check_every: 1000

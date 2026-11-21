@@ -33,8 +33,21 @@ MODE_STYLE = {
 CAUSE_COLORS = ["#332288", "#88CCEE", "#44AA99", "#117733", "#999933", "#DDCC77",
                 "#CC6677", "#882255", "#AA4499"]
 CAUSE_COLUMN = re.compile(r"^(data|permission)_miss_causes\.(\w+)_per_1k_median$")
-LABEL = "Synthetic workloads, model only; not application executions."
+SYNTHETIC_LABEL = "Synthetic workloads, model only; not application executions."
+LABEL = SYNTHETIC_LABEL  # every figure's label; main sets it from summary.csv with data_label
 PANEL_COLUMNS = 3
+
+
+def data_label(rows):
+    """The figures' label: which workloads are real-program traces (docs/metrics.md,
+    Comparison discipline). A summary.csv without the synthetic column is synthetic."""
+    real = list(dict.fromkeys(r["workload"] for r in rows if r.get("synthetic") == "False"))
+    if not real:
+        return SYNTHETIC_LABEL
+    if len(real) == len({r["workload"] for r in rows}):
+        return "Real-program traces, model only; summary.md says how each was made."
+    return (f"Synthetic workloads except the real-program traces {', '.join(real)}, model only; "
+            "summary.md labels each.")
 
 
 def read_summary(path):
@@ -133,7 +146,7 @@ def plot_misses_vs_budget(rows, workloads, grant, directory, formats):
         ax.set_ylim(bottom=0)
         ax.grid(alpha=0.3)
     mode_legend(fig, DIRECTORY_MODES + ("software",))
-    fig.text(0.5, 0.012, "Lines: median over seeds; bands: min to max over seeds; "
+    fig.text(0.5, 0.012, "Lines: median over seeds (a real trace's one run); bands: min to max; "
              "dashed: software mode (no directory, no budget).", ha="center", fontsize=8)
     finish(fig, "Coherence-caused misses vs. directory budget", directory,
            "misses-vs-budget", formats)
@@ -249,7 +262,7 @@ def plot_bypass_share(rows, workloads, grant, directory, formats):
     fig.legend(handles=[Patch(color=MODE_STYLE[m]["color"], label=m) for m in modes],
                loc="lower center", ncol=2, frameon=False, bbox_to_anchor=(0.5, 0.035))
     fig.text(0.5, 0.012, "An upper bound on the lookups a region permission buffer could skip, "
-             "not lookups saved. Bars: median over seeds; whiskers: min to max.",
+             "not lookups saved. Bars: median over seeds (a real trace's one run); whiskers: min to max.",
              ha="center", fontsize=7)
     finish(fig, f"Bypass-eligible share at the largest budget ({budget_label(largest)})",
            directory, "bypass-eligible-share", formats)
@@ -290,8 +303,10 @@ def main():
     args = parser.parse_args()
     out = args.out or args.results / "plots"
     formats = ("png", "svg") if args.svg else ("png",)
+    global LABEL
     try:
         rows, columns = read_summary(args.results / "summary.csv")
+        LABEL = data_label(rows)
         grant = choose_read_grant(rows, args.read_grant)
         workloads = list(dict.fromkeys(r["workload"] for r in rows))
         out.mkdir(parents=True, exist_ok=True)

@@ -1,0 +1,20 @@
+# real-traces.yml below its smallest budget: the same traces, base config, grant and
+# bypass tables at x0.25 and x0.125, in the modes that fit one set there. Full YAML,
+# read only by scripts/compare_modes.py. dual_bypass_charged is left out (its bypass
+# tables take 736 bits, leaving no set at x0.25 and nothing at x0.125), and so are the
+# fixed splits dual_line25 and dual_line75 (no set at x0.125). Each trace runs once per
+# configuration, under its manifest's write-value seed, so seeds is unused here.
+base_config: configs/workloads/workloads-small-plru-2m.yml
+real_traces:
+  - gemm_pipeline-scalesim
+  - llama_decode-scalesim
+seeds: [1, 2, 3]
+modes: [line, region, region_sectored, dual, dual_bypass, dual_merge, dual_pool, dual_pool_merge]
+owner_bypass_entries: 16
+owner_bypass_ways: 4
+read_grants: [exclusive]
+budgets:
+  x0.25: 0.25
+  x0.125: 0.125
+sufficient_threshold: 0.05
+full_check_every: 1000
