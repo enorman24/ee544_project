@@ -1,0 +1,15 @@
+# One CPU and one CXL.cache accelerator sharing host memory.
+base_config: configs/workloads/workloads-small.yml
+workloads:
+  - handoff-tiny
+  - bulk_shared-tiny
+  - handoff-small
+  - bulk_shared-small
+seeds: [1, 2, 3]
+modes: [line, dual]
+read_grants: [shared]
+budgets:
+  full: 2
+  half: 1
+full_check_every: 1000
+cxl_traffic: true

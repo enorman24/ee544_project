@@ -56,6 +56,25 @@ void add_v4_counters(Members& counters, const V4Counters& c) {
     counters.emplace_back("traffic_by_link", object(links, "    "));
 }
 
+std::string cxl_traffic(const CxlTraffic& traffic) {
+    Members opcodes;
+    for (const auto opcode : {Opcode::GetS, Opcode::GetM, Opcode::PutS, Opcode::PutM,
+                              Opcode::GrantS, Opcode::GrantM, Opcode::ReleaseAck,
+                              Opcode::ProbeS, Opcode::ProbeI, Opcode::ProbeData,
+                              Opcode::ProbeDone}) {
+        const auto op = static_cast<std::size_t>(opcode);
+        Members causes;
+        for (std::size_t cause = 0; cause < traffic_cause_count; ++cause)
+            causes.emplace_back(traffic_cause_names[cause],
+                                std::to_string(traffic.events_by_opcode[op][cause]));
+        opcodes.emplace_back(opcode_names[op], object(causes, "      "));
+    }
+    return object({
+        {"events_by_opcode", object(opcodes, "    ")},
+        {"host_to_device_payload_bytes", std::to_string(traffic.host_to_device_payload_bytes)},
+        {"device_to_host_payload_bytes", std::to_string(traffic.device_to_host_payload_bytes)}}, "  ");
+}
+
 } // namespace
 
 void write_result_json(std::ostream& out, const Config& config, const ReplayResult& result,
@@ -97,6 +116,8 @@ void write_result_json(std::ostream& out, const Config& config, const ReplayResu
                      {"completed_records", std::to_string(result.completed_records)},
                      {"configuration", configuration},
                      {"counters", object(counters, "  ")}};
+    if (result.cxl_traffic)
+        fields.emplace_back("cxl_traffic", cxl_traffic(*result.cxl_traffic));
     if (rtl)
         fields.emplace_back("rtl", object({
             {"fairness_bound_cycles", std::to_string(rtl->fairness_bound_cycles)},

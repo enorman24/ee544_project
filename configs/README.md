@@ -141,7 +141,9 @@ it expands each into flat run configurations under `runs/compare/<name>/configs/
 so these files are not run configurations. Keys: `base_config` (geometry and the
 capacity values that inactive tables keep), `workloads` (preset names), `seeds`,
 `modes`, `read_grants`, `budgets`, and `full_check_every` (how often the model runs
-its full check; saved in each result). A budget is the `tracking_bits` of line mode
+its full check; saved in each result). The optional boolean `cxl_traffic`
+enables [modeled CXL.cache metrics](../docs/metrics.md#modeled-cxlcache-traffic).
+A budget is the `tracking_bits` of line mode
 with L = factor * `cpu_cache_lines`. Region mode gets the largest E within
 that budget; dual mode gets the largest L and the largest E that each fit in half of
 it. The experiments' base configs are fully associative (each ways field equals its
@@ -158,6 +160,9 @@ every run.
 - [mode-compare-tiny.yml](experiments/mode-compare-tiny.yml): the seven tiny
   presets on [default.yml](default.yml), one seed: 84 runs, for a quick end-to-end
   check.
+- [cxl-cache.yml](experiments/cxl-cache.yml) compares line and dual modes on
+  the tiny and small handoff and bulk-sharing workloads at both directory
+  budgets. Run `make compare COMPARE_EXPERIMENT=configs/experiments/cxl-cache.yml`.
 - [latency-coefficients.yml](experiments/latency-coefficients.yml): the coefficient sets
   `make latency-estimate` applies to saved results (`LATENCY_COEFFICIENTS=`).
 

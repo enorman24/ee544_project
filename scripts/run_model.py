@@ -56,6 +56,8 @@ OPCODES = [
 LINKS = ["cache_to_directory", "directory_to_cache", "cache_to_cache", "directory_to_memory",
          "memory_to_directory"]
 TRAFFIC_COUNTS = ["messages", "control_bytes", "payload_bytes", "logical_bytes"]
+CXL_OPCODES = ["GetS", "GetM", "PutS", "PutM", "GrantS", "GrantM", "ReleaseAck", "ProbeS",
+               "ProbeI", "ProbeData", "ProbeDone"]
 RESULT_FIELDS = {
     "schema_version": 1, "status": "success", "backend": "model",
     "measurement_scope": "diagnostics_v4",
@@ -117,9 +119,11 @@ def check_traffic(counters):
                              "control, payload and logical bytes")
 
 
-def check_result(result):
+def check_result(result, cxl_traffic=False):
     """Check that the JSON fields match the C++ result format."""
     expected_keys = set(RESULT_FIELDS) | {"mode", "completed_records", "configuration", "counters"}
+    if cxl_traffic:
+        expected_keys.add("cxl_traffic")
     if not isinstance(result, dict) or set(result) != expected_keys:
         raise RunFailure("result", "unexpected result fields")
     for key, value in RESULT_FIELDS.items():
@@ -152,6 +156,19 @@ def check_result(result):
                 raise RunFailure("result", f"counters.{key}: expected integer counts by cause")
         elif not count(value):
             raise RunFailure("result", f"counters.{key}: expected a nonnegative integer")
+    if cxl_traffic:
+        report = result["cxl_traffic"]
+        byte_fields = {"host_to_device_payload_bytes", "device_to_host_payload_bytes"}
+        if not isinstance(report, dict) or set(report) != byte_fields | {"events_by_opcode"}:
+            raise RunFailure("result", "cxl_traffic: unexpected fields")
+        if not all(count(report[key]) for key in byte_fields):
+            raise RunFailure("result", "cxl_traffic: expected nonnegative payload byte counts")
+        events = report["events_by_opcode"]
+        if not isinstance(events, dict) or set(events) != set(CXL_OPCODES):
+            raise RunFailure("result", "cxl_traffic.events_by_opcode: unexpected fields")
+        for op, causes in events.items():
+            if not isinstance(causes, dict) or set(causes) != set(CAUSES) or not all(map(count, causes.values())):
+                raise RunFailure("result", f"cxl_traffic.events_by_opcode.{op}: expected counts by cause")
 
 
 def capture(run_dir, name, source):
@@ -192,6 +209,8 @@ def execute(run_dir, args, provenance):
     runner.chmod(0o700)
     argv = [str(runner), "--config", str(run_dir / "config.yml"), "--trace", str(run_dir / "input.trace"),
             "--full-check-every", str(args.full_check_every)]
+    if args.cxl_traffic:
+        argv.append("--cxl-traffic")
     provenance["invocation"]["runner_argv"] = argv
     try:
         process = subprocess.run(argv, capture_output=True, cwd=run_dir)
@@ -206,7 +225,7 @@ def execute(run_dir, args, provenance):
         result = json.loads(process.stdout.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise RunFailure("result", f"runner output is not JSON: {error}") from error
-    check_result(result)
+    check_result(result, args.cxl_traffic)
     provenance["config_seed"] = result["configuration"]["seed"]
     if generator is not None:
         # The handoff rules were checked at the generator's line size, so the
@@ -286,6 +305,8 @@ def main(argv=None):
     parser.add_argument("--trace", required=True)
     parser.add_argument("--output-root", required=True)
     parser.add_argument("--trace-manifest", help="generator manifest.json for --trace")
+    parser.add_argument("--cxl-traffic", action="store_true",
+                        help="report modeled CXL.cache link traffic")
     parser.add_argument("--full-check-every", type=int, default=1, metavar="N",
                         help="full scoreboard check every N records (default 1: every record)")
     args = parser.parse_args(argv)

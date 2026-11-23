@@ -79,6 +79,13 @@ HEADLINE = (
     ("dirty writebacks", "dirty_writeback_lines.total"), ("mem reads", "memory_line_reads"),
     ("mem writes", "memory_line_writes"), ("dir. evictions", "directory_evictions.total"),
 )
+CXL_HEADLINE = (
+    ("remote requests", "cxl_traffic.requests"),
+    ("remote snoops", "cxl_traffic.snoops"),
+    ("replacement snoops", "cxl_traffic.replacement_snoops"),
+    ("host → device bytes", "cxl_traffic.host_to_device_payload_bytes"),
+    ("device → host bytes", "cxl_traffic.device_to_host_payload_bytes"),
+)
 TRACE_STAT_HEADLINE = (
     "lines_touched", "lines_touched_by_both", "regions_touched", "regions_touched_by_both",
     "regions_touched_by_both_without_shared_line", "mean_lines_per_region", "max_lines_per_region",
@@ -211,8 +218,10 @@ def read_flat_config(path):
 
 def load_experiment(path):
     experiment = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
-    if not isinstance(experiment, dict) or set(experiment) != EXPERIMENT_KEYS:
-        raise ValueError(f"{path}: keys must be exactly {sorted(EXPERIMENT_KEYS)}")
+    if not isinstance(experiment, dict) or set(experiment) - {"cxl_traffic"} != EXPERIMENT_KEYS:
+        raise ValueError(f"{path}: expected {sorted(EXPERIMENT_KEYS)} and optional cxl_traffic")
+    if type(experiment.get("cxl_traffic", False)) is not bool:
+        raise ValueError(f"{path}: cxl_traffic must be a boolean")
 
     def integers(key):
         values = experiment[key]
@@ -227,6 +236,8 @@ def load_experiment(path):
 
     integers("seeds")
     choices("modes", MODES)
+    if experiment.get("cxl_traffic") and "region" in experiment["modes"]:
+        raise ValueError(f"{path}: cxl_traffic supports line and dual modes")
     choices("read_grants", READ_GRANTS)
     workloads = experiment["workloads"]
     if not isinstance(workloads, list) or not workloads or not all(
@@ -283,16 +294,17 @@ def generate_trace(workload, seed, base_config_path, work):
             "manifest": json.loads((trace_dir / "manifest.json").read_text(encoding="utf-8"))}
 
 
-def run_one(run, trace, args, full_check_every, work):
+def run_one(run, trace, args, full_check_every, work, cxl_traffic=False):
     config_path = work / "configs" / f"{run['run_id']}.yml"
     config_path.write_text(flat_config_text(run), encoding="utf-8")
     output_root = work / "model" / run["run_id"]
-    process = subprocess.run(
-        [sys.executable, str(RUN_MODEL), "--binary", args.binary, "--build-info", args.build_info,
-         "--config", str(config_path), "--trace", str(trace["trace"]),
-         "--trace-manifest", str(trace["manifest_path"]), "--output-root", str(output_root),
-         "--full-check-every", str(full_check_every)],
-        capture_output=True, text=True)
+    command = [sys.executable, str(RUN_MODEL), "--binary", args.binary, "--build-info", args.build_info,
+               "--config", str(config_path), "--trace", str(trace["trace"]),
+               "--trace-manifest", str(trace["manifest_path"]), "--output-root", str(output_root),
+               "--full-check-every", str(full_check_every)]
+    if cxl_traffic:
+        command.append("--cxl-traffic")
+    process = subprocess.run(command, capture_output=True, text=True)
     outcome = {"run": run, "trace": trace}
     results = sorted(output_root.glob("*/result.json"))
     if process.returncode == 0 and len(results) == 1:
@@ -317,7 +329,8 @@ def run_experiment(experiment, base, base_config_path, args, work):
         print(f"generated {len(traces)} traces; running {len(runs)} configurations "
               f"with {args.jobs} jobs", flush=True)
         futures = [pool.submit(run_one, run, traces[(run["workload"], run["seed"])], args,
-                               experiment["full_check_every"], work) for run in runs]
+                               experiment["full_check_every"], work,
+                               experiment.get("cxl_traffic", False)) for run in runs]
         outcomes = []
         for done, future in enumerate(futures, 1):  # in run order, so tables are stable
             outcomes.append(future.result())
@@ -361,6 +374,17 @@ def raw_row(outcome):
         "trace_sha256": manifest["trace"]["sha256"],
     }
     row.update(flatten_counters(result["counters"]))
+    if "cxl_traffic" in result:
+        traffic = result["cxl_traffic"]
+        row.update(flatten_counters(traffic, "cxl_traffic."))
+        events = traffic["events_by_opcode"]
+        row["cxl_traffic.requests"] = sum(events[op][cause]
+                                          for op in ("GetS", "GetM") for cause in CAUSES)
+        row["cxl_traffic.snoops"] = sum(events[op][cause]
+                                       for op in ("ProbeS", "ProbeI") for cause in CAUSES)
+        row["cxl_traffic.replacement_snoops"] = sum(
+            events[op][cause] for op in ("ProbeS", "ProbeI")
+            for cause in ("directory_replacement", "split_replacement"))
     for name, value in manifest["trace_statistics"].items():
         if isinstance(value, list):
             row.update({f"trace_{name}_agent{i}": v for i, v in enumerate(value)})
@@ -368,6 +392,10 @@ def raw_row(outcome):
             row[f"trace_{name}"] = value
     row["result_path"] = display_path(outcome["result_path"])
     return row
+
+
+def per_1k_metrics(row):
+    return PER_1K + tuple(metric for _, metric in CXL_HEADLINE if metric in row)
 
 
 def derived(row):
@@ -379,7 +407,7 @@ def derived(row):
         "directory_evictions.total": row["line_directory_evictions"] + row["region_directory_evictions"],
     }
     numbers = {}
-    for name in PER_1K:
+    for name in per_1k_metrics(row):
         count = totals[name] if name in totals else row[name]
         numbers[f"{name}_per_1k"] = 1000 * count / operations if operations else None
     numbers["peak_line_over_capacity"] = (
@@ -407,15 +435,16 @@ def summarize(rows):
         numbers = [derived(row) for row in members]
         entry = {"workload": key[0], "mode": key[1], "read_grant": key[2], "budget": key[3],
                  "seeds": len(members), "tracking_bits": members[0]["tracking_bits"]}
-        for name in PEAKS + tuple(f"{n}_per_1k" for n in PER_1K):
+        for name in PEAKS + tuple(f"{n}_per_1k" for n in per_1k_metrics(members[0])):
             for stat, value in spread([n[name] for n in numbers]).items():
                 entry[f"{name}_{stat}"] = value
         summary[key] = entry
     for (workload, mode, grant, budget), entry in summary.items():
+        metrics = per_1k_metrics(groups[(workload, mode, grant, budget)][0])
         line = summary.get((workload, "line", grant, budget))
         entry["tracking_bits_ratio_to_line"] = ratio(entry["tracking_bits"],
                                                      line["tracking_bits"] if line else None)
-        for name in PER_1K:
+        for name in metrics:
             column = f"{name}_per_1k"
             entry[f"{column}_ratio_to_line"] = ratio(
                 entry[f"{column}_median"], line[f"{column}_median"] if line else None)
@@ -455,7 +484,11 @@ def summary_markdown(experiment_name, command, rows, summary, failures):
         "Min, max, and ratios to line mode are in summary.csv.", "",
         f"Command: `{command}`", "",
     ]
-    heads = ["grant", "budget", "mode", "L / E", "tracking bits"] + [h for h, _ in HEADLINE]
+    headline = HEADLINE
+    if rows and "cxl_traffic.requests" in rows[0]:
+        headline += CXL_HEADLINE
+        text += ["CXL.cache columns count modeled coherence events and payload bytes.", ""]
+    heads = ["grant", "budget", "mode", "L / E", "tracking bits"] + [h for h, _ in headline]
     raw_by_key = {(r["workload"], r["mode"], r["read_grant"], r["budget"]): r for r in rows}
     for workload in dict.fromkeys(e["workload"] for e in summary):
         stats = {}
@@ -473,7 +506,7 @@ def summary_markdown(experiment_name, command, rows, summary, failures):
             sample = raw_by_key[(workload, entry["mode"], entry["read_grant"], entry["budget"])]
             cells = [entry["read_grant"], entry["budget"], entry["mode"],
                      f"{sample['L'] or '-'} / {sample['E'] or '-'}", entry["tracking_bits"]]
-            cells += [fmt(entry[f"{metric}_per_1k_median"]) for _, metric in HEADLINE]
+            cells += [fmt(entry[f"{metric}_per_1k_median"]) for _, metric in headline]
             text.append("| " + " | ".join(str(c) for c in cells) + " |")
         text.append("")
     if failures:

@@ -230,6 +230,27 @@ reused. Replacement and software invalidations are excluded and reported under
 their own causes. A region probe with no non-target cached lines has zero false
 invalidations. Preserve the trigger's address and reason to classify each event.
 
+## Modeled CXL.cache traffic
+
+Pass `--cxl-traffic` to the standalone model runner or `scripts/run_model.py`.
+The report models one CPU and one Type 1 accelerator sharing host DRAM.
+It supports line and dual modes with 64-byte lines, memory-mediated dirty
+transfers, data-bearing grants, and clean eviction notifications.
+
+The optional top-level `cxl_traffic` object records logical
+`events_by_opcode` by cause and data payload bytes in each direction.
+A cache-directory event crosses the link when its cache participant is
+the accelerator. For example, a CPU read can trigger a remote snoop if
+the accelerator holds the line. Host-local snoops, host DRAM operations,
+and internal commit messages contribute zero link traffic. The report
+counts the project's logical coherence events and data bytes. CXL framing,
+wire overhead, and timing are outside this measurement.
+
+The comparison reports demand requests (`GetS`, `GetM`), snoops
+(`ProbeS`, `ProbeI`), the subset of snoops due to directory or split
+replacement, and payload bytes in both directions per 1,000 reads and
+writes. The raw CSV includes counts by opcode and cause.
+
 ## Split and capacity work
 
 | Counter | Definition |
