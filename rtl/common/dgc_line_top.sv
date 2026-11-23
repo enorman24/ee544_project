@@ -6,7 +6,8 @@
 // Memory is outside, behind mem_req/mem_resp, and each cache takes trace
 // operations on op_req and answers on op_done. Each cache has its role's size
 // (cache_lines_of). In dual mode the cache is the line-mode cache: every probe
-// and grant is LINE scope.
+// and grant is LINE scope. With sectored region entries every grant and demand
+// probe is LINE scope too; only a replacement probe covers the region.
 module dgc_line_top
   import dgc_pkg::*;
 (

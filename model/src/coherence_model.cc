@@ -63,7 +63,6 @@ CoherenceModel::CoherenceModel(const Config& config) : config_(config) {
 }
 
 void CoherenceModel::reset() {
-    failed_ = true;
     try {
         ModelSnapshot fresh;
         // Software mode has no directory. The dual pool's slots back both entry types.
@@ -108,16 +107,12 @@ void CoherenceModel::reset() {
             }
         }
         state_ = std::move(fresh);
-        failed_ = false;
     } catch (const std::exception& e) {
         throw ModelError(std::string("cold reset failed: ") + e.what());
     }
 }
 
-const ModelSnapshot& CoherenceModel::snapshot() const {
-    if (failed_) throw ModelError("run aborted; cold reset required before snapshot");
-    return state_;
-}
+const ModelSnapshot& CoherenceModel::snapshot() const { return state_; }
 
 std::size_t plru_victim(const std::vector<bool>& tree, std::size_t set, std::size_t ways) {
     const auto first = set * (ways - 1);
@@ -879,7 +874,6 @@ void CoherenceModel::software_handoff(const TraceRecord& r, StepResult& result) 
 }
 
 StepResult CoherenceModel::apply(const TraceRecord& r, bool validate_state) {
-    if (failed_) throw ModelError(context(r) + "run aborted; cold reset required");
     try {
         validate_record(r, config_);
         if (r.seq != state_.next_seq) throw InputError("seq: expected " + std::to_string(state_.next_seq));
@@ -928,7 +922,6 @@ StepResult CoherenceModel::apply(const TraceRecord& r, bool validate_state) {
         if (validate_state) validate_snapshot(config_, state_);
         return result;
     } catch (const std::exception& e) {
-        failed_ = true;
         std::string transaction;
         for (auto it = result.events.rbegin(); it != result.events.rend(); ++it)
             if (it->transaction) {

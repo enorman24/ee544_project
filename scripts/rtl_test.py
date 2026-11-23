@@ -26,6 +26,11 @@ Cases:
   line-exclusive.yml, region-exclusive.yml and dual-exclusive.yml, with the
   hand values below, then every other directed trace and tiny preset (except
   random) on the three exclusive configs at one seed;
+- the miss-cause test traces exclusive-coherence (on the three exclusive
+  configs and default.yml, region-default.yml and dual-default.yml),
+  region-coherence (region-exclusive.yml, region-default.yml) and
+  dual-line-sharer (dual-exclusive.yml, dual-default.yml), with seeds 1-3 and
+  the hand values below for the shared counters;
 - more agents (decision 0007 row 3), in cases named agents4/, agents3/ and
   agents16/: every directed trace and config pair above on its 4-agent twin
   (the same config with only agent_count changed, generated under
@@ -79,7 +84,32 @@ Cases:
   forward/permission twins, at one seed; the random preset, generated at 16 and
   5 agents from line-sets-a4.yml's forward/permission twin, on such twins of
   the three *-sets-a4.yml configs at 16 agents and of dual-sets-a4.yml at 5, at
-  one seed; and pkg_check on default.yml's twin. 955 cases in all.
+  one seed; and pkg_check on default.yml's twin;
+- sectored region entries (decision 0010), in cases named sectored/, on
+  sectored twins (only region_entry changed to sectored, generated as
+  <config>-sectored.yml), checked against the model alone: the eight sectored
+  test traces that need no silent eviction on their ten configs, seeds 1-3;
+  every region-mode directed pair above and region-sets-conflict on its two
+  configs, at one seed; random on the twins of region-evict.yml,
+  region-one-slot.yml, region-evict-exclusive.yml, region-r1-evict.yml and the
+  options twin of region-evict.yml's, and the 4-agent random preset on the
+  twins of region-evict-a4.yml and region-sets-a4-evict.yml, seeds 1-3; the
+  sparse and coherence-sized tiny presets on region-default.yml's twin, at one
+  seed; and pkg_check on that twin;
+- dual mode's shared pool (decision 0009), in cases named pool/, on pool twins
+  (only dual_pool_entries and dual_pool_ways changed, and replacement for
+  -plru, generated as <config>-pool<P>w<W>[-plru].yml): the nine hand-counted
+  pool test traces on their pools of dual-default.yml, with the hand values
+  below, seeds 1-3; then, checked against the model alone, random on one-set
+  4-way pools under both policies, 2-way pools of 4 and 3 sets, an 8-way pool
+  of 2 sets, and 2-way pools on the options twins of dual-small-l.yml and
+  dual-sets-plru.yml, and the 4-agent random preset on pools of
+  dual-sets-a4.yml, dual-sets-a4-evict.yml and dual-deep-a4.yml, seeds 1-3 (one
+  seed for the 8-way and 16-way pools), and the 5-agent one on dual-sets-a4's
+  forward/permission twin; every dual directed pair above replayed on a one-set
+  4-way pool of its own config, and four coherence-sized tiny presets on
+  dual-default.yml's, at one seed; and pkg_check on a 2-way pool. 1156 cases in
+  all.
 
 Every result is diagnostics_v4. Hand values are checked by counter name: the 28
 diagnostics_v3 counters of each tuple below, and for four directed traces and
@@ -260,6 +290,33 @@ EXCLUSIVE_TEST_TRACES = {
         (4, 0, 0, 1, 0, 3, 0, 3, 0, 3, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0),
     ("exclusive-dual-split-v1", "configs/dual/dual-exclusive.yml"):
         (2, 2, 0, 1, 1, 2, 0, 2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0),
+}
+# Hand-calculated counters (workloads/tests/README.md, Miss causes with an
+# exclusive read grant), as in the model's replay test, same 28-value row
+# format as DUAL_TEST_TRACES. The RTL has no miss-cause counters, so only these
+# shared counters are compared; the silent runs stay model only, and the
+# sectored-entry runs of the model's test are left to the sectored cases below.
+MISS_CAUSE_TEST_TRACES = {
+    ("miss-causes-exclusive-coherence-v1", "configs/line/line-exclusive.yml"):
+        (3, 1, 0, 0, 0, 3, 1, 4, 0, 4, 1, 2, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0),
+    ("miss-causes-exclusive-coherence-v1", "configs/default.yml"):
+        (3, 1, 0, 0, 0, 3, 1, 4, 0, 4, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0),
+    ("miss-causes-exclusive-coherence-v1", "configs/region/region-exclusive.yml"):
+        (3, 1, 0, 0, 0, 3, 1, 4, 0, 4, 1, 2, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0),
+    ("miss-causes-exclusive-coherence-v1", "configs/region/region-default.yml"):
+        (3, 1, 0, 0, 0, 3, 1, 4, 0, 4, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0),
+    ("miss-causes-exclusive-coherence-v1", "configs/dual/dual-exclusive.yml"):
+        (3, 1, 0, 0, 0, 3, 1, 4, 0, 4, 1, 2, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1),
+    ("miss-causes-exclusive-coherence-v1", "configs/dual/dual-default.yml"):
+        (3, 1, 0, 0, 0, 3, 1, 4, 0, 4, 1, 2, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1),
+    ("miss-causes-region-coherence-v1", "configs/region/region-exclusive.yml"):
+        (5, 2, 0, 0, 0, 5, 2, 7, 0, 7, 2, 6, 2, 0, 0, 0, 2, 0, 0, 0, 1, 4, 0, 0, 0, 1, 0, 0),
+    ("miss-causes-region-coherence-v1", "configs/region/region-default.yml"):
+        (5, 2, 0, 0, 0, 5, 2, 7, 0, 7, 2, 4, 2, 0, 0, 0, 2, 0, 0, 0, 1, 2, 0, 0, 0, 1, 0, 0),
+    ("miss-causes-dual-line-sharer-v1", "configs/dual/dual-exclusive.yml"):
+        (1, 3, 0, 0, 0, 3, 1, 4, 0, 4, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0),
+    ("miss-causes-dual-line-sharer-v1", "configs/dual/dual-default.yml"):
+        (1, 3, 0, 0, 0, 3, 1, 4, 0, 4, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0),
 }
 # Every existing directed trace (hand counts exist only for the shared grant) and
 # tiny preset (except random) replays on the three exclusive configs, checked
@@ -678,6 +735,90 @@ FORWARD_AGENT_RECORDS = """\
 5 {s} WRITE 0x1000 4 0x44444444 -
 6 {t} READ 0x1000 8 0x3333333344444444 -
 """
+# Sectored region entries (docs/protocol.md, Sectored region entries), on
+# sectored twins: the config with only region_entry: sectored, generated as
+# build/rtl-test/configs/<config>-sectored.yml. All are checked against the
+# model alone; the model's replay test holds the hand values. The two
+# sectored-silent traces need clean_eviction: silent, which the RTL lacks.
+SECTORED_EDITS = (("region_entry: coarse", "region_entry: sectored"),)
+SECTORED_TEST_TRACES = (
+    ("sectored-unused-line-v1", "configs/region/region-default.yml"),
+    ("sectored-read-dirty-neighbor-v1", "configs/region/region-default.yml"),
+    ("sectored-no-promotion-v1", "configs/region/region-default.yml"),
+    ("sectored-no-promotion-v1", "configs/region/region-permission.yml"),
+    ("sectored-unused-line-grant-v1", "configs/region/region-default.yml"),
+    ("sectored-unused-line-grant-v1", "configs/region/region-exclusive.yml"),
+    ("sectored-releases-v1", "configs/region/region-evict.yml"),
+    ("sectored-entry-replacement-v1", "configs/region/region-one-entry.yml"),
+    ("sectored-forward-v1", "configs/region/region-forward.yml"),
+    ("sectored-three-sharers-v1", "configs/region/region-a4.yml"),
+)
+# Then every region-mode directed pair replayed sectored, at one seed (0010 test
+# 10), and random stress where entries are replaced: the 2-agent preset on the
+# small tables, with the exclusive grant, on the options twin of region-evict.yml
+# and with one-line regions; the 4-agent preset on a one-set table and on 4-way
+# tree_plru sets.
+SECTORED_REPLAY_PAIRS = REGION_TEST_TRACES + (
+    ("region-sets-conflict-v1", "configs/region/region-sets-rr.yml"),
+    ("region-sets-conflict-v1", "configs/region/region-sets-plru.yml"))
+SECTORED_RANDOM_CONFIGS = ("configs/region/region-evict.yml", "configs/region/region-one-slot.yml",
+                           "configs/region/region-evict-exclusive.yml", "configs/region/region-r1-evict.yml")
+SECTORED_A4_RANDOM_CONFIGS = ("configs/region/region-evict-a4.yml", "configs/region/region-sets-a4-evict.yml")
+# The patterns sized so coherence causes the misses, and the sparse ones.
+SECTORED_PRESETS = ("sparse_gather-tiny", "flag_queue-tiny", "read_shared-tiny", "partitioned_reuse-tiny",
+                    "llm_serve_paged-tiny", "agentic_colocate-tiny", "taskq_steal-tiny", "embed_zipf-tiny")
+# Dual mode's shared pool (decision 0009), in cases named pool/, on pool twins:
+# a dual config with only dual_pool_entries and dual_pool_ways changed (and
+# replacement, for -plru), generated as <config>-pool<P>w<W>[-plru].yml. First
+# the hand-counted pool traces on their replay-test pools of dual-default.yml,
+# keyed (trace, P, W, tree_plru), with hand values copied from the model's
+# replay test (workloads/tests/README.md, Dual variant) in DUAL_TEST_TRACES'
+# row format.
+POOL_TEST_TRACES = {
+    ("dual-variant-pool-regions-v1", 8, 8, False):
+        (9, 0, 0, 1, 0, 8, 0, 8, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0),
+    ("dual-variant-pool-lines-v1", 8, 8, False):
+        (6, 6, 0, 0, 0, 12, 0, 12, 0, 12, 6, 6, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 6, 3, 6, 6),
+    ("dual-variant-pool-skip-v1", 4, 4, False):
+        (8, 0, 0, 0, 0, 8, 0, 8, 0, 8, 0, 1, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 1, 1, 2, 3, 3, 1),
+    ("dual-variant-pool-skip-v1", 4, 4, True):
+        (8, 0, 0, 0, 0, 8, 0, 8, 0, 8, 0, 1, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 1, 1, 2, 3, 2, 1),
+    ("dual-variant-pool-cross-type-v1", 4, 4, False):
+        (8, 2, 0, 0, 0, 10, 0, 10, 0, 10, 2, 1, 0, 0, 5, 1, 0, 0, 2, 0, 0, 0, 1, 3, 1, 4, 2, 1),
+    ("dual-variant-pool-own-region-requester-v1", 4, 4, False):
+        (8, 2, 0, 0, 0, 10, 0, 10, 0, 10, 2, 1, 0, 0, 3, 2, 0, 0, 0, 2, 0, 0, 1, 2, 1, 4, 2, 1),
+    ("dual-variant-pool-own-region-dirty-v1", 4, 4, False):
+        (8, 2, 0, 0, 0, 9, 1, 10, 0, 10, 2, 2, 1, 0, 2, 1, 0, 0, 1, 1, 0, 0, 1, 2, 1, 4, 2, 2),
+    ("dual-variant-pool-sets-v1", 8, 2, False):
+        (7, 5, 0, 0, 0, 11, 1, 12, 0, 12, 5, 5, 1, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 4, 1, 4, 4),
+    ("dual-variant-pool-sets-plru-v1", 8, 2, True):
+        (3, 4, 0, 1, 0, 5, 1, 6, 0, 6, 3, 1, 1, 0, 2, 0, 1, 0, 2, 0, 0, 0, 0, 1, 1, 1, 1, 1),
+}
+# Then, checked against the model alone, random stress where entries of either
+# type evict each other, as (config, P, W, tree_plru, seeds): the 2-agent preset
+# on one-set 4-way pools under both policies, 2-way pools of 4 and 3 sets, an
+# 8-way pool of 2 sets, and 2-way pools on the options twins of dual-small-l.yml
+# (round_robin) and dual-sets-plru.yml (every option); the 4-agent preset on
+# tree_plru pools of 4 and 2 sets of 4 ways and one 16-way set; and the 5-agent
+# preset on dual-sets-a4.yml's forward/permission twin.
+POOL_RANDOM_RUNS = (
+    ("configs/dual/dual-default.yml", 4, 4, False, SEEDS),
+    ("configs/dual/dual-default.yml", 4, 4, True, SEEDS),
+    ("configs/dual/dual-default.yml", 8, 2, False, SEEDS),
+    ("configs/dual/dual-default.yml", 8, 2, True, SEEDS),
+    ("configs/dual/dual-default.yml", 6, 2, False, SEEDS),
+    ("configs/dual/dual-default.yml", 16, 8, False, TWIN_SEEDS),
+)
+POOL_OPTION_RANDOM_CONFIGS = ("configs/dual/dual-small-l.yml", "configs/dual/dual-sets-plru.yml")
+POOL_A4_RANDOM_RUNS = (
+    ("configs/dual/dual-sets-a4.yml", 16, 4, SEEDS),
+    ("configs/dual/dual-sets-a4-evict.yml", 8, 4, SEEDS),
+    ("configs/dual/dual-deep-a4.yml", 16, 16, TWIN_SEEDS),
+)
+# Every dual directed pair above, and the dual forwarding and Upgrade traces,
+# replayed on a one-set 4-way pool twin of its own config, at one seed; and the
+# coherence-sized tiny presets on dual-default.yml's.
+POOL_PRESETS = ("bulk_shared-tiny", "flag_queue-tiny", "read_shared-tiny", "partitioned_reuse-tiny")
 DUAL_PRESET_CONFIGS = ("configs/dual/dual-default.yml", "configs/dual/dual-small-l.yml", "configs/dual/dual-small-e.yml")
 PRESET_RUNS = {
     "handoff-tiny": PRESET_CONFIGS + DUAL_PRESET_CONFIGS,
@@ -697,7 +838,7 @@ PRESET_RUNS = {
     "embed_zipf-tiny": SPARSE_CONFIGS,
 }
 
-# Tiers. full is every case above. core (about 80 cases) is for checking a change
+# Tiers. full is every case above. core (about 110 cases) is for checking a change
 # quickly; passing it is not passing full, whose other seeds and synthetic
 # presets find timing and capacity bugs that core can miss. core keeps:
 # - every flow and package check (smoke, dpi_check, pkg_check on each config
@@ -737,6 +878,16 @@ CORE_EXTRA = (
     "options/agents16/forward-agents-a16/dual-default-forward-permission-a16/seed1",
     "options/agents16/preset/random-tiny/line-sets-a4-forward-permission-a16/seed1",
     "options/agents5/preset/random-tiny/dual-sets-a4-forward-permission-a5/seed1",
+    # Sectored entries: forwarding beside the requester's other lines of the
+    # region, and random stress with region replacements at 2 agents with every
+    # option and at 4 agents on tree_plru sets.
+    "sectored/directed/sectored-forward-v1/region-forward-sectored/seed1",
+    "sectored/preset/random-tiny/region-evict-sectored-options/seed1",
+    "sectored/preset/random-tiny/region-sets-a4-evict-sectored/seed1",
+    # The shared pool: random stress with victims of both types in one set, at
+    # 2 agents with every option, and at 4 agents on tree_plru sets.
+    "pool/preset/random-tiny/dual-small-l-options-pool4w2/seed1",
+    "pool/preset/random-tiny/dual-sets-a4-pool16w4/seed1",
 )
 # smoke: one hand-counted case per mode and the flow checks, a minute or so.
 SMOKE_CASES = ("smoke", "pkg_check/default", "dpi_check", "directed/producer-consumer-v1/seed1",
@@ -911,6 +1062,98 @@ def option_cases(preset_dirs: dict[str, Path], a4_dirs: dict[str, Path],
     return result
 
 
+def sectored_cases(preset_dirs: dict[str, Path], a4_dirs: dict[str, Path]) -> list[Case]:
+    """The sectored region cases, after the option ones."""
+    result = []
+
+    def sectored(config):
+        return options_twin(config, SECTORED_EDITS, "sectored")
+
+    def directed(trace, config, seed):
+        result.append(Case(f"sectored/directed/{trace}/{Path(config).stem}/seed{seed}", "line_trace",
+                           "directed", seed, config, f"workloads/tests/{trace}.trace"))
+
+    def preset(name, directory, config, seed):
+        result.append(Case(f"sectored/preset/{name}/{Path(config).stem}/seed{seed}", "line_trace",
+                           "synthetic", seed, config, str(directory / "trace"),
+                           str(directory / "manifest.json")))
+
+    for trace, config in SECTORED_TEST_TRACES:
+        for seed in SEEDS:
+            directed(trace, sectored(config), seed)
+    for trace, config in SECTORED_REPLAY_PAIRS:
+        for seed in TWIN_SEEDS:
+            directed(trace, sectored(config), seed)
+    for config in SECTORED_RANDOM_CONFIGS:
+        for seed in SEEDS:
+            preset("random-tiny", preset_dirs["random-tiny"], sectored(config), seed)
+    options = options_twin(sectored("configs/region/region-evict.yml"), suffix="options")
+    for seed in SEEDS:
+        preset("random-tiny", preset_dirs["random-tiny"], options, seed)
+    for config in SECTORED_A4_RANDOM_CONFIGS:
+        for seed in SEEDS:
+            preset("random-tiny", a4_dirs["random-tiny"], sectored(config), seed)
+    for name in SECTORED_PRESETS:
+        for seed in TWIN_SEEDS:
+            preset(name, preset_dirs[name], sectored("configs/region/region-default.yml"), seed)
+    config = sectored("configs/region/region-default.yml")
+    result.append(Case(f"sectored/pkg_check/{Path(config).stem}", "pkg_check", "flow", config=config))
+    return result
+
+
+def pool_twin(config: str, entries: int, ways: int, plru: bool = False) -> str:
+    """config with the shared pool on (and tree_plru if plru), as <stem>-pool<P>w<W>[-plru].yml."""
+    edits = (("dual_pool_entries: 0", f"dual_pool_entries: {entries}"),
+             ("dual_pool_ways: 1", f"dual_pool_ways: {ways}"))
+    if plru:
+        edits += (("replacement: round_robin", "replacement: tree_plru"),)
+    return options_twin(config, edits, f"pool{entries}w{ways}" + ("-plru" if plru else ""))
+
+
+def pool_cases(preset_dirs: dict[str, Path], a4_dirs: dict[str, Path],
+               wide_dirs: dict[int, Path]) -> list[Case]:
+    """The shared pool cases, after the sectored ones."""
+    result = []
+
+    def directed(trace, config, seed, expected=None):
+        result.append(Case(f"pool/directed/{trace}/{Path(config).stem}/seed{seed}", "line_trace",
+                           "directed", seed, config, f"workloads/tests/{trace}.trace", expected=expected))
+
+    def preset(name, directory, config, seed):
+        result.append(Case(f"pool/preset/{name}/{Path(config).stem}/seed{seed}", "line_trace",
+                           "synthetic", seed, config, str(directory / "trace"),
+                           str(directory / "manifest.json")))
+
+    default = "configs/dual/dual-default.yml"
+    for (trace, entries, ways, plru), expected in POOL_TEST_TRACES.items():
+        for seed in SEEDS:
+            directed(trace, pool_twin(default, entries, ways, plru), seed, expected)
+    for config, entries, ways, plru, seeds in POOL_RANDOM_RUNS:
+        for seed in seeds:
+            preset("random-tiny", preset_dirs["random-tiny"], pool_twin(config, entries, ways, plru), seed)
+    for config in POOL_OPTION_RANDOM_CONFIGS:
+        for seed in SEEDS:
+            preset("random-tiny", preset_dirs["random-tiny"], pool_twin(options_twin(config), 4, 2), seed)
+    for config, entries, ways, seeds in POOL_A4_RANDOM_RUNS:
+        for seed in seeds:
+            preset("random-tiny", a4_dirs["random-tiny"], pool_twin(config, entries, ways), seed)
+    for seed in TWIN_SEEDS:
+        preset("random-tiny", wide_dirs[5],
+               pool_twin(wide_agent_twin("configs/dual/dual-sets-a4.yml", 5), 8, 4), seed)
+    hand = (DUAL_TEST_TRACES | EXCLUSIVE_TEST_TRACES | MISS_CAUSE_TEST_TRACES | SETS_TEST_TRACES |
+            A4_TEST_TRACES | SETS_A4_TEST_TRACES | FORWARD_TEST_TRACES | UPGRADE_TEST_TRACES)
+    for trace, config in hand:
+        if config.startswith("configs/dual/"):
+            for seed in TWIN_SEEDS:
+                directed(trace, pool_twin(config, 4, 4), seed)
+    for name in POOL_PRESETS:
+        for seed in TWIN_SEEDS:
+            preset(name, preset_dirs[name], pool_twin(default, 4, 4), seed)
+    config = pool_twin(default, 8, 2)
+    result.append(Case(f"pool/pkg_check/{Path(config).stem}", "pkg_check", "flow", config=config))
+    return result
+
+
 def agent_cases(a4_dirs: dict[str, Path]) -> list[Case]:
     """The cases with more than two agents, after the 2-agent ones."""
     result = []
@@ -996,6 +1239,11 @@ def cases(preset_dirs: dict[str, Path]) -> list[Case]:
                                "directed", seed, config, f"workloads/tests/{trace}.trace",
                                expected=expected, traffic=TRAFFIC_TEST_TRACES.get((trace, config))))
     for (trace, config), expected in EXCLUSIVE_TEST_TRACES.items():
+        for seed in SEEDS:
+            result.append(Case(f"directed/{trace}/{Path(config).stem}/seed{seed}", "line_trace",
+                               "directed", seed, config, f"workloads/tests/{trace}.trace",
+                               expected=expected))
+    for (trace, config), expected in MISS_CAUSE_TEST_TRACES.items():
         for seed in SEEDS:
             result.append(Case(f"directed/{trace}/{Path(config).stem}/seed{seed}", "line_trace",
                                "directed", seed, config, f"workloads/tests/{trace}.trace",
@@ -1523,7 +1771,8 @@ def all_cases(preset_dirs: dict[str, Path], a4_dirs: dict[str, Path],
               wide_dirs: dict[int, Path]) -> list[Case]:
     """Every case of the full regression, in run order."""
     return (cases(preset_dirs) + agent_cases(a4_dirs) + sets_cases(preset_dirs, a4_dirs) +
-            option_cases(preset_dirs, a4_dirs, wide_dirs))
+            option_cases(preset_dirs, a4_dirs, wide_dirs) + sectored_cases(preset_dirs, a4_dirs) +
+            pool_cases(preset_dirs, a4_dirs, wide_dirs))
 
 
 def config_mode(case: Case) -> str | None:

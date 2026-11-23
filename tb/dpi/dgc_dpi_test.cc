@@ -121,7 +121,8 @@ int report_sets(const ReplacementState& state, const Config& c, std::size_t sets
 }
 
 std::uint64_t directory_ways(const Config& c) {
-    return c.mode == Mode::Region ? c.directory_region_ways : c.directory_line_ways;
+    return c.mode == Mode::Region ? c.directory_region_ways
+         : dual_pool(c) ? c.dual_pool_ways : c.directory_line_ways;
 }
 
 int report(const Fake& f, const Config& c) {
@@ -162,10 +163,12 @@ int report(const Fake& f, const Config& c) {
                 return rc;
         }
     }
-    if (const int rc = report_sets(f.snap.dual_region_replacement, c,
-                                   f.snap.dual_regions.size() / c.directory_region_ways, c.directory_region_ways,
-                                   dgc_region_replacement))
-        return rc;
+    // The pool's one state per set went out above as the directory table's.
+    if (!dual_pool(c))
+        if (const int rc = report_sets(f.snap.dual_region_replacement, c,
+                                       f.snap.dual_regions.size() / c.directory_region_ways,
+                                       c.directory_region_ways, dgc_region_replacement))
+            return rc;
     for (const auto& name : counter_names)
         if (name != f.skip_counter)
             if (const int rc = dgc_counter(name.c_str(), counter(f, name))) return rc;
@@ -234,9 +237,13 @@ struct Session {
             f.rdata |= static_cast<unsigned long long>(f.step.read_bytes[b]) << (8 * b);
         for (const auto& e : f.step.events) {
             if (e.kind == EventKind::MemWrite) f.writes.emplace_back(e.line, f.snap.memory.at(e.line));
+            // A sectored entry's demand probes have LINE scope; probe_scope pins this.
             if (e.kind == EventKind::ProbeS || e.kind == EventKind::ProbeI)
                 f.probes.emplace_back(e.agent, e.line, e.kind == EventKind::ProbeI ? 1u : 0u,
-                                      cfg.mode == Mode::Region ? 1u : 0u);
+                                      cfg.mode == Mode::Region &&
+                                              !(sectored_region(cfg) && e.cause == Cause::Coherence)
+                                          ? 1u
+                                          : 0u);
             // The RTL's dirty flag comes from the probe: ProbeI, sent for a WRITE's GetM.
             if (e.kind == EventKind::FwdData)
                 f.forwards.emplace_back(e.agent, e.transaction->requester, e.line,
@@ -599,6 +606,60 @@ void dual() {
         CHECK(dgc_region_entry(0, 0, 0, 0) == 0);
         CHECK(dgc_region_presence(0, 1, 0xffffffff) == 0);
         expect_fail(dgc_region_presence(0, 2, 0), "presence word 2 out of range");
+    }
+}
+
+// The shared pool (0009): both entry types have the pool's P slots, and its one
+// replacement state per set is reported as the directory table's. The traces
+// are the in-scope hand-counted pool traces, on their replay_test configs.
+void pool() {
+    const auto config = [](std::uint64_t entries, std::uint64_t ways, bool plru) {
+        auto text = read_file("configs/dual/dual-default.yml");
+        const auto set = [&text](const std::string& key, const std::string& value) {
+            const auto begin = text.find("\n" + key + ": ") + 1;
+            text.replace(begin, text.find('\n', begin) - begin, key + ": " + value);
+        };
+        set("dual_pool_entries", std::to_string(entries));
+        set("dual_pool_ways", std::to_string(ways));
+        if (plru) set("replacement", "tree_plru");
+        return write_file("pool" + std::to_string(entries) + "w" + std::to_string(ways) + (plru ? "-plru" : "") +
+                              ".yml",
+                          text);
+    };
+    const auto pool8 = config(8, 8, false);
+    const auto trace = [](const std::string& name) {
+        return "workloads/tests/dual-variant-pool-" + name + "-v1.trace";
+    };
+    const std::vector<std::pair<std::string, std::string>> cases{
+        {pool8, trace("regions")}, {pool8, trace("lines")}, {config(4, 4, false), trace("skip")},
+        {config(4, 4, true), trace("skip")}, {config(4, 4, false), trace("cross-type")},
+        {config(8, 2, false), trace("sets")}, {config(8, 2, true), trace("sets-plru")}};
+    for (const auto& item : cases) {
+        Session s(item.first, item.second);
+        CHECK(s.model.snapshot().directory.size() == s.cfg.dual_pool_entries);
+        CHECK(s.model.snapshot().dual_regions.size() == s.cfg.dual_pool_entries);
+        s.run_all();
+        const auto path = env("DGC_DPI_TEST_DIR") + "/pool-result.json";
+        check(dgc_finish(1, 1, 0, path.c_str()) == 0, item.second + ": " + err());
+    }
+    // After seq 0 the CPU's region entry holds pool slot 0 and the pointer of
+    // the pool's one set is at way 1.
+    const auto regions = trace("regions");
+    expect_mismatch(0, [](Fake& f) { f.snap.directory.at(0).valid = true; },
+                    "directory slot 0 valid: rtl 1 model 0", pool8, regions);
+    expect_mismatch(0, [](Fake& f) { f.snap.directory_replacement.next_way[0] = 0; },
+                    "directory set 0 pointer: rtl 0 model 1", pool8, regions);
+    expect_mismatch(0, [](Fake& f) { f.snap.directory.pop_back(); }, "directory slot 7 not reported", pool8,
+                    regions);
+    expect_mismatch(0, [](Fake& f) { f.snap.dual_regions.pop_back(); }, "region slot 7 not reported", pool8,
+                    regions);
+    {
+        Session s(pool8, regions);
+        expect_fail(dgc_region_replacement(0, 0, 0), "region replacement reported with the shared pool");
+    }
+    {
+        Session s(pool8, regions);
+        expect_fail(dgc_dir_entry(8, 0, 0, 0, 0), "directory slot 8 out of range");
     }
 }
 
@@ -982,6 +1043,42 @@ void probe_scope() {
     expect_mismatch(2, [](Fake& f) { std::get<3>(f.probes.at(0)) = 0; },
                     "probe 0 scope: rtl line model region", "configs/region/region-default.yml",
                     "workloads/tests/region-collateral-downgrade-v1.trace");
+    // Sectored entries: a demand probe covers its target line, and only a
+    // replacement probe the region (sectored-read-dirty-neighbor-v1 seq 2 sends
+    // ProbeS(LINE 0x1000); sectored-entry-replacement-v1 seq 2 sends
+    // ProbeI(REGION 0x1000) to caches 0 and 1).
+    const auto sectored = [](const std::string& config) {
+        auto text = read_file(config);
+        const std::string coarse = "region_entry: coarse";
+        text.replace(text.find(coarse), coarse.size(), "region_entry: sectored");
+        return write_file("sectored-" + config.substr(config.rfind('/') + 1), text);
+    };
+    const auto sectored_default = sectored("configs/region/region-default.yml");
+    const auto sectored_one_entry = sectored("configs/region/region-one-entry.yml");
+    const std::string neighbor = "workloads/tests/sectored-read-dirty-neighbor-v1.trace";
+    const std::string replacement = "workloads/tests/sectored-entry-replacement-v1.trace";
+    {
+        Session s(sectored_default, neighbor);
+        while (s.i < 2) CHECK(s.submit(s.next()) == 0);
+        const auto f = s.next();
+        CHECK(f.probes.size() == 1 && f.probes[0] == std::make_tuple(0u, std::uint64_t{0x1000}, 0u, 0u));
+        CHECK(s.submit(f) == 0);
+        s.run_all();
+    }
+    {
+        Session s(sectored_one_entry, replacement);
+        while (s.i < 2) CHECK(s.submit(s.next()) == 0);
+        const auto f = s.next();
+        CHECK(f.probes.size() == 2);
+        CHECK(f.probes[0] == std::make_tuple(0u, std::uint64_t{0x1000}, 1u, 1u));
+        CHECK(f.probes[1] == std::make_tuple(1u, std::uint64_t{0x1000}, 1u, 1u));
+        CHECK(s.submit(f) == 0);
+        s.run_all();
+    }
+    expect_mismatch(2, [](Fake& f) { std::get<3>(f.probes.at(0)) = 1; },
+                    "probe 0 scope: rtl region model line", sectored_default, neighbor);
+    expect_mismatch(2, [](Fake& f) { std::get<3>(f.probes.at(1)) = 0; },
+                    "probe 1 scope: rtl line model region", sectored_one_entry, replacement);
     {
         Session s(handoff_config, handoff_trace);
         expect_fail(dgc_probe(0, 0x1000, 0, 2), "probe scope 2 is not 0 or 1");
@@ -1230,26 +1327,10 @@ void errors() {
     }
     {
         auto unsupported = text;
-        const std::string coarse = "region_entry: coarse";
-        unsupported.replace(unsupported.find(coarse), coarse.size(), "region_entry: sectored");
-        unsupported.replace(unsupported.find("mode: line"), 10, "mode: region");
-        const auto path = write_file("sectored.yml", unsupported);
-        expect_fail(dgc_open(path.c_str(), handoff_trace.c_str(), &n), "region_entry: the RTL runs only coarse");
-    }
-    {
-        auto unsupported = text;
         unsupported.replace(unsupported.find("dual_merge: none"), 16, "dual_merge: lazy");
         unsupported.replace(unsupported.find("mode: line"), 10, "mode: dual");
         const auto path = write_file("merge.yml", unsupported);
         expect_fail(dgc_open(path.c_str(), handoff_trace.c_str(), &n), "dual_merge: the RTL runs only none");
-    }
-    {
-        auto unsupported = text;
-        unsupported.replace(unsupported.find("dual_pool_entries: 0"), 20, "dual_pool_entries: 4");
-        unsupported.replace(unsupported.find("dual_pool_ways: 1"), 17, "dual_pool_ways: 4");
-        unsupported.replace(unsupported.find("mode: line"), 10, "mode: dual");
-        const auto path = write_file("pool.yml", unsupported);
-        expect_fail(dgc_open(path.c_str(), handoff_trace.c_str(), &n), "dual_pool_entries: the RTL runs only 0");
     }
     expect_fail(dgc_open(nullptr, handoff_trace.c_str(), &n), "null argument");
     // A failed open leaves no run, and later calls repeat its error.
@@ -1474,7 +1555,8 @@ void cycles() {
 
 int main(int argc, char** argv) {
     const std::vector<std::pair<std::string, std::function<void()>>> tests{
-        {"handoff", handoff}, {"presets", presets}, {"region", region}, {"dual", dual}, {"exclusive", exclusive},
+        {"handoff", handoff}, {"presets", presets}, {"region", region}, {"dual", dual}, {"pool", pool},
+        {"exclusive", exclusive},
         {"forward", forward}, {"upgrade", upgrade}, {"agents", agents}, {"sets", sets}, {"probe-scope", probe_scope},
         {"mutations", mutations}, {"dont-care", dont_care}, {"shared-counters", shared_counter_mismatches},
         {"completeness", completeness}, {"errors", errors}, {"cycles", cycles}};

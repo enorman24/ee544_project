@@ -213,7 +213,8 @@ public:
     void reset();
     // InputError before mutation for malformed/out-of-order records and for a
     // software HANDOFF whose consumer holds a dirty line in its range. ModelError
-    // aborts the run on internal failure; apply/snapshot then require reset.
+    // on internal failure leaves the state partly updated; the caller must end
+    // the run (or reset) rather than apply further records.
     // READ expectations are checked by the runner, not by this protocol core.
     // validate_state = false skips the invariant check after the record; replay
     // always skips it, because its scoreboard's full check validates the same state.
@@ -231,7 +232,6 @@ private:
 
     Config config_;
     ModelSnapshot state_;
-    bool failed_{true};
 
     std::uint64_t unit_base(std::uint64_t line) const;
     std::uint64_t unit_lines() const;

@@ -1,0 +1,29 @@
+# workloads-headline.yml with clean_eviction: silent, the second column of the headline
+# comparison in decisions/0007-realism-pass.md row 14: replacing a clean line sends
+# nothing, so directory registration covers the holders rather than matching them
+# exactly. Every other field is the same; it runs in the model only.
+mode: line
+memory_bytes: 16777216
+line_bytes: 64
+region_lines: 16
+agent_count: 5
+cpu_agents: 4
+cpu_cache_lines: 4096
+accel_cache_lines: 16384
+cache_ways: 8
+directory_line_entries: 32768
+directory_line_ways: 16
+directory_region_entries: 2048
+directory_region_ways: 16
+replacement: tree_plru
+read_grant: exclusive
+dirty_transfer: forward
+upgrade_grant: permission
+clean_eviction: silent
+owner_bypass_entries: 0
+owner_bypass_ways: 1
+region_entry: coarse
+dual_merge: none
+dual_pool_entries: 0
+dual_pool_ways: 1
+seed: 0

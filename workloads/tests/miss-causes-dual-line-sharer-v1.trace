@@ -1,0 +1,11 @@
+# Dual-mode permission miss whose S fill was forced by a line entry's mask (not
+# by the region owner). Use configs/dual/dual-exclusive.yml (sharer_present)
+# and configs/dual/dual-default.yml (shared_grant). Lines A 0x1000 and B 0x1040
+# are in region 0x1000.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 1 WRITE 0x1040 8 0x2222222222222222 -
+2 0 READ 0x1040 8 0x2222222222222222 -
+3 0 WRITE 0x1040 8 0x3333333333333333 -

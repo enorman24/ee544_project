@@ -39,10 +39,13 @@
 // - every active directory entry (L line slots, or E region slots in region
 //   mode): valid always; tracked-unit base, state and mask only when valid;
 // - in dual mode, every region entry (E slots): valid always; base, owner and
-//   the R-bit presence vector only when valid;
+//   the R-bit presence vector only when valid. With the shared pool both
+//   tables are the pool's P slots, as the model's snapshot holds them: slot s
+//   is a line entry, a region entry or neither;
 // - the replacement state of every set of every cache, of the directory table,
-//   and in dual mode of the region table: the round_robin pointer or the
-//   tree_plru node bits, whichever the configuration uses;
+//   and in dual mode without the pool of the region table: the round_robin
+//   pointer or the tree_plru node bits, whichever the configuration uses. The
+//   pool's one state per set is reported as the directory table's;
 // - memory: the lines written must be exactly the model's MemWrite lines for
 //   this record, in order, and each write's data must equal model memory.
 //   The serialized protocol writes each line at most once per record.
@@ -111,22 +114,24 @@ int dgc_cache_slot(unsigned int agent, unsigned int slot, unsigned int state, un
 // role's cache size / cache_ways sets.
 int dgc_cache_replacement(unsigned int agent, unsigned int set, unsigned int word, unsigned int bits);
 // state is the dgc::DirectoryState value; valid is 0 or 1; mask bit a is agent a.
-// line is the tracked-unit base; slot ranges over L in line mode or E in region.
+// line is the tracked-unit base; slot ranges over L in line mode, E in region
+// mode, or the pool's P with the dual shared pool.
 int dgc_dir_entry(unsigned int slot, unsigned int valid, unsigned long long line,
                   unsigned int state, unsigned int mask);
-// As dgc_cache_replacement, for the directory table: directory_line_ways, or
-// directory_region_ways in region mode.
+// As dgc_cache_replacement, for the directory table: directory_line_ways,
+// directory_region_ways in region mode, or dual_pool_ways with the pool.
 int dgc_dir_replacement(unsigned int set, unsigned int word, unsigned int bits);
-// Dual mode only (the region table has E slots there and none elsewhere, so
-// these fail "out of range" in other modes). owner is an agent ID. Presence has
-// one bit per line of the region, R bits in ceil(R/32) words: word 0 holds
-// lines 0-31 in address order, bit i of word w is line 32w+i, and bits at or
-// above R must be 0. Every word of every slot must be reported, even for an
+// Dual mode only (the region table has E slots there, P with the pool, and
+// none elsewhere, so these fail "out of range" in other modes). owner is an
+// agent ID. Presence has one bit per line of the region, R bits in ceil(R/32)
+// words: word 0 holds lines 0-31 in address order, bit i of word w is line
+// 32w+i, and bits at or above R must be 0. Every word of every slot must be reported, even for an
 // invalid entry, whose base, owner and presence are not compared.
 int dgc_region_entry(unsigned int slot, unsigned int valid, unsigned long long base,
                      unsigned int owner);
 int dgc_region_presence(unsigned int slot, unsigned int word, unsigned int bits);
 // As dgc_cache_replacement, for the region table (directory_region_ways).
+// Fails with the shared pool, which has no state of its own for region entries.
 int dgc_region_replacement(unsigned int set, unsigned int word, unsigned int bits);
 
 // rdata: byte i is bits 8i+7..8i.

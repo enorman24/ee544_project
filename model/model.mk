@@ -11,10 +11,6 @@ MODEL_CORE_TEST_OBJECT := $(MODEL_BUILD_DIR)/tests/coherence_model_test.o
 MODEL_CORE_TEST := $(MODEL_BUILD_DIR)/coherence_model_test
 MODEL_REPLAY_TEST_OBJECT := $(MODEL_BUILD_DIR)/tests/replay_test.o
 MODEL_REPLAY_TEST := $(MODEL_BUILD_DIR)/replay_test
-# Replaces global operator new to inject one allocation failure; kept in its own
-# binary so no other test runs with the replacement.
-MODEL_POISON_TEST_OBJECT := $(MODEL_BUILD_DIR)/tests/poison_test.o
-MODEL_POISON_TEST := $(MODEL_BUILD_DIR)/poison_test
 MODEL_RUNNER_OBJECT := $(MODEL_BUILD_DIR)/src/main.o
 MODEL_RUNNER := $(MODEL_BUILD_DIR)/model_runner
 MODEL_RUNNER_INFO := $(MODEL_RUNNER).build.json
@@ -35,7 +31,6 @@ MODEL_DPI_PRESETS := handoff-tiny bulk_shared-tiny gemm-tiny llm_decode-tiny
 MODEL_TEST_FILTER ?=
 MODEL_CORE_TEST_FILTER ?=
 MODEL_REPLAY_TEST_FILTER ?=
-MODEL_POISON_TEST_FILTER ?=
 MODEL_CFG_SV_TEST_FILTER ?=
 MODEL_DPI_TEST_FILTER ?=
 MODEL_CONFIG ?= configs/default.yml
@@ -68,9 +63,9 @@ $(MODEL_BUILD_STAMP): export DGC_CXX = $(CXX)
 $(MODEL_BUILD_STAMP): export DGC_COMPILE_FLAGS = $(MODEL_COMPILE_FLAGS)
 $(MODEL_BUILD_STAMP): export DGC_LINK_FLAGS = $(MODEL_LINK_FLAGS)
 
-.PHONY: model-build model-test model-core-test model-replay-test model-poison-test \
+.PHONY: model-build model-test model-core-test model-replay-test \
         model-cfg-sv-test model-dpi-test model-runner-test model-run model-build-inputs-check
-model-build: $(MODEL_TEST) $(MODEL_CORE_TEST) $(MODEL_REPLAY_TEST) $(MODEL_POISON_TEST) \
+model-build: $(MODEL_TEST) $(MODEL_CORE_TEST) $(MODEL_REPLAY_TEST) \
              $(MODEL_CFG_SV) $(MODEL_CFG_SV_TEST) $(MODEL_DPI_TEST) $(MODEL_RUNNER_INFO)
 
 # The DPI test's presets group needs the tiny-preset traces (seed 0), generated
@@ -97,7 +92,6 @@ model-test: model-build
 	$(MODEL_TEST) $(MODEL_TEST_FILTER)
 	$(MODEL_CORE_TEST) $(MODEL_CORE_TEST_FILTER)
 	$(MODEL_REPLAY_TEST_RUN)
-	$(MODEL_POISON_TEST) $(MODEL_POISON_TEST_FILTER)
 	$(MODEL_CFG_SV_TEST) $(MODEL_CFG_SV_TEST_FILTER)
 	$(MODEL_DPI_TEST_RUN)
 	$(PYTHON) scripts/test_model_runner.py
@@ -106,6 +100,7 @@ model-test: model-build
 	$(PYTHON) scripts/test_rtl_test.py
 	$(PYTHON) scripts/test_latency_estimate.py
 	$(PYTHON) scripts/test_cacti_estimate.py
+	$(PYTHON) scripts/test_rtl_latency.py
 	$(WORKLOAD_TEST)
 	$(REAL_TEST)
 
@@ -144,9 +139,6 @@ model-core-test: $(MODEL_CORE_TEST)
 model-replay-test: $(MODEL_REPLAY_TEST) | $(VENV)/.installed
 	$(MODEL_REPLAY_TEST_RUN)
 
-model-poison-test: $(MODEL_POISON_TEST)
-	$(MODEL_POISON_TEST) $(MODEL_POISON_TEST_FILTER)
-
 model-cfg-sv-test: $(MODEL_CFG_SV_TEST)
 	$(MODEL_CFG_SV_TEST) $(MODEL_CFG_SV_TEST_FILTER)
 
@@ -160,9 +152,6 @@ $(MODEL_CORE_TEST): $(MODEL_OBJECTS) $(MODEL_CORE_TEST_OBJECT)
 	$(CXX) $(MODEL_CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 $(MODEL_REPLAY_TEST): $(MODEL_OBJECTS) $(MODEL_REPLAY_TEST_OBJECT)
-	$(CXX) $(MODEL_CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
-
-$(MODEL_POISON_TEST): $(MODEL_OBJECTS) $(MODEL_POISON_TEST_OBJECT)
 	$(CXX) $(MODEL_CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 $(MODEL_RUNNER): $(MODEL_OBJECTS) $(MODEL_RUNNER_OBJECT)
@@ -186,7 +175,7 @@ $(MODEL_BUILD_DIR)/%.o: model/%.cc $(MODEL_BUILD_STAMP)
 	$(CXX) $(CPPFLAGS) $(MODEL_CPPFLAGS) $(CXXFLAGS) $(MODEL_CXXFLAGS) -MMD -MP -c $< -o $@
 
 -include $(MODEL_OBJECTS:.o=.d) $(MODEL_TEST_OBJECT:.o=.d) $(MODEL_CORE_TEST_OBJECT:.o=.d) \
-         $(MODEL_REPLAY_TEST_OBJECT:.o=.d) $(MODEL_POISON_TEST_OBJECT:.o=.d) \
+         $(MODEL_REPLAY_TEST_OBJECT:.o=.d) \
          $(MODEL_RUNNER_OBJECT:.o=.d) $(MODEL_CFG_SV_OBJECT:.o=.d) \
          $(MODEL_CFG_SV_MAIN_OBJECT:.o=.d) $(MODEL_CFG_SV_TEST_OBJECT:.o=.d) \
          $(MODEL_DPI_OBJECT:.o=.d) $(MODEL_DPI_TEST_OBJECT:.o=.d)

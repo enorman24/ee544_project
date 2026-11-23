@@ -2,7 +2,9 @@
 """Plot a mode comparison's summary.csv (`make plots`).
 
 Reads results/<experiment>/summary.csv, written by compare_modes.py, and writes one
-figure per question into results/<experiment>/plots/ (or --out). Columns are looked up
+figure per question into results/<experiment>/plots/ (or --out); the misses-vs-budget
+figure has one version per mode family (FAMILIES), drawn when the summary has the family's
+modes, and a mode no family knows is an error. Columns are looked up
 by name, so a summary.csv that lacks one fails with the column's name. Per-seed spread
 comes from the summary's own min and max columns; raw.csv is not read.
 """
@@ -12,6 +14,7 @@ import csv
 from pathlib import Path
 import re
 import sys
+import textwrap
 
 import matplotlib
 
@@ -28,7 +31,40 @@ MODE_STYLE = {
     "region": {"color": "#E69F00", "marker": "s"},
     "dual": {"color": "#009E73", "marker": "^"},
     "software": {"color": "#555555", "marker": "x"},
+    "region_sectored": {"color": "#D55E00", "marker": "D"},
+    "dual_bypass_charged": {"color": "#CC79A7", "marker": "*"},
+    "dual_bypass": {"color": "#56B4E9", "marker": "P", "linestyle": ":"},
+    "dual_merge": {"color": "#D55E00", "marker": "v"},
+    "dual_pool": {"color": "#56B4E9", "marker": "P"},
+    "dual_pool_merge": {"color": "#CC79A7", "marker": "D"},
 }
+# Fixed line/region splits (dual_line<p>) get one of these in main(), by share order.
+# Dashed, so the controls stand apart from the variants they are compared with.
+SPLIT_STYLES = [{"color": "#000000", "marker": "p", "linestyle": "--"},
+                {"color": "#7B3294", "marker": "h", "linestyle": "--"},
+                {"color": "#8C6D31", "marker": "H", "linestyle": "--"},
+                {"color": "#1B7837", "marker": "d", "linestyle": "--"}]
+SPLIT_MODE = re.compile(r"^dual_line(\d+)$")
+LEGEND_LABEL = {"dual_bypass_charged": "dual_bypass_charged (equal storage)",
+                "dual_bypass": "dual_bypass (tables outside budget)"}
+# (figure name, title, baseline modes, the family's own modes, note). A figure is drawn only
+# when the summary has rows for one of the own modes. The bypass family leads with the
+# charged mode (docs/metrics.md, Owner bypass storage). "dual_line<p>" stands for the fixed
+# splits found in the summary.
+FAMILIES = [
+    ("misses-vs-budget", "Coherence-caused misses vs. directory budget",
+     (), ("line", "region", "dual", "software"),
+     "dashed: software mode (no directory, no budget)."),
+    ("misses-vs-budget-sectored", "Sectored regions vs. region and line baselines",
+     ("region",), ("region_sectored",), ""),
+    ("misses-vs-budget-owner-bypass", "Owner bypass vs. dual",
+     ("dual",), ("dual_bypass_charged", "dual_bypass"),
+     "dual_bypass_charged: bypass tables charged to the budget, the equal-storage comparison; "
+     "dual_bypass: tables kept outside the budget."),
+    ("misses-vs-budget-variants", "Dual variants vs. dual",
+     ("dual",), ("dual_merge", "dual_pool", "dual_pool_merge", "dual_line<p>"),
+     "dual_line<p>: fixed split with p% of the budget on lines."),
+]
 # Paul Tol's muted palette, for miss causes (a different set from the modes' colors).
 CAUSE_COLORS = ["#332288", "#88CCEE", "#44AA99", "#117733", "#999933", "#DDCC77",
                 "#CC6677", "#882255", "#AA4499"]
@@ -109,17 +145,50 @@ def finish(fig, title, directory, name, formats, bottom=0.12):
     plt.close(fig)
 
 
-def mode_legend(fig, modes, extra=()):
-    handles = [Line2D([], [], color=MODE_STYLE[m]["color"], marker=MODE_STYLE[m]["marker"], label=m)
+def mode_legend(fig, modes, extra=(), ncol=None):
+    handles = [Line2D([], [], color=MODE_STYLE[m]["color"], marker=MODE_STYLE[m]["marker"],
+                      linestyle=MODE_STYLE[m].get("linestyle", "-"), label=LEGEND_LABEL.get(m, m))
                for m in modes]
-    fig.legend(handles=handles + list(extra), loc="lower center", ncol=len(modes) + len(extra),
+    fig.legend(handles=handles + list(extra), loc="lower center", ncol=ncol or len(modes) + len(extra),
                frameon=False, bbox_to_anchor=(0.5, 0.035))
 
 
-def plot_misses_vs_budget(rows, workloads, grant, directory, formats):
+def split_modes(rows):
+    """The fixed-split modes (dual_line<p>) in the summary, smallest p first."""
+    modes = {r["mode"] for r in rows if SPLIT_MODE.match(r["mode"])}
+    return sorted(modes, key=lambda mode: int(SPLIT_MODE.match(mode).group(1)))
+
+
+def check_modes(rows):
+    """Fail on a mode no figure knows, rather than leaving it out of every figure."""
+    known = set(MODE_STYLE) | set(split_modes(rows))
+    unknown = sorted({r["mode"] for r in rows} - known)
+    if unknown:
+        raise ValueError(f"unknown mode(s) in the summary: {', '.join(unknown)}; "
+                         "add them to MODE_STYLE and FAMILIES")
+    for mode, style in zip(split_modes(rows), SPLIT_STYLES * 8):  # more splits than styles repeat
+        MODE_STYLE[mode] = style
+
+
+def family_modes(family, rows):
+    """(modes to draw in order, whether the summary has any of the family's own modes)."""
+    name, title, baseline, own, note = family
+    present = {r["mode"] for r in rows}
+    own = [m for m in own if m != "dual_line<p>"] + (split_modes(rows) if "dual_line<p>" in own else [])
+    own = [m for m in own if m in present]
+    return [m for m in baseline + tuple(own) if m in present], bool(own)
+
+
+def plot_misses_vs_budget(family, rows, workloads, grant, directory, formats):
+    name, title, baseline, own, note = family
+    modes, has_own = family_modes(family, rows)
+    if not has_own:
+        return False
     fig, axes = panel_grid(workloads)
     for ax, workload in zip(axes, workloads):
-        for mode in DIRECTORY_MODES:
+        for mode in modes:
+            if mode == "software":
+                continue
             points = sorted((number(r, "budget_factor"), r) for r in rows
                             if r["workload"] == workload and r["mode"] == mode and r["read_grant"] == grant)
             if not points:
@@ -128,11 +197,12 @@ def plot_misses_vs_budget(rows, workloads, grant, directory, formats):
             style = MODE_STYLE[mode]
             ax.fill_between(factors, [number(r, "coherence_caused_misses_per_1k_min") for _, r in points],
                             [number(r, "coherence_caused_misses_per_1k_max") for _, r in points],
-                            color=style["color"], alpha=0.2, linewidth=0)
+                            color=style["color"], alpha=0.15, linewidth=0)
             ax.plot(factors, [number(r, "coherence_caused_misses_per_1k_median") for _, r in points],
-                    color=style["color"], marker=style["marker"], markersize=5)
+                    color=style["color"], marker=style["marker"], markersize=5,
+                    linestyle=style.get("linestyle", "-"))
         software = [r for r in rows if r["workload"] == workload and r["mode"] == "software"]
-        if software:
+        if "software" in modes and software:
             ax.axhline(number(software[0], "coherence_caused_misses_per_1k_median"),
                        color=MODE_STYLE["software"]["color"], linestyle="--")
         ax.set_xscale("log", base=2)
@@ -145,11 +215,12 @@ def plot_misses_vs_budget(rows, workloads, grant, directory, formats):
         ax.set_ylabel("coherence-caused misses\nper 1,000 records", fontsize=8)
         ax.set_ylim(bottom=0)
         ax.grid(alpha=0.3)
-    mode_legend(fig, DIRECTORY_MODES + ("software",))
-    fig.text(0.5, 0.012, "Lines: median over seeds (a real trace's one run); bands: min to max; "
-             "dashed: software mode (no directory, no budget).", ha="center", fontsize=8)
-    finish(fig, "Coherence-caused misses vs. directory budget", directory,
-           "misses-vs-budget", formats)
+    mode_legend(fig, modes, ncol=min(4, len(modes)))
+    caption = textwrap.fill("Lines: median over seeds (a real trace's one run); bands: min to max; "
+                            + note, 150)
+    fig.text(0.5, 0.012, caption, ha="center", fontsize=7)
+    finish(fig, title, directory, name, formats, bottom=0.2 if len(modes) > 4 or "\n" in caption else 0.12)
+    return True
 
 
 def plot_smallest_sufficient(rows, workloads, grant, directory, formats):
@@ -310,7 +381,9 @@ def main():
         grant = choose_read_grant(rows, args.read_grant)
         workloads = list(dict.fromkeys(r["workload"] for r in rows))
         out.mkdir(parents=True, exist_ok=True)
-        plot_misses_vs_budget(rows, workloads, grant, out, formats)
+        check_modes(rows)
+        for family in FAMILIES:
+            plot_misses_vs_budget(family, rows, workloads, grant, out, formats)
         plot_smallest_sufficient(rows, workloads, grant, out, formats)
         plot_miss_causes(rows, columns, workloads, grant, args.miss_budget, out, formats)
         plot_bypass_share(rows, workloads, grant, out, formats)

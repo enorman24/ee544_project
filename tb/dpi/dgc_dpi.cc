@@ -228,14 +228,25 @@ struct Run {
 
     // Issue and completion edges of every completed record, or none for a run
     // that never reports them.
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> record_edges;
+    std::vector<RecordCycles> record_cycles;
 
     Run(const Config& c, std::vector<TraceRecord> r)
         : config(c), records(std::move(r)), model(config), board(config), metrics(config) { clear_reports(); }
 
-    // Dual mode's directory table is its line table; its region table is separate.
+    // Dual mode's directory table is its line table; its region table is
+    // separate. With the shared pool both are the pool's P slots, and the pool's
+    // one replacement state per set is reported as the directory table's.
     std::uint64_t directory_ways() const {
-        return config.mode == Mode::Region ? config.directory_region_ways : config.directory_line_ways;
+        return config.mode == Mode::Region ? config.directory_region_ways
+             : dual_pool(config) ? config.dual_pool_ways : config.directory_line_ways;
+    }
+    std::uint64_t directory_entries() const {
+        return config.mode == Mode::Region ? config.directory_region_entries
+             : dual_pool(config) ? config.dual_pool_entries : config.directory_line_entries;
+    }
+    std::uint64_t region_entries() const {
+        return config.mode != Mode::Dual ? 0 : dual_pool(config) ? config.dual_pool_entries
+                                                                  : config.directory_region_entries;
     }
 
     // Empty reports for each set of a table of `slots` slots and `ways` ways.
@@ -251,11 +262,10 @@ struct Run {
             slots.emplace_back(cache_lines(config, a));
             cache_sets.push_back(set_reports(cache_lines(config, a), config.cache_ways));
         }
-        entries.assign(config.mode == Mode::Region ? config.directory_region_entries :
-                       config.directory_line_entries, std::nullopt);
+        entries.assign(directory_entries(), std::nullopt);
         dir_sets = set_reports(entries.size(), directory_ways());
-        regions.assign(config.mode == Mode::Dual ? config.directory_region_entries : 0, std::nullopt);
-        region_sets = set_reports(regions.size(), config.directory_region_ways);
+        regions.assign(region_entries(), std::nullopt);
+        region_sets = set_reports(dual_pool(config) ? 0 : regions.size(), config.directory_region_ways);
         mem_writes.clear();
         probes.clear();
         forwards.clear();
@@ -373,11 +383,16 @@ void compare(Run& r, const TraceRecord& record, const StepResult& step, const Mo
     // (a replaced entry's holders, then the demand's targets, each in agent-ID
     // order). A probe to a cache without the line changes no state, so only
     // this check sees it.
+    // The model's probe event has no scope. Region mode probes regions, except
+    // that a sectored entry's demand probes (cause coherence) cover the target
+    // line alone; only its replacement probes cover the region.
     std::vector<ProbeReport> model_probes;
     for (const auto& e : step.events)
-        if (e.kind == EventKind::ProbeS || e.kind == EventKind::ProbeI)
-            model_probes.push_back({e.agent, e.line, e.kind == EventKind::ProbeI,
-                                    c.mode == Mode::Region ? 1u : 0u});
+        if (e.kind == EventKind::ProbeS || e.kind == EventKind::ProbeI) {
+            const bool region_scope =
+                c.mode == Mode::Region && !(sectored_region(c) && e.cause == Cause::Coherence);
+            model_probes.push_back({e.agent, e.line, e.kind == EventKind::ProbeI, region_scope ? 1u : 0u});
+        }
     for (std::size_t k = 0; k < std::max(r.probes.size(), model_probes.size()); ++k) {
         if (k >= r.probes.size() || k >= model_probes.size() || !(r.probes[k] == model_probes[k]))
             throw Failure(at + "probe " + std::to_string(k) + ": rtl " + describe(r.probes, k) + " model " +
@@ -493,48 +508,6 @@ void compare(Run& r, const TraceRecord& record, const StepResult& step, const Mo
             throw Failure(at + "counter " + m.first + ": rtl " + std::to_string(rtl) + " model " +
                           std::to_string(m.second));
     }
-}
-
-struct CycleStats {
-    std::uint64_t count{};
-    std::uint64_t sum{};
-    std::uint64_t max{};
-
-    void add(std::uint64_t cycles) {
-        ++count;
-        sum += cycles;
-        max = std::max(max, cycles);
-    }
-
-    std::string json() const {
-        return "{\"count\": " + std::to_string(count) + ", \"sum\": " + std::to_string(sum) +
-               ", \"max\": " + std::to_string(max) + "}";
-    }
-};
-
-// The measured-cycle members of the rtl object (docs/metrics.md, RTL results),
-// each line starting ",\n". Types with no records, and gaps with one record,
-// get no member rather than zeros.
-std::string cycle_members(const Run& r) {
-    const char* op_names[] = {"read", "write", "handoff"}; // dgc::Op order
-    std::array<CycleStats, 3> latency{};
-    CycleStats gaps;
-    for (std::size_t i = 0; i < r.record_edges.size(); ++i) {
-        const auto& e = r.record_edges[i];
-        latency[static_cast<std::size_t>(r.records[i].op)].add(e.second - e.first);
-        if (i > 0) gaps.add(e.first - r.record_edges[i - 1].second);
-    }
-    std::string text = ",\n    \"latency_cycles\": {";
-    const char* separator = "\n";
-    for (std::size_t op = 0; op < latency.size(); ++op) {
-        if (latency[op].count == 0) continue;
-        text += separator + std::string("      \"") + op_names[op] + "\": " + latency[op].json();
-        separator = ",\n";
-    }
-    text += "\n    },\n    \"trace_cycles\": " +
-            std::to_string(r.record_edges.back().second - r.record_edges.front().first);
-    if (gaps.count != 0) text += ",\n    \"driver_gap_cycles\": " + gaps.json();
-    return text;
 }
 
 } // namespace
@@ -737,6 +710,8 @@ int dgc_region_replacement(unsigned int set, unsigned int word, unsigned int bit
     return guarded("dgc_region_replacement", [&] {
         auto& r = current();
         if (r.regions.empty()) throw Failure("region replacement reported outside dual mode");
+        if (dual_pool(r.config))
+            throw Failure("region replacement reported with the shared pool, whose state is the directory table's");
         report_replacement(r, r.region_sets, r.config.directory_region_ways, "region", set, word, bits);
     });
 }
@@ -768,7 +743,7 @@ int dgc_complete(unsigned int seq, unsigned long long rdata) {
         require_reported(r.region_sets, "region", at);
         for (const auto& name : reported_counters())
             if (!r.counters.count(name)) throw Failure(at + "counter " + name + " not reported");
-        if (r.next > 0 && r.edges.has_value() != !r.record_edges.empty())
+        if (r.next > 0 && r.edges.has_value() != !r.record_cycles.empty())
             throw Failure(at + (r.edges ? "cycles reported, but not for earlier records" :
                                           "cycles not reported, but reported for earlier records"));
 
@@ -792,7 +767,7 @@ int dgc_complete(unsigned int seq, unsigned long long rdata) {
                               " model " + hex(model));
         }
         compare(r, record, step, snap);
-        if (r.edges) r.record_edges.push_back(*r.edges);
+        if (r.edges) r.record_cycles.push_back({record.op, r.edges->first, r.edges->second});
         ++r.next;
         r.clear_reports();
     });
@@ -819,10 +794,10 @@ int dgc_cycles(unsigned long long issue, unsigned long long completion) {
         if (completion <= issue)
             throw Failure("seq " + std::to_string(r.next) + " completion edge " + std::to_string(completion) +
                           " is not after issue edge " + std::to_string(issue));
-        if (!r.record_edges.empty() && issue <= r.record_edges.back().second)
+        if (!r.record_cycles.empty() && issue <= r.record_cycles.back().completion)
             throw Failure("seq " + std::to_string(r.next) + " issue edge " + std::to_string(issue) +
                           " is not after the previous completion edge " +
-                          std::to_string(r.record_edges.back().second));
+                          std::to_string(r.record_cycles.back().completion));
         r.edges.emplace(issue, completion);
     });
 }
@@ -839,22 +814,13 @@ int dgc_finish(unsigned long long fairness_bound_cycles, unsigned long long watc
         // require_pending refuses reports once every record is complete.
         const ReplayResult result{r.metrics.counters(), r.metrics.v4_counters(), r.records.size(),
                                   r.model.snapshot()};
-        const RtlRun rtl{fairness_bound_cycles, watchdog_cycles, simulation_seed};
+        const RtlRun rtl{fairness_bound_cycles, watchdog_cycles, simulation_seed, r.record_cycles};
         std::ostringstream json;
         write_result_json(json, r.config, result, &rtl);
-        auto text = json.str();
-        if (!r.record_edges.empty()) {
-            // The rtl object is the result's last member, so its cycle members
-            // go before the closing braces it ends with.
-            const std::string end = "\n  }\n}\n";
-            if (text.size() < end.size() || text.compare(text.size() - end.size(), end.size(), end) != 0)
-                throw Failure("result JSON does not end with the rtl object");
-            text.insert(text.size() - end.size(), cycle_members(r));
-        }
         const std::string path(out_path), temp = path + ".tmp";
         {
             std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-            out << text;
+            out << json.str();
             out.close(); // A close-time error (NFS) must not leave a truncated result.
             if (!out) {
                 std::remove(temp.c_str());

@@ -80,7 +80,6 @@ help:
 	  'make model-only-test'   'Run model-test with VCS and Verdi paths hidden' \
 	  'make model-core-test'   'Test line coherence logic' \
 	  'make model-replay-test' 'Test data scoreboard, replay and JSON' \
-	  'make model-poison-test' 'Test allocation-failure handling' \
 	  'make model-cfg-sv-test' 'Test config-to-SystemVerilog conversion' \
 	  'make model-dpi-test'    'Test DPI adapter (no VCS)' \
 	  'make model-runner-test' 'Test runner and saved run details' \

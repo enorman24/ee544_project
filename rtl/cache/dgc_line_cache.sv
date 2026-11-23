@@ -481,7 +481,8 @@ module dgc_line_cache
           // A coarse GrantM covers resident S siblings even if the target
           // was absent. Promote before the target store so its dirty bit survives.
           // FwdData promotes nothing: it answers only a requester that holds no
-          // line of the unit (FwdNoSiblings_A).
+          // line of the unit, or with sectored entries not the target
+          // (FwdNoSiblings_A), and a sectored grant never promotes.
           if (grant_hs && grant_i.scope == SCOPE_REGION && grant_i.op == GRANT_M) begin
             for (int s = 0; s < NumSlots; s++) begin
               if (state_q[s] == CACHE_S && unit_of(tag_q[s]) == unit_of(line_q)) begin
@@ -690,6 +691,9 @@ module dgc_line_cache
   addr_t touch_expected_line;
   assign touch_expected_set = demand_state_q == StDemIdle ? op_set : set_of(line_q);
   assign touch_expected_line = demand_state_q == StDemIdle ? line_of(op_req_i.addr) : line_q;
+  // DGC_NO_SLOT_SVA leaves out the per-set and per-slot checks, one assertion per
+  // set or slot, which make VCS compile for hours at headline sizes (tb/sim/README.md).
+`ifndef DGC_NO_SLOT_SVA
   for (genvar s = 0; s < Sets; s++) begin : g_set_check
     PointerOnAllocation_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
         next_way_d[s] != next_way_q[s] |->
@@ -699,6 +703,7 @@ module dgc_line_cache
         plru_d[s] != plru_q[s] |-> TREE_PLRU && touch && touch_expected_set == set_t'(s))
       else $fatal(1, "cache %0d: set %0d tree changed without a touch", AgentId, s);
   end
+`endif
   TreeUpdatesOnTouch_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
       TREE_PLRU && touch |->
           plru_d[touch_expected_set] ==
@@ -719,6 +724,7 @@ module dgc_line_cache
           next_way_d[op_set] == following(way_t'(int'(slot_d) % Ways)))
     else $fatal(1, "cache %0d: set %0d pointer not advanced past the allocated slot %0d", AgentId,
                 $sampled(op_set), $sampled(slot_d));
+`ifndef DGC_NO_SLOT_SVA
   for (genvar s = 0; s < NumSlots; s++) begin : g_slot_check
     // Lookups search only a line's set, so every valid line must be there.
     SlotInSet_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
@@ -739,8 +745,11 @@ module dgc_line_cache
       else $fatal(1, "cache %0d: dirty slot %0d cleared before data transfer", AgentId, s);
     // A forward happens only when another agent is the unit's M owner, so this
     // cache is not registered and holds no line of the unit: nothing to promote.
+    // A sectored owner is the target line's alone, so the requester may hold
+    // other lines of the region, but not the target.
     FwdNoSiblings_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
-        fwd_in_hs && state_q[s] != CACHE_I |-> unit_of(tag_q[s]) != unit_of(line_q))
+        fwd_in_hs && state_q[s] != CACHE_I |->
+            (SECTORED ? tag_q[s] != line_q : unit_of(tag_q[s]) != unit_of(line_q)))
       else $fatal(1, "cache %0d: FwdData for 0x%h while slot %0d holds a line of its unit",
                   AgentId, $sampled(line_q), s);
     PromoteSibling_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
@@ -755,6 +764,7 @@ module dgc_line_cache
              (grant_i.scope == SCOPE_REGION && unit_of(tag_q[s]) == unit_of(line_q))))
       else $fatal(1, "cache %0d: slot %0d promoted without matching GrantM", AgentId, s);
   end
+`endif
   // verilog_format: on
 `endif
 

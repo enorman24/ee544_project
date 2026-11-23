@@ -237,13 +237,13 @@ void config_semantic_rejections() {
 }
 
 void encoding_and_line_endings() {
-    CHECK(config(u8"# UTF-8: café € 🙂\n" + config_text).seed == 0);
-    for (const auto& prefix : {"# \xc0\x80\n", "# \xed\xa0\x80\n", "# \xf4\x90\x80\x80\n",
-                               "# \x80\n", "# \xc2\n", "# \xe2\x82\n", "# \xf0\x90\x80\n",
-                               "# \xff\n", "# \rbroken\n"})
-        rejects([&] { config(std::string(prefix) + config_text); }, "line 1");
+    CHECK(config("# ASCII comment ~!\t\n" + config_text).seed == 0);
+    // Configs are ASCII-only, so valid UTF-8 is rejected like invalid bytes,
+    // DEL, and control characters.
+    for (const auto& prefix : {u8"# UTF-8: café € 🙂\n", "# \xc0\x80\n", "# \x80\n", "# \xc2\n",
+                               "# \xff\n", "# \x7f\n", "# \x01\n", "# \rbroken\n"})
+        rejects([&] { config(std::string(prefix) + config_text); }, "line 1: expected ASCII text");
     // YAML treats NEL/LS/PS as newlines, which could hide keys from this parser.
-    // Other C1 controls and U+FFFE/U+FFFF are forbidden by YAML's character set.
     for (const auto& prefix : {u8"# comment\u0085seed: 123\n", u8"# comment\u2028seed: 123\n",
                                u8"# comment\u2029seed: 123\n", u8"# \u0080\n",
                                u8"# \u009f\n", u8"# \ufffe\n", u8"# \uffff\n"})

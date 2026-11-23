@@ -92,9 +92,10 @@ package dgc_pkg;
   } dir_state_e;
 
   // Configuration arithmetic stays 64-bit until a checked controller width is used.
-  // REGION_MODE means the one directory table and the probe/grant scope are
-  // regions. Dual mode leaves it 0: its line table, the unit, and every probe and
-  // grant are per line, and a separate region table sits beside the line table.
+  // REGION_MODE means the one directory table is by region, and with coarse
+  // entries the probe/grant scope is the region too. Dual mode leaves it 0: its
+  // line table, the unit, and every probe and grant are per line, and a
+  // separate region table sits beside the line table.
   parameter bit REGION_MODE = dgc_cfg_pkg::CFG_MODE == dgc_cfg_pkg::CFG_MODE_REGION;
   parameter bit DUAL_MODE = dgc_cfg_pkg::CFG_MODE == dgc_cfg_pkg::CFG_MODE_DUAL;
   // A GetS that finds its entry U or absent gets GrantM (clean M, MESI's E state).
@@ -105,16 +106,37 @@ package dgc_pkg;
   // A write to an S line sends Upgrade and gets GrantM without data (protocol
   // "Upgrades without data").
   parameter bit UPGRADE_PERMISSION = dgc_cfg_pkg::CFG_UPGRADE_GRANT_PERMISSION;
+  // Region mode with sectored entries (protocol "Sectored region entries"): the
+  // table is still by region, but each line keeps its own sharer mask and M bit.
+  parameter bit SECTORED = REGION_MODE && dgc_cfg_pkg::CFG_REGION_ENTRY_SECTORED;
+  // Dual mode's shared pool (protocol "Shared pool"): one table of P slots in W
+  // ways holds both entry types, so the line table and the region table below
+  // are its two entry types, P slots each in the same P / W sets, and a slot
+  // holds at most one of them. dual_pool_entries is inactive outside dual mode.
+  parameter bit DUAL_POOL = DUAL_MODE && dgc_cfg_pkg::CFG_DUAL_POOL_ENTRIES != 64'd0;
   parameter longint unsigned UNIT_LINES = REGION_MODE ? dgc_cfg_pkg::CFG_REGION_LINES : 64'd1;
   parameter longint unsigned UNIT_BYTES = dgc_cfg_pkg::CFG_LINE_BYTES * UNIT_LINES;
-  parameter longint unsigned DIRECTORY_ENTRIES = REGION_MODE ?
-      dgc_cfg_pkg::CFG_DIRECTORY_REGION_ENTRIES : dgc_cfg_pkg::CFG_DIRECTORY_LINE_ENTRIES;
-  parameter scope_e TRACKING_SCOPE = REGION_MODE ? SCOPE_REGION : SCOPE_LINE;
+  parameter longint unsigned DIRECTORY_ENTRIES =
+      REGION_MODE ? dgc_cfg_pkg::CFG_DIRECTORY_REGION_ENTRIES :
+      DUAL_POOL ? dgc_cfg_pkg::CFG_DUAL_POOL_ENTRIES : dgc_cfg_pkg::CFG_DIRECTORY_LINE_ENTRIES;
+  // The scope of grants and demand probes. A sectored entry grants and probes
+  // per line, so the cache promotes nothing; only its replacement probe covers
+  // the region (REPLACEMENT_SCOPE, the victim's unit).
+  parameter scope_e TRACKING_SCOPE = (REGION_MODE && !SECTORED) ? SCOPE_REGION : SCOPE_LINE;
+  parameter scope_e REPLACEMENT_SCOPE = REGION_MODE ? SCOPE_REGION : SCOPE_LINE;
+  // A sectored entry's lines, in address order: line i has sharer mask i and M
+  // bit i. U is an empty mask with M clear, S a nonempty mask with M clear, M one
+  // mask bit with M set. Outside sectored mode the types keep one unused line.
+  parameter int SECTOR_LINES = SECTORED ? int'(dgc_cfg_pkg::CFG_REGION_LINES) : 1;
+  typedef logic [SECTOR_LINES-1:0][AGENTS-1:0] sector_masks_t;
+  typedef logic [SECTOR_LINES-1:0] sector_m_t;
 
-  // Dual mode's region table (E entries, R presence bits each). Outside dual
-  // there is no region table; PRESENCE_W stays 1 so the type is never empty.
+  // Dual mode's region table (E entries, or the pool's P, R presence bits each).
+  // Outside dual there is no region table; PRESENCE_W stays 1 so the type is
+  // never empty.
   parameter longint unsigned REGION_TABLE_ENTRIES =
-      DUAL_MODE ? dgc_cfg_pkg::CFG_DIRECTORY_REGION_ENTRIES : 64'd0;
+      !DUAL_MODE ? 64'd0 :
+      DUAL_POOL ? dgc_cfg_pkg::CFG_DUAL_POOL_ENTRIES : dgc_cfg_pkg::CFG_DIRECTORY_REGION_ENTRIES;
   parameter int PRESENCE_W = DUAL_MODE ? int'(dgc_cfg_pkg::CFG_REGION_LINES) : 1;
   // Bit i: the owner holds line i of the region (address order) in M, tracked
   // by no line entry.
@@ -148,10 +170,14 @@ package dgc_pkg;
   parameter bit TREE_PLRU = dgc_cfg_pkg::CFG_REPLACEMENT_TREE_PLRU;
   parameter int CACHE_WAYS = int'(dgc_cfg_pkg::CFG_CACHE_WAYS);
   // The one directory table: the line table, or the region table in region mode.
+  // With the pool, both tables have the pool's ways.
   parameter int DIRECTORY_WAYS = int'(REGION_MODE ? dgc_cfg_pkg::CFG_DIRECTORY_REGION_WAYS :
-                                                    dgc_cfg_pkg::CFG_DIRECTORY_LINE_WAYS);
+                                      DUAL_POOL ? dgc_cfg_pkg::CFG_DUAL_POOL_WAYS :
+                                                  dgc_cfg_pkg::CFG_DIRECTORY_LINE_WAYS);
   // Dual mode's region table; 1 outside dual, where the table is a placeholder.
-  parameter int REGION_TABLE_WAYS = DUAL_MODE ? int'(dgc_cfg_pkg::CFG_DIRECTORY_REGION_WAYS) : 1;
+  parameter int REGION_TABLE_WAYS = !DUAL_MODE ? 1 :
+                                    int'(DUAL_POOL ? dgc_cfg_pkg::CFG_DUAL_POOL_WAYS :
+                                                     dgc_cfg_pkg::CFG_DIRECTORY_REGION_WAYS);
 
   // tree_plru: W - 1 node bits per set of W ways (W a power of two), as a binary
   // heap: node 0 is the root, node n's children are 2n + 1 (the lower-numbered
@@ -333,9 +359,10 @@ package dgc_pkg;
   // cause from dir_ev_t.cause in the same cycle.
 
   // The cause of the active transaction's messages (docs/metrics.md, Traffic),
-  // with the C++ model's dgc::Cause values. Split replacement is a line-table
-  // victim evicted to make room for a split (dual mode only). The model's fifth
-  // cause, software, has no hardware messages.
+  // with the C++ model's dgc::Cause values. Split replacement is a victim
+  // evicted to make room for a split (dual mode only): a line-table entry, or
+  // in the shared pool an entry of either type. The model's fifth cause,
+  // software, has no hardware messages.
   typedef enum logic [1:0] {
     CAUSE_COHERENCE = 2'd0,
     CAUSE_CACHE_REPLACEMENT = 2'd1,
@@ -386,10 +413,12 @@ package dgc_pkg;
     logic mem_write;       // MemWrite accepted
     logic wb_probe;        // ProbeData accepted; cause from cause
     logic wb_put;          // PutM accepted (cause cache_replacement)
-    // Per table; line and region mode drive the pulses of their one table.
+    // Per table; line and region mode drive the pulses of their one table. In
+    // dual mode's shared pool each pulse follows its entry's type, so a reused
+    // victim pairs one type's eviction with the other type's allocation.
     logic line_allocated;  // invalid slot allocated, or a victim slot reused
     logic line_freed;      // final registered holder released
-    logic line_evicted;    // valid victim reused; paired with line_allocated
+    logic line_evicted;    // valid victim reused; paired with an allocation
     logic region_allocated;
     logic region_freed;
     logic region_evicted;

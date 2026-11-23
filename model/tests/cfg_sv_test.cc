@@ -94,6 +94,9 @@ const std::string expected_output =
     "  localparam bit CFG_DIRTY_TRANSFER_FORWARD = 1'b0;\n"
     "  localparam bit CFG_UPGRADE_GRANT_PERMISSION = 1'b0;\n"
     "  localparam bit CFG_CLEAN_EVICTION_SILENT = 1'b0;\n"
+    "  localparam bit CFG_REGION_ENTRY_SECTORED = 1'b0;\n"
+    "  localparam longint unsigned CFG_DUAL_POOL_ENTRIES = 64'd0;\n"
+    "  localparam longint unsigned CFG_DUAL_POOL_WAYS = 64'd1;\n"
     "  localparam int unsigned CFG_SEED = 32'd0;\n"
     "endpackage\n";
 
@@ -187,6 +190,26 @@ void upgrade_grant() {
                    "localparam bit CFG_UPGRADE_GRANT_PERMISSION = 1'b1;\n"));
 }
 
+// Sectored region entries run in the RTL: the package carries the bit, also
+// outside region mode, where the field is inactive but still validated.
+void region_entry() {
+    CHECK(contains(package(config_text), "localparam bit CFG_REGION_ENTRY_SECTORED = 1'b0;\n"));
+    for (const auto* mode : {"region", "line"})
+        CHECK(contains(package(changed(changed(config_text, "mode", mode), "region_entry", "sectored")),
+                       "localparam bit CFG_REGION_ENTRY_SECTORED = 1'b1;\n"));
+}
+
+// The shared pool runs in the RTL: the package carries its two fields, also
+// outside dual mode, where they are inactive but still validated.
+void dual_pool() {
+    const auto text = package(changed(changed(changed(config_text, "mode", "dual"), "dual_pool_entries", "8"),
+                                      "dual_pool_ways", "2"));
+    CHECK(contains(text, "localparam longint unsigned CFG_DUAL_POOL_ENTRIES = 64'd8;\n"));
+    CHECK(contains(text, "localparam longint unsigned CFG_DUAL_POOL_WAYS = 64'd2;\n"));
+    const auto line = package(changed(changed(config_text, "dual_pool_entries", "2"), "dual_pool_ways", "2"));
+    CHECK(contains(line, "localparam longint unsigned CFG_DUAL_POOL_ENTRIES = 64'd2;\n"));
+}
+
 void wide_values() {
     auto text = changed(config_text, "memory_bytes", "2147483648");
     text = changed(text, "line_bytes", "8");
@@ -225,12 +248,11 @@ void rtl_subset() {
         {"owner_bypass_entries", {{"mode", "dual"}, {"owner_bypass_entries", "4"}}},
         // Inactive outside dual mode, but the RTL parses no bypass table at all.
         {"owner_bypass_entries", {{"owner_bypass_entries", "1"}}},
-        {"region_entry", {{"mode", "region"}, {"region_entry", "sectored"}}},
-        {"region_entry", {{"region_entry", "sectored"}}},
         {"dual_merge", {{"mode", "dual"}, {"dual_merge", "lazy"}}},
         {"dual_merge", {{"dual_merge", "lazy"}}},
-        {"dual_pool_entries", {{"mode", "dual"}, {"dual_pool_entries", "4"}, {"dual_pool_ways", "4"}}},
-        {"dual_pool_entries", {{"dual_pool_entries", "2"}, {"dual_pool_ways", "2"}}}};
+        // The pool runs, but not with merge.
+        {"dual_merge", {{"mode", "dual"}, {"dual_merge", "lazy"}, {"dual_pool_entries", "4"},
+                        {"dual_pool_ways", "4"}}}};
     for (const auto& c : cases) {
         auto text = config_text;
         for (const auto& field : c.second) text = changed(text, field.first, field.second);
@@ -300,7 +322,8 @@ int main(int argc, char** argv) {
     const std::vector<std::pair<std::string, std::function<void()>>> tests{
         {"expected-output", default_output}, {"agents", agents}, {"sets", sets}, {"modes", modes},
         {"read-grant", read_grant}, {"dirty-transfer", dirty_transfer}, {"upgrade-grant", upgrade_grant},
-        {"wide", wide_values}, {"rtl-subset", rtl_subset},
+        {"region-entry", region_entry}, {"dual-pool", dual_pool}, {"wide", wide_values},
+        {"rtl-subset", rtl_subset},
         {"usage", usage_errors}, {"input", input_errors}, {"output", output_errors}};
     unsigned ran = 0;
     for (const auto& test : tests) {

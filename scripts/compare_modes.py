@@ -75,9 +75,10 @@ CONFIG_FIELDS = ("mode", "memory_bytes", "line_bytes", "region_lines", "agent_co
                  "replacement", "read_grant", "dirty_transfer", "upgrade_grant", "clean_eviction",
                  "owner_bypass_entries", "owner_bypass_ways", "region_entry", "dual_merge",
                  "dual_pool_entries", "dual_pool_ways", "seed")
-EXPERIMENT_KEYS = {"base_config", "seeds", "modes", "read_grants", "budgets", "full_check_every"}
+EXPERIMENT_KEYS = {"base_config", "modes", "read_grants", "budgets", "full_check_every"}
+# seeds is required only with workloads; a real-only experiment runs each trace once.
 OPTIONAL_EXPERIMENT_KEYS = {"sufficient_threshold": 0.05, "owner_bypass_entries": 0, "owner_bypass_ways": 1,
-                            "dual_line_shares": [], "workloads": [], "real_traces": []}
+                            "dual_line_shares": [], "workloads": [], "real_traces": [], "seeds": []}
 MODES = ("line", "region", "dual")  # the modes with a directory, so a storage budget
 # Dual mode with the owner bypass (docs/metrics.md, Owner bypass storage), as the
 # experiment's owner_bypass_entries and owner_bypass_ways. Both count g = 2 bits
@@ -425,6 +426,7 @@ def load_experiment(path):
             EXPERIMENT_KEYS | set(OPTIONAL_EXPERIMENT_KEYS)):
         raise ValueError(f"{path}: keys must be {sorted(EXPERIMENT_KEYS)}, optionally "
                          f"{sorted(OPTIONAL_EXPERIMENT_KEYS)}")
+    experiment_keys = set(experiment)
     experiment = OPTIONAL_EXPERIMENT_KEYS | experiment
 
     def positive_number(value):
@@ -435,17 +437,25 @@ def load_experiment(path):
         if not isinstance(values, list) or not values or not all(
                 type(v) is int and v >= 0 for v in values):
             raise ValueError(f"{path}: {key} must be a nonempty list of nonnegative integers")
+        no_duplicates(key)
+
+    def no_duplicates(key):
+        if len(set(experiment[key])) != len(experiment[key]):
+            raise ValueError(f"{path}: {key} lists a value twice")
 
     def choices(key, allowed):
         values = experiment[key]
         if not isinstance(values, list) or not values or any(v not in allowed for v in values):
             raise ValueError(f"{path}: {key} must be a nonempty list from {allowed}")
+        no_duplicates(key)
 
-    integers("seeds")
+    if experiment["workloads"] or "seeds" in experiment_keys:
+        integers("seeds")
     choices("modes", MODES + BYPASS_MODES + VARIANT_MODES + (SECTORED, SOFTWARE))
     shares = experiment["dual_line_shares"]
     if not isinstance(shares, list) or not all(type(p) is int and 1 <= p <= 99 for p in shares):
         raise ValueError(f"{path}: dual_line_shares must be a list of whole percentages from 1 to 99")
+    no_duplicates("dual_line_shares")
     entries, ways = experiment["owner_bypass_entries"], experiment["owner_bypass_ways"]
     if type(entries) is not int or type(ways) is not int or ways < 1 or entries < 0 or entries % ways:
         raise ValueError(f"{path}: owner_bypass_entries must be a nonnegative multiple of the positive "

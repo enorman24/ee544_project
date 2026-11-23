@@ -18,7 +18,11 @@ SIM_TRACE ?= workloads/tests/producer-consumer-v1.trace
 # compiles faster, under build/vcs-nodebug/, so neither flavor reuses the other's
 # simv.
 SIM_DEBUG ?= 1
-SIM_BUILD_ROOT := $(if $(filter 0,$(SIM_DEBUG)),build/vcs-nodebug,build/vcs)
+# SIM_SLOT_SVA=0 defines DGC_NO_SLOT_SVA, which leaves out the RTL's per-slot and
+# per-set assertions, for headline-size runs only (README.md). Those simvs build
+# under a root of their own, so the regression never reuses one.
+SIM_SLOT_SVA ?= 1
+SIM_BUILD_ROOT := $(if $(filter 0,$(SIM_DEBUG)),build/vcs-nodebug,build/vcs)$(if $(filter 0,$(SIM_SLOT_SVA)),-no-slot-sva)
 
 SIM_SRC_DIR := tb/sim/$(TEST)
 SIM_FILELIST := $(SIM_SRC_DIR)/$(TEST).f
@@ -94,7 +98,8 @@ endif
 # out the FSDB define too (make sim refuses WAVES=1 there).
 VCS_DEBUG_FLAGS := $(if $(filter 0,$(SIM_DEBUG)),,-debug_access+all -kdb $(WAVE_DEFINE))
 VCS_FLAGS := -full64 -sverilog -assert svaext -timescale=1ns/1ps \
-  $(VCS_DEBUG_FLAGS) $(addprefix -top ,$(SIM_TOP) $(SIM_EXTRA_TOPS)) \
+  $(VCS_DEBUG_FLAGS) $(if $(filter 0,$(SIM_SLOT_SVA)),+define+DGC_NO_SLOT_SVA) \
+  $(addprefix -top ,$(SIM_TOP) $(SIM_EXTRA_TOPS)) \
   -CFLAGS "-std=c++17 -Wall -Wextra -I$(ROOT)/model/include"
 
 # SIM_ARGS come first: simv uses the first matching plusarg, so SIM_ARGS can

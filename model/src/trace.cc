@@ -40,9 +40,7 @@ std::vector<TraceRecord> parse_trace(std::istream& input, const Config& config) 
     while (next_line(input, line)) {
         ++line_no;
         try {
-            for (const unsigned char c : line)
-                if ((c < 0x20 && c != '\t') || c > 0x7e)
-                    throw InputError("expected ASCII text with spaces/tabs");
+            require_ascii_line(line);
             if (ignored(line)) continue;
             if (!header) {
                 if (line != "DGTRACE 1") throw InputError("header: expected exactly DGTRACE 1");

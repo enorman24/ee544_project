@@ -1,0 +1,14 @@
+# Dual variant: the stale-owner mark through a merge, a split of the merged
+# line, and a region sweep. Config: dual-small-l.yml with line_bytes 8,
+# cpu_cache_lines 4, accel_cache_lines 1, cache_ways 1, tree_plru,
+# upgrade_grant permission, dual_merge lazy, an 8-slot 2-way pool,
+# owner_bypass_entries 8 and owner_bypass_ways 4.
+DGTRACE 1
+0 0 WRITE 0x420 8 0x533a2c7df0cd64a9 -
+1 0 WRITE 0x448 8 0x23db6bee624bccc9 -
+2 1 READ 0x428 8 - -
+3 1 READ 0x430 8 - -
+4 1 READ 0x448 8 - -
+5 1 READ 0x428 8 - -
+6 1 READ 0x448 8 - -
+7 0 WRITE 0x438 8 0xf2769c7f12f4dc90 -

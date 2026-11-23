@@ -1,5 +1,7 @@
 #include "dgc/result.hpp"
 
+#include <algorithm>
+#include <array>
 #include <utility>
 #include <vector>
 
@@ -100,6 +102,41 @@ std::string model_only(const ModelOnlyCounters& c) {
                   "  ");
 }
 
+struct CycleStats {
+    std::uint64_t count{};
+    std::uint64_t sum{};
+    std::uint64_t max{};
+
+    void add(std::uint64_t cycles) {
+        ++count;
+        sum += cycles;
+        max = std::max(max, cycles);
+    }
+
+    std::string json() const {
+        return "{\"count\": " + std::to_string(count) + ", \"sum\": " + std::to_string(sum) +
+               ", \"max\": " + std::to_string(max) + "}";
+    }
+};
+
+// The measured-cycle members of the rtl object (docs/metrics.md, RTL results).
+// Types with no records, and gaps with one record, get no member rather than zeros.
+void add_cycle_members(Members& members, const std::vector<RecordCycles>& records) {
+    const char* op_names[] = {"read", "write", "handoff"}; // dgc::Op order
+    std::array<CycleStats, 3> latency{};
+    CycleStats gaps;
+    for (std::size_t i = 0; i < records.size(); ++i) {
+        latency[static_cast<std::size_t>(records[i].op)].add(records[i].completion - records[i].issue);
+        if (i > 0) gaps.add(records[i].issue - records[i - 1].completion);
+    }
+    Members types;
+    for (std::size_t op = 0; op < latency.size(); ++op)
+        if (latency[op].count != 0) types.emplace_back(op_names[op], latency[op].json());
+    members.emplace_back("latency_cycles", object(types, "    "));
+    members.emplace_back("trace_cycles", std::to_string(records.back().completion - records.front().issue));
+    if (gaps.count != 0) members.emplace_back("driver_gap_cycles", gaps.json());
+}
+
 } // namespace
 
 void write_result_json(std::ostream& out, const Config& config, const ReplayResult& result,
@@ -149,11 +186,13 @@ void write_result_json(std::ostream& out, const Config& config, const ReplayResu
                      {"counters", object(counters, "  ")}};
     if (result.model_only_counters && !rtl)
         fields.emplace_back("model_only_counters", model_only(*result.model_only_counters));
-    if (rtl)
-        fields.emplace_back("rtl", object({
-            {"fairness_bound_cycles", std::to_string(rtl->fairness_bound_cycles)},
-            {"watchdog_cycles", std::to_string(rtl->watchdog_cycles)},
-            {"simulation_seed", std::to_string(rtl->simulation_seed)}}, "  "));
+    if (rtl) {
+        Members members{{"fairness_bound_cycles", std::to_string(rtl->fairness_bound_cycles)},
+                        {"watchdog_cycles", std::to_string(rtl->watchdog_cycles)},
+                        {"simulation_seed", std::to_string(rtl->simulation_seed)}};
+        if (!rtl->record_cycles.empty()) add_cycle_members(members, rtl->record_cycles);
+        fields.emplace_back("rtl", object(members, "  "));
+    }
     out << object(fields, "") << '\n';
 }
 

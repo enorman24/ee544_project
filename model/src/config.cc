@@ -103,9 +103,7 @@ void validate_rtl_subset(const Config& c) {
     if (c.mode == Mode::Software) throw InputError("mode: the RTL runs only line, region, and dual modes");
     if (c.clean_eviction != CleanEviction::Notify) throw InputError("clean_eviction: the RTL runs only notify");
     if (c.owner_bypass_entries != 0) throw InputError("owner_bypass_entries: the RTL runs only 0 (no owner bypass)");
-    if (c.region_entry != RegionEntryFormat::Coarse) throw InputError("region_entry: the RTL runs only coarse");
     if (c.dual_merge != DualMerge::None) throw InputError("dual_merge: the RTL runs only none");
-    if (c.dual_pool_entries != 0) throw InputError("dual_pool_entries: the RTL runs only 0 (no shared pool)");
 }
 
 Config parse_config(std::istream& input) {
@@ -117,11 +115,11 @@ Config parse_config(std::istream& input) {
         ++line_no;
         try {
             if (ignored(line)) {
-                validate_utf8_line(line);
+                require_ascii_line(line);
                 continue;
             }
             // Keys/values have a stricter ASCII grammar below; retaining their
-            // field-specific diagnostics is more useful than a generic UTF-8 error.
+            // field-specific diagnostics is more useful than a generic ASCII error.
             const auto colon = line.find(':');
             const auto key = line.substr(0, colon);
             if (colon == std::string::npos || key.empty() ||

@@ -102,6 +102,48 @@ class PlotResultsTest(unittest.TestCase):
             row["synthetic"] = "False"
         self.assertTrue(pr.data_label(rows).startswith("Real-program traces, model only"))
 
+    def test_family_figures_follow_the_summary_modes(self):
+        rows = fake_rows()
+        self.assertEqual(pr.family_modes(pr.FAMILIES[2], rows), (["dual"], False))  # no bypass rows
+        extra = [dict(row, mode=mode) for row in rows if row["mode"] == "dual"
+                 for mode in ("dual_bypass", "dual_bypass_charged", "dual_line75", "dual_line25")]
+        rows += extra
+        pr.check_modes(rows)
+        bypass = next(f for f in pr.FAMILIES if f[0].endswith("owner-bypass"))
+        variants = next(f for f in pr.FAMILIES if f[0].endswith("variants"))
+        self.assertEqual(pr.family_modes(bypass, rows),
+                         (["dual", "dual_bypass_charged", "dual_bypass"], True))  # charged leads
+        self.assertEqual(pr.family_modes(variants, rows),
+                         (["dual", "dual_line25", "dual_line75"], True))
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            write_summary(folder)
+            run_main(folder)
+            names = sorted(p.name for p in (folder / "plots").glob("misses-vs-budget*"))
+            self.assertEqual(names, ["misses-vs-budget.png"])  # families without rows draw nothing
+
+    def test_family_figures_are_written(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            write_summary(folder)
+            with open(folder / "summary.csv", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            extra = [dict(r, mode=m) for r in rows if r["mode"] in ("dual", "region")
+                     for m in {"dual": ("dual_bypass", "dual_merge"), "region": ("region_sectored",)}[r["mode"]]]
+            with open(folder / "summary.csv", "w", newline="") as handle:
+                writer = csv.DictWriter(handle, list(rows[0]))
+                writer.writeheader()
+                writer.writerows(rows + extra)
+            run_main(folder)
+            names = sorted(p.stem for p in (folder / "plots").glob("misses-vs-budget*.png"))
+            self.assertEqual(names, ["misses-vs-budget", "misses-vs-budget-owner-bypass",
+                                     "misses-vs-budget-sectored", "misses-vs-budget-variants"])
+
+    def test_unknown_mode_fails(self):
+        rows = fake_rows() + [dict(fake_rows()[0], mode="dual_mystery")]
+        with self.assertRaisesRegex(ValueError, "dual_mystery"):
+            pr.check_modes(rows)
+
     def test_unknown_miss_budget_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             write_summary(Path(tmp))

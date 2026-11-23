@@ -3,15 +3,26 @@
 #include "dgc/replay.hpp"
 
 #include <ostream>
+#include <vector>
 
 namespace dgc {
 
-// RTL runs only: the progress bounds the protocol asks to be recorded, and the
-// simulator's random seed.
+// One record's measured clock edges in an RTL run: where the cache accepted its
+// request (issue) and where the driver accepted its completion.
+struct RecordCycles {
+    Op op{Op::Read};
+    std::uint64_t issue{};
+    std::uint64_t completion{};
+};
+
+// RTL runs only: the progress bounds the protocol asks to be recorded, the
+// simulator's random seed, and the measured edges of every record in trace
+// order, or none when the testbench reported no cycles.
 struct RtlRun {
     std::uint64_t fairness_bound_cycles{};
     std::uint64_t watchdog_cycles{};
     std::uint64_t simulation_seed{};
+    std::vector<RecordCycles> record_cycles{};
 };
 
 // Writes the success JSON (schema_version 1, measurement scope diagnostics_v4):
@@ -21,7 +32,9 @@ struct RtlRun {
 // Takes a replay result, so the configuration is already validated. A model
 // result with model-only counters has a "model_only_counters" object after the
 // counters. With rtl, backend is "rtl", an "rtl" object follows the counters,
-// and model-only counters are never written.
+// and model-only counters are never written. With record cycles, the rtl object
+// ends with the latency_cycles, trace_cycles and driver_gap_cycles of
+// docs/metrics.md.
 void write_result_json(std::ostream&, const Config&, const ReplayResult&,
                        const RtlRun* rtl = nullptr);
 

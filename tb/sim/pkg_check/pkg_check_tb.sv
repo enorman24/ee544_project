@@ -92,6 +92,8 @@ module pkg_check_tb;
   int agent_w;
   longint unsigned cpu_agents, cpu_lines, accel_lines;
   longint unsigned cache_ways, directory_ways, region_table_ways, widest, levels;
+  longint unsigned directory_entries, region_table_entries;
+  bit pool;
 
   initial begin
     if (!$value$plusargs("config=%s", config_path)) $fatal(1, "missing +config=");
@@ -121,6 +123,9 @@ module pkg_check_tb;
     expect_field("dirty_transfer", dgc_cfg_pkg::CFG_DIRTY_TRANSFER_FORWARD);
     expect_field("upgrade_grant", dgc_cfg_pkg::CFG_UPGRADE_GRANT_PERMISSION);
     expect_field("clean_eviction", dgc_cfg_pkg::CFG_CLEAN_EVICTION_SILENT);
+    expect_field("region_entry", dgc_cfg_pkg::CFG_REGION_ENTRY_SECTORED);
+    expect_field("dual_pool_entries", dgc_cfg_pkg::CFG_DUAL_POOL_ENTRIES);
+    expect_field("dual_pool_ways", dgc_cfg_pkg::CFG_DUAL_POOL_WAYS);
     expect_field("seed", dgc_cfg_pkg::CFG_SEED);
     expect_eq("READ_GRANT_EXCLUSIVE", READ_GRANT_EXCLUSIVE, dgc_cfg_pkg::CFG_READ_GRANT_EXCLUSIVE);
     expect_eq("DIRTY_TRANSFER_FORWARD", DIRTY_TRANSFER_FORWARD,
@@ -148,11 +153,27 @@ module pkg_check_tb;
       expect_eq($sformatf("cache_lines_of(%0d)", a), cache_lines_of(a),
                 (a < cpu_agents) ? cpu_lines : accel_lines);
     end
-    // Ways per table: the region table is region mode's one table and dual's
-    // second; outside dual the second is a 1-way placeholder.
+    // Slots and ways per table: the region table is region mode's one table and
+    // dual's second; outside dual the second is a 1-way placeholder. Dual
+    // mode's shared pool gives both tables its slots and ways.
+    pool = parsed_field("mode") == 64'(dgc_cfg_pkg::CFG_MODE_DUAL) &&
+           parsed_field("dual_pool_entries") != 0;
     cache_ways = parsed_field("cache_ways");
-    directory_ways = parsed_field(REGION_MODE ? "directory_region_ways" : "directory_line_ways");
-    region_table_ways = DUAL_MODE ? parsed_field("directory_region_ways") : 1;
+    if (pool) begin
+      directory_ways = parsed_field("dual_pool_ways");
+      region_table_ways = directory_ways;
+      directory_entries = parsed_field("dual_pool_entries");
+      region_table_entries = directory_entries;
+    end else begin
+      directory_ways = parsed_field(REGION_MODE ? "directory_region_ways" : "directory_line_ways");
+      region_table_ways = DUAL_MODE ? parsed_field("directory_region_ways") : 1;
+      directory_entries =
+          parsed_field(REGION_MODE ? "directory_region_entries" : "directory_line_entries");
+      region_table_entries = DUAL_MODE ? parsed_field("directory_region_entries") : 0;
+    end
+    expect_eq("DUAL_POOL", DUAL_POOL, pool);
+    expect_eq("DIRECTORY_ENTRIES", DIRECTORY_ENTRIES, directory_entries);
+    expect_eq("REGION_TABLE_ENTRIES", REGION_TABLE_ENTRIES, region_table_entries);
     expect_eq("TREE_PLRU", TREE_PLRU, parsed_field("replacement"));
     expect_eq("CACHE_WAYS", CACHE_WAYS, cache_ways);
     expect_eq("DIRECTORY_WAYS", DIRECTORY_WAYS, directory_ways);
@@ -207,10 +228,18 @@ module pkg_check_tb;
     expect_eq("$bits(scope_e)", $bits(scope_e), 1);
     expect_eq("$bits(cause_e)", $bits(cause_e), 2);
     expect_eq("DUAL_MODE", DUAL_MODE, dgc_cfg_pkg::CFG_MODE == dgc_cfg_pkg::CFG_MODE_DUAL);
-    expect_eq("REGION_TABLE_ENTRIES", REGION_TABLE_ENTRIES,
-              DUAL_MODE ? dgc_cfg_pkg::CFG_DIRECTORY_REGION_ENTRIES : 0);
     expect_eq("$bits(region_presence_t)", $bits(region_presence_t),
               DUAL_MODE ? dgc_cfg_pkg::CFG_REGION_LINES : 1);
+    expect_eq("SECTORED", SECTORED,
+              dgc_cfg_pkg::CFG_MODE == dgc_cfg_pkg::CFG_MODE_REGION &&
+              dgc_cfg_pkg::CFG_REGION_ENTRY_SECTORED);
+    expect_eq("$bits(sector_masks_t)", $bits(sector_masks_t),
+              (SECTORED ? dgc_cfg_pkg::CFG_REGION_LINES : 1) * dgc_cfg_pkg::CFG_AGENT_COUNT);
+    expect_eq("$bits(sector_m_t)", $bits(sector_m_t), SECTORED ? dgc_cfg_pkg::CFG_REGION_LINES : 1);
+    expect_eq("TRACKING_SCOPE", TRACKING_SCOPE,
+              dgc_cfg_pkg::CFG_MODE == dgc_cfg_pkg::CFG_MODE_REGION && !SECTORED);
+    expect_eq("REPLACEMENT_SCOPE", REPLACEMENT_SCOPE,
+              dgc_cfg_pkg::CFG_MODE == dgc_cfg_pkg::CFG_MODE_REGION);
     expect_eq("SCOPE_LINE", SCOPE_LINE, 0);
     expect_eq("SCOPE_REGION", SCOPE_REGION, 1);
 

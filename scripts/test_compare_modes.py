@@ -615,7 +615,11 @@ class ExpansionTest(unittest.TestCase):
                            ("line share of 0", good + "dual_line_shares: [0]\n"),
                            ("line share of 100", good + "dual_line_shares: [100]\n"),
                            ("line share not a list", good + "dual_line_shares: 25\n"),
-                           ("fixed-split mode listed", good.replace("[line, region, dual]", "[dual_line25]"))):
+                           ("fixed-split mode listed", good.replace("[line, region, dual]", "[dual_line25]")),
+                           ("duplicate seed", good.replace("seeds: [1]", "seeds: [1, 1]")),
+                           ("duplicate mode", good.replace("[line, region, dual]", "[line, line]")),
+                           ("duplicate line share", good + "dual_line_shares: [25, 25]\n"),
+                           ("workloads without seeds", good.replace("seeds: [1]\n", ""))):
             with self.subTest(name):
                 path = directory / "bad.yml"
                 path.write_text(text)
@@ -1074,7 +1078,12 @@ class RealTraceTest(unittest.TestCase):
         path = self.root / "e.yml"
         path.write_text(good + "real_traces: [gemm_pipeline-scalesim]\n")
         self.assertEqual(cm.load_experiment(path)["workloads"], [])
-        for name, extra in (("neither", ""), ("empty lists", "workloads: []\nreal_traces: []\n"),
+        path.write_text(good.replace("seeds: [1]\n", "") + "real_traces: [gemm_pipeline-scalesim]\n")
+        self.assertEqual(cm.load_experiment(path)["seeds"], [])  # seeds is optional without workloads
+        path.write_text(good.replace("seeds: [1]", "seeds: []") + "real_traces: [gemm_pipeline-scalesim]\n")
+        with self.assertRaises(ValueError):  # but a seeds key that is present must be valid
+            cm.load_experiment(path)
+        for name, extra in (("neither", ""),("empty lists", "workloads: []\nreal_traces: []\n"),
                             ("a path", "real_traces: [a/b]\n"), ("dot dot", "real_traces: ['..']\n"),
                             ("twice", "workloads: [handoff-tiny]\nreal_traces: [handoff-tiny]\n")):
             with self.subTest(name):

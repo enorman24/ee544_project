@@ -13,7 +13,8 @@
 // - one active transaction: a request is accepted only when none is active;
 // - every dependent message echoes the active key {requester, id}; probe
 //   responses come from the probed cache and name it as responder;
-// - configured scope on grants, probes and responses; addresses aligned;
+// - configured scope on grants, probes and responses (a replacement probe
+//   covers the victim's unit, the region in region mode); addresses aligned;
 // - a demand probe carries the target line and, with dirty_transfer: forward,
 //   the forward bit; a replacement probe carries its unit base and never the
 //   bit;
@@ -37,8 +38,9 @@
 // - MemRead reads the active transaction's line;
 // - the proposed line entry is published exactly at Commit acceptance: the entry
 //   doesn't change from the end of the demand's probes and writebacks until
-//   then, and equals the proposal after. The directory's own checker covers
-//   every entry from the demand's acceptance (DemandEntryStable_A).
+//   then, and equals the proposal after; in dual mode the transaction's region
+//   entry keeps its presence bits until Commit. The directory's own checker
+//   covers every entry from the demand's acceptance (DemandEntryStable_A).
 module dgc_line_dir_sva
   import dgc_pkg::*;
 (
@@ -82,7 +84,14 @@ module dgc_line_dir_sva
   input dir_state_e        tx_new_state_i,
   input logic [AGENTS-1:0] tx_new_mask_i,
   input dir_state_e        entry_state_i,
-  input logic [AGENTS-1:0] entry_mask_i
+  input logic [AGENTS-1:0] entry_mask_i,
+  // The transaction's region entry in dual mode (tx_q.region_slot): its presence
+  // bits now and next cycle, whether a split's target is present at its owner,
+  // and whether a region victim's slot is being reused for the new entry.
+  input logic              tx_transfer_i,
+  input logic              region_victim_done_i,
+  input region_presence_t  region_presence_i,
+  input region_presence_t  region_presence_next_i
   // verilog_lint: waive-stop port-name-suffix
 );
   function automatic logic aligned(addr_t a);
@@ -281,7 +290,8 @@ module dgc_line_dir_sva
                   a, $sampled(req_i[a].op), $sampled(req_i[a].requester), $sampled(req_i[a].line));
     ProbeKey_A: assert property (probe_valid_o[a] |->
         tx_valid_i && probe_o[a].requester == tx_requester_i && probe_o[a].id == tx_id_i &&
-        probe_o[a].scope == TRACKING_SCOPE && aligned(probe_o[a].addr))
+        probe_o[a].scope == (tx_replacement_i ? REPLACEMENT_SCOPE : TRACKING_SCOPE) &&
+        aligned(probe_o[a].addr))
       else $fatal(1, "probe to cache %0d: key %0d:%0d, active %0d:%0d, address 0x%h", a,
                   $sampled(probe_o[a].requester), $sampled(probe_o[a].id),
                   $sampled(tx_requester_i), $sampled(tx_id_i), $sampled(probe_o[a].addr));
@@ -419,8 +429,9 @@ module dgc_line_dir_sva
   // allocation are done (final_now), so it must not change until Commit, and
   // must equal the proposal right after. final_now itself is in the antecedent
   // because a forwarded demand's Commit can be accepted in the next cycle.
-  // A region-routed transaction publishes a presence bit instead, which the
-  // DPI comparison checks after the record.
+  // A region-routed transaction publishes a presence bit instead
+  // (RegionPublishNotEarly_A). A sectored entry's state and mask are bound from
+  // the target line's bits.
   PublishNotEarly_A: assert property ((await_commit_q || final_now) && !commit_hs &&
       !tx_region_routed_i |=> $stable(entry_state_i) && $stable(entry_mask_i))
     else $fatal(1, "directory entry for 0x%h changed before Commit", $sampled(tx_line_i));
@@ -428,6 +439,16 @@ module dgc_line_dir_sva
       entry_state_i == $past(tx_new_state_i) && entry_mask_i == $past(tx_new_mask_i))
     else $fatal(1, "directory entry for 0x%h not published at Commit: state %0d mask %b",
                 $sampled(tx_line_i), $sampled(entry_state_i), $sampled(entry_mask_i));
+  // The region entry's part: a region-routed demand sets its target's presence
+  // bit, and a split whose target is present clears it, only at Commit. Before
+  // then the transaction's region entry keeps its bits, except in the cycle a
+  // region victim's slot is reused for the demand's new, empty entry. It watches
+  // one slot, so unlike the directory's RegionDemandEntryStable_A it stays in
+  // DGC_NO_SLOT_SVA builds.
+  RegionPublishNotEarly_A: assert property (tx_valid_i && (tx_region_routed_i || tx_transfer_i) &&
+      (tx_op_i == GET_S || tx_op_i == GET_M) && !commit_hs && !region_victim_done_i |->
+          region_presence_next_i == region_presence_i)
+    else $fatal(1, "region entry for 0x%h changed before Commit", $sampled(tx_line_i));
 
   // ---- Memory ----
   OneMemOp_A: assert property (mem_req_valid_o |-> !mem_pend_q)

@@ -126,7 +126,8 @@ module dgc_line_counters
       unique case (dir_ev_i.cause)
         CAUSE_COHERENCE: begin
           cnt_d.invalidated_coherence += cache_ev_i[a].inval_probe;
-          // Only region mode probes beyond the demand's line; dual probes per line.
+          // Only a coarse region-mode demand probe reaches beyond the demand's
+          // line; dual and sectored demand probes have LINE scope.
           if (REGION_MODE && cache_ev_i[a].affected_line != dir_ev_i.target_line) begin
             cnt_d.false_invalidated_lines += cache_ev_i[a].inval_probe;
             cnt_d.collateral_downgraded_lines += cache_ev_i[a].downgrade;

@@ -22,6 +22,10 @@ module line_trace_tb;
   import dgc_dpi_pkg::*;
 
   localparam int DirEntries = int'(DIRECTORY_ENTRIES);
+  // The shared pool's sets and region size, for its registration check.
+  localparam int PoolSets = DirEntries / DIRECTORY_WAYS;
+  localparam longint unsigned PoolRegionBytes =
+      dgc_cfg_pkg::CFG_LINE_BYTES * dgc_cfg_pkg::CFG_REGION_LINES;
   // Fairness bound: memory ready stalls and op_done ready stalls last at most
   // FairnessBound-1 cycles, and memory responds within FairnessBound cycles of
   // acceptance.
@@ -153,6 +157,19 @@ module line_trace_tb;
     localparam int CacheSlots = int'(cache_lines_of(a));
     localparam int CacheSets = CacheSlots / CACHE_WAYS;
 
+    // This cache holds line in a valid slot of the line's set.
+    function automatic bit holds(addr_t line);
+      for (int w = 0; w < CACHE_WAYS; w++) begin
+        int c;
+        c = int'((line / LINE_BYTES) % CacheSets) * CACHE_WAYS + w;
+        if (dut.g_cache[a].u_cache.state_q[c] != CACHE_I && dut.g_cache[a].u_cache.tag_q[c] == line)
+        begin
+          return 1'b1;
+        end
+      end
+      return 1'b0;
+    endfunction
+
     always @(posedge report_go) begin
       if (dut.g_cache[a].u_cache.demand_state_q != dut.g_cache[a].u_cache.StDemIdle ||
           dut.g_cache[a].u_cache.probe_state_q != dut.g_cache[a].u_cache.StPrbIdle ||
@@ -187,6 +204,115 @@ module line_trace_tb;
         report_replacement(TableCache, a, s, dut.g_cache[a].u_cache.next_way_q[s],
                            dut.g_cache[a].u_cache.plru_q[s], CACHE_WAYS);
       end
+      // Sectored entries: dgc_dir_entry compares only valid and base (the
+      // model's snapshot keeps their state U and mask {}), so the per-line bits
+      // are pinned here. Under clean_eviction: notify, the RTL's only setting,
+      // registration is exact: this cache is in a line's mask exactly when it
+      // holds the line, and is that line's M owner exactly when it holds it in
+      // M. The model's invariants say the same of its caches, which the DPI
+      // compares with these, so the bits equal the model's.
+      if (SECTORED) begin
+        for (int s = 0; s < DirEntries; s++) begin
+          for (int l = 0; l < SECTOR_LINES; l++) begin
+            addr_t line;
+            cache_state_e held;
+            logic registered, owner;
+            line = dut.u_dir.dir_tag_q[s] + (addr_t'(l) << OFFSET_W);
+            held = CACHE_I;
+            for (int w = 0; w < CACHE_WAYS; w++) begin
+              int c;
+              c = int'((line >> OFFSET_W) % addr_t'(CacheSets)) * CACHE_WAYS + w;
+              if (dut.u_dir.dir_valid_q[s] && dut.g_cache[a].u_cache.state_q[c] != CACHE_I &&
+                  dut.g_cache[a].u_cache.tag_q[c] == line) begin
+                held = dut.g_cache[a].u_cache.state_q[c];
+              end
+            end
+            registered = dut.u_dir.dir_line_mask_q[s][l][a];
+            owner = registered && dut.u_dir.dir_line_m_q[s][l];
+            if (registered != (held != CACHE_I) || owner != (held == CACHE_M)) begin
+              $fatal(1, "cache %0d holds 0x%h in %s; slot %0d line %0d mask bit %0d M %0d", a,
+                     line, held.name(), s, l, registered, dut.u_dir.dir_line_m_q[s][l]);
+            end
+          end
+        end
+        // Every line this cache holds has its region's entry (the loop above
+        // then requires this cache in that line's mask).
+        for (int c = 0; c < CacheSlots; c++) begin
+          if (dut.g_cache[a].u_cache.state_q[c] != CACHE_I) begin
+            addr_t region;
+            bit tracked;
+            region = unit_of(dut.g_cache[a].u_cache.tag_q[c]);
+            tracked = 1'b0;
+            for (int w = 0; w < DIRECTORY_WAYS; w++) begin
+              int e;
+              e = int'((region / UNIT_BYTES) % (DirEntries / DIRECTORY_WAYS)) * DIRECTORY_WAYS + w;
+              if (dut.u_dir.dir_valid_q[e] && dut.u_dir.dir_tag_q[e] == region) begin
+                tracked = 1'b1;
+              end
+            end
+            if (!tracked) begin
+              $fatal(1, "cache %0d slot %0d holds 0x%h, whose region has no directory entry", a, c,
+                     dut.g_cache[a].u_cache.tag_q[c]);
+            end
+          end
+        end
+      end
+      // Shared pool (protocol "Variant invariants"): under notify registration
+      // is exact. A slot's two views decode one stored type bit, so they cannot
+      // both be valid; the directory's PoolOneType_A checks that a slot is never
+      // given both types (slot SVA builds only). Every line this cache holds is
+      // registered exactly once, by a line entry naming this cache or by a region
+      // entry it owns with the line's bit set, and every such registration is a
+      // line this cache holds. The sets are computed here, not with the
+      // directory's functions.
+      if (DUAL_POOL) begin
+        for (int c = 0; c < CacheSlots; c++) begin
+          if (dut.g_cache[a].u_cache.state_q[c] != CACHE_I) begin
+            addr_t line, region;
+            int registrations;
+            line = dut.g_cache[a].u_cache.tag_q[c];
+            region = line - line % addr_t'(PoolRegionBytes);
+            registrations = 0;
+            for (int w = 0; w < DIRECTORY_WAYS; w++) begin
+              int e, r;
+              e = int'((line / LINE_BYTES) % PoolSets) * DIRECTORY_WAYS + w;
+              r = int'((region / PoolRegionBytes) % PoolSets) * DIRECTORY_WAYS + w;
+              if (dut.u_dir.dir_valid_q[e] && dut.u_dir.dir_tag_q[e] == line &&
+                  dut.u_dir.dir_mask_q[e][a]) begin
+                registrations++;
+              end
+              if (dut.u_dir.region_valid_q[r] && dut.u_dir.region_base_q[r] == region &&
+                  dut.u_dir.region_owner_q[r] == agent_t'(a) &&
+                  dut.u_dir.region_presence_q[r][(line-region)/LINE_BYTES]) begin
+                registrations++;
+              end
+            end
+            if (registrations != 1) begin
+              $fatal(1, "cache %0d holds 0x%h, registered by %0d pool entries", a, line,
+                     registrations);
+            end
+          end
+        end
+        for (int e = 0; e < DirEntries; e++) begin
+          if (dut.u_dir.dir_valid_q[e] && dut.u_dir.dir_mask_q[e][a]) begin
+            if (!holds(dut.u_dir.dir_tag_q[e])) begin
+              $fatal(1, "pool slot %0d registers cache %0d for 0x%h, which it does not hold", e, a,
+                     dut.u_dir.dir_tag_q[e]);
+            end
+          end
+          for (int l = 0; l < PRESENCE_W; l++) begin
+            addr_t line;
+            line = dut.u_dir.region_base_q[e] + addr_t'(l * LINE_BYTES);
+            if (dut.u_dir.region_valid_q[e] && dut.u_dir.region_owner_q[e] == agent_t'(a) &&
+                dut.u_dir.region_presence_q[e][l]) begin
+              if (!holds(line)) begin
+                $fatal(1, "pool slot %0d has cache %0d's bit for 0x%h, which it does not hold", e,
+                       a, line);
+              end
+            end
+          end
+        end
+      end
       report_done[a] = 1'b1;
     end
   end
@@ -220,7 +346,8 @@ module line_trace_tb;
           must(c_dpi_dgc_region_presence(s, w, presence[32*w+:32]));
         end
       end
-      for (int s = 0; s < RegionSlots / REGION_TABLE_WAYS; s++) begin
+      // The pool's one replacement state per set is the directory table's.
+      for (int s = 0; s < RegionSlots / REGION_TABLE_WAYS && !DUAL_POOL; s++) begin
         report_replacement(TableRegion, 0, s, dut.u_dir.region_next_way_q[s],
                            dut.u_dir.region_plru_q[s], REGION_TABLE_WAYS);
       end
@@ -247,13 +374,18 @@ module line_trace_tb;
     wait (region_report_done);
     report_go = 1'b0;
 
+    // In the pool, slot s's flops back both its line view (here) and its region
+    // view (reported above).
     for (int s = 0; s < DirEntries; s++) begin
       if ($isunknown(
               {
                 dut.u_dir.dir_valid_q[s],
                 dut.u_dir.dir_tag_q[s],
                 dut.u_dir.dir_state_q[s],
-                dut.u_dir.dir_mask_q[s]
+                dut.u_dir.dir_mask_q[s],
+                dut.u_dir.dir_line_mask_q[s],
+                dut.u_dir.dir_line_m_q[s],
+                dut.u_dir.pool_slot_q[DUAL_POOL ? s : 0]
               }
           )) begin
         $fatal(1, "directory slot %0d holds X/Z", s);
@@ -265,6 +397,19 @@ module line_trace_tb;
            dut.u_dir.dir_state_q[s],
            dut.u_dir.dir_mask_q[s]
            ));
+      // The per-agent registration check sees no agent in an empty mask, so a
+      // stray M bit there, or bits left in an invalid slot, are caught here.
+      for (int l = 0; l < SECTOR_LINES; l++) begin
+        logic owned, legal;
+        logic [AGENTS-1:0] sharers;
+        owned = dut.u_dir.dir_line_m_q[s][l];
+        sharers = dut.u_dir.dir_line_mask_q[s][l];
+        legal = (!owned || $onehot(sharers)) &&
+                (dut.u_dir.dir_valid_q[s] || (!owned && sharers == '0));
+        if (SECTORED && !legal) begin
+          $fatal(1, "directory slot %0d line %0d: illegal sectored bits", s, l);
+        end
+      end
     end
     for (int s = 0; s < DirEntries / DIRECTORY_WAYS; s++) begin
       report_replacement(TableDirectory, 0, s, dut.u_dir.dir_next_way_q[s], dut.u_dir.dir_plru_q[s],
@@ -470,6 +615,9 @@ module line_trace_tb;
     expect_field("dirty_transfer", dgc_cfg_pkg::CFG_DIRTY_TRANSFER_FORWARD);
     expect_field("upgrade_grant", dgc_cfg_pkg::CFG_UPGRADE_GRANT_PERMISSION);
     expect_field("clean_eviction", dgc_cfg_pkg::CFG_CLEAN_EVICTION_SILENT);
+    expect_field("region_entry", dgc_cfg_pkg::CFG_REGION_ENTRY_SECTORED);
+    expect_field("dual_pool_entries", dgc_cfg_pkg::CFG_DUAL_POOL_ENTRIES);
+    expect_field("dual_pool_ways", dgc_cfg_pkg::CFG_DUAL_POOL_WAYS);
     expect_field("seed", dgc_cfg_pkg::CFG_SEED);
     if (config_errors != 0) begin
       $fatal(1, "dgc_cfg_pkg does not match +config=%s: rebuild for this config", config_path);

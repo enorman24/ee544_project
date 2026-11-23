@@ -1,0 +1,16 @@
+# Exclusive grant under silent clean evictions: the CPU silently drops its
+# clean M copy of A (seq 2) while the directory still names it. Coarse region
+# mode asks the caches and classifies the accel's S fill as region_sharer;
+# line mode goes by the stale mask and classifies sharer_present. Model only.
+# Use configs/region/region-silent.yml and configs/line/line-silent.yml (2-line
+# caches, one set) with read_grant: exclusive, which the model test sets in
+# code. Lines A 0x1000, B 0x1040 and C 0x1080 are all in region 0x1000.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1040 8 0x0 -
+2 0 READ 0x1080 8 0x0 -
+3 1 READ 0x1000 8 0x0 -
+4 1 WRITE 0x1000 8 0x5555555555555555 -
+5 0 READ 0x1000 8 0x5555555555555555 -

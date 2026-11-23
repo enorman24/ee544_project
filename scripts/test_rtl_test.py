@@ -39,7 +39,16 @@ MEM_TOTAL = 62 * GIB
 # the SHA-256 of the names joined by newlines.
 BASE_COUNT = 849
 BASE_DIGEST = "f92af18bee588d6b518a7317d0cdfad6df1dcda9c63423322ee183d0cc83c09f"
-NEWER_CASES = ("options/directed/dual-upgrade-touch-v1/dual-sets-plru-options/seed1",)
+# The miss-cause test traces with hand values, each at seeds 1-3 (30 cases).
+MISS_CAUSE_PAIRS = (
+    ("miss-causes-exclusive-coherence-v1", "line-exclusive"), ("miss-causes-exclusive-coherence-v1", "default"),
+    ("miss-causes-exclusive-coherence-v1", "region-exclusive"),
+    ("miss-causes-exclusive-coherence-v1", "region-default"),
+    ("miss-causes-exclusive-coherence-v1", "dual-exclusive"), ("miss-causes-exclusive-coherence-v1", "dual-default"),
+    ("miss-causes-region-coherence-v1", "region-exclusive"), ("miss-causes-region-coherence-v1", "region-default"),
+    ("miss-causes-dual-line-sharer-v1", "dual-exclusive"), ("miss-causes-dual-line-sharer-v1", "dual-default"))
+NEWER_CASES = ("options/directed/dual-upgrade-touch-v1/dual-sets-plru-options/seed1",) + tuple(
+    f"directed/{trace}/{config}/seed{seed}" for trace, config in MISS_CAUSE_PAIRS for seed in (1, 2, 3))
 # Presets added after BASE_DIGEST. Each runs on the three SPARSE_CONFIGS at
 # seeds 1-3 (9), the three EXCLUSIVE_CONFIGS at seed 1 (3), and the three
 # options twins plus the three forward and three permission configs at seed 1
@@ -47,6 +56,16 @@ NEWER_CASES = ("options/directed/dual-upgrade-touch-v1/dual-sets-plru-options/se
 NEWER_PRESETS = ("partitioned_reuse-tiny", "llm_serve_paged-tiny", "agentic_colocate-tiny",
                  "taskq_steal-tiny", "embed_zipf-tiny")
 NEWER_PRESET_CASES = 21 * len(NEWER_PRESETS)
+# The sectored region cases, all named sectored/: ten directed pairs at seeds
+# 1-3 (30), 19 region replays at one seed, five random configs at 2 agents and
+# two at 4 at seeds 1-3 (21), eight tiny presets at one seed, and pkg_check.
+SECTORED_CASES = 30 + 19 + 21 + 8 + 1
+# The shared pool cases, all named pool/: nine hand-counted pairs at seeds 1-3
+# (27), random at 2 agents on five pools at seeds 1-3 and one at seed 1 (16), on
+# two options twins at seeds 1-3 (6), at 4 agents on two pools at seeds 1-3 and
+# one at seed 1 (7) and at 5 agents (1), 30 dual directed pairs replayed at one
+# seed, four tiny presets at one seed, and pkg_check.
+POOL_CASES = 27 + 16 + 6 + 7 + 1 + 30 + 4 + 1
 # The environment for running the real script: without these it exits before
 # clearing an output directory or taking a lock.
 NO_VCS_ENV = {name: value for name, value in os.environ.items()
@@ -801,11 +820,19 @@ class CasesTest(unittest.TestCase):
 
     def test_full_is_the_whole_regression_in_order(self):
         names = self.names(rt.select(self.all, "full"))
-        newer_presets = [name for name in names if any(f"/{p}/" in name for p in NEWER_PRESETS)]
+        sectored = [name for name in names if name.startswith("sectored/")]
+        self.assertEqual(len(sectored), SECTORED_CASES)
+        pool = [name for name in names if name.startswith("pool/")]
+        self.assertEqual(len(pool), POOL_CASES)
+        self.assertEqual(names[-len(pool):], pool)
+        newer_presets = [name for name in names if any(f"/{p}/" in name for p in NEWER_PRESETS) and
+                         name not in sectored and name not in pool]
         self.assertEqual(len(newer_presets), NEWER_PRESET_CASES)
-        self.assertEqual(len(names), BASE_COUNT + len(NEWER_CASES) + NEWER_PRESET_CASES)
+        self.assertEqual(len(names),
+                         BASE_COUNT + len(NEWER_CASES) + NEWER_PRESET_CASES + SECTORED_CASES + POOL_CASES)
         self.assertLessEqual(set(NEWER_CASES), set(names))
-        base = [name for name in names if name not in NEWER_CASES and name not in newer_presets]
+        base = [name for name in names if name not in NEWER_CASES and name not in newer_presets and
+                name not in sectored and name not in pool]
         self.assertEqual(hashlib.sha256("\n".join(base).encode()).hexdigest(), BASE_DIGEST)
 
     def test_named_cases_exist(self):
@@ -819,7 +846,7 @@ class CasesTest(unittest.TestCase):
         self.assertEqual({rt.config_mode(case) for case in self.smoke}, {None, "line", "region", "dual"})
 
     def test_core_size(self):
-        self.assertTrue(60 <= len(self.core) <= 100, len(self.core))
+        self.assertTrue(60 <= len(self.core) <= 110, len(self.core))
 
     def test_core_covers_every_family(self):
         configs = [flat_config(case.config) for case in self.core if case.config]
@@ -829,6 +856,11 @@ class CasesTest(unittest.TestCase):
         self.assertLessEqual({"shared", "exclusive"}, values("read_grant"))
         self.assertLessEqual({"memory", "forward"}, values("dirty_transfer"))
         self.assertLessEqual({"data", "permission"}, values("upgrade_grant"))
+        self.assertLessEqual({"coarse", "sectored"}, values("region_entry"))
+        pools = [c for c in configs if c["mode"] == "dual" and c["dual_pool_entries"] != "0"]
+        self.assertLessEqual({"round_robin", "tree_plru"}, {c["replacement"] for c in pools})
+        self.assertTrue(any(int(c["dual_pool_ways"]) < int(c["dual_pool_entries"]) for c in pools),
+                        "no pool with several sets")
         self.assertGreater(max(int(agents) for agents in values("agent_count")), 2)
         self.assertTrue(any(int(c["directory_line_ways"]) < int(c["directory_line_entries"]) or
                             int(c["directory_region_ways"]) < int(c["directory_region_entries"])
@@ -837,7 +869,8 @@ class CasesTest(unittest.TestCase):
                         "no set-associative cache")
         stems = {Path(case.config).stem for case in self.core if case.config}
         for family in ("-options", "-exclusive-forward", "-forward-permission", "-forward-permission-a3",
-                       "-forward-permission-a16", "-forward-permission-a5"):
+                       "-forward-permission-a16", "-forward-permission-a5", "-sectored",
+                       "-sectored-options"):
             self.assertTrue(any(stem.endswith(family) for stem in stems), family)
         tests = {case.test for case in self.core}
         self.assertLessEqual({"smoke", "pkg_check", "dpi_check"}, tests)

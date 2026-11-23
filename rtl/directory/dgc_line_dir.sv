@@ -41,6 +41,16 @@
 // Every grant with data has it from memory, after dirty probe data has been
 // written back.
 //
+// Sectored region mode (protocol "Sectored region entries") keeps the region
+// table above, but a slot's state is a sharer mask and an M bit per line of its
+// region (dir_line_mask, dir_line_m); its dir_state and dir_mask stay {U, {}},
+// as in the model's snapshot. Each rule above then acts on the target line's
+// bits alone: the demand transition reads and writes them, demand probes and
+// grants have LINE scope (so the requester promotes nothing), and a release
+// clears the releaser's bit and the M bit of its line whatever last_line says,
+// freeing the entry when every line's mask is empty. A victim gets one REGION
+// ProbeI to each agent in any line's mask, in agent-ID order.
+//
 // Dual mode adds a region table of E slots {valid, region base, owner,
 // presence} in E / REGION_TABLE_WAYS sets, by region number, with its own
 // replacement state and the same allocation and touch rules. Both tables are
@@ -60,6 +70,20 @@
 // have cause split_replacement), starting as M, {owner} if the owner's presence
 // bit is set, else U. At Commit the bit is cleared, and the region entry is
 // freed when no bit remains.
+//
+// Dual mode's shared pool (protocol "Shared pool") puts both entry types in one
+// table of P slots in P / W sets. Each slot is {valid, type, tag, body}, the body
+// as wide as the larger entry (g_pool_slots below). The dir_* and region_* arrays
+// above are then the slots' line and region views, P slots each, so a slot is a
+// line entry, a region entry or neither, and the rules above read and write
+// either layout through the same names. A demand reads the target line's set
+// and its region's set; a new entry takes only a slot holding neither type. The
+// set's one replacement state (dir_next_way, dir_plru) serves both types, and a
+// demand touches the region entry first, then the line entry. A victim of
+// either type gets its own type's probes, with the allocation's cause
+// (split_replacement for a split, else directory_replacement). A split never
+// evicts the region entry it splits: tree_plru has just touched it, so never
+// points to it, and round_robin takes the next way instead.
 module dgc_line_dir
   import dgc_pkg::*;
 (
@@ -123,12 +147,19 @@ module dgc_line_dir
   typedef logic [RegionTreeBits-1:0] region_tree_t;
   localparam int PresenceIndexWidth = (PRESENCE_W > 1) ? $clog2(PRESENCE_W) : 1;
   typedef logic [PresenceIndexWidth-1:0] presence_index_t;
+  localparam int SectorIndexWidth = (SECTOR_LINES > 1) ? $clog2(SECTOR_LINES) : 1;
+  typedef logic [SectorIndexWidth-1:0] sector_index_t;
 
   // ---- Stable state (the testbench reads it by hierarchical reference) ----
+  // In the pool the dir_* and region_* entry arrays are views of the slots, and
+  // region_next_way and region_plru stay at reset (g_pool_slots).
   logic dir_valid_d[NumEntries], dir_valid_q[NumEntries];
   addr_t dir_tag_d[NumEntries], dir_tag_q[NumEntries];
   dir_state_e dir_state_d[NumEntries], dir_state_q[NumEntries];
   mask_t dir_mask_d[NumEntries], dir_mask_q[NumEntries];
+  // Sectored entries' per-line bits (sector_masks_t); all zero in other modes.
+  sector_masks_t dir_line_mask_d[NumEntries], dir_line_mask_q[NumEntries];
+  sector_m_t dir_line_m_d[NumEntries], dir_line_m_q[NumEntries];
   way_t dir_next_way_d[Sets], dir_next_way_q[Sets];  // round_robin pointer per set
   tree_t dir_plru_d[Sets], dir_plru_q[Sets];  // tree_plru node bits per set
   logic region_valid_d[NumRegions], region_valid_q[NumRegions];
@@ -168,6 +199,7 @@ module dgc_line_dir
     logic transfer;       // the split's target is present at the region owner
     region_slot_t region_slot;
     logic replacement;   // probing a victim entry (region_slot's if region_routed) before reuse
+    logic victim_region;  // the victim is a region entry; in the pool, of either allocation
     region_presence_t presence_todo;  // region victim's present lines still to probe
     addr_t probe_line;    // address of the probes being sent: the target line, or a victim's base
     logic probe_invalidate;  // ProbeI, else ProbeS
@@ -229,6 +261,22 @@ module dgc_line_dir
     return presence_index_t'((line - region_of(line)) >> OFFSET_W);
   endfunction
 
+  // A line's index in its sectored entry; 0 outside sectored mode, where the
+  // per-line arrays have one line.
+  function automatic sector_index_t sector_of(addr_t line);
+    return SECTORED ? sector_index_t'((line - unit_of(line)) >> OFFSET_W) : '0;
+  endfunction
+
+  // The agents a sectored entry names in any line's mask.
+  function automatic mask_t sector_holders(sector_masks_t masks);
+    mask_t holders;
+    holders = '0;
+    for (int l = 0; l < SECTOR_LINES; l++) begin
+      holders |= masks[l];
+    end
+    return holders;
+  endfunction
+
   function automatic presence_index_t lowest_present(region_presence_t p);
     presence_index_t offset;
     offset = '0;
@@ -280,6 +328,28 @@ module dgc_line_dir
   endfunction
 
   // ---- Combinational lookups and handshakes ----
+  // The slots a new entry may take without a victim: in the pool, a slot that
+  // holds neither entry type.
+  logic line_slot_free[NumEntries];
+  logic region_slot_free[NumRegions];
+  if (DUAL_POOL) begin : g_pool_free
+    always_comb begin
+      for (int s = 0; s < NumEntries; s++) begin
+        line_slot_free[s] = !dir_valid_q[s] && !region_valid_q[s];
+        region_slot_free[s] = line_slot_free[s];
+      end
+    end
+  end else begin : g_table_free
+    always_comb begin
+      for (int s = 0; s < NumEntries; s++) begin
+        line_slot_free[s] = !dir_valid_q[s];
+      end
+      for (int s = 0; s < NumRegions; s++) begin
+        region_slot_free[s] = !region_valid_q[s];
+      end
+    end
+  end
+
   agent_t req_selected, probe_agent_next;
   req_t selected_req;
   logic selected_demand;  // selected_req is a GetS, GetM or Upgrade
@@ -287,7 +357,10 @@ module dgc_line_dir
   logic req_accepted, lookup_found, invalid_found, region_found, region_invalid_found;
   logic entry_allocated, entry_freed, entry_evicted;
   logic releasing;  // the active transaction, or the request accepted now, is a PutS or PutM
-  logic line_victim_done, region_victim_done;
+  // A replaced entry's probes are done this cycle (victim_done), and its slot
+  // takes a line entry (line_victim_done) or a region entry (region_victim_done).
+  logic victim_done, line_victim_done, region_victim_done;
+  region_slot_t victim_region_slot;  // the slot of a region victim being probed
   logic presp_hs, grant_hs, commit_hs, cack_hs, mem_req_hs, mem_resp_hs;
   set_t lookup_set;
   way_t lookup_way, alloc_way;
@@ -295,17 +368,32 @@ module dgc_line_dir
   region_set_t region_lookup_set;
   region_way_t region_lookup_way, region_alloc_way;
   region_slot_t region_lookup_slot, region_alloc_slot;
+  // Pool: the region entry found shares the line's set; the line set's tree
+  // after the demand's touch of it; the region set's replacement state.
+  logic region_in_line_set;
+  tree_t line_set_tree;
+  region_way_t region_set_next_way;
+  region_tree_t region_set_tree;
   addr_t selected_region;
   presence_index_t presence_next;
   logic split_demand, split_transfer;
   dir_state_e new_entry_state, fresh_entry_state;
   mask_t new_entry_mask, fresh_entry_mask;
   decide_t decide_accepted, decide_fresh;
+  // The found entry's state and mask for the demand transition: the target
+  // line's bits in a sectored entry.
+  sector_index_t lookup_offset;
+  dir_state_e found_state;
+  mask_t found_mask;
   // The release that updates its entry this cycle: a PutS at acceptance, or a
-  // PutM at its writeback's MemAck.
-  logic release_update, release_by_region;
+  // PutM at its writeback's MemAck. release_mask is the line entry's (or the
+  // sectored line's) mask after it, release_masks a sectored entry's lines
+  // after it, and release_empty says the entry is then freed.
+  logic release_update, release_by_region, release_empty;
   slot_t release_slot;
   mask_t release_mask;
+  sector_index_t release_offset;
+  sector_masks_t release_masks;
   // Each table's replacement update this cycle, from the next-state logic: a
   // touch of way *_touch_way in set *_touch_set, and whether that way is a new
   // allocation.
@@ -325,8 +413,7 @@ module dgc_line_dir
     selected_demand = selected_req.op == GET_S || selected_req.op == GET_M ||
                       selected_req.op == UPGRADE;
     req_accepted = |(req_valid_i & req_ready_o);
-    // The unit in its set, and the way a new entry would take there: a free
-    // way if the set has one, else the victim the policy names.
+    // The unit in its set, and the target's region in the region table's set.
     lookup_set = set_of(unit_of(selected_req.line));
     lookup_found = 1'b0;
     lookup_way = '0;
@@ -339,28 +426,6 @@ module dgc_line_dir
       end
     end
     lookup_slot = slot_of(lookup_set, int'(lookup_way));
-    invalid_found = 1'b0;
-    if (TREE_PLRU) begin
-      alloc_way = way_t'(plru_victim(plru_tree_t'(dir_plru_q[lookup_set]), Ways));
-      for (int w = Ways - 1; w >= 0; w--) begin
-        if (!dir_valid_q[slot_of(lookup_set, w)]) begin
-          invalid_found = 1'b1;
-          alloc_way = way_t'(w);
-        end
-      end
-    end else begin
-      alloc_way = dir_next_way_q[lookup_set];
-      for (int k = 0; k < Ways; k++) begin
-        way_t w;
-        w = way_t'((int'(dir_next_way_q[lookup_set]) + k) % Ways);
-        if (!invalid_found && !dir_valid_q[slot_of(lookup_set, int'(w))]) begin
-          invalid_found = 1'b1;
-          alloc_way = w;
-        end
-      end
-    end
-    alloc_slot = slot_of(lookup_set, int'(alloc_way));
-    // The same in the region table.
     selected_region = region_of(selected_req.line);
     region_lookup_set = region_set_of(selected_region);
     region_found = 1'b0;
@@ -374,22 +439,65 @@ module dgc_line_dir
       end
     end
     region_lookup_slot = region_slot_of(region_lookup_set, int'(region_lookup_way));
+    // The way a new entry would take in each set: a free way if the set has one,
+    // else the victim the policy names. Only a split allocates a line entry in
+    // dual mode. In the pool, a split's victim is chosen after the demand's
+    // touch of the region entry it splits, which may share the line's set:
+    // tree_plru then points away from that entry, and round_robin, with the
+    // pointer at it, takes the next way, so a split never evicts it.
+    region_in_line_set = DUAL_POOL && region_found && int'(region_lookup_set) == int'(lookup_set);
+    line_set_tree = dir_plru_q[lookup_set];
+    if (region_in_line_set) begin
+      line_set_tree =
+          tree_t'(plru_touch(plru_tree_t'(line_set_tree), Ways, int'(region_lookup_way)));
+    end
+    invalid_found = 1'b0;
+    if (TREE_PLRU) begin
+      alloc_way = way_t'(plru_victim(plru_tree_t'(line_set_tree), Ways));
+      for (int w = Ways - 1; w >= 0; w--) begin
+        if (line_slot_free[slot_of(lookup_set, w)]) begin
+          invalid_found = 1'b1;
+          alloc_way = way_t'(w);
+        end
+      end
+    end else begin
+      alloc_way = dir_next_way_q[lookup_set];
+      for (int k = 0; k < Ways; k++) begin
+        way_t w;
+        w = way_t'((int'(dir_next_way_q[lookup_set]) + k) % Ways);
+        if (!invalid_found && line_slot_free[slot_of(lookup_set, int'(w))]) begin
+          invalid_found = 1'b1;
+          alloc_way = w;
+        end
+      end
+      if (region_in_line_set && !invalid_found && int'(alloc_way) == int'(region_lookup_way)) begin
+        alloc_way = following(alloc_way);
+      end
+    end
+    alloc_slot = slot_of(lookup_set, int'(alloc_way));
+    // The region set's replacement state: the pool's own in the pool.
+    if (DUAL_POOL) begin
+      region_set_next_way = region_way_t'(dir_next_way_q[set_t'(region_lookup_set)]);
+      region_set_tree = region_tree_t'(dir_plru_q[set_t'(region_lookup_set)]);
+    end else begin
+      region_set_next_way = region_next_way_q[region_lookup_set];
+      region_set_tree = region_plru_q[region_lookup_set];
+    end
     region_invalid_found = 1'b0;
     if (TREE_PLRU) begin
-      region_alloc_way =
-          region_way_t'(plru_victim(plru_tree_t'(region_plru_q[region_lookup_set]), RegionWays));
+      region_alloc_way = region_way_t'(plru_victim(plru_tree_t'(region_set_tree), RegionWays));
       for (int w = RegionWays - 1; w >= 0; w--) begin
-        if (!region_valid_q[region_slot_of(region_lookup_set, w)]) begin
+        if (region_slot_free[region_slot_of(region_lookup_set, w)]) begin
           region_invalid_found = 1'b1;
           region_alloc_way = region_way_t'(w);
         end
       end
     end else begin
-      region_alloc_way = region_next_way_q[region_lookup_set];
+      region_alloc_way = region_set_next_way;
       for (int k = 0; k < RegionWays; k++) begin
         region_way_t w;
-        w = region_way_t'((int'(region_next_way_q[region_lookup_set]) + k) % RegionWays);
-        if (!region_invalid_found && !region_valid_q[region_slot_of(region_lookup_set, w)]) begin
+        w = region_way_t'((int'(region_set_next_way) + k) % RegionWays);
+        if (!region_invalid_found && region_slot_free[region_slot_of(region_lookup_set, w)]) begin
           region_invalid_found = 1'b1;
           region_alloc_way = w;
         end
@@ -409,17 +517,28 @@ module dgc_line_dir
     new_entry_mask = split_transfer ? mask_t'(1) << region_owner_q[region_lookup_slot] : '0;
     fresh_entry_state = tx_q.transfer ? DIR_M : DIR_U;
     fresh_entry_mask = tx_q.transfer ? mask_t'(1) << region_owner_q[tx_q.region_slot] : '0;
-    decide_accepted = lookup_found ? decide(selected_req.op, req_selected,
-                                            dir_state_q[lookup_slot], dir_mask_q[lookup_slot])
+    lookup_offset = sector_of(selected_req.line);
+    if (SECTORED) begin
+      found_mask = dir_line_mask_q[lookup_slot][lookup_offset];
+      found_state = dir_line_m_q[lookup_slot][lookup_offset] ? DIR_M :
+                    (found_mask != '0) ? DIR_S : DIR_U;
+    end else begin
+      found_state = dir_state_q[lookup_slot];
+      found_mask = dir_mask_q[lookup_slot];
+    end
+    decide_accepted = lookup_found ? decide(selected_req.op, req_selected, found_state, found_mask)
                                    : decide(selected_req.op, req_selected,
                                             new_entry_state, new_entry_mask);
     decide_fresh = decide(tx_q.op, tx_q.requester, fresh_entry_state, fresh_entry_mask);
     presence_next = lowest_present(tx_q.presence_todo);
-    // A replaced entry's probes are done: its slot is reused this cycle.
-    line_victim_done = tx_q.phase == StProbe && tx_q.probe_todo == '0 && tx_q.replacement &&
-                       !tx_q.region_routed;
-    region_victim_done = tx_q.phase == StProbe && tx_q.probe_todo == '0 && tx_q.replacement &&
-                         tx_q.region_routed && tx_q.presence_todo == '0;
+    // A replaced entry's probes are done: its slot is reused this cycle, by the
+    // allocation's entry type. A region victim is the region-routed demand's
+    // slot, or in the pool a split's.
+    victim_done = tx_q.phase == StProbe && tx_q.probe_todo == '0 && tx_q.replacement &&
+                  (!tx_q.victim_region || tx_q.presence_todo == '0);
+    line_victim_done = victim_done && !tx_q.region_routed;
+    region_victim_done = victim_done && tx_q.region_routed;
+    victim_region_slot = tx_q.region_routed ? tx_q.region_slot : region_slot_t'(tx_q.slot);
     probe_agent_next = lowest(tx_q.probe_todo);
     probe_resp = presp_i[tx_q.probe_agent];
     presp_hs = |(presp_valid_i & presp_ready_o);
@@ -429,15 +548,20 @@ module dgc_line_dir
     mem_req_hs = mem_req_valid_o && mem_req_ready_i;
     mem_resp_hs = mem_resp_valid_i && mem_resp_ready_o;
     // The entry a release updates, and its value after: the releaser removed
-    // from the line entry's mask (on last_line), or the line's presence bit
-    // cleared in the region entry.
+    // from the line entry's mask (on last_line), or from the sectored line's
+    // mask (always), or the line's presence bit cleared in the region entry.
     if (tx_q.phase == StIdle) begin
       release_update = req_accepted && selected_req.op == PUT_S;
       release_by_region = DUAL_MODE && !lookup_found;
       release_slot = lookup_slot;
-      release_mask = dir_mask_q[lookup_slot];
-      if (selected_req.last_line) begin
-        release_mask &= ~(mask_t'(1) << req_selected);
+      release_offset = lookup_offset;
+      if (SECTORED) begin
+        release_mask = dir_line_mask_q[lookup_slot][lookup_offset] & ~(mask_t'(1) << req_selected);
+      end else begin
+        release_mask = dir_mask_q[lookup_slot];
+        if (selected_req.last_line) begin
+          release_mask &= ~(mask_t'(1) << req_selected);
+        end
       end
       clear_region_slot = region_lookup_slot;
       cleared_presence = region_presence_q[region_lookup_slot];
@@ -446,14 +570,22 @@ module dgc_line_dir
       release_update = tx_q.phase == StMemAck && mem_resp_hs && tx_q.op == PUT_M;
       release_by_region = tx_q.region_routed;
       release_slot = tx_q.slot;
-      release_mask = dir_mask_q[tx_q.slot];
-      if (tx_q.last_line) begin
-        release_mask &= ~(mask_t'(1) << tx_q.requester);
+      release_offset = sector_of(tx_q.line);
+      if (SECTORED) begin
+        release_mask = dir_line_mask_q[tx_q.slot][release_offset] & ~(mask_t'(1) << tx_q.requester);
+      end else begin
+        release_mask = dir_mask_q[tx_q.slot];
+        if (tx_q.last_line) begin
+          release_mask &= ~(mask_t'(1) << tx_q.requester);
+        end
       end
       clear_region_slot = tx_q.region_slot;
       cleared_presence = region_presence_q[tx_q.region_slot];
       cleared_presence[region_offset(tx_q.line)] = 1'b0;
     end
+    release_masks = dir_line_mask_q[release_slot];
+    release_masks[release_offset] = release_mask;
+    release_empty = SECTORED ? release_masks == '0 : release_mask == '0;
     presence_clear = (release_update && release_by_region) ||
                      (commit_hs && tx_q.split && tx_q.transfer);
   end
@@ -481,7 +613,7 @@ module dgc_line_dir
       probe_o[probe_agent_next].op = tx_q.probe_invalidate ? PROBE_I : PROBE_S;
       probe_o[probe_agent_next].requester = tx_q.requester;
       probe_o[probe_agent_next].id = tx_q.id;
-      probe_o[probe_agent_next].scope = TRACKING_SCOPE;
+      probe_o[probe_agent_next].scope = tx_q.replacement ? REPLACEMENT_SCOPE : TRACKING_SCOPE;
       probe_o[probe_agent_next].addr = tx_q.probe_line;
       probe_o[probe_agent_next].forward = DIRTY_TRANSFER_FORWARD && !tx_q.replacement;
     end
@@ -537,11 +669,13 @@ module dgc_line_dir
     ev_o.wb_probe = presp_hs && probe_resp.op == PROBE_DATA;
     // The dir_* table is the line table in line and dual mode and the region
     // table in region mode. Dual mode's region table drives the region
-    // pulses; there a line entry is allocated only for a split.
-    entry_evicted = line_victim_done;
+    // pulses; there a line entry is allocated only for a split. A victim counts
+    // by its own type and the reused slot by the new entry's, which differ only
+    // in the pool.
+    entry_evicted = victim_done && !tx_q.victim_region;
     entry_allocated = (ev_o.demand_lookup && !lookup_found && invalid_found &&
-                       (!DUAL_MODE || split_demand)) || entry_evicted;
-    entry_freed = release_update && !release_by_region && release_mask == '0;
+                       (!DUAL_MODE || split_demand)) || line_victim_done;
+    entry_freed = release_update && !release_by_region && release_empty;
     if (REGION_MODE) begin
       ev_o.region_allocated = entry_allocated;
       ev_o.region_freed = entry_freed;
@@ -553,15 +687,15 @@ module dgc_line_dir
       ev_o.region_allocated = (ev_o.demand_lookup && DUAL_MODE && !lookup_found &&
                                !region_found && region_invalid_found) || region_victim_done;
       ev_o.region_freed = presence_clear && cleared_presence == '0;
-      ev_o.region_evicted = region_victim_done;
+      ev_o.region_evicted = victim_done && tx_q.victim_region;
       ev_o.split = commit_hs && tx_q.split;
       ev_o.presence_transfer = commit_hs && tx_q.split && tx_q.transfer;
     end
     // Every message of a transaction takes its cause from the transaction's
     // current part: a release's messages are cache replacement; while a victim
     // entry is probed, its probes, responses, MemWrites and MemAcks are
-    // directory replacement, or split replacement for a line-table victim in
-    // dual mode (where a line entry is replaced only to make room for a split);
+    // directory replacement, or split replacement when a dual split needed the
+    // slot (a line-table victim, or in the pool a victim of either type);
     // everything else is coherence. A request's own cycle is StIdle, before
     // tx_q holds it.
     if (tx_q.phase == StIdle) begin
@@ -585,6 +719,8 @@ module dgc_line_dir
     dir_tag_d = dir_tag_q;
     dir_state_d = dir_state_q;
     dir_mask_d = dir_mask_q;
+    dir_line_mask_d = dir_line_mask_q;
+    dir_line_m_d = dir_line_m_q;
     dir_next_way_d = dir_next_way_q;
     dir_plru_d = dir_plru_q;
     region_valid_d = region_valid_q;
@@ -625,6 +761,7 @@ module dgc_line_dir
           tx_d.transfer = split_transfer;
           tx_d.region_slot = region_lookup_slot;
           tx_d.replacement = 1'b0;
+          tx_d.victim_region = 1'b0;
           tx_d.forwarded = 1'b0;
           if (selected_req.op == PUT_S || selected_req.op == PUT_M) begin
             tx_d.slot = lookup_slot;
@@ -652,13 +789,20 @@ module dgc_line_dir
               tx_d.region_slot = region_alloc_slot;
               tx_d.phase = StMemRead;
             end else begin
-              // Replace the victim region: StProbe ProbeIs its owner for each
-              // present line before reusing the slot.
+              // Replace the victim: StProbe ProbeIs a region victim's owner for
+              // each present line, or in the pool a line victim's holders,
+              // before reusing the slot.
               tx_d.region_slot = region_alloc_slot;
               tx_d.replacement = 1'b1;
-              tx_d.presence_todo = region_presence_q[region_alloc_slot];
               tx_d.probe_invalidate = 1'b1;
-              tx_d.probe_todo = '0;
+              if (DUAL_POOL && dir_valid_q[region_alloc_slot]) begin
+                tx_d.probe_line = dir_tag_q[region_alloc_slot];
+                tx_d.probe_todo = dir_mask_q[region_alloc_slot];
+              end else begin
+                tx_d.victim_region = 1'b1;
+                tx_d.presence_todo = region_presence_q[region_alloc_slot];
+                tx_d.probe_todo = '0;
+              end
               tx_d.phase = StProbe;
             end
           end else if (lookup_found || invalid_found) begin
@@ -667,6 +811,8 @@ module dgc_line_dir
               dir_tag_d[alloc_slot] = unit_of(selected_req.line);
               dir_state_d[alloc_slot] = new_entry_state;
               dir_mask_d[alloc_slot] = new_entry_mask;
+              dir_line_mask_d[alloc_slot] = '0;  // every sectored line U
+              dir_line_m_d[alloc_slot] = '0;
               dir_touch = 1'b1;
               dir_allocate = 1'b1;
               dir_touch_way = alloc_way;
@@ -681,12 +827,20 @@ module dgc_line_dir
             tx_d.phase = StProbe;
           end else begin
             // Inclusive replacement: ProbeI every holder of the victim entry
-            // before reusing its slot.
+            // (of any of its lines, if sectored), or in the pool a region
+            // victim's owner for each present line, before reusing its slot.
             tx_d.slot = alloc_slot;
             tx_d.replacement = 1'b1;
-            tx_d.probe_line = dir_tag_q[alloc_slot];
             tx_d.probe_invalidate = 1'b1;
-            tx_d.probe_todo = dir_mask_q[alloc_slot];
+            if (DUAL_POOL && region_valid_q[alloc_slot]) begin
+              tx_d.victim_region = 1'b1;
+              tx_d.presence_todo = region_presence_q[alloc_slot];
+              tx_d.probe_todo = '0;
+            end else begin
+              tx_d.probe_line = dir_tag_q[alloc_slot];
+              tx_d.probe_todo = SECTORED ? sector_holders(dir_line_mask_q[alloc_slot]) :
+                                           dir_mask_q[alloc_slot];
+            end
             tx_d.phase = StProbe;
           end
         end
@@ -694,29 +848,38 @@ module dgc_line_dir
       // StProbe: send the next probe, or move on when none is left
       StProbe: begin
         if (tx_q.probe_todo == '0) begin
-          if (tx_q.replacement && tx_q.region_routed) begin
-            if (tx_q.presence_todo != '0) begin  // the victim owner's next present line
-              tx_d.probe_line = region_base_q[tx_q.region_slot] +
-                                (addr_t'(presence_next) << OFFSET_W);
-              tx_d.probe_todo = mask_t'(1) << region_owner_q[tx_q.region_slot];
-              tx_d.presence_todo[presence_next] = 1'b0;
-            end else begin  // the victim's lines are gone: reuse the slot, then the demand
-              region_valid_d[tx_q.region_slot] = 1'b1;
-              region_base_d[tx_q.region_slot] = region_of(tx_q.line);
-              region_owner_d[tx_q.region_slot] = tx_q.requester;
-              region_presence_d[tx_q.region_slot] = '0;
-              region_touch = 1'b1;
-              region_allocate = 1'b1;
-              region_touch_set = region_set_of(region_of(tx_q.line));
-              region_touch_way = region_way_t'(int'(tx_q.region_slot) % RegionWays);
-              tx_d.replacement = 1'b0;
-              tx_d.phase = StMemRead;
+          if (tx_q.replacement && tx_q.victim_region && tx_q.presence_todo != '0) begin
+            // the region victim owner's next present line
+            tx_d.probe_line = region_base_q[victim_region_slot] +
+                              (addr_t'(presence_next) << OFFSET_W);
+            tx_d.probe_todo = mask_t'(1) << region_owner_q[victim_region_slot];
+            tx_d.presence_todo[presence_next] = 1'b0;
+          end else if (tx_q.replacement && tx_q.region_routed) begin
+            // The victim's lines are gone: reuse the slot, then the demand. In
+            // the pool the slot loses whichever type it held.
+            if (DUAL_POOL) begin
+              dir_valid_d[slot_t'(tx_q.region_slot)] = 1'b0;
             end
+            region_valid_d[tx_q.region_slot] = 1'b1;
+            region_base_d[tx_q.region_slot] = region_of(tx_q.line);
+            region_owner_d[tx_q.region_slot] = tx_q.requester;
+            region_presence_d[tx_q.region_slot] = '0;
+            region_touch = 1'b1;
+            region_allocate = 1'b1;
+            region_touch_set = region_set_of(region_of(tx_q.line));
+            region_touch_way = region_way_t'(int'(tx_q.region_slot) % RegionWays);
+            tx_d.replacement = 1'b0;
+            tx_d.phase = StMemRead;
           end else if (tx_q.replacement) begin  // the old entry is gone: allocate, then the demand
+            if (DUAL_POOL) begin
+              region_valid_d[region_slot_t'(tx_q.slot)] = 1'b0;
+            end
             dir_valid_d[tx_q.slot] = 1'b1;
             dir_tag_d[tx_q.slot] = unit_of(tx_q.line);
             dir_state_d[tx_q.slot] = fresh_entry_state;
             dir_mask_d[tx_q.slot] = fresh_entry_mask;
+            dir_line_mask_d[tx_q.slot] = '0;
+            dir_line_m_d[tx_q.slot] = '0;
             dir_touch = 1'b1;
             dir_allocate = 1'b1;
             dir_touch_set = set_of(unit_of(tx_q.line));
@@ -788,6 +951,9 @@ module dgc_line_dir
         if (commit_hs) begin
           if (tx_q.region_routed) begin
             region_presence_d[tx_q.region_slot][region_offset(tx_q.line)] = 1'b1;
+          end else if (SECTORED) begin
+            dir_line_mask_d[tx_q.slot][sector_of(tx_q.line)] = tx_q.new_mask;
+            dir_line_m_d[tx_q.slot][sector_of(tx_q.line)] = tx_q.new_state == DIR_M;
           end else begin
             dir_state_d[tx_q.slot] = tx_q.new_state;
             dir_mask_d[tx_q.slot] = tx_q.new_mask;
@@ -804,21 +970,32 @@ module dgc_line_dir
 
     // Replacement state: tree_plru touches each entry a demand finds or
     // allocates; round_robin moves a set's pointer past a new allocation only.
-    if (dir_touch) begin
-      if (TREE_PLRU) begin
-        dir_plru_d[dir_touch_set] =
-            tree_t'(plru_touch(plru_tree_t'(dir_plru_q[dir_touch_set]), Ways, dir_touch_way));
-      end else if (dir_allocate) begin
-        dir_next_way_d[dir_touch_set] = following(dir_touch_way);
-      end
-    end
+    // The region entry's touch comes first. In the pool it updates the pool's
+    // state, which the line entry's touch then updates again, so that in a
+    // shared set the line entry is the more recent.
     if (region_touch) begin
-      if (TREE_PLRU) begin
+      if (DUAL_POOL) begin
+        if (TREE_PLRU) begin
+          dir_plru_d[set_t'(region_touch_set)] =
+              tree_t'(plru_touch(plru_tree_t'(dir_plru_d[set_t'(region_touch_set)]), Ways,
+                                 int'(region_touch_way)));
+        end else if (region_allocate) begin
+          dir_next_way_d[set_t'(region_touch_set)] = following(way_t'(region_touch_way));
+        end
+      end else if (TREE_PLRU) begin
         region_plru_d[region_touch_set] =
             region_tree_t'(plru_touch(plru_tree_t'(region_plru_q[region_touch_set]), RegionWays,
                                       region_touch_way));
       end else if (region_allocate) begin
         region_next_way_d[region_touch_set] = region_following(region_touch_way);
+      end
+    end
+    if (dir_touch) begin
+      if (TREE_PLRU) begin
+        dir_plru_d[dir_touch_set] =
+            tree_t'(plru_touch(plru_tree_t'(dir_plru_d[dir_touch_set]), Ways, dir_touch_way));
+      end else if (dir_allocate) begin
+        dir_next_way_d[dir_touch_set] = following(dir_touch_way);
       end
     end
 
@@ -833,33 +1010,26 @@ module dgc_line_dir
       region_presence_d[clear_region_slot] = cleared_presence;
     end
     if (release_update && !release_by_region) begin
-      if (release_mask == '0) begin
+      if (release_empty) begin
         dir_valid_d[release_slot] = 1'b0;
         dir_tag_d[release_slot] = '0;
         dir_state_d[release_slot] = DIR_U;
       end
-      dir_mask_d[release_slot] = release_mask;
+      if (SECTORED) begin
+        dir_line_mask_d[release_slot] = release_masks;
+        dir_line_m_d[release_slot][release_offset] = 1'b0;
+      end else begin
+        dir_mask_d[release_slot] = release_mask;
+      end
     end
   end
 
   // ---- State ----
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      for (int s = 0; s < NumEntries; s++) begin
-        dir_valid_q[s] <= 1'b0;
-        dir_tag_q[s] <= '0;
-        dir_state_q[s] <= DIR_U;
-        dir_mask_q[s] <= '0;
-      end
       for (int s = 0; s < Sets; s++) begin
         dir_next_way_q[s] <= '0;
         dir_plru_q[s] <= '0;
-      end
-      for (int s = 0; s < NumRegions; s++) begin
-        region_valid_q[s] <= 1'b0;
-        region_base_q[s] <= '0;
-        region_owner_q[s] <= '0;
-        region_presence_q[s] <= '0;
       end
       for (int s = 0; s < RegionSets; s++) begin
         region_next_way_q[s] <= '0;
@@ -869,16 +1039,8 @@ module dgc_line_dir
       wb_line_q <= '0;
       buf_data_q <= '0;
     end else begin
-      dir_valid_q <= dir_valid_d;
-      dir_tag_q <= dir_tag_d;
-      dir_state_q <= dir_state_d;
-      dir_mask_q <= dir_mask_d;
       dir_next_way_q <= dir_next_way_d;
       dir_plru_q <= dir_plru_d;
-      region_valid_q <= region_valid_d;
-      region_base_q <= region_base_d;
-      region_owner_q <= region_owner_d;
-      region_presence_q <= region_presence_d;
       region_next_way_q <= region_next_way_d;
       region_plru_q <= region_plru_d;
       tx_q <= tx_d;
@@ -887,33 +1049,150 @@ module dgc_line_dir
     end
   end
 
+  // The shared pool's slots: {valid, type, tag, body}. The tag is the entry's
+  // address, a line's or a region's base, so line G0's entry and region G's
+  // store the same tag and only the type tells them apart. The body is as wide
+  // as the larger of a line entry's {state, mask} (the state's two low bits
+  // hold U, S or M) and a region entry's {owner, presence}. Outside the pool
+  // each table keeps its own arrays and pool_slot_q has one unused, zero slot.
+  localparam int LineBodyW = 2 + AGENTS;
+  localparam int RegionBodyW = AGENT_W + PRESENCE_W;
+  localparam int PoolBodyW = (LineBodyW > RegionBodyW) ? LineBodyW : RegionBodyW;
+  localparam int PoolSlots = DUAL_POOL ? NumEntries : 1;
+  typedef struct packed {
+    logic valid;
+    logic region;  // the type: a region entry, else a line entry
+    addr_t tag;
+    logic [PoolBodyW-1:0] body;
+  } pool_slot_t;
+  pool_slot_t pool_slot_d[PoolSlots], pool_slot_q[PoolSlots];
+  if (DUAL_POOL) begin : g_pool_slots
+    // Each slot stores the next state of the one entry type it then holds; a
+    // free slot keeps the line view's fields.
+    always_comb begin
+      for (int s = 0; s < NumEntries; s++) begin
+        pool_slot_d[s].valid = dir_valid_d[s] || region_valid_d[s];
+        pool_slot_d[s].region = region_valid_d[s];
+        if (region_valid_d[s]) begin
+          pool_slot_d[s].tag = region_base_d[s];
+          pool_slot_d[s].body = PoolBodyW'({region_owner_d[s], region_presence_d[s]});
+        end else begin
+          pool_slot_d[s].tag = dir_tag_d[s];
+          pool_slot_d[s].body = PoolBodyW'({2'(dir_state_d[s]), dir_mask_d[s]});
+        end
+      end
+    end
+    always_ff @(posedge clk_i or negedge rst_ni) begin
+      if (!rst_ni) begin
+        for (int s = 0; s < NumEntries; s++) begin
+          pool_slot_q[s] <= '0;
+        end
+      end else begin
+        pool_slot_q <= pool_slot_d;
+      end
+    end
+    // The views: a slot read as an entry of its own type. The other type's view
+    // of the slot is an invalid, all-zero entry.
+    always_comb begin
+      for (int s = 0; s < NumEntries; s++) begin
+        logic is_region;
+        logic [1:0] state;
+        is_region = pool_slot_q[s].region;
+        dir_valid_q[s] = pool_slot_q[s].valid && !is_region;
+        dir_tag_q[s] = is_region ? '0 : pool_slot_q[s].tag;
+        {state, dir_mask_q[s]} = is_region ? '0 : pool_slot_q[s].body[LineBodyW-1:0];
+        dir_state_q[s] = dir_state_e'(3'(state));
+        dir_line_mask_q[s] = '0;
+        dir_line_m_q[s] = '0;
+        region_valid_q[s] = pool_slot_q[s].valid && is_region;
+        region_base_q[s] = is_region ? pool_slot_q[s].tag : '0;
+        {region_owner_q[s], region_presence_q[s]} =
+            is_region ? pool_slot_q[s].body[RegionBodyW-1:0] : '0;
+      end
+    end
+  end else begin : g_table_flops
+    assign pool_slot_d[0] = '0;
+    assign pool_slot_q[0] = '0;
+    always_ff @(posedge clk_i or negedge rst_ni) begin
+      if (!rst_ni) begin
+        for (int s = 0; s < NumEntries; s++) begin
+          dir_valid_q[s] <= 1'b0;
+          dir_tag_q[s] <= '0;
+          dir_state_q[s] <= DIR_U;
+          dir_mask_q[s] <= '0;
+          dir_line_mask_q[s] <= '0;
+          dir_line_m_q[s] <= '0;
+        end
+        for (int s = 0; s < NumRegions; s++) begin
+          region_valid_q[s] <= 1'b0;
+          region_base_q[s] <= '0;
+          region_owner_q[s] <= '0;
+          region_presence_q[s] <= '0;
+        end
+      end else begin
+        dir_valid_q <= dir_valid_d;
+        dir_tag_q <= dir_tag_d;
+        dir_state_q <= dir_state_d;
+        dir_mask_q <= dir_mask_d;
+        dir_line_mask_q <= dir_line_mask_d;
+        dir_line_m_q <= dir_line_m_d;
+        region_valid_q <= region_valid_d;
+        region_base_q <= region_base_d;
+        region_owner_q <= region_owner_d;
+        region_presence_q <= region_presence_d;
+      end
+    end
+  end
+
 `ifndef SYNTHESIS
   logic release_last_line;
   agent_t releaser;
+  sector_masks_t release_only;  // a sectored entry whose one tracked line is the releaser's alone
+  // Every line U, S or M by the sectored state table: an M bit only with one
+  // mask bit.
+  function automatic logic legal_lines(sector_masks_t masks, sector_m_t m);
+    for (int l = 0; l < SECTOR_LINES; l++) begin
+      if (m[l] && !$onehot(masks[l])) begin
+        return 1'b0;
+      end
+    end
+    return 1'b1;
+  endfunction
+  // Two values of a sectored entry agree on every line except line i.
+  function automatic logic same_other_lines(sector_masks_t a, sector_masks_t b, sector_m_t a_m,
+                                            sector_m_t b_m, sector_index_t i);
+    a[i] = '0;
+    b[i] = '0;
+    a_m[i] = 1'b0;
+    b_m[i] = 1'b0;
+    return a == b && a_m == b_m;
+  endfunction
   always_comb begin
     release_last_line = (tx_q.phase == StIdle) ? selected_req.last_line : tx_q.last_line;
     releaser = (tx_q.phase == StIdle) ? req_selected : tx_q.requester;
+    release_only = '0;
+    release_only[release_offset] = mask_t'(1) << releaser;
   end
   // verilog_format: off (the formatter breaks multi-line assertions badly)
   // A release must name a line this directory tracks, with the releaser
   // registered (the model's "release has no directory coverage" and
-  // "releasing agent is not registered"): in its line entry, or in dual mode,
-  // without one, as the region's owner with the line present. An unexpected
-  // message ends the run.
+  // "releasing agent is not registered"): in its line entry (in the line's
+  // mask, if sectored), or in dual mode, without one, as the region's owner
+  // with the line present. An unexpected message ends the run.
   ReleaseCovered_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
       req_accepted && (selected_req.op == PUT_S || selected_req.op == PUT_M) |->
-          (lookup_found ? dir_mask_q[lookup_slot][req_selected] :
+          (lookup_found ? found_mask[req_selected] :
            DUAL_MODE && region_found && region_owner_q[region_lookup_slot] == req_selected &&
            region_presence_q[region_lookup_slot][region_offset(selected_req.line)]))
     else $fatal(1, "release of 0x%h by cache %0d: no directory coverage",
                 $sampled(selected_req.line), $sampled(req_selected));
   // An Upgrade's requester holds the line in S, so its line entry (the one
-  // table's entry, a line entry in dual mode) is S with the requester in the
-  // mask (the model's "Upgrade requester is not a registered sharer").
+  // table's entry, a line entry in dual mode, the target's bits if sectored)
+  // is S with the requester in the mask (the model's "Upgrade requester is not
+  // a registered sharer").
   UpgradeFromSharer_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
       req_accepted && selected_req.op == UPGRADE |->
-          lookup_found && dir_state_q[lookup_slot] == DIR_S &&
-          dir_mask_q[lookup_slot][req_selected])
+          lookup_found && found_state == DIR_S && found_mask[req_selected])
     else $fatal(1, "Upgrade of 0x%h by cache %0d: not a registered sharer",
                 $sampled(selected_req.line), $sampled(req_selected));
   // The region table's part of dgc_line_dir_sva's PublishAtCommit_A, checked
@@ -960,6 +1239,9 @@ module dgc_line_dir
     reuse_mask = tx_q.transfer ? mask_t'(1) << region_owner_q[tx_q.region_slot] : '0;
     target_bit = region_presence_t'(1) << region_offset(tx_q.line);
   end
+  // DGC_NO_SLOT_SVA leaves out the per-entry and per-set checks, one assertion per
+  // entry or set, which make VCS compile for hours at headline sizes (tb/sim/README.md).
+`ifndef DGC_NO_SLOT_SVA
   for (genvar s = 0; s < NumEntries; s++) begin : g_demand_entry_check
     DemandEntryStable_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
         in_demand |->
@@ -972,7 +1254,12 @@ module dgc_line_dir
              dir_tag_d[s] == unit_of(tx_q.line) && dir_state_d[s] == reuse_state &&
              dir_mask_d[s] == reuse_mask) ||
             (commit_hs && !tx_q.region_routed && slot_t'(s) == tx_q.slot &&
-             dir_valid_d[s] == dir_valid_q[s] && dir_tag_d[s] == dir_tag_q[s]))
+             dir_valid_d[s] == dir_valid_q[s] && dir_tag_d[s] == dir_tag_q[s]) ||
+            // In the pool a reused victim's slot loses its line entry to the new
+            // region entry.
+            (DUAL_POOL && region_victim_done && s == int'(tx_q.region_slot) && !dir_valid_d[s] &&
+             dir_tag_d[s] == dir_tag_q[s] && dir_state_d[s] == dir_state_q[s] &&
+             dir_mask_d[s] == dir_mask_q[s]))
       else $fatal(1, "directory slot %0d changed during the demand for 0x%h before its Commit", s,
                   $sampled(demand_line));
   end
@@ -993,32 +1280,52 @@ module dgc_line_dir
              ((region_presence_d[s] ^ region_presence_q[s]) & ~target_bit) == '0 &&
              ((region_valid_d[s] == region_valid_q[s] && region_base_d[s] == region_base_q[s] &&
                region_owner_d[s] == region_owner_q[s]) ||
-              (!region_valid_d[s] && region_presence_d[s] == '0))))
+              (!region_valid_d[s] && region_presence_d[s] == '0))) ||
+            // In the pool a reused victim's slot loses its region entry to the
+            // split's new line entry.
+            (DUAL_POOL && line_victim_done && s == int'(tx_q.slot) && !region_valid_d[s] &&
+             region_base_d[s] == region_base_q[s] && region_owner_d[s] == region_owner_q[s] &&
+             region_presence_d[s] == region_presence_q[s]))
       else $fatal(1, "region slot %0d changed during the demand for 0x%h before its Commit", s,
                   $sampled(demand_line));
   end
+`endif
   // Replacement state changes only as the configured policy says: a
   // round_robin pointer on a new allocation in its set, tree bits on a touch.
   // Releases, probes and frees therefore leave it alone. The expected set and
   // unit come from the transaction, not from the signals that select the set
   // and way to write: a touch must update exactly that set, and the touched
   // way must hold the unit after the edge, since a demand touches the entry it
-  // finds or allocates.
+  // finds or allocates. In the pool the region entry's touches and allocations
+  // update the pool's one state (the dir_* arrays), first when both entries
+  // share a set, and the region table's own arrays never change.
   addr_t txn_line;
   set_t txn_set;
   region_set_t txn_region_set;
+  logic pool_region_touch;  // a region touch of the pool's state, in the line's set if shared
+  tree_t line_touch_base;   // the line's set tree that a line touch starts from
   assign txn_line = tx_q.phase == StIdle ? selected_req.line : tx_q.line;
   assign txn_set = set_of(unit_of(txn_line));
   assign txn_region_set = region_set_of(region_of(txn_line));
+  assign pool_region_touch = DUAL_POOL && region_touch;
+  assign line_touch_base =
+      (pool_region_touch && int'(txn_region_set) == int'(txn_set)) ?
+      tree_t'(plru_touch(plru_tree_t'(dir_plru_q[txn_set]), Ways, int'(region_touch_way))) :
+      dir_plru_q[txn_set];
+`ifndef DGC_NO_SLOT_SVA
   for (genvar s = 0; s < Sets; s++) begin : g_set_check
     PointerOnAllocation_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
         dir_next_way_d[s] != dir_next_way_q[s] |->
-            !TREE_PLRU && dir_allocate && txn_set == set_t'(s))
+            !TREE_PLRU && ((dir_allocate && txn_set == set_t'(s)) ||
+                           (pool_region_touch && region_allocate && int'(txn_region_set) == s)))
       else $fatal(1, "directory set %0d pointer moved without an allocation", s);
     TreeOnTouch_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
-        dir_plru_d[s] != dir_plru_q[s] |-> TREE_PLRU && dir_touch && txn_set == set_t'(s))
+        dir_plru_d[s] != dir_plru_q[s] |->
+            TREE_PLRU && ((dir_touch && txn_set == set_t'(s)) ||
+                          (pool_region_touch && int'(txn_region_set) == s)))
       else $fatal(1, "directory set %0d tree changed without a touch", s);
   end
+`endif
   TouchHoldsUnit_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
       dir_touch |->
           dir_valid_d[slot_of(txn_set, int'(dir_touch_way))] &&
@@ -1031,18 +1338,20 @@ module dgc_line_dir
   TreeUpdatesOnTouch_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
       TREE_PLRU && dir_touch |->
           dir_plru_d[txn_set] ==
-              tree_t'(plru_touch(plru_tree_t'(dir_plru_q[txn_set]), Ways, dir_touch_way)))
+              tree_t'(plru_touch(plru_tree_t'(line_touch_base), Ways, dir_touch_way)))
     else $fatal(1, "directory set %0d tree not updated by a touch", $sampled(txn_set));
+`ifndef DGC_NO_SLOT_SVA
   for (genvar s = 0; s < RegionSets; s++) begin : g_region_set_check
     RegionPointerOnAllocation_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
         region_next_way_d[s] != region_next_way_q[s] |->
-            !TREE_PLRU && region_allocate && txn_region_set == region_set_t'(s))
+            !DUAL_POOL && !TREE_PLRU && region_allocate && txn_region_set == region_set_t'(s))
       else $fatal(1, "region set %0d pointer moved without an allocation", s);
     RegionTreeOnTouch_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
         region_plru_d[s] != region_plru_q[s] |->
-            TREE_PLRU && region_touch && txn_region_set == region_set_t'(s))
+            !DUAL_POOL && TREE_PLRU && region_touch && txn_region_set == region_set_t'(s))
       else $fatal(1, "region set %0d tree changed without a touch", s);
   end
+`endif
   RegionTouchHoldsUnit_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
       region_touch |->
           region_valid_d[region_slot_of(txn_region_set, int'(region_touch_way))] &&
@@ -1052,48 +1361,107 @@ module dgc_line_dir
                 $sampled(txn_region_set), $sampled(region_touch_way), $sampled(txn_line));
   RegionPointerAdvances_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
       !TREE_PLRU && region_allocate |->
-          region_next_way_d[txn_region_set] == region_following(region_touch_way))
+          (DUAL_POOL ? int'(dir_next_way_d[set_t'(txn_region_set)]) :
+                       int'(region_next_way_d[txn_region_set])) ==
+              int'(region_following(region_touch_way)))
     else $fatal(1, "region set %0d pointer not advanced past an allocation",
                 $sampled(txn_region_set));
+  // A line touch in the same pool set follows; TreeUpdatesOnTouch_A checks both.
   RegionTreeUpdatesOnTouch_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
-      TREE_PLRU && region_touch |->
-          region_plru_d[txn_region_set] ==
-              region_tree_t'(plru_touch(plru_tree_t'(region_plru_q[txn_region_set]), RegionWays,
-                                        region_touch_way)))
+      TREE_PLRU && region_touch && !(pool_region_touch && dir_touch &&
+                                     int'(txn_region_set) == int'(txn_set)) |->
+          (DUAL_POOL ?
+               dir_plru_d[set_t'(txn_region_set)] ==
+                   tree_t'(plru_touch(plru_tree_t'(dir_plru_q[set_t'(txn_region_set)]), Ways,
+                                      int'(region_touch_way))) :
+               region_plru_d[txn_region_set] ==
+                   region_tree_t'(plru_touch(plru_tree_t'(region_plru_q[txn_region_set]),
+                                             RegionWays, region_touch_way))))
     else $fatal(1, "region set %0d tree not updated by a touch", $sampled(txn_region_set));
+`ifndef DGC_NO_SLOT_SVA
   for (genvar s = 0; s < NumRegions; s++) begin : g_region_entry_check
     RegionInSet_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
         region_valid_q[s] |-> int'(region_set_of(region_base_q[s])) == s / RegionWays)
       else $fatal(1, "region slot %0d holds 0x%h outside its set", s, $sampled(region_base_q[s]));
   end
   // Replacement reuses a slot without clearing its valid bit, so only a
-  // release frees an entry: a set bit from the entry's only holder.
+  // release frees an entry: a set bit from the entry's only holder, or in a
+  // sectored entry, whatever the bit, a release by the only holder of the only
+  // tracked line. In the pool a line victim's slot reused by a region entry
+  // also loses its line entry.
   for (genvar s = 0; s < NumEntries; s++) begin : g_entry_check
     FreeOnLastRelease_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
         dir_valid_q[s] && !dir_valid_d[s] |->
-            release_update && !release_by_region && release_last_line &&
-            release_slot == slot_t'(s) &&
-            dir_mask_q[s] == (mask_t'(1) << releaser) && dir_mask_d[s] == '0)
+            (release_update && !release_by_region && release_slot == slot_t'(s) &&
+             (SECTORED ? dir_line_mask_q[s] == release_only && dir_line_mask_d[s] == '0 :
+                         release_last_line && dir_mask_q[s] == (mask_t'(1) << releaser) &&
+                         dir_mask_d[s] == '0)) ||
+            (DUAL_POOL && region_victim_done && s == int'(tx_q.region_slot) &&
+             !tx_q.victim_region))
       else $fatal(1, "directory slot %0d freed without a last-line release by its only holder", s);
     // Lookups search only a unit's set, so every valid entry must be there.
     EntryInSet_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
         dir_valid_q[s] |-> int'(set_of(dir_tag_q[s])) == s / Ways)
       else $fatal(1, "directory slot %0d holds 0x%h outside its set", s, $sampled(dir_tag_q[s]));
     ClearBitKeepsEntry_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
-        release_update && !release_by_region && !release_last_line &&
+        !SECTORED && release_update && !release_by_region && !release_last_line &&
         release_slot == slot_t'(s) |->
             dir_valid_d[s] == dir_valid_q[s] && dir_tag_d[s] == dir_tag_q[s] &&
             dir_state_d[s] == dir_state_q[s] && dir_mask_d[s] == dir_mask_q[s])
       else $fatal(1, "release with last_line clear changed directory slot %0d", s);
+    // Sectored invariants (protocol "Sectored invariants"). Each line is U, S
+    // or M by the state table, the entry's own state and mask stay {U, {}}, and
+    // an invalid entry tracks nothing.
+    SectoredLegalLines_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+        SECTORED |->
+            legal_lines(dir_line_mask_q[s], dir_line_m_q[s]) && dir_state_q[s] == DIR_U &&
+            dir_mask_q[s] == '0 &&
+            (dir_valid_q[s] || (dir_line_mask_q[s] == '0 && dir_line_m_q[s] == '0)))
+      else $fatal(1, "directory slot %0d: illegal sectored bits", s);
+    // Between transactions a valid entry tracks a line (one starts all U and
+    // gets its first registration at Commit).
+    SectoredEntryTracks_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+        SECTORED && tx_q.phase == StIdle && dir_valid_q[s] |->
+            sector_holders(dir_line_mask_q[s]) != '0)
+      else $fatal(1, "directory slot %0d is valid and tracks no line", s);
+    // A line's bits change only by its own demand's Commit or release, or all
+    // at once to U when a victim's slot is reused; no other line of the entry
+    // changes then. A release removes exactly the releaser and clears M.
+    SectoredLineChange_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+        SECTORED &&
+        (dir_line_mask_d[s] != dir_line_mask_q[s] || dir_line_m_d[s] != dir_line_m_q[s]) |->
+            (line_victim_done && tx_q.slot == slot_t'(s) && dir_line_mask_d[s] == '0 &&
+             dir_line_m_d[s] == '0) ||
+            (commit_hs && tx_q.slot == slot_t'(s) &&
+             same_other_lines(dir_line_mask_d[s], dir_line_mask_q[s], dir_line_m_d[s],
+                              dir_line_m_q[s], sector_of(tx_q.line))) ||
+            (release_update && !release_by_region && release_slot == slot_t'(s) &&
+             same_other_lines(dir_line_mask_d[s], dir_line_mask_q[s], dir_line_m_d[s],
+                              dir_line_m_q[s], release_offset) &&
+             dir_line_mask_d[s][release_offset] ==
+                 (dir_line_mask_q[s][release_offset] & ~(mask_t'(1) << releaser)) &&
+             !dir_line_m_d[s][release_offset]))
+      else $fatal(1, "directory slot %0d: sectored bits changed outside Commit, release or reuse",
+                  s);
   end
+`endif
+  // A sectored demand publishes its proposal in the target line's bits at
+  // Commit. dgc_line_dir_sva's PublishAtCommit_A sees those bits only as a
+  // state derived from them; this checks the M bit and mask directly.
+  SectoredPublishAtCommit_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+      SECTORED && commit_hs |->
+          dir_line_mask_d[tx_q.slot][sector_of(tx_q.line)] == tx_q.new_mask &&
+          dir_line_m_d[tx_q.slot][sector_of(tx_q.line)] == (tx_q.new_state == DIR_M))
+    else $fatal(1, "sectored line 0x%h not published at Commit", $sampled(tx_q.line));
 
-  // A region replacement probes the victim owner's present lines in address
-  // order (the model's order), and the model compares state after each record.
+  // A region victim's replacement probes the victim owner's present lines in
+  // address order (the model's order), and the model compares state after each
+  // record.
   logic region_replacement, region_probe_hs;
   logic region_probe_seen_q;
   addr_t region_probe_prev_q;
   always_comb begin
-    region_replacement = tx_q.replacement && tx_q.region_routed;
+    region_replacement = tx_q.replacement && tx_q.victim_region;
     region_probe_hs = region_replacement && |(probe_valid_o & probe_ready_i);
   end
   always_ff @(posedge clk_i or negedge rst_ni) begin
@@ -1125,6 +1493,7 @@ module dgc_line_dir
 
   // Table consistency, checked only between transactions: a split holds the
   // line in both tables, and a new region entry is empty, until Commit.
+`ifndef DGC_NO_SLOT_SVA
   for (genvar r = 0; r < NumRegions; r++) begin : g_region_idle_check
     RegionNotEmpty_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
         tx_q.phase == StIdle && region_valid_q[r] |-> region_presence_q[r] != '0)
@@ -1153,6 +1522,171 @@ module dgc_line_dir
         tx_q.phase == StIdle && dir_valid_q[s] |-> !line_also_present[s])
       else $fatal(1, "line 0x%h is in line slot %0d and in its region entry's presence",
                   $sampled(dir_tag_q[s]), s);
+  end
+`endif
+
+  // Shared pool rules (protocol "Shared pool"). These read the slots
+  // themselves, not the dir_* and region_* views, and find sets and tags by
+  // their own arithmetic, not by the design's helpers. They use the package's
+  // tree_plru functions, which define the policy.
+  if (DUAL_POOL) begin : g_pool_check
+    localparam int PoolSets = NumEntries / Ways;
+    localparam longint unsigned SpanBytes =
+        dgc_cfg_pkg::CFG_LINE_BYTES * dgc_cfg_pkg::CFG_REGION_LINES;
+    // A region slot's owner, by the body layout, and whether a slot holds an
+    // entry of type region with address tag.
+    function automatic agent_t slot_owner(pool_slot_t p);
+      return p.body[PRESENCE_W+:AGENT_W];
+    endfunction
+    function automatic logic holds(pool_slot_t p, logic region, addr_t tag);
+      return p.valid && p.region == region && p.tag == tag;
+    endfunction
+
+    // The accepted request's line-type and region-type entries in their sets,
+    // whether each set is full, and the victim the policy names there: for a
+    // split after its touch of the region entry, which a round_robin split
+    // never takes.
+    addr_t chk_line, chk_region;
+    int chk_line_set, chk_region_set, chk_line_way, chk_region_way;
+    int split_victim_way, region_victim_way;
+    logic chk_line_hit, chk_region_hit, chk_line_full, chk_region_full, chk_split, chk_neither;
+    logic same_set;
+    plru_tree_t split_tree;
+    always_comb begin
+      chk_line = selected_req.line;
+      chk_region = chk_line - chk_line % addr_t'(SpanBytes);
+      chk_line_set = int'((chk_line / LINE_BYTES) % PoolSets);
+      chk_region_set = int'((chk_region / SpanBytes) % PoolSets);
+      chk_line_hit = 1'b0;
+      chk_region_hit = 1'b0;
+      chk_line_way = 0;
+      chk_region_way = 0;
+      chk_line_full = 1'b1;
+      chk_region_full = 1'b1;
+      for (int w = 0; w < Ways; w++) begin
+        pool_slot_t line_slot, region_slot;
+        line_slot = pool_slot_q[chk_line_set*Ways+w];
+        region_slot = pool_slot_q[chk_region_set*Ways+w];
+        chk_line_full &= line_slot.valid;
+        chk_region_full &= region_slot.valid;
+        if (!chk_line_hit && holds(line_slot, 1'b0, chk_line)) begin
+          chk_line_hit = 1'b1;
+          chk_line_way = w;
+        end
+        if (!chk_region_hit && holds(region_slot, 1'b1, chk_region)) begin
+          chk_region_hit = 1'b1;
+          chk_region_way = w;
+        end
+      end
+      chk_split = (selected_req.op == GET_S || selected_req.op == GET_M) && !chk_line_hit &&
+                  chk_region_hit &&
+                  slot_owner(pool_slot_q[chk_region_set*Ways+chk_region_way]) != req_selected;
+      chk_neither = selected_demand && !chk_line_hit && !chk_region_hit;
+      same_set = chk_region_hit && chk_line_set == chk_region_set;
+      split_tree = plru_tree_t'(dir_plru_q[chk_line_set]);
+      if (same_set) begin
+        split_tree = plru_touch(split_tree, Ways, chk_region_way);
+      end
+      if (TREE_PLRU) begin
+        split_victim_way = plru_victim(split_tree, Ways);
+        region_victim_way = plru_victim(plru_tree_t'(dir_plru_q[chk_region_set]), Ways);
+      end else begin
+        split_victim_way = int'(dir_next_way_q[chk_line_set]);
+        if (same_set && split_victim_way == chk_region_way) begin
+          split_victim_way = (split_victim_way + 1) % Ways;
+        end
+        region_victim_way = int'(dir_next_way_q[chk_region_set]);
+      end
+    end
+    // The type tells a line entry from a region entry with an equal stored
+    // address in one set (line G0 and region G both store G's base).
+    PoolLookupType_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+        req_accepted |->
+            lookup_found == chk_line_hit && (!chk_line_hit || int'(lookup_way) == chk_line_way) &&
+            region_found == chk_region_hit &&
+            (!chk_region_hit || int'(region_lookup_way) == chk_region_way))
+      else $fatal(1, "pool lookup of 0x%h: line %0d/%0d, region %0d/%0d; slots %0d/%0d, %0d/%0d",
+                  $sampled(chk_line), $sampled(lookup_found), $sampled(lookup_way),
+                  $sampled(region_found), $sampled(region_lookup_way), $sampled(chk_line_hit),
+                  $sampled(chk_line_way), $sampled(chk_region_hit), $sampled(chk_region_way));
+    // A full set's victim is the way its one replacement state names, among all
+    // ways whatever their types; a split's is after its region touch, and never
+    // the region entry it splits.
+    PoolVictimChoice_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+        req_accepted && ((chk_split && chk_line_full) || (chk_neither && chk_region_full)) |->
+            tx_d.replacement &&
+            (chk_split ? int'(tx_d.slot) == chk_line_set * Ways + split_victim_way :
+                         int'(tx_d.region_slot) == chk_region_set * Ways + region_victim_way))
+      else $fatal(1, "pool victim for 0x%h: slot %0d or %0d, expected way %0d or %0d",
+                  $sampled(chk_line), $sampled(tx_d.slot), $sampled(tx_d.region_slot),
+                  $sampled(split_victim_way), $sampled(region_victim_way));
+    // tree_plru: a demand that finds both entries in one set touches the region
+    // entry, then the line entry, so the line entry is the more recent.
+    PoolTouchOrder_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+        TREE_PLRU && req_accepted && selected_demand && chk_line_hit && same_set |->
+            plru_tree_t'(dir_plru_d[chk_line_set]) ==
+                plru_touch(plru_touch(plru_tree_t'(dir_plru_q[chk_line_set]), Ways, chk_region_way),
+                           Ways, chk_line_way))
+      else $fatal(1, "pool set %0d: tree not touched region way %0d, then line way %0d",
+                  $sampled(chk_line_set), $sampled(chk_region_way), $sampled(chk_line_way));
+
+    // From a split's acceptance until its Commit, the region entry it splits
+    // stays in the next state, and every victim message has the cause of the
+    // allocation (split_replacement for a split, directory_replacement for a
+    // new region entry), whatever the victim's type.
+    logic split_q;
+    addr_t split_region_q;
+    agent_t split_owner_q;
+    logic split_region_kept;
+    always_ff @(posedge clk_i or negedge rst_ni) begin
+      if (!rst_ni) begin
+        split_q <= 1'b0;
+        split_region_q <= '0;
+        split_owner_q <= '0;
+      end else if (tx_q.phase == StIdle) begin
+        split_q <= req_accepted && chk_split;
+        split_region_q <= chk_region;
+        split_owner_q <= slot_owner(pool_slot_q[chk_region_set*Ways+chk_region_way]);
+      end
+    end
+    always_comb begin
+      split_region_kept = 1'b0;
+      for (int w = 0; w < Ways; w++) begin
+        pool_slot_t p;
+        p = pool_slot_d[int'((split_region_q / SpanBytes) % PoolSets)*Ways+w];
+        if (holds(p, 1'b1, split_region_q) && slot_owner(p) == split_owner_q) begin
+          split_region_kept = 1'b1;
+        end
+      end
+    end
+    PoolSplitKeepsRegion_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+        split_q && tx_q.phase != StIdle && tx_q.phase != StCommitAck && !commit_hs |->
+            split_region_kept)
+      else $fatal(1, "a split of 0x%h replaced the region entry it splits", $sampled(tx_q.line));
+    PoolVictimCause_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+        tx_q.replacement |->
+            ev_o.cause == (split_q ? CAUSE_SPLIT_REPLACEMENT : CAUSE_DIRECTORY_REPLACEMENT))
+      else $fatal(1, "pool victim traffic for 0x%h has cause %0d, split %0d", $sampled(tx_q.line),
+                  $sampled(ev_o.cause), $sampled(split_q));
+
+    // Each slot holds at most one entry type, and a valid slot's address is
+    // aligned for its type and in the set its type selects.
+`ifndef DGC_NO_SLOT_SVA
+    for (genvar s = 0; s < NumEntries; s++) begin : g_pool_slot_check
+      PoolOneType_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+          !(dir_valid_d[s] && region_valid_d[s]))
+        else $fatal(1, "pool slot %0d given a line entry and a region entry", s);
+      PoolSlotInSet_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+          pool_slot_q[s].valid |->
+              (pool_slot_q[s].region ?
+                   pool_slot_q[s].tag % SpanBytes == 0 &&
+                   (pool_slot_q[s].tag / SpanBytes) % PoolSets == s / Ways :
+                   pool_slot_q[s].tag % LINE_BYTES == 0 &&
+                   (pool_slot_q[s].tag / LINE_BYTES) % PoolSets == s / Ways))
+        else $fatal(1, "pool slot %0d holds 0x%h (region %0d) outside its set", s,
+                    $sampled(pool_slot_q[s].tag), $sampled(pool_slot_q[s].region));
+    end
+`endif
   end
   // verilog_format: on
 `endif
