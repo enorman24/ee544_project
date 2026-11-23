@@ -81,6 +81,23 @@ std::uint64_t ceil_log2(std::uint64_t n) {
 
 } // namespace
 
+void CxlTraffic::observe(const StepResult& result, const Config& config) {
+    for (const auto& event : result.events) {
+        if (event.agent < config.cpu_agents) continue;
+        const auto opcode = message_opcode(event.kind);
+        if (!opcode || *opcode == Opcode::Commit || *opcode == Opcode::CommitAck) continue;
+        const auto link = link_of(*opcode);
+        if (link != Link::CacheToDirectory && link != Link::DirectoryToCache) continue;
+
+        ++events_by_opcode[static_cast<std::size_t>(*opcode)][static_cast<std::size_t>(event.cause)];
+        if (carries_line(*opcode, event)) {
+            auto& bytes = link == Link::DirectoryToCache ? host_to_device_payload_bytes
+                                                       : device_to_host_payload_bytes;
+            bytes += config.line_bytes;
+        }
+    }
+}
+
 std::vector<std::pair<std::string, std::uint64_t>> counter_values(const Counters& c) {
 #define DGC_SCALAR_VALUE(name) {#name, c.name},
 #define DGC_CAUSED_VALUE(name) {#name ".coherence", c.name.coherence}, \

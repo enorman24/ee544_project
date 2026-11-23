@@ -201,12 +201,17 @@ class ExpansionTest(unittest.TestCase):
             self.assertEqual(len(runs), len(experiment["workloads"]) * len(experiment["seeds"]) * 12)
         full = cm.load_experiment(ROOT / "configs/experiments/mode-compare.yml")
         self.assertEqual(len(cm.expand(full, SMALL)), 324)
+        cxl = cm.load_experiment(ROOT / "configs/experiments/cxl-cache.yml")
+        self.assertTrue(cxl["cxl_traffic"])
+        self.assertEqual({r["mode"] for r in cm.expand(cxl, SMALL)}, {"line", "dual"})
 
     def test_rejects_bad_experiments(self):
         directory = Path(tempfile.mkdtemp(prefix="dgc-compare-test-"))
         self.addCleanup(shutil.rmtree, directory)
         good = (ROOT / "configs/experiments/mode-compare-tiny.yml").read_text()
         for name, text in (("unknown key", good + "extra: 1\n"),
+                           ("bad CXL flag", good + "cxl_traffic: 1\n"),
+                           ("CXL with region mode", good + "cxl_traffic: true\n"),
                            ("bad mode", good.replace("[line, region, dual]", "[line, software]")),
                            ("bad workload", good.replace("handoff-tiny", "nope-tiny")),
                            ("bad budget", good.replace("full: 2", "full: 0")),
@@ -259,6 +264,29 @@ class AggregationTest(unittest.TestCase):
                          for mode, lookups in (("line", 100 * seed), ("region", 50 * seed))]
         self.rows = [cm.raw_row(o) for o in self.outcomes]
         self.summary = {(s["mode"]): s for s in cm.summarize(self.rows)}
+
+    def test_cxl_traffic_is_aggregated_by_cause_and_direction(self):
+        rows = []
+        for mode, replacement_snoops in (("line", 6), ("dual", 2)):
+            outcome = fake_outcome(mode, 1, 100)
+            events = {op: dict.fromkeys(cm.CAUSES, 0) for op in ("GetS", "GetM", "ProbeS", "ProbeI")}
+            events["GetS"]["coherence"] = 10
+            events["ProbeS"]["coherence"] = 1
+            events["ProbeI"]["directory_replacement"] = replacement_snoops - 1
+            events["ProbeI"]["split_replacement"] = 1
+            outcome["result"]["cxl_traffic"] = {
+                "events_by_opcode": events, "host_to_device_payload_bytes": 640,
+                "device_to_host_payload_bytes": 128,
+            }
+            rows.append(cm.raw_row(outcome))
+
+        line, dual = cm.summarize(rows)
+        self.assertEqual(line["cxl_traffic.requests_per_1k_median"], 10)
+        self.assertEqual(line["cxl_traffic.snoops_per_1k_median"], 7)
+        self.assertEqual(dual["cxl_traffic.replacement_snoops_per_1k_median"], 2)
+        self.assertAlmostEqual(dual["cxl_traffic.replacement_snoops_per_1k_ratio_to_line"], 1 / 3)
+        self.assertEqual(dual["cxl_traffic.device_to_host_payload_bytes_per_1k_median"], 128)
+        self.assertIn("replacement snoops", cm.summary_markdown("cxl", "cmd", rows, [line, dual], []))
 
     def test_raw_row_keeps_counters_and_details(self):
         row = self.rows[0]

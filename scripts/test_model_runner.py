@@ -96,10 +96,12 @@ class RunnerTest(unittest.TestCase):
         return path
 
     def run_model(self, config=CONFIG, trace=TRACE, binary=RUNNER, build_info=BUILD_INFO,
-                  manifest=None, full_check_every=None):
+                  manifest=None, full_check_every=None, cxl_traffic=False):
         extra = () if manifest is None else ("--trace-manifest", manifest)
         if full_check_every is not None:
             extra += ("--full-check-every", full_check_every)
+        if cxl_traffic:
+            extra += ("--cxl-traffic",)
         return python("run_model.py", "--binary", binary, "--build-info", build_info,
                       "--config", config, "--trace", trace, "--output-root", self.out, *extra)
 
@@ -194,11 +196,60 @@ class RunnerTest(unittest.TestCase):
         result = json.loads(process.stdout)
         self.assertEqual(result["counters"], HANDOFF_COUNTERS)
         self.assertNotIn("provenance", result)
+        self.assertNotIn("cxl_traffic", result)
         for args in ([], ["--config", str(CONFIG)], ["--config", "a", "--config", "b", "--trace", "c"],
                      ["--config", str(CONFIG), "--trace", str(TRACE), "--extra"], ["--trace"]):
             process = subprocess.run([str(RUNNER), *args], capture_output=True, text=True)
             self.assertEqual(process.returncode, 2, args)
             self.assertEqual(process.stdout, "")
+
+    def test_cxl_traffic_counts_both_directions(self):
+        _, result = self.succeed(cxl_traffic=True)
+        self.assertEqual(result["counters"], HANDOFF_COUNTERS)
+        self.assertIn("--cxl-traffic", result["provenance"]["invocation"]["runner_argv"])
+        link = result["cxl_traffic"]
+        self.assertEqual(link["host_to_device_payload_bytes"], 128)
+        self.assertEqual(link["device_to_host_payload_bytes"], 64)
+        nonzero = {(op, cause): value for op, causes in link["events_by_opcode"].items()
+                   for cause, value in causes.items() if value}
+        self.assertEqual(nonzero, {(op, "coherence"): 1 for op in (
+            "GetS", "GetM", "GrantS", "GrantM", "ProbeS", "ProbeDone", "ProbeData")})
+
+    def test_cxl_traffic_dual_split_and_cpu_only(self):
+        config = ROOT / "configs/dual/dual-default.yml"
+        trace = ROOT / "workloads/tests/dual-split-write-v1.trace"
+        _, result = self.succeed(config=config, trace=trace, cxl_traffic=True)
+        link = result["cxl_traffic"]
+        self.assertEqual(result["counters"]["split_line_allocations"], 1)
+        self.assertEqual(link["host_to_device_payload_bytes"], 64)
+        self.assertEqual(link["device_to_host_payload_bytes"], 0)
+        self.assertEqual({op: sum(causes.values()) for op, causes in link["events_by_opcode"].items()
+                          if any(causes.values())}, {"GetM": 1, "GrantM": 1})
+        local = self.write("local.trace", "\n".join(trace.read_text().splitlines()[:-2]) + "\n")
+        _, result = self.succeed(config=config, trace=local, cxl_traffic=True)
+        link = result["cxl_traffic"]
+        self.assertEqual(link["host_to_device_payload_bytes"], 0)
+        self.assertEqual(link["device_to_host_payload_bytes"], 0)
+        self.assertFalse(any(value for causes in link["events_by_opcode"].values()
+                             for value in causes.values()))
+
+    def test_cxl_traffic_remote_directory_replacement(self):
+        config = self.write("one-entry.yml", CONFIG.read_text()
+                            .replace("directory_line_entries: 16", "directory_line_entries: 1")
+                            .replace("directory_line_ways: 16", "directory_line_ways: 1"))
+        trace = self.write("replacement.trace",
+                           "DGTRACE 1\n0 1 WRITE 0x1000 8 0x1 -\n1 0 WRITE 0x1040 8 0x2 -\n")
+        _, result = self.succeed(config=config, trace=trace, cxl_traffic=True)
+        link = result["cxl_traffic"]
+        self.assertEqual(link["device_to_host_payload_bytes"], 64)
+        for op in ("ProbeI", "ProbeDone", "ProbeData"):
+            self.assertEqual(link["events_by_opcode"][op]["directory_replacement"], 1)
+            self.assertEqual(link["events_by_opcode"][op]["coherence"], 0)
+
+    def test_cxl_traffic_rejects_unsupported_config(self):
+        config = self.write("region.yml", CONFIG.read_text().replace("mode: line", "mode: region"))
+        run, _ = self.reject("runner exited", config=config, cxl_traffic=True)
+        self.assertIn("CXL traffic requires line or dual mode", (run / "stderr.log").read_text())
 
     def test_handoff_result_and_provenance(self):
         path, result = self.succeed()

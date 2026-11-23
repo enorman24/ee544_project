@@ -9,6 +9,7 @@ struct ReplayResult {
     V4Counters v4_counters;
     std::uint64_t completed_records{};
     ModelSnapshot final_state; // Stable state at EOF; caches are not drained.
+    std::optional<CxlTraffic> cxl_traffic{};
 };
 
 // Validates the configuration, supported mode and every record (including the
@@ -18,6 +19,7 @@ struct ReplayResult {
 // The scoreboard's full check (invariants plus all of memory) runs every
 // full_check_every records and on the last one; the records in between check only
 // the lines they touched. 1, the default, is the full check after every record.
-ReplayResult replay(const Config&, const std::vector<TraceRecord>&, std::uint64_t full_check_every = 1);
+ReplayResult replay(const Config&, const std::vector<TraceRecord>&,
+                    std::uint64_t full_check_every = 1, bool cxl_traffic = false);
 
 } // namespace dgc

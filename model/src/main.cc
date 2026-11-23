@@ -12,7 +12,8 @@
 
 namespace {
 
-const char* const usage = "usage: model_runner --config PATH --trace PATH [--full-check-every N]\n";
+const char* const usage =
+    "usage: model_runner --config PATH --trace PATH [--full-check-every N] [--cxl-traffic]\n";
 
 template<class Parse> auto parse_file(const std::string& path, Parse parse) {
     std::ifstream input(path, std::ios::binary); // Parsers handle LF/CRLF themselves.
@@ -28,13 +29,20 @@ template<class Parse> auto parse_file(const std::string& path, Parse parse) {
 
 int main(int argc, char** argv) {
     std::map<std::string, std::string> paths;
-    for (int i = 1; i < argc; i += 2) {
+    bool cxl_traffic = false;
+    for (int i = 1; i < argc;) {
         const std::string option = argv[i];
+        if (option == "--cxl-traffic" && !cxl_traffic) {
+            cxl_traffic = true;
+            ++i;
+            continue;
+        }
         if ((option != "--config" && option != "--trace" && option != "--full-check-every") ||
             i + 1 == argc || !paths.emplace(option, argv[i + 1]).second) {
             std::cerr << "model_runner: invalid or duplicate argument '" << option << "'\n" << usage;
             return 2;
         }
+        i += 2;
     }
     if (paths.count("--config") == 0 || paths.count("--trace") == 0) {
         std::cerr << "model_runner: --config and --trace are required\n" << usage;
@@ -62,7 +70,7 @@ int main(int argc, char** argv) {
         const auto records = parse_file(trace_path, [&](std::istream& in) { return dgc::parse_trace(in, config); });
         dgc::ReplayResult result;
         try {
-            result = dgc::replay(config, records, full_check_every);
+            result = dgc::replay(config, records, full_check_every, cxl_traffic);
         } catch (const dgc::InputError& e) {
             throw dgc::InputError(trace_path + ": " + e.what());
         } catch (const dgc::ModelError& e) {
