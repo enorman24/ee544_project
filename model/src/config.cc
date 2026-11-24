@@ -101,9 +101,6 @@ void validate_config(const Config& c) {
 
 void validate_rtl_subset(const Config& c) {
     if (c.mode == Mode::Software) throw InputError("mode: the RTL runs only line, region, and dual modes");
-    if (c.clean_eviction != CleanEviction::Notify) throw InputError("clean_eviction: the RTL runs only notify");
-    if (c.owner_bypass_entries != 0) throw InputError("owner_bypass_entries: the RTL runs only 0 (no owner bypass)");
-    if (c.dual_merge != DualMerge::None) throw InputError("dual_merge: the RTL runs only none");
 }
 
 Config parse_config(std::istream& input) {

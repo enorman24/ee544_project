@@ -88,7 +88,8 @@ Cases:
 - sectored region entries (decision 0010), in cases named sectored/, on
   sectored twins (only region_entry changed to sectored, generated as
   <config>-sectored.yml), checked against the model alone: the eight sectored
-  test traces that need no silent eviction on their ten configs, seeds 1-3;
+  test traces that need no silent eviction on their ten configs, seeds 1-3
+  (the two silent ones are in silent/);
   every region-mode directed pair above and region-sets-conflict on its two
   configs, at one seed; random on the twins of region-evict.yml,
   region-one-slot.yml, region-evict-exclusive.yml, region-r1-evict.yml and the
@@ -108,8 +109,45 @@ Cases:
   seed for the 8-way and 16-way pools), and the 5-agent one on dual-sets-a4's
   forward/permission twin; every dual directed pair above replayed on a one-set
   4-way pool of its own config, and four coherence-sized tiny presets on
-  dual-default.yml's, at one seed; and pkg_check on a 2-way pool. 1156 cases in
-  all.
+  dual-default.yml's, at one seed; and pkg_check on a 2-way pool;
+- silent clean evictions, in cases named silent/: the seven hand-counted silent
+  test traces on their *-silent*.yml configs, with the hand values below, seeds
+  1-3; then, checked against the model alone, the exclusive-grant and sectored
+  silent traces on twins of line-silent.yml and region-silent.yml, seeds 1-3;
+  the hand-counted region and dual pairs replayed on sectored and one-set 4-way
+  pool twins, at one seed; random on silent twins (only clean_eviction changed,
+  generated as <config>-silent.yml) of line-evict.yml, region-evict.yml,
+  dual-small-l.yml and dual-small-e.yml, their options twins and the sectored
+  twin of region-evict's, on dual-silent.yml and its 2-way pool, and the 4-agent
+  random preset on silent twins of line-evict-a4.yml, region-evict-a4.yml,
+  region-sets-a4-evict.yml and dual-sets-a4-evict.yml and the sectored twins of
+  the region ones, seeds 1-3; and pkg_check on dual-small-l.yml's twin;
+- lazy merge (decision 0009), in cases named merge/, on merge twins (dual_merge
+  changed to lazy, and the sizes or options each trace needs, generated as
+  <config>-merge[-<change>].yml): the thirteen hand-counted merge test traces
+  that need no owner bypass, on twins of dual-small-l.yml, dual-silent.yml and
+  dual-default.yml's one-set 4-way pool, with the hand values below, seeds 1-3;
+  then, checked against the model alone, seeds 1-3, four merge-during-split
+  traces on the pool twin and dual-small-l.yml's, random on merge twins of
+  dual-small-l.yml (also with every option, with silent, with a 1-line accel
+  cache and permission, and with a 2-line CPU cache), of 2- and 4-way pools
+  (both policies, every option, permission, silent), and the 4-agent random
+  preset on twins of dual-sets-a4-evict.yml and of dual-sets-a4.yml's 16-entry
+  pool (also with every option); and pkg_check on dual-small-l.yml's twin;
+- the owner bypass (decision 0008), in cases named bypass/, on bypass twins
+  (owner_bypass_entries and owner_bypass_ways changed to 4, plus the sizes,
+  options or variant fields a trace needs, generated as <config>-<suffix>.yml):
+  the eighteen hand-counted owner-bypass test traces and the five dual-variant
+  ones that need the bypass, on their twins, with the hand values below, seeds
+  1-3; random and read_shared on the twins of dual-small-l.yml,
+  dual-small-e.yml, dual-default.yml's 4-way pool, dual-silent.yml,
+  dual-forward.yml and dual-exclusive.yml, checked against the model alone, at
+  one seed; also at one seed, the 4-agent random preset on twins of
+  dual-sets-a4-evict.yml and of dual-sets-a4.yml's 8-entry pool with every
+  option, silent and merge, and gemm on the 2-line-cache and one-tag twins;
+  four model-checked owner-bypass test traces on their twins, seeds 1-3; and
+  pkg_check on dual-default.yml's twin and on dual-small-e.yml's R = 16 twin.
+  1439 cases in all.
 
 Every result is diagnostics_v4. Hand values are checked by counter name: the 28
 diagnostics_v3 counters of each tuple below, and for four directed traces and
@@ -294,7 +332,7 @@ EXCLUSIVE_TEST_TRACES = {
 # Hand-calculated counters (workloads/tests/README.md, Miss causes with an
 # exclusive read grant), as in the model's replay test, same 28-value row
 # format as DUAL_TEST_TRACES. The RTL has no miss-cause counters, so only these
-# shared counters are compared; the silent runs stay model only, and the
+# shared counters are compared; the silent run is in the silent cases, and the
 # sectored-entry runs of the model's test are left to the sectored cases below.
 MISS_CAUSE_TEST_TRACES = {
     ("miss-causes-exclusive-coherence-v1", "configs/line/line-exclusive.yml"):
@@ -739,7 +777,7 @@ FORWARD_AGENT_RECORDS = """\
 # sectored twins: the config with only region_entry: sectored, generated as
 # build/rtl-test/configs/<config>-sectored.yml. All are checked against the
 # model alone; the model's replay test holds the hand values. The two
-# sectored-silent traces need clean_eviction: silent, which the RTL lacks.
+# sectored-silent traces are in the silent cases.
 SECTORED_EDITS = (("region_entry: coarse", "region_entry: sectored"),)
 SECTORED_TEST_TRACES = (
     ("sectored-unused-line-v1", "configs/region/region-default.yml"),
@@ -819,6 +857,357 @@ POOL_A4_RANDOM_RUNS = (
 # replayed on a one-set 4-way pool twin of its own config, at one seed; and the
 # coherence-sized tiny presets on dual-default.yml's.
 POOL_PRESETS = ("bulk_shared-tiny", "flag_queue-tiny", "read_shared-tiny", "partitioned_reuse-tiny")
+# Silent clean evictions (docs/protocol.md, Silent clean evictions), in cases
+# named silent/. First the hand-counted silent traces on their configs, in
+# DUAL_TEST_TRACES' row format, copied from the model's replay test
+# (workloads/tests/README.md, Protocol options).
+SILENT_TEST_TRACES = {
+    ("silent-v1", "configs/line/line-silent.yml"):
+        (4, 2, 0, 0, 0, 5, 1, 6, 1, 6, 1, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0),
+    ("silent-v1", "configs/region/region-silent.yml"):
+        (4, 2, 0, 0, 0, 5, 1, 6, 1, 6, 1, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0),
+    ("silent-v1", "configs/dual/dual-silent.yml"):
+        (4, 2, 0, 0, 1, 5, 0, 5, 1, 5, 1, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 3, 1, 1),
+    ("silent-then-write-v1", "configs/line/line-silent-perm.yml"):
+        (4, 1, 0, 0, 0, 5, 0, 5, 0, 5, 1, 1, 0, 2, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0),
+    ("silent-then-write-v1", "configs/region/region-silent-perm.yml"):
+        (4, 1, 0, 0, 0, 5, 0, 5, 0, 5, 1, 1, 0, 2, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0),
+    ("silent-then-write-v1", "configs/dual/dual-silent-perm.yml"):
+        (4, 1, 0, 0, 0, 5, 0, 5, 0, 5, 1, 1, 0, 2, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 3, 1, 1),
+    ("dual-upgrade-stale-v1", "configs/dual/dual-silent-perm.yml"):
+        (5, 1, 0, 0, 0, 5, 1, 6, 0, 5, 1, 2, 0, 2, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 2, 1, 1),
+}
+# Then, checked against the model alone, seeds 1-3: the exclusive-grant and
+# sectored silent traces on twins of region-silent.yml and line-silent.yml;
+# every hand-counted pair above replayed sectored (region) or on a one-set
+# 4-way pool (dual); and random stress on silent twins (only clean_eviction
+# changed, generated as <config>-silent.yml) of the small-capacity configs,
+# sectored and with every option, on dual-silent.yml and its pool, and on the
+# 4-agent evicting ones. The
+# merge silent trace is in the merge cases, and the bypass one in the bypass
+# cases.
+SILENT_EDITS = (("clean_eviction: notify", "clean_eviction: silent"),)
+EXCLUSIVE_EDITS = OPTION_EDITS[:1]
+SILENT_RANDOM_CONFIGS = ("configs/line/line-evict.yml", "configs/region/region-evict.yml",
+                         "configs/dual/dual-small-l.yml", "configs/dual/dual-small-e.yml")
+SILENT_A4_RANDOM_CONFIGS = ("configs/line/line-evict-a4.yml", "configs/region/region-evict-a4.yml",
+                            "configs/region/region-sets-a4-evict.yml", "configs/dual/dual-sets-a4-evict.yml")
+# Lazy merge (docs/protocol.md, Lazy merge), in cases named merge/, on merge
+# twins (dual_merge changed to lazy, then the sizes and options the model's
+# replay test changes, generated as <config>-merge[-<change>].yml). First the
+# hand-counted merge traces, in DUAL_TEST_TRACES' row format, copied from the
+# model's replay test (workloads/tests/README.md, Dual variant); the
+# dual_variant counters stay model only. The traces that need the owner bypass
+# (merge-revoked, merged-mark-split) are in the bypass cases. Each row names its config as
+# a key of MERGE_TWINS, or pool4w4: the merge twin of dual-default.yml's
+# one-set 4-way pool.
+MERGE_EDITS = (("dual_merge: none", "dual_merge: lazy"),)
+ONE_LINE_ACCEL_EDITS = (("accel_cache_lines: 8", "accel_cache_lines: 1"), ("cache_ways: 8", "cache_ways: 1"))
+TWO_LINE_CPU_EDITS = (("cpu_cache_lines: 8", "cpu_cache_lines: 2"), ("cache_ways: 8", "cache_ways: 2"))
+MERGE_TWINS = {
+    "small-l": ("configs/dual/dual-small-l.yml", MERGE_EDITS, "merge"),
+    "accel1": ("configs/dual/dual-small-l.yml", MERGE_EDITS + ONE_LINE_ACCEL_EDITS, "merge-accel1"),
+    "accel1-permission": ("configs/dual/dual-small-l.yml",
+                          MERGE_EDITS + ONE_LINE_ACCEL_EDITS + OPTION_EDITS[2:], "merge-accel1-permission"),
+    "forward": ("configs/dual/dual-small-l.yml", MERGE_EDITS + OPTION_EDITS[1:2], "merge-forward"),
+    "cpu2": ("configs/dual/dual-small-l.yml", MERGE_EDITS + TWO_LINE_CPU_EDITS, "merge-cpu2"),
+    "region1": ("configs/dual/dual-small-l.yml",
+                MERGE_EDITS + (("directory_region_entries: 4", "directory_region_entries: 1"),
+                               ("directory_region_ways: 4", "directory_region_ways: 1")), "merge-region1"),
+    "silent-line1": ("configs/dual/dual-silent.yml",
+                     MERGE_EDITS + (("directory_line_entries: 16", "directory_line_entries: 1"),
+                                    ("directory_line_ways: 16", "directory_line_ways: 1")), "merge-line1"),
+}
+MERGE_TEST_TRACES = {
+    ("dual-variant-merge-shared-v1", "accel1"):
+        (3, 3, 0, 1, 0, 5, 0, 5, 1, 5, 2, 2, 0, 1, 0, 0, 2, 0, 0, 0, 0, 0, 1, 0, 1, 2, 2, 2),
+    ("dual-variant-merged-s-probe-v1", "accel1"):
+        (4, 3, 0, 1, 0, 6, 0, 6, 2, 6, 2, 2, 0, 2, 0, 1, 2, 0, 0, 0, 0, 0, 2, 0, 1, 2, 3, 3),
+    ("dual-variant-merge-modified-v1", "small-l"):
+        (3, 4, 0, 0, 0, 6, 1, 7, 0, 7, 3, 3, 1, 0, 0, 2, 3, 0, 0, 0, 0, 0, 2, 0, 1, 2, 3, 3),
+    ("dual-variant-merge-modified-v1", "forward"):
+        (3, 4, 0, 0, 0, 6, 1, 7, 0, 4, 3, 3, 1, 0, 0, 2, 3, 0, 0, 0, 0, 0, 2, 0, 1, 2, 3, 3),
+    ("dual-variant-merged-write-v1", "accel1"):
+        (4, 4, 0, 1, 0, 6, 1, 7, 2, 7, 3, 3, 0, 2, 0, 1, 3, 0, 0, 0, 0, 0, 2, 0, 1, 2, 3, 3),
+    ("dual-variant-merged-write-v1", "accel1-permission"):
+        (4, 4, 0, 1, 0, 6, 1, 7, 2, 6, 3, 3, 0, 2, 0, 1, 3, 0, 0, 0, 0, 0, 2, 0, 1, 2, 3, 3),
+    ("dual-variant-no-merge-v1", "small-l"):
+        (4, 7, 0, 0, 0, 11, 0, 11, 0, 11, 6, 2, 2, 0, 0, 6, 4, 0, 0, 2, 0, 0, 4, 0, 1, 2, 5, 4),
+    ("dual-variant-merge-same-region-v1", "small-l"):
+        (5, 3, 0, 1, 0, 6, 1, 7, 0, 7, 3, 3, 1, 0, 0, 2, 3, 0, 0, 0, 0, 0, 2, 0, 1, 1, 3, 3),
+    ("dual-variant-merged-release-v1", "cpu2"):
+        (5, 3, 0, 1, 0, 6, 1, 7, 1, 7, 3, 2, 1, 1, 0, 0, 2, 1, 0, 0, 0, 0, 1, 0, 1, 2, 2, 2),
+    ("dual-variant-merged-replace-v1", "region1"):
+        (6, 4, 0, 1, 0, 8, 1, 9, 0, 9, 4, 2, 1, 0, 3, 0, 2, 0, 2, 0, 0, 0, 1, 2, 1, 1, 2, 2),
+    ("dual-variant-merge-silent-v1", "silent-line1"):
+        (7, 1, 0, 0, 0, 8, 0, 8, 1, 8, 1, 1, 0, 4, 0, 2, 0, 1, 0, 0, 0, 0, 2, 0, 1, 4, 3, 2),
+    ("dual-variant-pool-merge-v1", "pool4w4"):
+        (3, 5, 0, 1, 0, 6, 1, 7, 0, 7, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 4, 1, 1),
+    ("dual-variant-pool-merge-unpublished-v1", "pool4w4"):
+        (4, 4, 0, 0, 0, 7, 1, 8, 0, 8, 2, 1, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1, 0, 1, 4, 1, 1),
+}
+# Then, checked against the model alone, seeds 1-3: merges during a split that
+# the hand-counted traces leave out (workloads/tests/README.md, Merges during a
+# split, checked against the model), keyed as above.
+MERGE_MODEL_TRACES = (
+    ("dual-variant-pool-split-merge-keep-v1", "pool4w4"),
+    ("dual-variant-pool-split-merge-same-v1", "pool4w4"),
+    ("dual-variant-pool-split-merge-other-v1", "pool4w4"),
+    ("dual-variant-merge-clear-target-same-region-v1", "small-l"),
+)
+# Then random stress, checked against the model alone, seeds 1-3, on merge
+# twins where the model merges (each run merges 2 to 83 victims): two tables
+# with one line entry, with every option and with silent, and with the owner's
+# write to a merged S copy (a 1-line accel cache with permission, an Upgrade;
+# a 2-line CPU cache, a GetM); pools of 2 and 4 ways under both policies, with
+# every option, with permission (the owner's Upgrade of a merged line) and with
+# silent; and at 4 agents, the evicting tables and 16-entry pools of
+# dual-sets-a4.yml. Entries: (base config, edits before the merge edit and
+# their suffix, pool or None).
+MERGE_RANDOM_RUNS = (
+    ("configs/dual/dual-small-l.yml", (), None),
+    ("configs/dual/dual-small-l.yml", (OPTION_EDITS, "options"), None),
+    ("configs/dual/dual-small-l.yml", (SILENT_EDITS, "silent"), None),
+    ("configs/dual/dual-small-l.yml", (ONE_LINE_ACCEL_EDITS + OPTION_EDITS[2:], "accel1-permission"), None),
+    ("configs/dual/dual-small-l.yml", (TWO_LINE_CPU_EDITS, "cpu2"), None),
+    ("configs/dual/dual-small-l.yml", (), (4, 2, False)),
+    ("configs/dual/dual-small-l.yml", (OPTION_EDITS, "options"), (4, 2, False)),
+    ("configs/dual/dual-default.yml", (), (4, 4, False)),
+    ("configs/dual/dual-default.yml", (), (4, 4, True)),
+    ("configs/dual/dual-default.yml", (OPTION_EDITS[2:], "permission"), (4, 4, False)),
+    ("configs/dual/dual-silent.yml", (), (4, 2, False)),
+)
+MERGE_A4_RANDOM_RUNS = (
+    ("configs/dual/dual-sets-a4-evict.yml", (), None),
+    ("configs/dual/dual-sets-a4.yml", (), (16, 4, False)),
+    ("configs/dual/dual-sets-a4.yml", (OPTION_EDITS, "options"), (16, 4, False)),
+)
+# The owner bypass (docs/protocol.md, Owner bypass), in cases named bypass/, on
+# bypass twins (owner_bypass_entries and owner_bypass_ways 4, plus the sizes,
+# options or variant fields a trace needs, generated as <config>-<suffix>.yml).
+# Each twin is a key of BYPASS_TWINS: (base config, edits, suffix).
+BYPASS_EDITS = (("owner_bypass_entries: 0", "owner_bypass_entries: 4"),
+                ("owner_bypass_ways: 1", "owner_bypass_ways: 4"))
+TWO_LINE_CACHE_EDITS = (("cpu_cache_lines: 8", "cpu_cache_lines: 2"), ("accel_cache_lines: 8", "accel_cache_lines: 2"),
+                        ("cache_ways: 8", "cache_ways: 2"))
+TAG_REPLACEMENT_EDITS = (("owner_bypass_entries: 0", "owner_bypass_entries: 2"),
+                         ("owner_bypass_ways: 1", "owner_bypass_ways: 2"),
+                         ("directory_region_entries: 4", "directory_region_entries: 8"),
+                         ("directory_region_ways: 4", "directory_region_ways: 8"),
+                         ("cpu_cache_lines: 8", "cpu_cache_lines: 16"), ("accel_cache_lines: 8", "accel_cache_lines: 4"),
+                         ("cache_ways: 8", "cache_ways: 4"))
+PLRU_EDITS = (("replacement: round_robin", "replacement: tree_plru"),)
+BYPASS_W2_EDITS = (("owner_bypass_entries: 0", "owner_bypass_entries: 4"),
+                   ("owner_bypass_ways: 1", "owner_bypass_ways: 2"))
+BYPASS_TWINS = {
+    "default": ("configs/dual/dual-default.yml", BYPASS_EDITS, "bypass"),
+    "forward": ("configs/dual/dual-forward.yml", BYPASS_EDITS, "bypass"),
+    "exclusive": ("configs/dual/dual-exclusive.yml", BYPASS_EDITS, "bypass"),
+    "permission": ("configs/dual/dual-permission.yml", BYPASS_EDITS, "bypass"),
+    "silent": ("configs/dual/dual-silent.yml", BYPASS_EDITS, "bypass"),
+    "small-e": ("configs/dual/dual-small-e.yml", BYPASS_EDITS, "bypass"),
+    "small-e-r16": ("configs/dual/dual-small-e.yml", BYPASS_EDITS + (("region_lines: 4", "region_lines: 16"),),
+                    "bypass-r16"),
+    "small-l": ("configs/dual/dual-small-l.yml", BYPASS_EDITS, "bypass"),
+    "caches2": ("configs/dual/dual-default.yml", BYPASS_EDITS + TWO_LINE_CACHE_EDITS, "bypass-caches2"),
+    "tag1": ("configs/dual/dual-default.yml", (("owner_bypass_entries: 0", "owner_bypass_entries: 1"),),
+             "bypass-tag1"),
+    "tag2": ("configs/dual/dual-default.yml", TAG_REPLACEMENT_EDITS, "bypass-tag2"),
+    "tag2-plru": ("configs/dual/dual-default.yml", TAG_REPLACEMENT_EDITS + PLRU_EDITS, "bypass-tag2-plru"),
+    "accel2": ("configs/dual/dual-default.yml",
+               BYPASS_EDITS + (("accel_cache_lines: 8", "accel_cache_lines: 2"), ("cache_ways: 8", "cache_ways: 2")),
+               "bypass-accel2"),
+    "cpu2": ("configs/dual/dual-default.yml", BYPASS_EDITS + TWO_LINE_CPU_EDITS, "bypass-cpu2"),
+    "merge-region1": ("configs/dual/dual-small-l.yml",
+                      MERGE_EDITS + (("directory_region_entries: 4", "directory_region_entries: 1"),
+                                     ("directory_region_ways: 4", "directory_region_ways: 1")) + BYPASS_EDITS,
+                      "merge-region1-bypass"),
+    # dual-variant-merged-mark-split's config: an 8-slot 2-way pool, merge,
+    # 8-byte lines, a 4-line CPU cache, a 1-line accelerator cache, 4 line
+    # entries, tree_plru, permission and two sets of 4 tags.
+    "mark-split": ("configs/dual/dual-small-l.yml",
+                   MERGE_EDITS + PLRU_EDITS + (
+                       ("dual_pool_entries: 0", "dual_pool_entries: 8"), ("dual_pool_ways: 1", "dual_pool_ways: 2"),
+                       ("line_bytes: 64", "line_bytes: 8"), ("cpu_cache_lines: 8", "cpu_cache_lines: 4"),
+                       ("accel_cache_lines: 8", "accel_cache_lines: 1"), ("cache_ways: 8", "cache_ways: 1"),
+                       ("directory_line_entries: 1", "directory_line_entries: 4"),
+                       ("directory_line_ways: 1", "directory_line_ways: 4"),
+                       ("upgrade_grant: data", "upgrade_grant: permission"),
+                       ("owner_bypass_entries: 0", "owner_bypass_entries: 8"),
+                       ("owner_bypass_ways: 1", "owner_bypass_ways: 4")),
+                   "bypass-mark-split"),
+    # Four agents, with two sets of two tags: the tree_plru region tables of
+    # dual-sets-a4-evict.yml; and dual-sets-a4.yml with every option, silent,
+    # lazy merge, an 8-slot 4-way pool and 4-line 2-way accelerator caches.
+    "a4-sets": ("configs/dual/dual-sets-a4-evict.yml", BYPASS_W2_EDITS, "bypass-w2"),
+    "a4-pool-merge": ("configs/dual/dual-sets-a4.yml",
+                      OPTION_EDITS + SILENT_EDITS + MERGE_EDITS + (
+                          ("dual_pool_entries: 0", "dual_pool_entries: 8"), ("dual_pool_ways: 1", "dual_pool_ways: 4"),
+                          ("accel_cache_lines: 16", "accel_cache_lines: 4"), ("cache_ways: 4", "cache_ways: 2")) +
+                      BYPASS_W2_EDITS,
+                      "bypass-w2-pool8w4-merge"),
+}
+
+
+def v3(counts: dict) -> tuple[int, ...]:
+    """The V3_COUNTERS tuple for hand values listed by name, every other one 0."""
+    unknown = set(counts) - set(V3_COUNTERS)
+    if unknown:
+        raise SystemExit(f"rtl-test: not V3 counters: {sorted(unknown)}")
+    return tuple(counts.get(name, 0) for name in V3_COUNTERS)
+
+
+# The hand-counted bypass traces, copied from the model's replay test
+# (workloads/tests/README.md, Owner bypass and Dual variant): the 28 V3 counters
+# by name, and for the grant trace its traffic. The bypass and variant counters
+# stay model only. Keyed by trace and BYPASS_TWINS key, or pool4w4: the bypass
+# twin of dual-default.yml's one-set 4-way pool.
+BYPASS_TEST_TRACES = {
+    ("owner-bypass-grant-v1", "default"): (
+        v3({"read_ops": 4, "write_ops": 2, "cache_read_hits": 2, "cache_data_misses": 4,
+            "directory_demand_lookups": 1, "memory_line_reads": 4, "peak_region_entries_live": 1}),
+        {"traffic_by_opcode.GetS.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.GrantM.coherence": (1, 10, 64, 74),
+         "traffic_by_opcode.Commit.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.CommitAck.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.MemRead.coherence": (4, 40, 0, 40),
+         "traffic_by_opcode.MemData.coherence": (4, 40, 256, 296),
+         "traffic_by_link.cache_to_directory": (2, 20, 0, 20),
+         "traffic_by_link.directory_to_cache": (2, 20, 64, 84),
+         "traffic_by_link.directory_to_memory": (4, 40, 0, 40),
+         "traffic_by_link.memory_to_directory": (4, 40, 256, 296)}),
+    ("owner-bypass-split-read-v1", "default"): (v3({
+        "read_ops": 3, "write_ops": 2, "cache_read_hits": 2, "cache_data_misses": 3, "directory_demand_lookups": 2,
+        "memory_line_reads": 3, "memory_line_writes": 1, "downgraded_lines": 1,
+        "dirty_writeback_lines.coherence": 1, "split_line_allocations": 1, "peak_line_entries_live": 1,
+        "peak_region_entries_live": 1}), None),
+    ("owner-bypass-split-read-v1", "forward"): (v3({
+        "read_ops": 3, "write_ops": 2, "cache_read_hits": 2, "cache_data_misses": 3, "directory_demand_lookups": 2,
+        "memory_line_reads": 2, "memory_line_writes": 1, "downgraded_lines": 1,
+        "dirty_writeback_lines.coherence": 1, "split_line_allocations": 1, "peak_line_entries_live": 1,
+        "peak_region_entries_live": 1}), None),
+}
+SPLIT_WRITE = v3({"read_ops": 3, "write_ops": 3, "cache_read_hits": 2, "cache_data_misses": 3,
+                  "cache_permission_misses": 1, "directory_demand_lookups": 4, "memory_line_reads": 4,
+                  "split_line_allocations": 2, "peak_line_entries_live": 2, "peak_region_entries_live": 1})
+SWEEP = v3({"read_ops": 8, "write_ops": 4, "cache_data_misses": 12, "directory_demand_lookups": 8,
+            "memory_line_reads": 12, "memory_line_writes": 4, "downgraded_lines": 2,
+            "dirty_writeback_lines.coherence": 1, "invalidated_lines.directory_replacement": 7,
+            "dirty_writeback_lines.directory_replacement": 3, "region_directory_evictions": 5,
+            "split_line_allocations": 2, "split_owner_transfers": 1, "peak_line_entries_live": 2,
+            "peak_region_entries_live": 1})
+TAG_REPLACEMENT = {"read_ops": 14, "write_ops": 3, "cache_read_hits": 3, "cache_data_misses": 14,
+                   "memory_line_reads": 14, "invalidated_lines.cache_replacement": 1, "directory_release_lookups": 1,
+                   "peak_region_entries_live": 6}
+BYPASS_TEST_TRACES |= {
+    ("owner-bypass-split-write-v1", "default"): (SPLIT_WRITE, None),
+    ("owner-bypass-split-write-v1", "exclusive"): (SPLIT_WRITE, None),
+    ("owner-bypass-revoked-miss-v1", "default"): (v3({
+        "read_ops": 4, "write_ops": 2, "cache_read_hits": 1, "cache_data_misses": 5, "directory_demand_lookups": 5,
+        "memory_line_reads": 5, "memory_line_writes": 1, "downgraded_lines": 1,
+        "dirty_writeback_lines.coherence": 1, "split_line_allocations": 2, "split_owner_transfers": 1,
+        "peak_line_entries_live": 2, "peak_region_entries_live": 1}), None),
+    ("owner-bypass-releases-v1", "caches2"): (v3({
+        "read_ops": 10, "write_ops": 4, "cache_data_misses": 14, "directory_demand_lookups": 11,
+        "directory_release_lookups": 9, "memory_line_reads": 14, "memory_line_writes": 4,
+        "invalidated_lines.cache_replacement": 9, "invalidated_lines.coherence": 2,
+        "dirty_writeback_lines.cache_replacement": 4, "split_line_allocations": 4, "split_owner_transfers": 1,
+        "peak_line_entries_live": 2, "peak_region_entries_live": 3}), None),
+    ("owner-bypass-sweep-v1", "small-e"): (SWEEP, None),
+    ("owner-bypass-sweep-v1", "small-e-r16"): (SWEEP, None),
+    ("owner-bypass-grant-refused-v1", "small-e"): (v3({
+        "read_ops": 4, "write_ops": 2, "cache_data_misses": 6, "directory_demand_lookups": 6,
+        "memory_line_reads": 6, "memory_line_writes": 2, "downgraded_lines": 1,
+        "dirty_writeback_lines.coherence": 1, "invalidated_lines.directory_replacement": 2,
+        "dirty_writeback_lines.directory_replacement": 1, "region_directory_evictions": 2,
+        "split_line_allocations": 1, "peak_line_entries_live": 1, "peak_region_entries_live": 1}), None),
+    ("owner-bypass-table-capacity-v1", "tag1"): (v3({
+        "read_ops": 2, "write_ops": 6, "cache_read_hits": 1, "cache_data_misses": 7, "directory_demand_lookups": 5,
+        "memory_line_reads": 7, "memory_line_writes": 1, "downgraded_lines": 1,
+        "dirty_writeback_lines.coherence": 1, "split_line_allocations": 1, "peak_line_entries_live": 1,
+        "peak_region_entries_live": 2}), None),
+    ("owner-bypass-upgrade-v1", "permission"): (v3({
+        "read_ops": 3, "write_ops": 3, "cache_read_hits": 1, "cache_data_misses": 4, "cache_permission_misses": 1,
+        "directory_demand_lookups": 4, "memory_line_reads": 4, "memory_line_writes": 2, "downgraded_lines": 2,
+        "dirty_writeback_lines.coherence": 2, "invalidated_lines.coherence": 1, "split_line_allocations": 1,
+        "peak_line_entries_live": 1, "peak_region_entries_live": 1}), None),
+    ("owner-bypass-silent-v1", "silent"): (v3({
+        "read_ops": 6, "cache_data_misses": 6, "directory_demand_lookups": 3, "memory_line_reads": 6,
+        "invalidated_lines.cache_replacement": 2, "split_line_allocations": 2, "split_owner_transfers": 1,
+        "peak_line_entries_live": 2, "peak_region_entries_live": 1}), None),
+    ("owner-bypass-tag-replacement-v1", "tag2"): (v3(TAG_REPLACEMENT | {"directory_demand_lookups": 9}), None),
+    ("owner-bypass-tag-replacement-v1", "tag2-plru"): (v3(TAG_REPLACEMENT | {"directory_demand_lookups": 8}), None),
+    ("owner-bypass-revoked-regrant-v1", "accel2"): (v3({
+        "read_ops": 6, "write_ops": 2, "cache_read_hits": 1, "cache_data_misses": 7, "directory_demand_lookups": 6,
+        "memory_line_reads": 7, "memory_line_writes": 1, "invalidated_lines.cache_replacement": 1,
+        "dirty_writeback_lines.cache_replacement": 1, "directory_release_lookups": 1, "split_line_allocations": 1,
+        "peak_line_entries_live": 1, "peak_region_entries_live": 2}), None),
+    ("owner-bypass-line-release-v1", "cpu2"): (v3({
+        "read_ops": 4, "write_ops": 2, "cache_data_misses": 6, "directory_demand_lookups": 4,
+        "directory_release_lookups": 2, "memory_line_reads": 6, "memory_line_writes": 2, "downgraded_lines": 1,
+        "dirty_writeback_lines.coherence": 1, "dirty_writeback_lines.cache_replacement": 1,
+        "invalidated_lines.cache_replacement": 2, "split_line_allocations": 2, "peak_line_entries_live": 2,
+        "peak_region_entries_live": 2}), None),
+    ("owner-bypass-stale-probe-v1", "default"): (v3({
+        "read_ops": 1, "write_ops": 2, "cache_data_misses": 2, "cache_permission_misses": 1,
+        "directory_demand_lookups": 3, "memory_line_reads": 3, "split_line_allocations": 1,
+        "peak_line_entries_live": 1, "peak_region_entries_live": 1}), None),
+    ("dual-variant-merge-revoked-v1", "merge-region1"): (v3({
+        "read_ops": 6, "write_ops": 2, "cache_data_misses": 7, "cache_permission_misses": 1,
+        "directory_demand_lookups": 7, "memory_line_reads": 8, "memory_line_writes": 2, "downgraded_lines": 2,
+        "invalidated_lines.coherence": 1, "invalidated_lines.directory_replacement": 3,
+        "dirty_writeback_lines.coherence": 1, "dirty_writeback_lines.directory_replacement": 1,
+        "split_line_allocations": 2, "split_owner_transfers": 1, "line_directory_evictions": 1,
+        "region_directory_evictions": 2, "peak_line_entries_live": 1, "peak_region_entries_live": 1}), None),
+    ("dual-variant-pool-bypass-split-v1", "pool4w4"): (v3({
+        "read_ops": 6, "write_ops": 1, "cache_data_misses": 7, "directory_demand_lookups": 6,
+        "memory_line_reads": 7, "memory_line_writes": 1, "invalidated_lines.split_replacement": 2,
+        "invalidated_lines.directory_replacement": 1, "dirty_writeback_lines.split_replacement": 1,
+        "split_line_allocations": 1, "region_directory_evictions": 2, "peak_line_entries_live": 1,
+        "peak_region_entries_live": 4}), None),
+    ("dual-variant-pool-bypass-grant-v1", "pool4w4"): (v3({
+        "read_ops": 8, "write_ops": 1, "cache_data_misses": 9, "directory_demand_lookups": 6,
+        "memory_line_reads": 9, "memory_line_writes": 1, "downgraded_lines": 1,
+        "invalidated_lines.directory_replacement": 3, "dirty_writeback_lines.directory_replacement": 1,
+        "split_line_allocations": 1, "line_directory_evictions": 1, "region_directory_evictions": 1,
+        "peak_line_entries_live": 1, "peak_region_entries_live": 4}), None),
+    ("dual-variant-pool-bypass-refused-v1", "pool4w4"): (v3({
+        "read_ops": 8, "write_ops": 1, "cache_data_misses": 9, "directory_demand_lookups": 7,
+        "memory_line_reads": 9, "memory_line_writes": 1, "downgraded_lines": 2,
+        "invalidated_lines.directory_replacement": 3, "dirty_writeback_lines.directory_replacement": 1,
+        "split_line_allocations": 2, "line_directory_evictions": 1, "region_directory_evictions": 1,
+        "peak_line_entries_live": 2, "peak_region_entries_live": 3}), None),
+    ("dual-variant-merged-mark-split-v1", "mark-split"): (v3({
+        "read_ops": 5, "write_ops": 3, "cache_data_misses": 8, "directory_demand_lookups": 8,
+        "directory_release_lookups": 4, "memory_line_reads": 8, "memory_line_writes": 2, "downgraded_lines": 1,
+        "invalidated_lines.cache_replacement": 4, "invalidated_lines.split_replacement": 1,
+        "dirty_writeback_lines.coherence": 1, "dirty_writeback_lines.split_replacement": 1,
+        "split_line_allocations": 5, "split_owner_transfers": 3, "line_directory_evictions": 3,
+        "region_directory_evictions": 1, "peak_line_entries_live": 3, "peak_region_entries_live": 2}), None),
+}
+# Random stress, checked against the model alone, at seed 1: the random and
+# read_shared tiny presets on the bypass twins of dual-small-l.yml,
+# dual-small-e.yml, dual-default.yml's 4-way pool, dual-silent.yml,
+# dual-forward.yml and dual-exclusive.yml, each of which grants, revokes and
+# sweeps in the model.
+BYPASS_RANDOM_TWINS = ("small-l", "small-e", "pool4w4", "silent", "forward", "exclusive")
+BYPASS_RANDOM_PRESETS = ("random-tiny", "read_shared-tiny")
+# Then, also at seed 1: the 4-agent random preset on the two 4-agent twins
+# (in the model, a tag-table eviction on the sets twin and two unseen releases
+# on the pool twin), and gemm on the 2-line caches (108 unseen releases) and
+# the one-tag table (26 tag-table evictions).
+# Entries: (preset, 4-agent, BYPASS_TWINS key).
+BYPASS_EXTRA_RANDOM = (("random-tiny", True, "a4-sets"), ("random-tiny", True, "a4-pool-merge"),
+                       ("gemm-tiny", False, "caches2"), ("gemm-tiny", False, "tag1"))
+# And checked against the model alone, seeds 1-3, the owner-bypass traces
+# with no hand counts (workloads/tests/README.md, Checked against the model),
+# keyed as BYPASS_TEST_TRACES.
+BYPASS_MODEL_TRACES = (
+    ("owner-bypass-same-region-victim-v1", "caches2"),
+    ("owner-bypass-pool-own-region-sweep-v1", "pool4w4"),
+    ("owner-bypass-a4-high-agent-fill-v1", "a4-sets"),
+    ("owner-bypass-a4-high-agent-fill-v1", "a4-pool-merge"),
+)
 DUAL_PRESET_CONFIGS = ("configs/dual/dual-default.yml", "configs/dual/dual-small-l.yml", "configs/dual/dual-small-e.yml")
 PRESET_RUNS = {
     "handoff-tiny": PRESET_CONFIGS + DUAL_PRESET_CONFIGS,
@@ -838,7 +1227,7 @@ PRESET_RUNS = {
     "embed_zipf-tiny": SPARSE_CONFIGS,
 }
 
-# Tiers. full is every case above. core (about 110 cases) is for checking a change
+# Tiers. full is every case above. core (about 160 cases) is for checking a change
 # quickly; passing it is not passing full, whose other seeds and synthetic
 # presets find timing and capacity bugs that core can miss. core keeps:
 # - every flow and package check (smoke, dpi_check, pkg_check on each config
@@ -888,6 +1277,13 @@ CORE_EXTRA = (
     # 2 agents with every option, and at 4 agents on tree_plru sets.
     "pool/preset/random-tiny/dual-small-l-options-pool4w2/seed1",
     "pool/preset/random-tiny/dual-sets-a4-pool16w4/seed1",
+    # Silent clean evictions: random stress with stale presence bits and every
+    # option.
+    "silent/preset/random-tiny/dual-small-l-silent-options/seed1",
+    # Lazy merge: random stress with merges at every option, in two tables and
+    # in a 2-way pool.
+    "merge/preset/random-tiny/dual-small-l-options-merge/seed1",
+    "merge/preset/random-tiny/dual-small-l-options-pool4w2-merge/seed1",
 )
 # smoke: one hand-counted case per mode and the flow checks, a minute or so.
 SMOKE_CASES = ("smoke", "pkg_check/default", "dpi_check", "directed/producer-consumer-v1/seed1",
@@ -1151,6 +1547,152 @@ def pool_cases(preset_dirs: dict[str, Path], a4_dirs: dict[str, Path],
             preset(name, preset_dirs[name], pool_twin(default, 4, 4), seed)
     config = pool_twin(default, 8, 2)
     result.append(Case(f"pool/pkg_check/{Path(config).stem}", "pkg_check", "flow", config=config))
+    return result
+
+
+def silent_cases(preset_dirs: dict[str, Path], a4_dirs: dict[str, Path]) -> list[Case]:
+    """The silent clean eviction cases, after the pool ones."""
+    result = []
+
+    def silent(config):
+        return options_twin(config, SILENT_EDITS, "silent")
+
+    def sectored(config):
+        return options_twin(config, SECTORED_EDITS, "sectored")
+
+    def directed(trace, config, seed, expected=None):
+        result.append(Case(f"silent/directed/{trace}/{Path(config).stem}/seed{seed}", "line_trace",
+                           "directed", seed, config, f"workloads/tests/{trace}.trace", expected=expected))
+
+    def random(directory, config, seed):
+        result.append(Case(f"silent/preset/random-tiny/{Path(config).stem}/seed{seed}", "line_trace",
+                           "synthetic", seed, config, str(directory / "trace"),
+                           str(directory / "manifest.json")))
+
+    for (trace, config), expected in SILENT_TEST_TRACES.items():
+        for seed in SEEDS:
+            directed(trace, config, seed, expected)
+    region_exclusive = options_twin("configs/region/region-silent.yml", EXCLUSIVE_EDITS, "exclusive")
+    model_checked = (
+        ("miss-causes-silent-exclusive-v1", region_exclusive),
+        ("miss-causes-silent-exclusive-v1",
+         options_twin("configs/line/line-silent.yml", EXCLUSIVE_EDITS, "exclusive")),
+        ("sectored-silent-v1", sectored("configs/region/region-silent.yml")),
+        ("sectored-silent-exclusive-v1", sectored(region_exclusive)))
+    for trace, config in model_checked:
+        for seed in SEEDS:
+            directed(trace, config, seed)
+    for trace, config in SILENT_TEST_TRACES:
+        if config.startswith("configs/line/"):
+            continue
+        replay = sectored(config) if config.startswith("configs/region/") else pool_twin(config, 4, 4)
+        for seed in TWIN_SEEDS:
+            directed(trace, replay, seed)
+    for config in SILENT_RANDOM_CONFIGS:
+        twins = [silent(config), options_twin(silent(config))]
+        if config.startswith("configs/region/"):
+            twins.append(sectored(silent(config)))
+        for config_twin in twins:
+            for seed in SEEDS:
+                random(preset_dirs["random-tiny"], config_twin, seed)
+    # 2-line caches, so most victims are clean and dropped: stale presence bits
+    # in both tables and in the pool (8-line caches with a pool rarely fill).
+    for config in ("configs/dual/dual-silent.yml", pool_twin("configs/dual/dual-silent.yml", 4, 2)):
+        for seed in SEEDS:
+            random(preset_dirs["random-tiny"], config, seed)
+    for config in SILENT_A4_RANDOM_CONFIGS:
+        twins = [silent(config)]
+        if config.startswith("configs/region/"):
+            twins.append(sectored(silent(config)))
+        for config_twin in twins:
+            for seed in SEEDS:
+                random(a4_dirs["random-tiny"], config_twin, seed)
+    config = silent("configs/dual/dual-small-l.yml")
+    result.append(Case(f"silent/pkg_check/{Path(config).stem}", "pkg_check", "flow", config=config))
+    return result
+
+
+def merge_cases(preset_dirs: dict[str, Path], a4_dirs: dict[str, Path]) -> list[Case]:
+    """The lazy merge cases, after the silent ones."""
+    result = []
+
+    def merge(config):
+        return options_twin(config, MERGE_EDITS, "merge")
+
+    def twin_of(key):
+        if key == "pool4w4":
+            return merge(pool_twin("configs/dual/dual-default.yml", 4, 4))
+        return options_twin(*MERGE_TWINS[key])
+
+    def random(directory, base, before, pool, seed):
+        config = options_twin(base, *before) if before else base
+        if pool:
+            config = pool_twin(config, *pool)
+        config = merge(config)
+        result.append(Case(f"merge/preset/random-tiny/{Path(config).stem}/seed{seed}", "line_trace",
+                           "synthetic", seed, config, str(directory / "trace"),
+                           str(directory / "manifest.json")))
+
+    def directed(trace, key, seed, expected=None):
+        config = twin_of(key)
+        result.append(Case(f"merge/directed/{trace}/{Path(config).stem}/seed{seed}", "line_trace",
+                           "directed", seed, config, f"workloads/tests/{trace}.trace", expected=expected))
+
+    for (trace, key), expected in MERGE_TEST_TRACES.items():
+        for seed in SEEDS:
+            directed(trace, key, seed, expected)
+    for trace, key in MERGE_MODEL_TRACES:
+        for seed in SEEDS:
+            directed(trace, key, seed)
+    for runs, directory in ((MERGE_RANDOM_RUNS, preset_dirs["random-tiny"]),
+                            (MERGE_A4_RANDOM_RUNS, a4_dirs["random-tiny"])):
+        for base, before, pool in runs:
+            for seed in SEEDS:
+                random(directory, base, before, pool, seed)
+    config = twin_of("small-l")
+    result.append(Case(f"merge/pkg_check/{Path(config).stem}", "pkg_check", "flow", config=config))
+    return result
+
+
+def bypass_cases(preset_dirs: dict[str, Path], a4_dirs: dict[str, Path]) -> list[Case]:
+    """The owner bypass cases, after the merge ones."""
+    result = []
+
+    def twin_of(key):
+        if key == "pool4w4":
+            return options_twin(pool_twin("configs/dual/dual-default.yml", 4, 4), BYPASS_EDITS, "bypass")
+        return options_twin(*BYPASS_TWINS[key])
+
+    for (trace, key), (expected, traffic) in BYPASS_TEST_TRACES.items():
+        config = twin_of(key)
+        for seed in SEEDS:
+            result.append(Case(f"bypass/directed/{trace}/{Path(config).stem}/seed{seed}", "line_trace",
+                               "directed", seed, config, f"workloads/tests/{trace}.trace",
+                               expected=expected, traffic=traffic))
+    for name in BYPASS_RANDOM_PRESETS:
+        directory = preset_dirs[name]
+        for key in BYPASS_RANDOM_TWINS:
+            config = twin_of(key)
+            for seed in TWIN_SEEDS:
+                result.append(Case(f"bypass/preset/{name}/{Path(config).stem}/seed{seed}", "line_trace",
+                                   "synthetic", seed, config, str(directory / "trace"),
+                                   str(directory / "manifest.json")))
+    for name, four_agents, key in BYPASS_EXTRA_RANDOM:
+        directory = (a4_dirs if four_agents else preset_dirs)[name]
+        config = twin_of(key)
+        for seed in TWIN_SEEDS:
+            result.append(Case(f"bypass/preset/{name}/{Path(config).stem}/seed{seed}", "line_trace",
+                               "synthetic", seed, config, str(directory / "trace"),
+                               str(directory / "manifest.json")))
+    for trace, key in BYPASS_MODEL_TRACES:
+        config = twin_of(key)
+        for seed in SEEDS:
+            result.append(Case(f"bypass/directed/{trace}/{Path(config).stem}/seed{seed}", "line_trace",
+                               "directed", seed, config, f"workloads/tests/{trace}.trace"))
+    # The R = 16 twin's probe_t carries a 16-bit sweep mask.
+    for key in ("default", "small-e-r16"):
+        config = twin_of(key)
+        result.append(Case(f"bypass/pkg_check/{Path(config).stem}", "pkg_check", "flow", config=config))
     return result
 
 
@@ -1772,7 +2314,8 @@ def all_cases(preset_dirs: dict[str, Path], a4_dirs: dict[str, Path],
     """Every case of the full regression, in run order."""
     return (cases(preset_dirs) + agent_cases(a4_dirs) + sets_cases(preset_dirs, a4_dirs) +
             option_cases(preset_dirs, a4_dirs, wide_dirs) + sectored_cases(preset_dirs, a4_dirs) +
-            pool_cases(preset_dirs, a4_dirs, wide_dirs))
+            pool_cases(preset_dirs, a4_dirs, wide_dirs) + silent_cases(preset_dirs, a4_dirs) +
+            merge_cases(preset_dirs, a4_dirs) + bypass_cases(preset_dirs, a4_dirs))
 
 
 def config_mode(case: Case) -> str | None:

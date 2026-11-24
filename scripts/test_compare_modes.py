@@ -554,6 +554,72 @@ class ExpansionTest(unittest.TestCase):
         outcome["result"]["configuration"] = dict(outcome["result"]["configuration"], region_entry="sectored")
         self.assertEqual(cm.raw_row(outcome)["lines_covered"], "")
 
+    def test_region_sizes(self):
+        modes = ["line", "region", "region_sectored", "dual", "dual_pool", "software"]
+        plain = cm.expand(self.experiment(modes=modes), DEFAULT)
+        runs = cm.expand(self.experiment(modes=modes, region_sizes=[4, 8]), DEFAULT)
+        # Per workload, seed, budget and grant: line once, then four modes at each of two
+        # sizes; then the software run once per workload and seed.
+        self.assertEqual(len(runs), 2 * 2 * (2 * 2 * (1 + 4 * 2) + 1))
+        self.assertEqual([(r["mode"], r["region_lines"]) for r in runs[:5]],
+                         [("line", ""), ("region", 4), ("region_sectored", 4), ("dual", 4), ("dual_pool", 4)])
+        self.assertEqual(runs[1]["run_id"], "handoff-tiny.s1.full.r4.exclusive.region")
+        self.assertEqual(runs[0]["run_id"], "handoff-tiny.s1.full.exclusive.line")
+        software = [r for r in runs if r["mode"] == "software"]
+        self.assertEqual({(r["region_lines"], r["config"]["region_lines"]) for r in software}, {("", 4)})
+        budgets = {r["budget"]: r["budget_bits"] for r in plain if r["mode"] == "line"}
+        for run in runs:
+            if run["mode"] == "software":
+                continue
+            config = run["config"]
+            self.assertEqual(run["budget_bits"], budgets[run["budget"]])  # the same at every R
+            self.assertEqual(config["region_lines"], run["region_lines"] or DEFAULT["region_lines"])
+            self.assertLessEqual(cm.tracking_bits(config), run["budget_bits"])
+            factor = run["budget_factor"]
+            size_base = dict(DEFAULT, region_lines=config["region_lines"])
+            _, expected = cm.budget_capacities(size_base, run["mode"], cm.budget_line_entries(DEFAULT, factor))
+            self.assertEqual({k: config[k] for k in cm.CONFIG_FIELDS if k not in ("read_grant", "seed")},
+                             {k: expected[k] for k in cm.CONFIG_FIELDS if k not in ("read_grant", "seed")})
+        # Without the key, no run has a region size and the run ids are as before.
+        self.assertFalse(any("region_lines" in r or ".r4." in r["run_id"] for r in plain))
+        self.assertEqual(plain[1]["run_id"], "handoff-tiny.s1.full.exclusive.region")
+        # A size that leaves a mode no set stops the expansion, naming the size: a 128-line
+        # sectored entry (1 + T'_R + 128 * 3 bits) does not fit default.yml's 248-bit half budget.
+        with self.assertRaisesRegex(ValueError, "budget half in region_sectored mode with 128-line regions"):
+            cm.expand(self.experiment(modes=["region_sectored"], region_sizes=[4, 128]), DEFAULT)
+        # raw.csv names each run's region size, blank for line and software.
+        for run in (runs[0], runs[1], software[0]):
+            outcome = fake_outcome(run["config"]["mode"], 1, 100)
+            outcome["run"] = run
+            outcome["result"]["configuration"] = run["config"]
+            self.assertEqual(cm.raw_row(outcome)["region_lines"], run["region_lines"])
+            self.assertEqual(list(cm.raw_row(outcome))[10], "region_lines")
+        self.assertNotIn("region_lines", cm.raw_row(fake_outcome("line", 1, 100)))
+
+    def test_region_size_summary(self):
+        runs = {(r["mode"], r["region_lines"]): r for r in cm.expand(
+            self.experiment(modes=["line", "region"], region_sizes=[4, 8], read_grants=["exclusive"]), DEFAULT)
+            if r["budget"] == "full"}
+        rows = []
+        for (mode, size), run in runs.items():
+            for seed in (1, 2):
+                outcome = fake_outcome(mode, seed, 100 if mode == "line" else 40 + size)
+                outcome["run"] = dict(run, seed=seed, workload="w")
+                outcome["result"]["configuration"] = run["config"]
+                rows.append(cm.raw_row(outcome))
+        summary = {(e["mode"], e["region_lines"]): e for e in cm.summarize(rows, budgets={"full": 1}, seeds=2)}
+        self.assertEqual(set(summary), {("line", ""), ("region", 4), ("region", 8)})
+        self.assertEqual(summary["region", 8]["directory_demand_lookups_per_1k_ratio_to_line"], 0.48)
+        self.assertEqual(summary["region", 4]["smallest_sufficient_budget"], "full")
+        self.assertEqual(list(summary["line", ""])[:7],
+                         ["workload", "synthetic", "pattern", "mode", "read_grant", "budget", "region_lines"])
+        markdown = cm.summary_markdown("demo", "cmd", rows, list(summary.values()), [], 0.05, [])
+        self.assertIn("| grant | budget | R | mode | L / E |", markdown)
+        self.assertIn("| exclusive | full | 8 | region |", markdown)
+        self.assertIn("| exclusive | full | - | line |", markdown)
+        self.assertIn("| grant | R | line | region |", markdown)
+        self.assertEqual(len(re.findall(r"^\| exclusive \| [48] \| full \(13; full: 13\) \| full", markdown, re.M)), 2)
+
     def test_flat_config_text_is_flat_subset(self):
         run = cm.expand(self.experiment(), DEFAULT)[1]
         lines = cm.flat_config_text(run).splitlines()
@@ -619,7 +685,11 @@ class ExpansionTest(unittest.TestCase):
                            ("duplicate seed", good.replace("seeds: [1]", "seeds: [1, 1]")),
                            ("duplicate mode", good.replace("[line, region, dual]", "[line, line]")),
                            ("duplicate line share", good + "dual_line_shares: [25, 25]\n"),
-                           ("workloads without seeds", good.replace("seeds: [1]\n", ""))):
+                           ("workloads without seeds", good.replace("seeds: [1]\n", "")),
+                           ("region size not a power of two", good + "region_sizes: [4, 12]\n"),
+                           ("region size 0", good + "region_sizes: [0]\n"),
+                           ("no region sizes", good + "region_sizes: []\n"),
+                           ("duplicate region size", good + "region_sizes: [8, 8]\n")):
             with self.subTest(name):
                 path = directory / "bad.yml"
                 path.write_text(text)
@@ -1145,6 +1215,146 @@ class RealTraceTest(unittest.TestCase):
         markdown = cm.summary_markdown("demo", "cmd", rows, cm.summarize(rows), [], 0.05, [])
         self.assertIn("\n\nSynthetic workloads, model only (`backend: model`); not application executions. "
                       "Counts are per 1,000 READ+WRITE records, median over seeds. Tracking bits", markdown)
+
+
+class IntervalTest(unittest.TestCase):
+    def rows(self, lookups_by_seed, workload="w", pattern="p"):
+        rows = []
+        for seed, coherence in lookups_by_seed.items():
+            outcome = fake_outcome("line", seed, 100, workload=workload)
+            outcome["result"]["model_only_counters"] = model_only_counters(coherence=coherence)
+            outcome["trace"]["manifest"] = dict(outcome["trace"]["manifest"], pattern=pattern)
+            rows.append(cm.raw_row(outcome))
+        return rows
+
+    def test_bootstrap_interval_of_the_median(self):
+        values = [1, 2, 3, 4, 50]
+        low, high = cm.median_interval(values)
+        self.assertEqual((low, high), cm.median_interval(list(values)))  # a fixed RNG seed
+        self.assertLessEqual(low, 3)
+        self.assertGreaterEqual(high, 3)
+        self.assertTrue(1 <= low <= high <= 50)
+        self.assertEqual(cm.median_interval([7, 7, 7]), (None, None))
+        self.assertEqual(cm.median_interval([7]), (None, None))
+
+    def test_summary_columns_and_cells(self):
+        # Coherence-caused misses are the fake run's 13 with its 3 data coherence misses
+        # replaced: 10 + coherence, so 10, 20 and 30.
+        entry = cm.summarize(self.rows({1: 0, 2: 10, 3: 20}))[0]
+        self.assertEqual(entry["coherence_caused_misses_per_1k_median"], 20)
+        low, high = entry["coherence_caused_misses_per_1k_ci95_low"], entry["coherence_caused_misses_per_1k_ci95_high"]
+        self.assertEqual((low, high), cm.median_interval([10, 20, 30]))
+        self.assertEqual(entry["cache_misses.total_per_1k_median"], 5)  # 0 data + 5 permission
+        self.assertIsNone(entry["cache_misses.total_per_1k_ci95_low"])  # the same every seed
+        self.assertEqual(entry["pattern"], "p")
+        rows = self.rows({1: 0, 2: 10, 3: 20})
+        markdown = cm.summary_markdown("demo", "cmd", rows, cm.summarize(rows), [], 0.05, [])
+        self.assertIn(f"| 5 | 20 [{cm.fmt(low)}, {cm.fmt(high)}] |", markdown)
+
+    def test_adversarial_workloads_have_their_own_section(self):
+        rows = self.rows({1: 0}, workload="evil", pattern="adversarial") + self.rows({1: 0}, workload="w")
+        markdown = cm.summary_markdown("demo", "cmd", rows, cm.summarize(rows), [], 0.05, [])
+        self.assertLess(markdown.index("## w\n"), markdown.index("## Adversarial workloads"))
+        self.assertLess(markdown.index("## Adversarial workloads"), markdown.index("### evil\n"))
+        self.assertNotIn("Adversarial", cm.summary_markdown("demo", "cmd", rows[1:], cm.summarize(rows[1:]),
+                                                            [], 0.05, []))
+
+
+class SavedResultsTest(unittest.TestCase):
+    """--summarize-from: the summaries rebuilt from saved raw.csv files."""
+
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp(prefix="dgc-compare-test-"))
+        self.addCleanup(shutil.rmtree, self.directory)
+        self.experiment_path = self.directory / "split.yml"
+        self.experiment_path.write_text(
+            "base_config: configs/default.yml\nworkloads: [handoff-tiny, gemm-tiny]\nseeds: [1, 2, 3]\n"
+            "modes: [line, region]\nread_grants: [exclusive]\nbudgets: {full: 1, half: 0.5}\n"
+            "full_check_every: 1000\n")
+        build_info = self.directory / "model_runner.build.json"
+        build_info.write_text("{}")
+        self.args = type("Args", (), {"build_info": str(build_info), "original_binary": "model_runner",
+                                      "jobs": 1})()
+
+    def outcomes(self, workload, seeds):
+        outcomes = []
+        for seed in seeds:
+            for budget, factor in (("full", 1), ("half", 0.5)):
+                for mode, lookups in (("line", 100 * seed), ("region", 50 + seed)):
+                    outcome = fake_outcome(mode, seed, lookups, workload=workload, budget=budget)
+                    outcome["run"]["budget_factor"] = factor
+                    outcomes.append(outcome)
+        return outcomes
+
+    def run_and_save(self, name, outcomes):
+        experiment = cm.load_experiment(self.experiment_path)
+        cm.write_results(self.directory / name, self.experiment_path, experiment, outcomes, "cmd", self.args,
+                         {"started": "2026-11-23T00:00:00+00:00", "wall": 1.0})
+        return self.directory / name / "raw.csv"
+
+    def test_summary_rebuilt_from_raw_csv_is_the_same(self):
+        outcomes = self.outcomes("handoff-tiny", (1, 2, 3)) + self.outcomes("gemm-tiny", (1, 2, 3))
+        outcomes[0]["result"]["counters"]["read_ops"] = 333  # a per-1,000 value that is not whole
+        raw = self.run_and_save("ran/split", outcomes)  # the same experiment name as the rebuild's
+        results_dir, count, invariant = cm.summarize_saved([raw], self.experiment_path, self.directory / "re", "cmd")
+        self.assertEqual((results_dir, count, invariant), (self.directory / "re/split", 24, []))
+        for name in ("raw.csv", "summary.csv", "summary.md"):
+            self.assertEqual((results_dir / name).read_text(), (raw.parent / name).read_text(), name)
+
+    def test_split_seeds_merge(self):
+        # handoff-tiny ran one seed and gemm-tiny all three, in two result directories,
+        # listed out of the experiment's order.
+        gemm = self.run_and_save("seeded", self.outcomes("gemm-tiny", (1, 2, 3)))
+        handoff = self.run_and_save("fixed", self.outcomes("handoff-tiny", (1,)))
+        results_dir, count, invariant = cm.summarize_saved([gemm, handoff], self.experiment_path,
+                                                           self.directory / "merged", "cmd")
+        self.assertEqual((count, invariant), (12 + 4, ["handoff-tiny"]))
+        with open(results_dir / "summary.csv", newline="") as handle:
+            summary = list(csv.DictReader(handle))
+        self.assertEqual([r["workload"] for r in summary], ["handoff-tiny"] * 4 + ["gemm-tiny"] * 4)
+        for row in summary:
+            self.assertEqual((row["smallest_sufficient_budget"], row["smallest_sufficient_incomplete"]),
+                             ("half", ""), row["workload"])
+        self.assertIn("handoff-tiny choose no addresses by seed, so one seed stands for all 3",
+                      (results_dir / "summary.md").read_text())
+        details = cm.json.loads((results_dir / "run-details.json").read_text())
+        self.assertEqual([s["raw_csv"] for s in details["summarized_from"]], [str(gemm), str(handoff)])
+        # Run directly, the one-seed workload has too few seeds for an answer.
+        direct = cm.summarize([cm.raw_row(o) for o in self.outcomes("handoff-tiny", (1,))],
+                              budgets={"full": 1, "half": 0.5}, seeds=3)
+        self.assertEqual({e["smallest_sufficient_incomplete"] for e in direct}, {"full: 1 of 3 seeds; half: 1 of 3 seeds"})
+
+    def test_rejects_duplicates_and_strangers(self):
+        raw = self.run_and_save("ran", self.outcomes("handoff-tiny", (1,)))
+        with self.assertRaisesRegex(ValueError, "twice"):
+            cm.summarize_saved([raw, raw], self.experiment_path, self.directory / "re", "cmd")
+        stranger = self.run_and_save("w", [fake_outcome("line", 1, 100)])  # workload w
+        with self.assertRaisesRegex(ValueError, "workload w is not in the experiment"):
+            cm.summarize_saved([stranger], self.experiment_path, self.directory / "re", "cmd")
+
+    def test_old_raw_csv_takes_the_base_region_size(self):
+        raw = self.run_and_save("ran", self.outcomes("handoff-tiny", (1, 2, 3)))
+        sized = self.directory / "sized.yml"
+        sized.write_text(self.experiment_path.read_text() + "region_sizes: [4, 8]\n")
+        results_dir, _, _ = cm.summarize_saved([raw], sized, self.directory / "re", "cmd")
+        with open(results_dir / "raw.csv", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertEqual(list(rows[0])[10], "region_lines")
+        self.assertEqual({(r["mode"], r["region_lines"]) for r in rows}, {("line", ""), ("region", "4")})
+        # The other way round, a raw.csv with region_lines needs region_sizes.
+        with self.assertRaisesRegex(ValueError, "no region_sizes"):
+            cm.summarize_saved([results_dir / "raw.csv"], self.experiment_path, self.directory / "again", "cmd")
+
+    def test_main_needs_no_binary(self):
+        raw = self.run_and_save("ran", self.outcomes("handoff-tiny", (1, 2, 3)))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = cm.main(["--experiment", str(self.experiment_path), "--summarize-from", str(raw),
+                            "--results-root", str(self.directory / "re")])
+        self.assertEqual(code, 0)
+        self.assertIn("summarized 12 saved runs", out.getvalue())
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as stderr:
+            cm.main(["--experiment", str(self.experiment_path)])
+        self.assertIn("--binary and --build-info are required", stderr.getvalue())
 
 
 class JobsTest(unittest.TestCase):

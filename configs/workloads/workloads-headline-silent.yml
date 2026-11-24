@@ -1,7 +1,7 @@
 # workloads-headline.yml with clean_eviction: silent, the second column of the headline
 # comparison in decisions/0007-realism-pass.md row 14: replacing a clean line sends
 # nothing, so directory registration covers the holders rather than matching them
-# exactly. Every other field is the same; it runs in the model only.
+# exactly. Every other field is the same.
 mode: line
 memory_bytes: 16777216
 line_bytes: 64

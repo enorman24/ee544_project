@@ -18,6 +18,7 @@ template<class E> std::uint64_t as_int(E v) { return static_cast<std::uint64_t>(
 
 // Returns 0 and the integer value of a C++ enum constant named Type::Value.
 extern "C" int pkg_check_cpp_enum(const char* name, unsigned long long* value) {
+    using dgc::BypassState;
     using dgc::CacheState;
     using dgc::Cause;
     using dgc::DirectoryState;
@@ -33,7 +34,10 @@ extern "C" int pkg_check_cpp_enum(const char* name, unsigned long long* value) {
         {"Cause::Coherence", as_int(Cause::Coherence)},
         {"Cause::CacheReplacement", as_int(Cause::CacheReplacement)},
         {"Cause::DirectoryReplacement", as_int(Cause::DirectoryReplacement)},
-        {"Cause::SplitReplacement", as_int(Cause::SplitReplacement)}};
+        {"Cause::SplitReplacement", as_int(Cause::SplitReplacement)},
+        {"BypassState::None", as_int(BypassState::None)},
+        {"BypassState::Granted", as_int(BypassState::Granted)},
+        {"BypassState::Revoked", as_int(BypassState::Revoked)}};
     const auto found = values.find(name);
     if (found == values.end()) {
         last_error = std::string("unknown name ") + name;

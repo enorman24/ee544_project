@@ -1,0 +1,31 @@
+# workloads-headline.yml with a 65536-line (4 MB) accelerator cache, 16 times each
+# CPU's (configuration format v1), for the cache-ratio experiment
+# (configs/experiments/headline-ratio-a64k.yml). The generators read no cache size, so
+# the -headline traces are the same as on workloads-headline.yml. The tables hold as
+# many line entries as there are cache lines (4 * 4096 + 65536) and 1/16 as many region
+# entries; compare_modes.py resizes them per budget. Row 14's protocol options.
+mode: line
+memory_bytes: 16777216
+line_bytes: 64
+region_lines: 16
+agent_count: 5
+cpu_agents: 4
+cpu_cache_lines: 4096
+accel_cache_lines: 65536
+cache_ways: 8
+directory_line_entries: 81920
+directory_line_ways: 16
+directory_region_entries: 5120
+directory_region_ways: 16
+replacement: tree_plru
+read_grant: exclusive
+dirty_transfer: forward
+upgrade_grant: permission
+clean_eviction: notify
+owner_bypass_entries: 0
+owner_bypass_ways: 1
+region_entry: coarse
+dual_merge: none
+dual_pool_entries: 0
+dual_pool_ways: 1
+seed: 0

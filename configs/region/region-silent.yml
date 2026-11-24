@@ -1,6 +1,6 @@
 # Region-mode silent-eviction configuration (configuration format v1):
 # region-default.yml with 2-line caches (one set) and clean_eviction silent, so a
-# clean victim is dropped with no message. Model only. Use it for silent-v1.
+# clean victim is dropped with no message. Use it for silent-v1.
 mode: region
 memory_bytes: 65536
 line_bytes: 64

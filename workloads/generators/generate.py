@@ -28,6 +28,7 @@ import tempfile
 
 import yaml
 
+import adversarial
 import agentic_colocate
 import bfs
 import bulk_shared
@@ -38,6 +39,7 @@ import handoff
 import llm_decode
 import llm_serve_paged
 import partitioned_reuse
+import phase_reclaim
 import random_stress  # not named random.py, which would shadow the standard library
 import read_shared
 import sparse_gather
@@ -53,7 +55,8 @@ PATTERNS = {"handoff": handoff, "bulk_shared": bulk_shared, "gemm": gemm,
             "read_shared": read_shared, "spmv": spmv, "bfs": bfs,
             "partitioned_reuse": partitioned_reuse, "taskq_steal": taskq_steal,
             "embed_zipf": embed_zipf, "llm_serve_paged": llm_serve_paged,
-            "agentic_colocate": agentic_colocate}
+            "agentic_colocate": agentic_colocate, "phase_reclaim": phase_reclaim,
+            "adversarial": adversarial}
 COMMON = ("pattern", "max_records", "buffer_align")
 VALUE_STREAM = 0
 

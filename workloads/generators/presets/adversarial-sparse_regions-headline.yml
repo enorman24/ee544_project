@@ -1,0 +1,15 @@
+# Adversarial (target 2, sparse regions). Needs configs/workloads/workloads-headline.yml
+# (4 CPUs with 4096-line caches, 1 accelerator with 16384 lines, 16-line regions). One
+# used line in each of 1536 regions per CPU (0.38 of its cache) and 6144 for the
+# accelerator (0.38): 12288 regions, above region_sectored's 6784 entries at x1, and 12288
+# lines, within line mode's 32768 line entries. The buffers take 13.4 MB of the 16 MiB.
+pattern: adversarial
+max_records: 4000000
+buffer_align: 4096
+target: 2
+region_lines: 16
+cpu_regions: 1536
+accel_regions: 6144
+passes: 40
+structure_handoffs: 1
+access_bytes: 8

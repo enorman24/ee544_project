@@ -1,0 +1,21 @@
+# Needs configs/workloads/workloads-headline.yml. 16-line blocks (one per 16-line region),
+# 56 sequences of 64 to 448 tokens from a 1960-block pool (31360 lines). The accelerator
+# rereads its sequences' KV every step and touches about 0.7 of its cache in all, so the
+# reread fits it; the lines touched (about 18000) exceed x0.25's 8192 line entries. A
+# quarter of the sequences run on the CPUs; 4 weight lines stream per step from a
+# 4096-line buffer.
+pattern: llm_serve_paged
+max_records: 4000000
+buffer_align: 4096
+block_lines: 16
+pool_blocks: 1960
+sequences: 56
+min_tokens: 64
+max_tokens: 448
+steps: 140
+cpu_percent: 25
+migrate_every: 8
+weight_lines: 4096
+weight_lines_per_step: 4
+structure_handoffs: 1
+access_bytes: 8

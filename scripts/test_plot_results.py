@@ -17,11 +17,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import plot_results as pr  # noqa: E402
 
 FIGURES = ["misses-vs-budget", "smallest-sufficient-budget", "miss-causes",
-           "bypass-eligible-share", "tracking-bits"]
-COLUMNS = (["workload", "mode", "read_grant", "budget", "budget_factor", "tracking_bits",
-            "smallest_sufficient_budget"]
-           + [f"{m}_{s}" for m in ("coherence_caused_misses_per_1k", "bypass_eligible_share")
-              for s in ("median", "min", "max")]
+           "bypass-eligible-share", "tracking-bits", "storage-vs-misses"]
+COLUMNS = (["workload", "pattern", "mode", "read_grant", "budget", "region_lines", "budget_factor",
+            "tracking_bits", "bypass_table_bits", "smallest_sufficient_budget"]
+           + [f"coherence_caused_misses_per_1k_{s}" for s in ("median", "min", "max", "ci95_low", "ci95_high")]
+           + [f"bypass_eligible_share_{s}" for s in ("median", "min", "max")]
            + ["data_miss_causes.cold_per_1k_median", "data_miss_causes.coherence_per_1k_median",
               "permission_miss_causes.shared_grant_per_1k_median"])
 
@@ -32,29 +32,47 @@ def fake_rows():
         for mode in ("line", "region", "dual"):
             for budget, factor in (("x2", 2), ("x1", 1), ("x0.5", 0.5)):
                 misses = 10 * (3 - factor if factor < 2 else 0)
-                rows.append(dict(workload=workload, mode=mode, read_grant="exclusive", budget=budget,
-                                 budget_factor=factor, tracking_bits=100 * factor,
+                rows.append(dict(workload=workload, pattern="p", mode=mode, read_grant="exclusive", budget=budget,
+                                 budget_factor=factor, tracking_bits=100 * factor, bypass_table_bits=0,
                                  smallest_sufficient_budget="x2" if mode == "line" else "",
                                  coherence_caused_misses_per_1k_median=misses,
                                  coherence_caused_misses_per_1k_min=misses,
                                  coherence_caused_misses_per_1k_max=misses + 1,
+                                 coherence_caused_misses_per_1k_ci95_low=misses,
+                                 coherence_caused_misses_per_1k_ci95_high=misses + 0.5,
                                  bypass_eligible_share_median=0.5, bypass_eligible_share_min=0.4,
                                  bypass_eligible_share_max=0.6,
                                  **{"data_miss_causes.cold_per_1k_median": 3,
                                     "data_miss_causes.coherence_per_1k_median": misses,
                                     "permission_miss_causes.shared_grant_per_1k_median": 1}))
-        rows.append(dict(workload=workload, mode="software", read_grant="", budget="", budget_factor="",
-                         tracking_bits=0, smallest_sufficient_budget="",
+        rows.append(dict(workload=workload, pattern="p", mode="software", read_grant="", budget="",
+                         budget_factor="", tracking_bits=0, bypass_table_bits=0, smallest_sufficient_budget="",
                          coherence_caused_misses_per_1k_median=5))
     return rows
 
 
-def write_summary(folder, drop=()):
+def sized_rows():
+    """fake_rows with region and dual at region sizes 4 and 8, line and software once."""
+    rows = []
+    for row in fake_rows():
+        if row["mode"] in ("region", "dual"):
+            rows += [dict(row, region_lines=size, tracking_bits=row["tracking_bits"] - size) for size in (4, 8)]
+        else:
+            rows.append(dict(row, region_lines=""))
+    return rows
+
+
+def write_summary(folder, drop=(), rows=None):
     columns = [c for c in COLUMNS if c not in drop]
     with open(folder / "summary.csv", "w", newline="") as handle:
         writer = csv.DictWriter(handle, columns, restval="", extrasaction="ignore")
         writer.writeheader()
-        writer.writerows(fake_rows())
+        writer.writerows(fake_rows() if rows is None else rows)
+
+
+def as_text(rows):
+    """Rows as csv.DictReader gives them: every value text, blanks empty."""
+    return [{c: "" if r.get(c, "") is None else str(r.get(c, "")) for c in COLUMNS} for r in rows]
 
 
 def run_main(*args):
@@ -143,6 +161,67 @@ class PlotResultsTest(unittest.TestCase):
         rows = fake_rows() + [dict(fake_rows()[0], mode="dual_mystery")]
         with self.assertRaisesRegex(ValueError, "dual_mystery"):
             pr.check_modes(rows)
+
+    def test_region_sizes_need_a_choice(self):
+        rows = as_text(sized_rows())
+        with self.assertRaisesRegex(ValueError, "--region-lines: 4, 8"):
+            pr.choose_region_lines(rows, None)
+        self.assertIsNone(pr.choose_region_lines(as_text(fake_rows()), None))
+        chosen = pr.at_region_lines(rows, pr.choose_region_lines(rows, 8))
+        self.assertEqual({(r["mode"], r["region_lines"]) for r in chosen},
+                         {("line", ""), ("software", ""), ("region", "8"), ("dual", "8")})
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            write_summary(folder, rows=sized_rows())
+            with self.assertRaisesRegex(SystemExit, "--region-lines"):
+                run_main(folder)
+            run_main(folder, "--region-lines", 4)
+            for name in FIGURES:
+                self.assertTrue((folder / "plots" / f"{name}.png").is_file(), name)
+            with open(folder / "plots/storage-vs-misses.csv", newline="") as handle:
+                points = list(csv.DictReader(handle))
+            # Every size is in the storage figure: line, then region and dual at R 4 and 8.
+            self.assertEqual(len(points), 3 * 5)
+            self.assertEqual({(p["mode"], p["region_lines"]) for p in points},
+                             {("line", ""), ("region", "4"), ("region", "8"), ("dual", "4"), ("dual", "8")})
+
+    def test_band_is_the_interval(self):
+        row = as_text(fake_rows())[1]  # line x1: median 20, interval 20 to 20.5
+        self.assertEqual(pr.spread_band(row), (20, 20.5))
+        self.assertEqual(pr.spread_band(dict(row, coherence_caused_misses_per_1k_ci95_low="",
+                                             coherence_caused_misses_per_1k_ci95_high="")), (20, 20))
+
+    def test_storage_ratios_floor_and_adversarial(self):
+        rows = fake_rows()
+        for row in rows:
+            if row["workload"] == "w2":
+                row["coherence_caused_misses_per_1k_median"] = 0 if row["mode"] == "line" else 0.05
+        rows += [dict(row, workload="evil", pattern="adversarial") for row in fake_rows()
+                 if row["workload"] == "w1"]
+        for row in rows[-10:]:
+            if row["mode"] != "line":
+                row["coherence_caused_misses_per_1k_median"] = 1000
+        rows += [dict(row, mode="dual_bypass", tracking_bits=row["tracking_bits"] - 3, bypass_table_bits=50)
+                 for row in rows if row["mode"] == "dual"]
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            write_summary(folder, rows=rows)
+            run_main(folder)
+            with open(folder / "plots/storage-vs-misses.csv", newline="") as handle:
+                points = {(p["mode"], float(p["budget_factor"])): p for p in csv.DictReader(handle)}
+        # region at x0.5: w1 25 / 20; w2 0.05 and its line's 0 both floored to 0.1, so 1.
+        point = points["region", 0.5]
+        self.assertEqual((float(point["w1"]), float(point["w2"]), float(point["evil"])), (1.25, 1.0, 50.0))
+        self.assertAlmostEqual(float(point["geometric_mean_ratio"]), (1.25 * 1.0) ** 0.5)
+        self.assertEqual(point["workloads"], "2")  # evil is adversarial, so not in the mean
+        # Bits used: tracking bits, plus the uncharged bypass tables.
+        self.assertEqual(float(points["dual", 1]["bits_used"]), 100)
+        self.assertEqual(float(points["dual_bypass", 1]["bits_used"]), 147)
+
+    def test_no_storage_figure_without_line_at_x1(self):
+        rows = [r for r in as_text(fake_rows()) if r["budget_factor"] != "1"]
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertFalse(pr.plot_storage(rows, ["w1", "w2"], "exclusive", Path(tmp), ("png",)))
 
     def test_unknown_miss_budget_fails(self):
         with tempfile.TemporaryDirectory() as tmp:

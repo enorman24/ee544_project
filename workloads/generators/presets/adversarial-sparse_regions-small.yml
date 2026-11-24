@@ -1,0 +1,14 @@
+# Adversarial (target 2, sparse regions). Needs configs/workloads/workloads-small-plru.yml
+# (64 cache lines, 4-line regions). One used line in each of 56 regions per agent: 112
+# regions, above region_sectored's 100 entries at x1, and 112 lines, within line mode's
+# 128 line entries (3 or 4 per 4-way set).
+pattern: adversarial
+max_records: 1000000
+buffer_align: 4096
+target: 2
+region_lines: 4
+cpu_regions: 56
+accel_regions: 56
+passes: 40
+structure_handoffs: 1
+access_bytes: 8

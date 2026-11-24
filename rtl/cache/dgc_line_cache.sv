@@ -19,13 +19,26 @@
 //   install, never on a release, probe or sibling promotion;
 // - a full cache first releases the victim (PutM with data if dirty, else
 //   PutS), waits for ReleaseAck, then sends GetS/GetM. The release takes
-//   transaction ID n and the demand n+1;
+//   transaction ID n and the demand n+1. With clean_eviction: silent a clean
+//   victim is invalidated at op_req acceptance with no message and no ID, so
+//   the directory keeps it registered (protocol "Silent clean evictions");
 // - the chosen slot stays I until the grant installs the full line, clean;
 //   then the access runs (a WRITE sets dirty), then Commit, CommitAck, op_done;
 // - with dirty_transfer: forward, a holder's FwdData can arrive in the grant's
 //   place. It installs the same way, S for a READ and M for a WRITE, and the
 //   directory then sends no grant;
-// - HANDOFF completes at once (a no-op in hardware modes).
+// - HANDOFF completes at once (a no-op in hardware modes);
+// - owner bypass (dual mode, protocol "Owner bypass"): a table of region tags
+//   in BYPASS_ENTRIES / BYPASS_WAYS sets, by region number, with the cache's
+//   allocation rules. A GrantM with bypass_grant installs its region's tag
+//   (a full set drops its victim silently). A data miss whose region's tag is
+//   held, checked after any victim's release, reads memory itself (MemRead,
+//   which takes the next transaction ID, then MemData) and installs the line
+//   M and clean, then does the access and completes: no directory message.
+//   tree_plru touches a tag at install and on each miss it serves. A tag is
+//   dropped by a probe with revoke, by a sweep (a REGION ProbeI, which skips
+//   the lines its mask names), and by a release whose last_line bit, computed
+//   over the region, says the owner holds nothing else there.
 //
 // Two independent FSMs share the arrays: the demand side (op_req to op_done)
 // and the probe side. Probes are serviced at any time, including while this
@@ -81,8 +94,16 @@ module dgc_line_cache
   input  logic        cack_valid_i,
   output logic        cack_ready_o,
   input  commit_ack_t cack_i,
+  // Memory, for owner bypass fills only (arbitrated in dgc_line_top)
+  output logic        mem_req_valid_o,
+  input  logic        mem_req_ready_i,
+  output mem_req_t    mem_req_o,
+  input  logic        mem_resp_valid_i,
+  output logic        mem_resp_ready_o,
+  input  mem_resp_t   mem_resp_i,
   // Measurement (dgc_line_counters)
-  output cache_ev_t   ev_o
+  output cache_ev_t   ev_o,
+  output logic        silent_evict_o
 );
   localparam int SlotWidth = (NumSlots > 1) ? $clog2(NumSlots) : 1;
   localparam int Ways = CACHE_WAYS;
@@ -91,10 +112,23 @@ module dgc_line_cache
   localparam int SetWidth = (Sets > 1) ? $clog2(Sets) : 1;
   localparam int TreeBits = (Ways > 1) ? Ways - 1 : 1;
   localparam agent_t Me = agent_t'(AgentId);
+  localparam bit SilentEviction = dgc_cfg_pkg::CFG_CLEAN_EVICTION_SILENT;
   typedef logic [SlotWidth-1:0] slot_t;
   typedef logic [WayWidth-1:0] way_t;
   typedef logic [SetWidth-1:0] set_t;
   typedef logic [TreeBits-1:0] tree_t;
+  // The owner bypass's tag table; one placeholder slot that never becomes
+  // valid with the bypass off.
+  localparam int BypassSlots = int'(BYPASS_ENTRIES);
+  localparam int BypassWays = BYPASS_WAYS;
+  localparam int BypassSets = BypassSlots / BypassWays;
+  localparam int BypassWayWidth = (BypassWays > 1) ? $clog2(BypassWays) : 1;
+  localparam int BypassSetWidth = (BypassSets > 1) ? $clog2(BypassSets) : 1;
+  localparam int BypassTreeBits = (BypassWays > 1) ? BypassWays - 1 : 1;
+  localparam int RegionShift = $clog2(REGION_BYTES);
+  typedef logic [BypassWayWidth-1:0] bypass_way_t;
+  typedef logic [BypassSetWidth-1:0] bypass_set_t;
+  typedef logic [BypassTreeBits-1:0] bypass_tree_t;
 
   // ---- Stable state (the testbench reads it by hierarchical reference) ----
   cache_state_e state_d[NumSlots], state_q[NumSlots];
@@ -104,9 +138,16 @@ module dgc_line_cache
   way_t next_way_d[Sets], next_way_q[Sets];  // round_robin pointer per set
   tree_t plru_d[Sets], plru_q[Sets];  // tree_plru node bits per set
   id_t next_id_d, next_id_q;
+  // Owner bypass tags: a valid bit and a region base per slot, and each set's
+  // replacement state.
+  logic bypass_valid_d[BypassSlots], bypass_valid_q[BypassSlots];
+  addr_t bypass_base_d[BypassSlots], bypass_base_q[BypassSlots];
+  bypass_way_t bypass_next_way_d[BypassSets], bypass_next_way_q[BypassSets];
+  bypass_tree_t bypass_plru_d[BypassSets], bypass_plru_q[BypassSets];
 
   // ---- Demand side ----
-  typedef enum logic [2:0] {
+  // StDemMemRead and StDemMemData are the owner bypass fill.
+  typedef enum logic [3:0] {
     StDemIdle,
     StDemPut,
     StDemReleaseAck,
@@ -114,7 +155,9 @@ module dgc_line_cache
     StDemGrant,
     StDemCommit,
     StDemCommitAck,
-    StDemDone
+    StDemDone,
+    StDemMemRead,
+    StDemMemData
   } demand_state_e;
   demand_state_e demand_state_d, demand_state_q;
   op_req_t op_d, op_q;
@@ -156,6 +199,53 @@ module dgc_line_cache
     return (int'(w) == Ways - 1) ? way_t'(0) : way_t'(int'(w) + 1);
   endfunction
 
+  // The bypass table's set for a line's region: the region number mod sets.
+  function automatic bypass_set_t bypass_set_of(addr_t line);
+    return bypass_set_t'((line >> RegionShift) % addr_t'(BypassSets));
+  endfunction
+
+  // A sweep skips the lines its mask names: a line entry covers them, so they
+  // stay valid. Only a dual REGION probe is a sweep; outside dual the mask has
+  // one unused bit.
+  function automatic logic sweep_masked(probe_t p, addr_t line);
+    return DUAL_MODE && p.scope == SCOPE_REGION && p.sweep_mask[(line-region_of(line))>>OFFSET_W];
+  endfunction
+
+  function automatic int bypass_slot_of(bypass_set_t set, int way);
+    return int'(set) * BypassWays + way;
+  endfunction
+
+  function automatic bypass_way_t bypass_following(bypass_way_t w);
+    return (int'(w) == BypassWays - 1) ? bypass_way_t'(0) : bypass_way_t'(int'(w) + 1);
+  endfunction
+
+  // Whether the tag of line's region is held, and in which way of its set.
+  typedef struct packed {
+    logic hit;
+    bypass_way_t way;
+  } bypass_find_t;
+  function automatic bypass_find_t bypass_find(addr_t line);
+    bypass_find_t found;
+    found = '0;
+    for (int w = 0; w < BypassWays; w++) begin
+      int s;
+      s = bypass_slot_of(bypass_set_of(line), w);
+      if (!found.hit && bypass_valid_q[s] && bypass_base_q[s] == region_of(line)) begin
+        found.hit = 1'b1;
+        found.way = bypass_way_t'(w);
+      end
+    end
+    return found;
+  endfunction
+
+  // The span a release's last_line bit covers: the unit, or with the owner
+  // bypass the region, so that the release of the owner's last line of a
+  // granted or revoked region frees its entry (protocol "Releases and
+  // lingering entries").
+  function automatic addr_t release_span_of(addr_t line);
+    return OWNER_BYPASS ? region_of(line) : unit_of(line);
+  endfunction
+
   // size bytes at a's offset in the line, little-endian; higher bytes zero.
   function automatic logic [WORD_W-1:0] read_bytes(line_data_t d, addr_t a,
                                                    logic [SIZE_W-1:0] size);
@@ -190,6 +280,15 @@ module dgc_line_cache
   way_t hit_way, alloc_way;
   slot_t hit_slot, alloc_slot, probe_slot;
   addr_t probe_scope_base;
+  // The bypass table lookup, of the accepted operation's line in StDemIdle and
+  // of line_q otherwise: whether its region's tag is held, in which way, and
+  // the way a new tag would take.
+  addr_t bypass_line;
+  bypass_set_t bypass_set;
+  logic bypass_hit, bypass_invalid_found;
+  bypass_way_t bypass_hit_way, bypass_alloc_way;
+  addr_t drop_line;
+  bypass_find_t drop_found;
   always_comb begin
     // The operation's line in a valid way of its set.
     op_set = set_of(line_of(op_req_i.addr));
@@ -234,7 +333,9 @@ module dgc_line_cache
     probe_found = 1'b0;
     probe_slot = '0;
     for (int s = 0; s < NumSlots; s++) begin
-      if (state_q[s] != CACHE_I && in_scope(tag_q[s], probe_scope_base, probe_q.scope)) begin
+      logic in_probe;
+      in_probe = state_q[s] != CACHE_I && in_scope(tag_q[s], probe_scope_base, probe_q.scope);
+      if (in_probe && !sweep_masked(probe_q, tag_q[s])) begin
         if ((!probe_cursor_valid_q || tag_q[s] > probe_cursor_q) &&
             (!probe_found || tag_q[s] < tag_q[probe_slot])) begin
           probe_found = 1'b1;
@@ -242,14 +343,45 @@ module dgc_line_cache
         end
       end
     end
+    bypass_line = (demand_state_q == StDemIdle) ? line_of(op_req_i.addr) : line_q;
+    bypass_set = bypass_set_of(bypass_line);
+    {bypass_hit, bypass_hit_way} = bypass_find(bypass_line);
+    // A tag drop's line: an accepted probe's, else the released victim's.
+    drop_line = (probe_valid_i && probe_ready_o) ? probe_i.addr : tag_q[slot_q];
+    drop_found = bypass_find(drop_line);
+    // As a cache allocation: an invalid way, else the policy's victim.
+    bypass_invalid_found = 1'b0;
+    if (TREE_PLRU) begin
+      bypass_alloc_way =
+          bypass_way_t'(plru_victim(plru_tree_t'(bypass_plru_q[bypass_set]), BypassWays));
+      for (int w = BypassWays - 1; w >= 0; w--) begin
+        if (!bypass_valid_q[bypass_slot_of(bypass_set, w)]) begin
+          bypass_invalid_found = 1'b1;
+          bypass_alloc_way = bypass_way_t'(w);
+        end
+      end
+    end else begin
+      bypass_alloc_way = bypass_next_way_q[bypass_set];
+      for (int k = 0; k < BypassWays; k++) begin
+        bypass_way_t w;
+        w = bypass_way_t'((int'(bypass_next_way_q[bypass_set]) + k) % BypassWays);
+        if (!bypass_invalid_found && !bypass_valid_q[bypass_slot_of(bypass_set, int'(w))]) begin
+          bypass_invalid_found = 1'b1;
+          bypass_alloc_way = w;
+        end
+      end
+    end
   end
 
   // ---- Handshakes and the probe's local effect ----
   logic op_accepted, op_is_access, done_hs, req_hs, grant_hs, commit_hs, cack_hs;
-  logic probe_accepted, presp_hs, fwd_hs, fwd_in_hs;
+  logic probe_accepted, presp_hs, fwd_hs, fwd_in_hs, mem_req_hs, mem_resp_hs;
   logic apply, apply_invalidate;
   slot_t apply_slot;
-  // A grant or FwdData installs line_q in slot_q with this state and data.
+  // An accepted miss whose victim is clean, dropped without a release.
+  logic silent_evict;
+  // A grant, FwdData or bypass MemData installs line_q in slot_q with this
+  // state and data.
   logic install;
   cache_state_e install_state;
   line_data_t install_data;
@@ -257,6 +389,12 @@ module dgc_line_cache
   logic touch;
   set_t touch_set;
   way_t touch_way;
+  // tree_plru touch of bypass tag way bypass_touch_way in bypass_set.
+  logic bypass_touch;
+  bypass_way_t bypass_touch_way;
+  // A tag drop of drop_line's region: a revoke probe or a sweep at its
+  // acceptance, or a release with last_line set at its handshake.
+  logic bypass_drop;
   always_comb begin
     op_accepted = op_req_valid_i && op_req_ready_o;
     op_is_access = op_req_i.op != OP_HANDOFF;
@@ -269,6 +407,14 @@ module dgc_line_cache
     presp_hs = presp_valid_o && presp_ready_i;
     fwd_hs = fwd_valid_o && fwd_ready_i;
     fwd_in_hs = fwd_in_valid_i && fwd_in_ready_o;
+    mem_req_hs = mem_req_valid_o && mem_req_ready_i;
+    mem_resp_hs = mem_resp_valid_i && mem_resp_ready_o;
+    // In dual mode only a sweep has REGION scope.
+    bypass_drop = OWNER_BYPASS &&
+                  ((probe_accepted && (probe_i.revoke || probe_i.scope == SCOPE_REGION)) ||
+                   (demand_state_q == StDemPut && req_hs && req_o.last_line));
+    silent_evict = SilentEviction && op_accepted && op_is_access && !hit_found && !invalid_found &&
+                   !dirty_q[alloc_slot];
     // Process clean lines in Scan; hold dirty data until its transfer. A
     // ProbeI's forwarded line leaves in FwdData; a ProbeS's also needs ProbeData.
     apply_invalidate = probe_q.op == PROBE_I;
@@ -283,9 +429,14 @@ module dgc_line_cache
       apply_slot = probe_slot_q;
     end
     // FwdData answers the cache's own GetS or GetM: S for a READ, M for a WRITE.
-    // A GrantM without data answers an Upgrade, so the slot keeps its bytes.
-    install = demand_state_q == StDemGrant && (grant_hs || fwd_in_hs);
-    if (fwd_in_hs) begin
+    // A GrantM without data answers an Upgrade, so the slot keeps its bytes. A
+    // bypass fill installs M, as a region GrantM does.
+    install = (demand_state_q == StDemGrant && (grant_hs || fwd_in_hs)) ||
+              (demand_state_q == StDemMemData && mem_resp_hs);
+    if (demand_state_q == StDemMemData) begin
+      install_state = CACHE_M;
+      install_data = mem_resp_i.data;
+    end else if (fwd_in_hs) begin
       install_state = (op_q.op == OP_WRITE) ? CACHE_M : CACHE_S;
       install_data = fwd_in_i.data;
     end else begin
@@ -315,7 +466,7 @@ module dgc_line_cache
       req_o.last_line = 1'b1;
       for (int s = 0; s < NumSlots; s++) begin
         if (slot_t'(s) != slot_q && state_q[s] != CACHE_I) begin
-          if (unit_of(tag_q[s]) == unit_of(tag_q[slot_q])) begin
+          if (release_span_of(tag_q[s]) == release_span_of(tag_q[slot_q])) begin
             req_o.last_line = 1'b0;
           end
         end
@@ -344,6 +495,16 @@ module dgc_line_cache
     end
 
     cack_ready_o = demand_state_q == StDemCommitAck;
+
+    mem_req_valid_o = OWNER_BYPASS && demand_state_q == StDemMemRead;
+    mem_req_o = '0;
+    if (mem_req_valid_o) begin
+      mem_req_o.op = MEM_READ;
+      mem_req_o.requester = Me;
+      mem_req_o.id = next_id_q;
+      mem_req_o.line = line_q;
+    end
+    mem_resp_ready_o = OWNER_BYPASS && demand_state_q == StDemMemData;
 
     probe_ready_o = probe_state_q == StPrbIdle;
     presp_valid_o = probe_state_q == StPrbData || probe_state_q == StPrbDone;
@@ -387,6 +548,7 @@ module dgc_line_cache
     ev_o.inval_probe = apply && apply_invalidate;
     ev_o.downgrade = apply && !apply_invalidate && state_q[apply_slot] == CACHE_M;
     ev_o.inval_release = grant_hs && demand_state_q == StDemReleaseAck;
+    silent_evict_o = silent_evict;
     // The cursor is set at the first match processed, so a clear one at
     // ProbeDone means the scan found nothing.
     ev_o.empty_probe = presp_hs && probe_state_q == StPrbDone && !probe_cursor_valid_q;
@@ -403,6 +565,12 @@ module dgc_line_cache
     touch = 1'b0;
     touch_set = '0;
     touch_way = '0;
+    bypass_valid_d = bypass_valid_q;
+    bypass_base_d = bypass_base_q;
+    bypass_next_way_d = bypass_next_way_q;
+    bypass_plru_d = bypass_plru_q;
+    bypass_touch = 1'b0;
+    bypass_touch_way = bypass_hit_way;
     next_id_d = next_id_q;
     demand_state_d = demand_state_q;
     op_d = op_q;
@@ -418,7 +586,8 @@ module dgc_line_cache
     probe_cursor_valid_d = probe_cursor_valid_q;
     forwarded_d = forwarded_q;
 
-    if (req_hs) begin
+    // A bypass MemRead takes an ID like a request, as the model's does.
+    if (req_hs || mem_req_hs) begin
       next_id_d = next_id_q + 1'b1;
     end
 
@@ -448,25 +617,38 @@ module dgc_line_cache
             slot_d = hit_slot;
             upgrade_d = UPGRADE_PERMISSION;  // a WRITE to an S line: Upgrade, not GetM
             demand_state_d = StDemGet;
-          end else begin  // a full set releases the victim first
+          end else begin  // a full set releases the victim first, or drops it silently
             slot_d = alloc_slot;
             if (!TREE_PLRU) begin
               next_way_d[op_set] = following(alloc_way);
             end
-            demand_state_d = invalid_found ? StDemGet : StDemPut;
+            if (silent_evict) begin
+              state_d[alloc_slot] = CACHE_I;
+            end
+            if (invalid_found || silent_evict) begin
+              // With no victim to release, a held tag serves the miss now.
+              bypass_touch = bypass_hit;
+              demand_state_d = bypass_hit ? StDemMemRead : StDemGet;
+            end else begin
+              demand_state_d = StDemPut;
+            end
           end
         end
       end
       // StDemPut: send PutS or PutM for the victim in slot_q
       StDemPut: if (req_hs) demand_state_d = StDemReleaseAck;
-      // StDemReleaseAck: wait for ReleaseAck, keeping the victim until then
+      // StDemReleaseAck: wait for ReleaseAck, keeping the victim until then.
+      // The tag is checked after the release, which can drop it.
       StDemReleaseAck: begin
         if (grant_hs) begin
           state_d[slot_q] = CACHE_I;
           dirty_d[slot_q] = 1'b0;
-          demand_state_d = StDemGet;
+          bypass_touch = bypass_hit;
+          demand_state_d = bypass_hit ? StDemMemRead : StDemGet;
         end
       end
+      // StDemMemRead: send the bypass MemRead of line_q
+      StDemMemRead: if (mem_req_hs) demand_state_d = StDemMemData;
       // StDemGet: send GetS, GetM or Upgrade for line_q
       StDemGet: begin
         if (req_hs) begin
@@ -475,9 +657,21 @@ module dgc_line_cache
         end
       end
       // StDemGrant: wait for the grant or a holder's FwdData, install the line
-      // (an Upgrade's GrantM keeps the slot's bytes), then do the access
-      StDemGrant: begin
+      // (an Upgrade's GrantM keeps the slot's bytes), then do the access.
+      // StDemMemData: the same for a bypass fill's MemData, which completes the
+      // operation with no Commit.
+      StDemGrant, StDemMemData: begin
         if (install) begin
+          // A grant bit installs the region's tag (TagAbsentAtGrant_A).
+          if (grant_hs && grant_i.bypass_grant) begin
+            bypass_valid_d[bypass_slot_of(bypass_set, int'(bypass_alloc_way))] = 1'b1;
+            bypass_base_d[bypass_slot_of(bypass_set, int'(bypass_alloc_way))] = region_of(line_q);
+            if (!TREE_PLRU) begin
+              bypass_next_way_d[bypass_set] = bypass_following(bypass_alloc_way);
+            end
+            bypass_touch = 1'b1;
+            bypass_touch_way = bypass_alloc_way;
+          end
           // A coarse GrantM covers resident S siblings even if the target
           // was absent. Promote before the target store so its dirty bit survives.
           // FwdData promotes nothing: it answers only a requester that holds no
@@ -503,7 +697,7 @@ module dgc_line_cache
             data_d[slot_q] = write_bytes(install_data, op_q.addr, op_q.size, op_q.wdata);
             dirty_d[slot_q] = 1'b1;
           end
-          demand_state_d = StDemCommit;
+          demand_state_d = (demand_state_q == StDemMemData) ? StDemDone : StDemCommit;
         end
       end
       // StDemCommit: send Commit
@@ -554,10 +748,22 @@ module dgc_line_cache
     if (TREE_PLRU && touch) begin
       plru_d[touch_set] = tree_t'(plru_touch(plru_tree_t'(plru_q[touch_set]), Ways, touch_way));
     end
+    if (TREE_PLRU && bypass_touch) begin
+      plru_tree_t tree;
+      tree = plru_touch(plru_tree_t'(bypass_plru_q[bypass_set]), BypassWays, bypass_touch_way);
+      bypass_plru_d[bypass_set] = bypass_tree_t'(tree);
+    end
+    // A drop moves no replacement state, like a directory free. A release's
+    // last_line proves the owner holds nothing else in the region, whose
+    // granted entry the release frees, so the owner gives up the tag as it
+    // sends it; the miss then checks the table after the ReleaseAck.
+    if (bypass_drop && drop_found.hit) begin
+      bypass_valid_d[bypass_slot_of(bypass_set_of(drop_line), int'(drop_found.way))] = 1'b0;
+    end
 
     // ProbeS leaves a clean S copy; ProbeI invalidates. Written after the
     // demand side, which never touches the same slot in the same cycle
-    // (ProbeVsInstall_A and ProbeVsHit_A below).
+    // (ProbeVsInstall_A, ProbeVsHit_A and ProbeVsSilentEviction_A below).
     if (apply) begin
       probe_cursor_d = tag_q[apply_slot];
       probe_cursor_valid_d = 1'b1;
@@ -578,6 +784,14 @@ module dgc_line_cache
       for (int s = 0; s < Sets; s++) begin
         next_way_q[s] <= '0;
         plru_q[s] <= '0;
+      end
+      for (int s = 0; s < BypassSlots; s++) begin
+        bypass_valid_q[s] <= 1'b0;
+        bypass_base_q[s] <= '0;
+      end
+      for (int s = 0; s < BypassSets; s++) begin
+        bypass_next_way_q[s] <= '0;
+        bypass_plru_q[s] <= '0;
       end
       next_id_q <= '0;
       demand_state_q <= StDemIdle;
@@ -600,6 +814,10 @@ module dgc_line_cache
       data_q <= data_d;
       next_way_q <= next_way_d;
       plru_q <= plru_d;
+      bypass_valid_q <= bypass_valid_d;
+      bypass_base_q <= bypass_base_d;
+      bypass_next_way_q <= bypass_next_way_d;
+      bypass_plru_q <= bypass_plru_d;
       next_id_q <= next_id_d;
       demand_state_q <= demand_state_d;
       op_q <= op_d;
@@ -618,12 +836,16 @@ module dgc_line_cache
   end
 
 `ifndef SYNTHESIS
-  // Valid lines in the released line's tracked unit, the victim included.
+  // Valid lines in the span the released line's last_line bit covers, the
+  // victim included: the region with the owner bypass on, else the unit.
+  // Computed apart from release_span_of, so ReleaseLastLine_A also checks it.
+  localparam longint unsigned ReleaseSpanBytes = OWNER_BYPASS ? REGION_BYTES : UNIT_BYTES;
   logic [NumSlots-1:0] release_unit_lines;
   addr_t incoming_probe_base;
   always_comb begin
     for (int s = 0; s < NumSlots; s++) begin
-      release_unit_lines[s] = state_q[s] != CACHE_I && unit_of(tag_q[s]) == unit_of(req_o.line);
+      release_unit_lines[s] = state_q[s] != CACHE_I &&
+          tag_q[s] / ReleaseSpanBytes == req_o.line / ReleaseSpanBytes;
     end
     incoming_probe_base = probe_base(probe_i.addr, probe_i.scope);
   end
@@ -634,7 +856,8 @@ module dgc_line_cache
   // chapter 8 tables) go when concurrent requests are added.
   NoProbeOnOutstanding_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
       probe_valid_i && (demand_state_q == StDemGrant || demand_state_q == StDemCommit ||
-                        demand_state_q == StDemCommitAck) |->
+                        demand_state_q == StDemCommitAck || demand_state_q == StDemMemRead ||
+                        demand_state_q == StDemMemData) |->
           !in_scope(line_q, incoming_probe_base, probe_i.scope))
     else $fatal(1, "cache %0d: probe for 0x%h while its own request for that line is outstanding",
                 AgentId, $sampled(incoming_probe_base));
@@ -643,11 +866,45 @@ module dgc_line_cache
           !in_scope(tag_q[slot_q], incoming_probe_base, probe_i.scope))
     else $fatal(1, "cache %0d: probe for 0x%h while releasing it", AgentId,
                 $sampled(incoming_probe_base));
-  // A store installs M: GrantM from the directory, or FwdData marked dirty.
+  // The directory is idle for the whole of a bypass fill (the victim's release
+  // ended at ReleaseAck), so no probe of any scope reaches the filling cache.
+  NoProbeDuringFill_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+      demand_state_q inside {StDemMemRead, StDemMemData} |-> !probe_valid_i)
+    else $fatal(1, "cache %0d: probe for 0x%h during a bypass fill", AgentId,
+                $sampled(incoming_probe_base));
+  // A store installs M: GrantM from the directory, FwdData marked dirty, or a
+  // bypass fill.
   StoreHasM_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
-      install && op_q.op == OP_WRITE |-> (grant_hs ? grant_i.op == GRANT_M : fwd_in_i.dirty))
+      install && op_q.op == OP_WRITE |->
+          (grant_hs ? grant_i.op == GRANT_M :
+           fwd_in_hs ? fwd_in_i.dirty : install_state == CACHE_M))
     else $fatal(1, "cache %0d: store granted without M permission", AgentId);
-  // The demand side writes a slot on a grant, FwdData, a ReleaseAck or a write hit.
+  // A held tag would have served the miss that the grant answers.
+  TagAbsentAtGrant_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+      grant_hs && demand_state_q == StDemGrant && grant_i.bypass_grant |->
+          OWNER_BYPASS && grant_i.op == GRANT_M && !bypass_hit)
+    else $fatal(1, "cache %0d: grant bit for 0x%h, whose tag is held %0d", AgentId,
+                $sampled(line_q), $sampled(bypass_hit));
+  // The two FSMs never write the table in one cycle: a grant follows every
+  // ProbeDone of its transaction, and a release is sent only by the demand side.
+  DropVsInstall_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+      bypass_drop |-> !(grant_hs && grant_i.bypass_grant) &&
+                      !(probe_accepted && demand_state_q == StDemPut && req_hs))
+    else $fatal(1, "cache %0d: a tag drop and a tag install or second drop in one cycle", AgentId);
+  // A tag implies a granted region, which has no line entries, so a LINE probe
+  // there is a split's demand probe, which revokes.
+  RevokeOnTaggedProbe_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+      probe_accepted && probe_i.scope == SCOPE_LINE && drop_found.hit |-> probe_i.revoke)
+    else $fatal(1, "cache %0d: probe of 0x%h in a tagged region without the revoke bit", AgentId,
+                $sampled(probe_i.addr));
+  // A data miss (its slot is I) whose region's tag is held bypasses the
+  // directory: no GetS or GetM.
+  NoDemandWhenTagged_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+      req_valid_o && demand_state_q == StDemGet && state_q[slot_q] == CACHE_I |-> !bypass_hit)
+    else $fatal(1, "cache %0d: demand for 0x%h while its region's tag is held", AgentId,
+                $sampled(line_q));
+  // The demand side writes a slot on a grant, FwdData, a ReleaseAck, a write hit
+  // or a silent eviction.
   ProbeVsInstall_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
       apply && (install || (grant_hs && demand_state_q == StDemReleaseAck)) |->
           apply_slot != slot_q &&
@@ -674,6 +931,11 @@ module dgc_line_cache
       apply && op_accepted && hit |-> apply_slot != hit_slot)
     else $fatal(1, "cache %0d: probe and a hit update slot %0d in one cycle", AgentId,
                 $sampled(hit_slot));
+  // A ProbeS applied after the drop would make the dropped slot valid again.
+  ProbeVsSilentEviction_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+      apply && silent_evict |-> apply_slot != alloc_slot)
+    else $fatal(1, "cache %0d: probe and a silent eviction update slot %0d in one cycle", AgentId,
+                $sampled(alloc_slot));
   ReleaseLastLine_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
       req_valid_o && (req_o.op == PUT_S || req_o.op == PUT_M) |->
           req_o.last_line == ($countones(release_unit_lines) == 1))
@@ -733,7 +995,8 @@ module dgc_line_cache
                   $sampled(tag_q[s]));
     ProbeDoneState_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
         presp_valid_o && presp_o.op == PROBE_DONE &&
-        in_scope(tag_q[s], probe_scope_base, probe_q.scope) |->
+        in_scope(tag_q[s], probe_scope_base, probe_q.scope) &&
+        !sweep_masked(probe_q, tag_q[s]) |->
             !dirty_q[s] && (probe_q.op == PROBE_I ? state_q[s] == CACHE_I :
                           (state_q[s] == CACHE_I || state_q[s] == CACHE_S)))
       else $fatal(1, "cache %0d: ProbeDone before slot %0d was processed", AgentId, s);

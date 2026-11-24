@@ -7,7 +7,8 @@
 // Lifecycle:
 //   dgc_open -> per record i: report RTL state (dgc_cache_slot, dgc_cache_replacement,
 //   dgc_dir_entry, dgc_dir_replacement, in dual mode dgc_region_entry,
-//   dgc_region_presence and dgc_region_replacement, dgc_counter for every reported counter,
+//   dgc_region_presence and dgc_region_replacement, with the owner bypass
+//   dgc_bypass_tag and dgc_bypass_replacement, dgc_counter for every reported counter,
 //   optionally dgc_cycles, plus
 //   dgc_mem_write for each accepted MemWrite, dgc_probe for each accepted
 //   probe and dgc_fwd_data for each accepted FwdData of that record), then
@@ -38,14 +39,17 @@
 //   slot are allowed);
 // - every active directory entry (L line slots, or E region slots in region
 //   mode): valid always; tracked-unit base, state and mask only when valid;
-// - in dual mode, every region entry (E slots): valid always; base, owner and
-//   the R-bit presence vector only when valid. With the shared pool both
-//   tables are the pool's P slots, as the model's snapshot holds them: slot s
-//   is a line entry, a region entry or neither;
+// - in dual mode, every region entry (E slots): valid always; base, owner,
+//   bypass state and the R-bit presence vector only when valid. With the
+//   shared pool both tables are the pool's P slots, as the model's snapshot
+//   holds them: slot s is a line entry, a region entry or neither;
+// - with the owner bypass (dual mode, owner_bypass_entries > 0), every slot of
+//   every agent's bypass table: valid always, the region base only when valid;
 // - the replacement state of every set of every cache, of the directory table,
-//   and in dual mode without the pool of the region table: the round_robin
-//   pointer or the tree_plru node bits, whichever the configuration uses. The
-//   pool's one state per set is reported as the directory table's;
+//   in dual mode without the pool of the region table, and with the owner
+//   bypass of every agent's bypass table: the round_robin pointer or the
+//   tree_plru node bits, whichever the configuration uses. The pool's one
+//   state per set is reported as the directory table's;
 // - memory: the lines written must be exactly the model's MemWrite lines for
 //   this record, in order, and each write's data must equal model memory.
 //   The serialized protocol writes each line at most once per record.
@@ -57,7 +61,12 @@
 //   from the reported message counts by the metrics byte rule, then compared
 //   like the rest. A GrantM that answers an Upgrade carries no line, so
 //   GrantM.coherence's payload is (its messages - permission_only_grants)
-//   lines; a larger permission_only_grants is an error.
+//   lines; a larger permission_only_grants is an error. An owner bypass
+//   sweep's header also carries its R-bit mask: each ProbeI cause's control
+//   bytes are (messages - sweeps) plain headers plus sweeps sweep headers,
+//   with the sweeps per cause taken from the model's sweep events (the RTL
+//   counts none), and fewer messages than sweeps is an error;
+// - probe scope: a dual mode sweep (a model ProbeI with sweep set) is REGION.
 // Every slot, entry, replacement word and counter must be reported exactly once per
 // record. Not compared here, so the testbench must cover them: transaction
 // IDs (+1 per request, echoed by every dependent message) and MemRead
@@ -123,16 +132,24 @@ int dgc_dir_entry(unsigned int slot, unsigned int valid, unsigned long long line
 int dgc_dir_replacement(unsigned int set, unsigned int word, unsigned int bits);
 // Dual mode only (the region table has E slots there, P with the pool, and
 // none elsewhere, so these fail "out of range" in other modes). owner is an
-// agent ID. Presence has one bit per line of the region, R bits in ceil(R/32)
-// words: word 0 holds lines 0-31 in address order, bit i of word w is line
-// 32w+i, and bits at or above R must be 0. Every word of every slot must be reported, even for an
-// invalid entry, whose base, owner and presence are not compared.
+// agent ID; bypass is the dgc::BypassState value (0 none, 1 granted, 2
+// revoked), always 0 without the owner bypass. Presence has one bit per line
+// of the region, R bits in ceil(R/32) words: word 0 holds lines 0-31 in
+// address order, bit i of word w is line 32w+i, and bits at or above R must
+// be 0. Every word of every slot must be reported, even for an invalid entry,
+// whose base, owner, bypass state and presence are not compared.
 int dgc_region_entry(unsigned int slot, unsigned int valid, unsigned long long base,
-                     unsigned int owner);
+                     unsigned int owner, unsigned int bypass);
 int dgc_region_presence(unsigned int slot, unsigned int word, unsigned int bits);
 // As dgc_cache_replacement, for the region table (directory_region_ways).
 // Fails with the shared pool, which has no state of its own for region entries.
 int dgc_region_replacement(unsigned int set, unsigned int word, unsigned int bits);
+// Owner bypass only: required exactly when it is on, and refused otherwise.
+// One slot of agent's bypass table (owner_bypass_entries slots in
+// owner_bypass_ways ways); base is the region base, compared only when valid.
+int dgc_bypass_tag(unsigned int agent, unsigned int slot, unsigned int valid, unsigned long long base);
+// As dgc_cache_replacement, for agent's bypass table (owner_bypass_ways).
+int dgc_bypass_replacement(unsigned int agent, unsigned int set, unsigned int word, unsigned int bits);
 
 // rdata: byte i is bits 8i+7..8i.
 int dgc_complete(unsigned int seq, unsigned long long rdata);

@@ -4,11 +4,10 @@ the line, region and dual RTL at equal storage, and tabulate the measured
 latency_cycles (docs/metrics.md) per workload, mode and operation type.
 
 The experiment file is the one make compare reads (default
-configs/experiments/mode-compare-tiny.yml). Its configurations come from
+configs/experiments/rtl-latency-tiny.yml). Its configurations come from
 compare_modes.expand, so each mode gets the same capacities as in the model
 comparison: the largest whole-set tables within line mode's tracking bits.
-Modes outside the RTL subset (software, the owner bypass, sectored and the
-MGD variants) are skipped and named. Each (workload, experiment seed) trace is
+Software mode, the one mode outside the RTL subset, is skipped and named. Each (workload, experiment seed) trace is
 generated once with make workload-gen into <out>/traces/.
 
 Cases run in rtl_test.py's pool, under its locks and CPU pinning: every simv
@@ -171,7 +170,7 @@ def plan(runs: list[dict], experiment_path: str, base_config: str, sim_seeds, ou
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--experiment", default="configs/experiments/mode-compare-tiny.yml",
+    parser.add_argument("--experiment", default="configs/experiments/rtl-latency-tiny.yml",
                         help="experiment file, as for make compare")
     parser.add_argument("--seeds", type=rtl_test.parse_seeds, default={1, 2, 3},
                         help="memory-timing seeds, such as 1 or 1,2,3 (default 1,2,3)")

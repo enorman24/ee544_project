@@ -1,0 +1,28 @@
+# Agent-count scaling, 4 agents: agents-scaling-a16.yml on workloads-small-a4.yml
+# (3 CPUs and 1 accelerator). Full YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-small-a4.yml
+workloads:
+  - agentic_colocate-small
+  - bfs-small
+  - bulk_shared-small
+  - embed_zipf-small
+  - flag_queue-small
+  - gemm-small
+  - handoff-small
+  - llm_decode-small
+  - llm_serve_paged-small
+  - partitioned_reuse-small
+  - random-small
+  - read_shared-small
+  - sparse_gather-small
+  - spmv-small
+  - taskq_steal-small
+seeds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+modes: [line, region, region_sectored, dual, dual_pool, software]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+sufficient_threshold: 0.05
+full_check_every: 1000

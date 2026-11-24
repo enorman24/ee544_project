@@ -1,0 +1,29 @@
+# headline.yml's presets, seeds, grant and budgets in the two owner-bypass modes, with
+# 256-entry 8-way bypass tables per agent instead of headline.yml's 16x4. A headline
+# cache holds 256 (CPU) or 1024 (accelerator) whole 16-line regions, so 256 entries
+# cover every region a CPU cache can hold. 8 ways is a choice of this experiment, not
+# a measured optimum. The tables are 5 * 256 * 18 = 23040 bits, 11% of x0.25;
+# dual_bypass_charged pays for them out of the budget, dual_bypass gets them on top.
+# Both modes have sets at all three budgets. Full YAML, read only by
+# scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline.yml
+workloads:
+  - handoff-headline
+  - bulk_shared-headline
+  - gemm-headline
+  - llm_decode-headline
+  - sparse_gather-headline
+  - flag_queue-headline
+  - read_shared-headline
+  - random-headline
+seeds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+modes: [dual_bypass_charged, dual_bypass]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+owner_bypass_entries: 256
+owner_bypass_ways: 8
+sufficient_threshold: 0.05
+full_check_every: 1000

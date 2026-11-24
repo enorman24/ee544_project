@@ -1,0 +1,34 @@
+# The region-size sweep: headline.yml's eight -headline presets on
+# configs/workloads/workloads-headline.yml at region sizes R = 4 to 64 lines. Full YAML,
+# read only by scripts/compare_modes.py. The bit budget is line mode's at each factor, so
+# it is the same at every R, and each mode with regions gets the largest tables within it
+# at each R. The region tag shrinks by a bit per doubling of R, so coarse region entries
+# grow in number (x1: E = 35,888 at R = 4 to 44,320 at R = 64); a dual region entry's
+# presence bits and a sectored entry's per-line mask grow with R, so those entries fall
+# (x1 sectored E = 19,312 to 1,888; dual E = 17,120 to 4,704; pool P = 30,144 to 9,408).
+# Line and software modes do not depend on R and run once. Traces do not depend on region_lines (it feeds only the manifest's trace
+# statistics), so each (workload, seed) trace is generated once and reused at every R.
+# R = 16 is headline.yml's region size. x1, x0.5 and x0.25 as in headline.yml.
+# random-headline has no software run. handoff, gemm, llm_decode and flag_queue choose no
+# addresses by seed, so their counters are the same for every seed; one seed of those
+# four, summarized with the 20-seed runs of the rest through compare_modes.py
+# --summarize-from, gives the same summary (that seed stands for all 20).
+base_config: configs/workloads/workloads-headline.yml
+workloads:
+  - handoff-headline
+  - bulk_shared-headline
+  - gemm-headline
+  - llm_decode-headline
+  - sparse_gather-headline
+  - flag_queue-headline
+  - read_shared-headline
+  - random-headline
+seeds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+modes: [line, region, region_sectored, dual, dual_pool, software]
+region_sizes: [4, 8, 16, 32, 64]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+full_check_every: 1000

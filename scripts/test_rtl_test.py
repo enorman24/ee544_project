@@ -66,6 +66,20 @@ SECTORED_CASES = 30 + 19 + 21 + 8 + 1
 # one at seed 1 (7) and at 5 agents (1), 30 dual directed pairs replayed at one
 # seed, four tiny presets at one seed, and pkg_check.
 POOL_CASES = 27 + 16 + 6 + 7 + 1 + 30 + 4 + 1
+# The silent clean eviction cases, all named silent/: seven hand-counted pairs
+# at seeds 1-3 (21), four model-checked directed pairs at seeds 1-3 (12), five
+# replays at one seed, random on eleven 2-agent and six 4-agent configs at seeds
+# 1-3 (51), and pkg_check.
+SILENT_CASES = 21 + 12 + 5 + 51 + 1
+# The lazy merge cases, all named merge/: thirteen hand-counted pairs at
+# seeds 1-3 (39), four model-checked directed pairs at seeds 1-3 (12), random on
+# eleven 2-agent and three 4-agent configs at seeds 1-3 (42), and pkg_check.
+MERGE_CASES = 39 + 12 + 42 + 1
+# The owner bypass cases, all named bypass/, last: 23 hand-counted pairs at
+# seeds 1-3 (69), two presets on six twins at seed 1 (12), four more preset
+# runs at seed 1, four model-checked directed pairs at seeds 1-3 (12), and
+# pkg_check on two twins.
+BYPASS_CASES = 69 + 12 + 4 + 12 + 2
 # The environment for running the real script: without these it exits before
 # clearing an output directory or taking a lock.
 NO_VCS_ENV = {name: value for name, value in os.environ.items()
@@ -824,15 +838,23 @@ class CasesTest(unittest.TestCase):
         self.assertEqual(len(sectored), SECTORED_CASES)
         pool = [name for name in names if name.startswith("pool/")]
         self.assertEqual(len(pool), POOL_CASES)
-        self.assertEqual(names[-len(pool):], pool)
+        silent = [name for name in names if name.startswith("silent/")]
+        self.assertEqual(len(silent), SILENT_CASES)
+        merge = [name for name in names if name.startswith("merge/")]
+        self.assertEqual(len(merge), MERGE_CASES)
+        bypass = [name for name in names if name.startswith("bypass/")]
+        self.assertEqual(len(bypass), BYPASS_CASES)
+        tail = pool + silent + merge + bypass
+        self.assertEqual(names[-len(tail):], tail)
         newer_presets = [name for name in names if any(f"/{p}/" in name for p in NEWER_PRESETS) and
                          name not in sectored and name not in pool]
         self.assertEqual(len(newer_presets), NEWER_PRESET_CASES)
-        self.assertEqual(len(names),
-                         BASE_COUNT + len(NEWER_CASES) + NEWER_PRESET_CASES + SECTORED_CASES + POOL_CASES)
+        self.assertEqual(len(names), BASE_COUNT + len(NEWER_CASES) + NEWER_PRESET_CASES + SECTORED_CASES +
+                         POOL_CASES + SILENT_CASES + MERGE_CASES + BYPASS_CASES)
         self.assertLessEqual(set(NEWER_CASES), set(names))
         base = [name for name in names if name not in NEWER_CASES and name not in newer_presets and
-                name not in sectored and name not in pool]
+                name not in sectored and name not in pool and name not in silent and name not in merge and
+                name not in bypass]
         self.assertEqual(hashlib.sha256("\n".join(base).encode()).hexdigest(), BASE_DIGEST)
 
     def test_named_cases_exist(self):
@@ -846,7 +868,7 @@ class CasesTest(unittest.TestCase):
         self.assertEqual({rt.config_mode(case) for case in self.smoke}, {None, "line", "region", "dual"})
 
     def test_core_size(self):
-        self.assertTrue(60 <= len(self.core) <= 110, len(self.core))
+        self.assertTrue(60 <= len(self.core) <= 170, len(self.core))
 
     def test_core_covers_every_family(self):
         configs = [flat_config(case.config) for case in self.core if case.config]

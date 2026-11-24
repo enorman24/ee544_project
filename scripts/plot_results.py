@@ -5,12 +5,16 @@ Reads results/<experiment>/summary.csv, written by compare_modes.py, and writes 
 figure per question into results/<experiment>/plots/ (or --out); the misses-vs-budget
 figure has one version per mode family (FAMILIES), drawn when the summary has the family's
 modes, and a mode no family knows is an error. Columns are looked up
-by name, so a summary.csv that lacks one fails with the column's name. Per-seed spread
-comes from the summary's own min and max columns; raw.csv is not read.
+by name, so a summary.csv that lacks one fails with the column's name. The spread of
+misses over seeds is the summary's bootstrap interval of the median (none where every
+seed agrees); raw.csv is not read. With several region sizes in the summary, every
+figure but the storage one is drawn at the size --region-lines picks; the storage figure
+(misses relative to line mode against the bits used) has every size.
 """
 
 import argparse
 import csv
+import math
 from pathlib import Path
 import re
 import sys
@@ -72,6 +76,12 @@ CAUSE_COLUMN = re.compile(r"^(data|permission)_miss_causes\.(\w+)_per_1k_median$
 SYNTHETIC_LABEL = "Synthetic workloads, model only; not application executions."
 LABEL = SYNTHETIC_LABEL  # every figure's label; main sets it from summary.csv with data_label
 PANEL_COLUMNS = 3
+# Coherence-caused misses per 1,000 records below this count as this in the storage figure's
+# ratios, numerator and denominator, so a workload whose line mode at x1 has none stays defined.
+MISS_FLOOR = 0.1
+# Line styles that tell region sizes apart in the storage figure, smallest R first.
+SIZE_STYLES = ["-", "--", ":", "-.", (0, (5, 1, 1, 1, 1, 1))]
+ADVERSARIAL_PATTERN = "adversarial"  # compare_modes.ADVERSARIAL_PATTERN
 
 
 def data_label(rows):
@@ -93,9 +103,10 @@ def read_summary(path):
         rows = list(reader)
         columns = reader.fieldnames or []
     required = ["workload", "mode", "read_grant", "budget", "budget_factor", "tracking_bits",
-                "smallest_sufficient_budget"]
-    for stat in ("median", "min", "max"):
+                "bypass_table_bits", "smallest_sufficient_budget"]
+    for stat in ("median", "min", "max", "ci95_low", "ci95_high"):
         required.append(f"coherence_caused_misses_per_1k_{stat}")
+    for stat in ("median", "min", "max"):
         required.append(f"bypass_eligible_share_{stat}")
     missing = [name for name in required if name not in columns]
     if missing:
@@ -119,6 +130,32 @@ def choose_read_grant(rows, requested):
     if requested not in grants:
         raise ValueError(f"choose one read grant with --read-grant: {', '.join(grants)}")
     return requested
+
+
+def choose_region_lines(rows, requested):
+    """The region size the figures other than the storage one show: None without a region_lines
+    column, else the summary's one size or the requested one. Line and software rows have a
+    blank size and appear at every size."""
+    sizes = sorted({int(r["region_lines"]) for r in rows if r.get("region_lines", "") != ""})
+    if not sizes:
+        return None
+    if requested is None and len(sizes) == 1:
+        return sizes[0]
+    if requested not in sizes:
+        raise ValueError(f"choose one region size with --region-lines: {', '.join(map(str, sizes))}")
+    return requested
+
+
+def at_region_lines(rows, size):
+    return [r for r in rows if size is None or r["region_lines"] in ("", str(size))]
+
+
+def spread_band(row):
+    """(low, high) of coherence-caused misses: the bootstrap interval, or the median when the
+    seeds agree or the workload has one run (no interval)."""
+    median = number(row, "coherence_caused_misses_per_1k_median")
+    low, high = (number(row, f"coherence_caused_misses_per_1k_ci95_{end}") for end in ("low", "high"))
+    return (median, median) if low is None else (low, high)
 
 
 def budget_label(factor):
@@ -195,8 +232,8 @@ def plot_misses_vs_budget(family, rows, workloads, grant, directory, formats):
                 continue
             factors = [factor for factor, _ in points]
             style = MODE_STYLE[mode]
-            ax.fill_between(factors, [number(r, "coherence_caused_misses_per_1k_min") for _, r in points],
-                            [number(r, "coherence_caused_misses_per_1k_max") for _, r in points],
+            bands = [spread_band(r) for _, r in points]
+            ax.fill_between(factors, [low for low, _ in bands], [high for _, high in bands],
                             color=style["color"], alpha=0.15, linewidth=0)
             ax.plot(factors, [number(r, "coherence_caused_misses_per_1k_median") for _, r in points],
                     color=style["color"], marker=style["marker"], markersize=5,
@@ -216,8 +253,8 @@ def plot_misses_vs_budget(family, rows, workloads, grant, directory, formats):
         ax.set_ylim(bottom=0)
         ax.grid(alpha=0.3)
     mode_legend(fig, modes, ncol=min(4, len(modes)))
-    caption = textwrap.fill("Lines: median over seeds (a real trace's one run); bands: min to max; "
-                            + note, 150)
+    caption = textwrap.fill("Lines: median over seeds (a real trace's one run); bands: bootstrap 95% interval "
+                            "of the median (none where every seed gives the same value); " + note, 150)
     fig.text(0.5, 0.012, caption, ha="center", fontsize=7)
     finish(fig, title, directory, name, formats, bottom=0.2 if len(modes) > 4 or "\n" in caption else 0.12)
     return True
@@ -363,6 +400,105 @@ def plot_tracking_bits(rows, workloads, grant, directory, formats):
     finish(fig, "Tracking bits by mode and budget", directory, "tracking-bits", formats)
 
 
+def geometric_mean(values):
+    return math.exp(sum(math.log(v) for v in values) / len(values))
+
+
+def plot_storage(rows, workloads, grant, directory, formats):
+    """Coherence-caused misses relative to line mode at x1 against the bits a configuration
+    uses: tracking bits plus all agents' bypass tables, charged to the budget or not, so the
+    equal-storage modes sit at about the budget. One point per mode, budget and region size;
+    the first panel is the geometric mean over the workloads that are not adversarial, the
+    rest one workload each. The points also go to storage-vs-misses.csv. Draws nothing and
+    returns False without line mode at budget factor 1."""
+    reference = {r["workload"]: number(r, "coherence_caused_misses_per_1k_median") for r in rows
+                 if r["mode"] == "line" and r["read_grant"] == grant and r["budget_factor"] != ""
+                 and number(r, "budget_factor") == 1}
+    if not reference:
+        return False
+    workloads = [w for w in workloads if w in reference]
+    adversarial = [w for w in workloads if any(r["workload"] == w and r.get("pattern") == ADVERSARIAL_PATTERN
+                                               for r in rows)]
+    averaged = [w for w in workloads if w not in adversarial]
+
+    def ratio(row):
+        return (max(number(row, "coherence_caused_misses_per_1k_median"), MISS_FLOOR)
+                / max(reference[row["workload"]], MISS_FLOOR))
+
+    curves, software = {}, {}  # curves: (mode, region size) -> budget factor -> bits and ratios
+    for row in rows:
+        if row["workload"] not in reference:
+            continue
+        if row["mode"] == "software":
+            software[row["workload"]] = ratio(row)
+        elif row["read_grant"] == grant:
+            point = curves.setdefault((row["mode"], row.get("region_lines", "")), {}).setdefault(
+                number(row, "budget_factor"), {"bits": set(), "ratios": {}})
+            point["bits"].add(number(row, "tracking_bits") + number(row, "bypass_table_bits"))
+            point["ratios"][row["workload"]] = ratio(row)
+    if any(len(p["bits"]) > 1 for points in curves.values() for p in points.values()):
+        raise ValueError("a mode's bits differ between workloads at one budget; the storage figure needs "
+                         "one base config")
+    sizes = sorted({size for _, size in curves if size != ""}, key=int)
+    if len(sizes) > len(SIZE_STYLES):
+        raise ValueError(f"the storage figure has line styles for {len(SIZE_STYLES)} region sizes, not {len(sizes)}")
+    size_style = dict(zip(sizes, SIZE_STYLES))
+    modes = list(dict.fromkeys(mode for mode, _ in curves))
+    table = []
+    fig, axes = panel_grid(["geometric mean"] + workloads)
+    for ax, panel in zip(axes, [None] + workloads):
+        for (mode, size), points in curves.items():
+            xs, ys = [], []
+            for factor, point in sorted(points.items()):
+                ratios = point["ratios"]
+                if panel is None and all(w in ratios for w in averaged):
+                    xs.append(min(point["bits"]))
+                    ys.append(geometric_mean([ratios[w] for w in averaged]))
+                    table.append({"mode": mode, "region_lines": size, "budget_factor": factor, "bits_used": xs[-1],
+                                  "geometric_mean_ratio": ys[-1], "workloads": len(averaged),
+                                  **{w: ratios.get(w, "") for w in workloads}})
+                elif panel in ratios:
+                    xs.append(min(point["bits"]))
+                    ys.append(ratios[panel])
+            style = MODE_STYLE[mode]
+            ax.plot(xs, ys, color=style["color"], marker=style["marker"], markersize=4,
+                    linestyle=size_style.get(size, style.get("linestyle", "-")))
+        shown = averaged if panel is None else [panel]
+        if software and all(w in software for w in shown):
+            ax.axhline(geometric_mean([software[w] for w in shown]), color=MODE_STYLE["software"]["color"],
+                       linestyle="--", linewidth=1)
+        ax.axhline(1, color="#999999", linewidth=0.8)
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        title = ("geometric mean over workloads" if panel is None
+                 else panel + (" (adversarial)" if panel in adversarial else ""))
+        ax.set_title(title, fontsize=10)
+        ax.set_xlabel("bits used (tracking + bypass tables)", fontsize=8)
+        ax.set_ylabel("coherence-caused misses\nrelative to line at x1", fontsize=8)
+        ax.grid(alpha=0.3, which="both")
+    extra = [Line2D([], [], color="#555555", linestyle=size_style[s], label=f"R = {s}") for s in sizes]
+    if software:
+        extra.append(Line2D([], [], color=MODE_STYLE["software"]["color"], linestyle="--", label="software"))
+    mode_legend(fig, modes, extra, ncol=min(6, len(modes) + len(extra)))
+    left_out = [f"adversarial {', '.join(adversarial)}"] if adversarial else []
+    if software and not all(w in software for w in averaged):
+        left_out.append(f"software's mean has no {', '.join(w for w in averaged if w not in software)} "
+                        "(no software run), so it is drawn only in panels it covers")
+    caption = textwrap.fill(
+        f"Medians over seeds of coherence-caused misses per 1,000 records, each floored at {MISS_FLOOR:g} "
+        "(numerator and denominator) so that a workload whose line mode at x1 has none stays defined, over line "
+        f"mode's at budget factor 1. The mean covers {len(averaged)} workloads"
+        + (f"; not in it: {'; '.join(left_out)}" if left_out else "") + ". Bits used: the budget, within one "
+        "set, for equal-storage modes; the budget plus all agents' bypass tables for dual_bypass.", 160)
+    fig.text(0.5, 0.012, caption, ha="center", fontsize=7)
+    finish(fig, "Coherence-caused misses vs. storage", directory, "storage-vs-misses", formats, bottom=0.13)
+    with open(directory / "storage-vs-misses.csv", "w", newline="") as handle:
+        writer = csv.DictWriter(handle, list(table[0]) if table else ["mode"], lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(table)
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("results", type=Path, help="results/<experiment> folder holding summary.csv")
@@ -371,23 +507,28 @@ def main():
     parser.add_argument("--miss-budget", type=float, default=1.0,
                         help="budget factor for the miss-cause figure (default 1)")
     parser.add_argument("--svg", action="store_true", help="also write SVG files")
+    parser.add_argument("--region-lines", type=int,
+                        help="region size for every figure but the storage one; needed when the summary has several")
     args = parser.parse_args()
     out = args.out or args.results / "plots"
     formats = ("png", "svg") if args.svg else ("png",)
     global LABEL
     try:
-        rows, columns = read_summary(args.results / "summary.csv")
-        LABEL = data_label(rows)
-        grant = choose_read_grant(rows, args.read_grant)
+        all_rows, columns = read_summary(args.results / "summary.csv")
+        LABEL = data_label(all_rows)
+        grant = choose_read_grant(all_rows, args.read_grant)
+        rows = at_region_lines(all_rows, choose_region_lines(all_rows, args.region_lines))
         workloads = list(dict.fromkeys(r["workload"] for r in rows))
         out.mkdir(parents=True, exist_ok=True)
-        check_modes(rows)
+        check_modes(all_rows)
         for family in FAMILIES:
             plot_misses_vs_budget(family, rows, workloads, grant, out, formats)
         plot_smallest_sufficient(rows, workloads, grant, out, formats)
         plot_miss_causes(rows, columns, workloads, grant, args.miss_budget, out, formats)
         plot_bypass_share(rows, workloads, grant, out, formats)
         plot_tracking_bits(rows, workloads, grant, out, formats)
+        if not plot_storage(all_rows, workloads, grant, out, formats):
+            print("no storage figure: the summary has no line mode at budget factor 1")
     except (OSError, ValueError) as error:
         sys.exit(f"plot_results.py: {error}")
     print(f"wrote figures to {out}")

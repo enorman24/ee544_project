@@ -42,12 +42,17 @@ LINE = 64
 MEMORY = 65536
 PATTERNS = ("handoff", "bulk_shared", "gemm", "llm_decode", "sparse_gather", "flag_queue",
             "random", "read_shared")
-# Patterns sized against directory reach and coherence; they have no headline presets.
+# Patterns sized against directory reach and coherence: their headline presets fill
+# part of each cache instead of overflowing it (REACH_HEADLINE).
 REACH_PATTERNS = ("partitioned_reuse", "llm_serve_paged", "agentic_colocate", "taskq_steal",
                   "embed_zipf")
-TINY = [f"{p}-tiny" for p in PATTERNS + REACH_PATTERNS]
-SMALL = [f"{p}-small" for p in PATTERNS + REACH_PATTERNS]
-SEED_CHOSEN_ADDRESSES = ("bulk_shared", "sparse_gather", "random", "read_shared") + REACH_PATTERNS
+# phase_reclaim, and adversarial's three targets (presets adversarial-<target>-<size>).
+TARGETS = ("region_false_sharing", "split_storm", "sparse_regions")
+PHASE_ADVERSARIAL = ("phase_reclaim",) + tuple(f"adversarial-{t}" for t in TARGETS)
+TINY = [f"{p}-tiny" for p in PATTERNS + REACH_PATTERNS + PHASE_ADVERSARIAL]
+SMALL = [f"{p}-small" for p in PATTERNS + REACH_PATTERNS + PHASE_ADVERSARIAL]
+SEED_CHOSEN_ADDRESSES = (("bulk_shared", "sparse_gather", "random", "read_shared") + REACH_PATTERNS
+                         + ("phase_reclaim", "adversarial"))
 
 # Update together with the pattern's VERSION when output intentionally changes.
 EXPECTED_TRACE_HASHES = {
@@ -64,6 +69,10 @@ EXPECTED_TRACE_HASHES = {
     "agentic_colocate-tiny": "87c58c8b48bbe3659d32aa7ab0c9fc3a74c341e988f4952f30b1dc0c69f5c4cc",
     "taskq_steal-tiny": "8454be0d04421f7dfa5eebced6871317fd47b18adc8ce294cd85afcc1154b649",
     "embed_zipf-tiny": "fa736ca645e2a3fe278e0e7efcdc5b2a2eff79e8cfe8befaf7461d3aaedba7cd",
+    "phase_reclaim-tiny": "b3cd760a7cef079718eda35023009e4f4d3632c05caec83f631dfd57bac7a8f0",
+    "adversarial-region_false_sharing-tiny": "8cd4d03d0070bf343ed14f4bf2ac6ed9e7b2e11c1ef3413a9d1a9eef9deaa29c",
+    "adversarial-split_storm-tiny": "d826a4e2ccf2950da5e52f63963e5e35781e58d4278dc3386e2d2a895cfd2122",
+    "adversarial-sparse_regions-tiny": "9c4450015b5f93612c89ed3d58ec16d5fe60be06ef42dde45393b98c711d9113",
 }
 
 
@@ -370,6 +379,12 @@ class PresetTest(unittest.TestCase):
         cases += [("embed_zipf-tiny", o) for o in (
             {"table_lines": 0}, {"gathers_per_step": 0}, {"out_bytes": 32},
             {"structure_handoffs": 2})]
+        common = ({"region_lines": 3}, {"region_lines": 1}, {"region_lines": 128},
+                  {"cpu_regions": 0}, {"accel_regions": 0}, {"passes": 0},
+                  {"structure_handoffs": 2}, {"access_bytes": 3})
+        cases += [("phase_reclaim-tiny", o) for o in common + (
+            {"phases": 0}, {"split_lines": 0}, {"split_lines": 4})]
+        cases += [("adversarial-split_storm-tiny", o) for o in common + ({"target": 3},)]
         for name, override in cases:
             with self.subTest(name=name, override=override), \
                     self.assertRaises(GenerationError):
@@ -378,7 +393,8 @@ class PresetTest(unittest.TestCase):
     def test_handoff_scope_changes_only_handoffs(self):
         # Hardware modes ignore HANDOFF, so both scopes must give them the same accesses;
         # the structure scope covers at least as many bytes.
-        for name in [f"{p}-tiny" for p in REACH_PATTERNS] + [f"{p}-small" for p in REACH_PATTERNS]:
+        scoped = REACH_PATTERNS + PHASE_ADVERSARIAL
+        for name in [f"{p}-tiny" for p in scoped] + [f"{p}-small" for p in scoped]:
             cfg = SMALL_CONFIG if name.endswith("-small") else TINY_CONFIG
             with self.subTest(name=name):
                 exact, _ = build(name, seed=3, cfg=cfg, structure_handoffs=0)
@@ -391,7 +407,7 @@ class PresetTest(unittest.TestCase):
     def test_small_new_presets_fit_small_config(self):
         for name in ("sparse_gather-small", "flag_queue-small", "random-small",
                      "read_shared-small", "partitioned_reuse-small-mixed",
-                     *(f"{p}-small" for p in REACH_PATTERNS)):
+                     *(f"{p}-small" for p in REACH_PATTERNS + PHASE_ADVERSARIAL)):
             with self.subTest(name=name):
                 build(name, cfg=SMALL_CONFIG)
 
@@ -689,7 +705,7 @@ class PatternTest(TempDir):
 
     def test_both_handoff_scopes_replay_in_software_mode_at_several_seeds(self):
         # Seeds change the structure of these traces, so check several, in both scopes.
-        for name in (f"{p}-tiny" for p in REACH_PATTERNS):
+        for name in (f"{p}-tiny" for p in REACH_PATTERNS + PHASE_ADVERSARIAL):
             for seed in (1, 2, 3):
                 for scope in (0, 1):
                     with self.subTest(name=name, seed=seed, scope=scope):
@@ -1053,6 +1069,10 @@ EXPECTED_SMALL_TRACE_HASHES = {
     "agentic_colocate-small": "1d29aa6ed8929f498b2b143fc7171944a43000371ca0c8bdcbe8cf4e1c852075",
     "taskq_steal-small": "9ba17ac2dbd0f41ca5845867104f6c78aabd6ace90b54abd99cc66c137a766bc",
     "embed_zipf-small": "bdcfe0735d50669dedc36d3ce8115385284a00a4ba0b3a64ab316c3c393b7027",
+    "phase_reclaim-small": "ac447106051853f45aff2993697c3e836d28e253e70353630c83b238852528cf",
+    "adversarial-region_false_sharing-small": "285ced9be78ad295225ab809a7236de81a3b3760f0b6c793b66d3f31cb29f8ff",
+    "adversarial-split_storm-small": "6191cf993f134a88499e5681b5ee1bc95ac994a70a0e3e6aed09716718c9a9e6",
+    "adversarial-sparse_regions-small": "73c9f23b28c3a801d09773a765c548aad1ea9feb761ce929353c11a92feee70c",
 }
 EXPECTED_REAL_SMALL_TRACE_HASHES = {
     "bfs-small": "504244e1181733da7602062f2170bd6e4dbd2abe4f9c5adf792e5edb1f2f0f18",
@@ -1063,6 +1083,7 @@ EXPECTED_REAL_SMALL_TRACE_HASHES = {
 FOUR_AGENT_CONFIG = ROOT / "configs/line/line-sets-a4.yml"
 HEADLINE_CONFIG = ROOT / "configs/workloads/workloads-headline.yml"
 HEADLINE = [f"{p}-headline" for p in PATTERNS]
+REACH_HEADLINE = [f"{p}-headline" for p in REACH_PATTERNS]
 
 
 def agents_config(agents, cpus, base=FOUR_AGENT_CONFIG):
@@ -1437,18 +1458,116 @@ class HeadlinePresetTest(unittest.TestCase):
         # bulk_shared gives every agent the same array size, which fits the accelerator
         # cache; read_shared's data fits it by design.
         fits_accelerator = {"bulk_shared-headline", "read_shared-headline"}
-        for name in HEADLINE:
+        # The reach presets test reach within the caches, not overflow: their reused lines
+        # fill 0.6-0.8 of a cache, so no per-agent overflow check applies to them.
+        for name in HEADLINE + REACH_HEADLINE:
             with self.subTest(name=name):
                 data, f = generate.build(preset(name), cfg, 0, name)
-                per_agent = f["trace_statistics"]["lines_touched_by_agent"]
-                self.assertTrue(all(n > cfg["cpu_cache_lines"] for n in per_agent[:4]), per_agent)
-                if name in fits_accelerator:
-                    self.assertLessEqual(per_agent[4], cfg["accel_cache_lines"])
-                else:
-                    self.assertGreater(per_agent[4], cfg["accel_cache_lines"], per_agent)
+                stats = f["trace_statistics"]
+                per_agent = stats["lines_touched_by_agent"]
+                if name in HEADLINE:
+                    self.assertTrue(all(n > cfg["cpu_cache_lines"] for n in per_agent[:4]),
+                                    per_agent)
+                    if name in fits_accelerator:
+                        self.assertLessEqual(per_agent[4], cfg["accel_cache_lines"])
+                    else:
+                        self.assertGreater(per_agent[4], cfg["accel_cache_lines"], per_agent)
+                if name == "llm_serve_paged-headline":  # more lines than x0.25's line entries
+                    self.assertGreater(stats["lines_touched"], cfg["directory_line_entries"] // 4)
                 self.assertLessEqual(f["records"], preset(name)["max_records"])
                 self.assertLess(len(data), 64 << 20)
-                self.assertGreater(f["trace_statistics"]["regions_touched_by_more_than_one_agent"], 0)
+                self.assertGreater(stats["regions_touched_by_more_than_one_agent"], 0)
+
+
+class PhaseAdversarialTest(unittest.TestCase):
+    """The structure that phase_reclaim and each adversarial target are sized around."""
+
+    def test_labels(self):
+        for name in [f"{p}-tiny" for p in PHASE_ADVERSARIAL]:
+            with self.subTest(name=name):
+                _, f = build(name)
+                self.assertTrue(f["synthetic"])
+                self.assertIn("synthetic", f["description"])
+                if name.startswith("adversarial"):
+                    self.assertEqual(f["pattern"], "adversarial")
+                    self.assertIn("adversarial", f["description"])
+
+    def test_phase_reclaim_counts_and_splits(self):
+        # Tiny: 2 agents with one 4-line region each, 4 phases of 2 passes, 1 split line per
+        # region and phase. Each phase the owner hands its region to the reader once.
+        p = preset("phase_reclaim-tiny")
+        _, f = build("phase_reclaim-tiny")
+        regions, lines = 2, 2 * p["region_lines"]
+        rmw = p["phases"] * (p["passes"] * lines + regions * p["split_lines"])
+        self.assertEqual(f["record_counts"], {
+            "READ": rmw + p["phases"] * regions * p["split_lines"], "WRITE": rmw,
+            "HANDOFF": p["phases"] * regions})
+        # Small: 12 phases rotate 1 line per phase through the 3 lines of each region that
+        # can be split; the fourth is never read by the other agent.
+        _, f = build("phase_reclaim-small", seed=1, cfg=SMALL_CONFIG)
+        stats = f["trace_statistics"]
+        self.assertEqual((stats["lines_touched"], stats["regions_touched"]), (96, 24))
+        self.assertEqual(stats["lines_touched_by_more_than_one_agent"], 24 * 3)
+        self.assertEqual(stats["regions_touched_by_more_than_one_agent"], 24)
+
+    def test_region_false_sharing_shares_regions_but_no_line(self):
+        p = preset("adversarial-region_false_sharing-small")
+        _, f = build("adversarial-region_false_sharing-small", seed=1, cfg=SMALL_CONFIG)
+        stats = f["trace_statistics"]
+        self.assertEqual(stats["lines_touched_by_more_than_one_agent"], 0)
+        self.assertEqual(stats["regions_touched_by_both_without_shared_line"], 24)
+        self.assertEqual(stats["regions_touched"], 24)
+        self.assertEqual(stats["lines_touched_by_agent"], [48, 48])
+        self.assertEqual(f["record_counts"], {"READ": p["passes"] * 96, "WRITE": p["passes"] * 96,
+                                              "HANDOFF": 0})
+
+    def test_split_storm_reads_one_line_of_every_other_region(self):
+        # Per pass: 96 owned lines read-modify-written, 24 regions read by the other agent in
+        # one line each, after a handoff of the region. 4 passes rotate through all 4 lines.
+        p = preset("adversarial-split_storm-small")
+        _, f = build("adversarial-split_storm-small", seed=1, cfg=SMALL_CONFIG)
+        stats = f["trace_statistics"]
+        self.assertEqual(stats["lines_touched_by_more_than_one_agent"], 96)
+        self.assertEqual(f["record_counts"], {"READ": p["passes"] * (96 + 24),
+                                              "WRITE": p["passes"] * 96, "HANDOFF": p["passes"] * 24})
+
+    def test_sparse_regions_use_one_line_per_region_spread_over_sets(self):
+        data, f = build("adversarial-sparse_regions-small", seed=1, cfg=SMALL_CONFIG)
+        stats = f["trace_statistics"]
+        self.assertEqual((stats["lines_touched"], stats["regions_touched"], stats["max_lines_per_region"]),
+                         (112, 112, 1))
+        self.assertEqual(stats["lines_touched_by_more_than_one_agent"], 0)
+        # The odd stride covers every power-of-two set count evenly: 112 lines over the
+        # 32 sets of workloads-small-plru.yml's x1 line table are 3 or 4 per set.
+        lines = {addr // LINE for _, _, addr, _ in accesses(data)}
+        for sets in (8, 32, 64):
+            per_set = [sum(1 for n in lines if n % sets == s) for s in range(sets)]
+            self.assertLessEqual(max(per_set) - min(per_set), 1, (sets, per_set))
+
+    def test_headline_presets_fit_line_mode_but_not_the_target(self):
+        # Table sizes at x1 from compare_modes.py's budget rule (docs/metrics.md): line mode
+        # 32768 line entries, dual 15072 line entries, region_sectored 6784 region entries.
+        cfg = config(HEADLINE_CONFIG)
+        for name in [f"{p}-headline" for p in PHASE_ADVERSARIAL]:
+            with self.subTest(name=name):
+                data, f = generate.build(preset(name), cfg, 0, name)
+                stats = f["trace_statistics"]
+                self.assertLessEqual(f["records"], preset(name)["max_records"])
+                self.assertLess(len(data), 64 << 20)
+                self.assertLessEqual(stats["lines_touched"], cfg["directory_line_entries"])
+                if name.endswith(("region_false_sharing-headline", "sparse_regions-headline")):
+                    per_agent = stats["lines_touched_by_agent"]
+                    self.assertTrue(all(n <= cfg["cpu_cache_lines"] for n in per_agent[:4]), per_agent)
+                    self.assertLessEqual(per_agent[4], cfg["accel_cache_lines"])
+                if name.endswith("sparse_regions-headline"):
+                    self.assertGreater(stats["regions_touched"], 6784)
+                    self.assertEqual(stats["max_lines_per_region"], 1)
+                elif name.endswith("region_false_sharing-headline"):
+                    self.assertEqual(stats["lines_touched_by_more_than_one_agent"], 0)
+                    self.assertEqual(stats["regions_touched_by_both_without_shared_line"],
+                                     stats["regions_touched"])
+                else:  # phase_reclaim and split_storm: split lines outnumber dual's line entries
+                    self.assertGreater(stats["lines_touched_by_more_than_one_agent"], 15072)
 
 
 if __name__ == "__main__":

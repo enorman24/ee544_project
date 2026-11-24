@@ -93,7 +93,8 @@ module pkg_check_tb;
   longint unsigned cpu_agents, cpu_lines, accel_lines;
   longint unsigned cache_ways, directory_ways, region_table_ways, widest, levels;
   longint unsigned directory_entries, region_table_entries;
-  bit pool;
+  longint unsigned bypass_entries, bypass_ways, sweep_mask_w;
+  bit pool, bypass;
 
   initial begin
     if (!$value$plusargs("config=%s", config_path)) $fatal(1, "missing +config=");
@@ -123,7 +124,10 @@ module pkg_check_tb;
     expect_field("dirty_transfer", dgc_cfg_pkg::CFG_DIRTY_TRANSFER_FORWARD);
     expect_field("upgrade_grant", dgc_cfg_pkg::CFG_UPGRADE_GRANT_PERMISSION);
     expect_field("clean_eviction", dgc_cfg_pkg::CFG_CLEAN_EVICTION_SILENT);
+    expect_field("owner_bypass_entries", dgc_cfg_pkg::CFG_OWNER_BYPASS_ENTRIES);
+    expect_field("owner_bypass_ways", dgc_cfg_pkg::CFG_OWNER_BYPASS_WAYS);
     expect_field("region_entry", dgc_cfg_pkg::CFG_REGION_ENTRY_SECTORED);
+    expect_field("dual_merge", dgc_cfg_pkg::CFG_DUAL_MERGE_LAZY);
     expect_field("dual_pool_entries", dgc_cfg_pkg::CFG_DUAL_POOL_ENTRIES);
     expect_field("dual_pool_ways", dgc_cfg_pkg::CFG_DUAL_POOL_WAYS);
     expect_field("seed", dgc_cfg_pkg::CFG_SEED);
@@ -178,9 +182,20 @@ module pkg_check_tb;
     expect_eq("CACHE_WAYS", CACHE_WAYS, cache_ways);
     expect_eq("DIRECTORY_WAYS", DIRECTORY_WAYS, directory_ways);
     expect_eq("REGION_TABLE_WAYS", REGION_TABLE_WAYS, region_table_ways);
+    // The owner bypass runs only in dual mode with a table; off, each cache's
+    // table is one 1-way placeholder slot.
+    bypass = parsed_field("mode") == 64'(dgc_cfg_pkg::CFG_MODE_DUAL) &&
+             parsed_field("owner_bypass_entries") != 0;
+    bypass_entries = bypass ? parsed_field("owner_bypass_entries") : 1;
+    bypass_ways = bypass ? parsed_field("owner_bypass_ways") : 1;
+    expect_eq("OWNER_BYPASS", OWNER_BYPASS, bypass);
+    expect_eq("BYPASS_ENTRIES", BYPASS_ENTRIES, bypass_entries);
+    expect_eq("BYPASS_WAYS", BYPASS_WAYS, bypass_ways);
+    expect_eq("REGION_BYTES", REGION_BYTES, 64 * parsed_field("region_lines"));
     widest = cache_ways;
     if (directory_ways > widest) widest = directory_ways;
     if (region_table_ways > widest) widest = region_table_ways;
+    if (bypass_ways > widest) widest = bypass_ways;
     levels = 0;
     while ((64'd1 << levels) < widest) levels++;
     expect_eq("PLRU_NODES", PLRU_NODES, (widest > 1) ? widest - 1 : 1);
@@ -227,6 +242,7 @@ module pkg_check_tb;
     expect_eq("$bits(dir_state_e)", $bits(dir_state_e), 3);
     expect_eq("$bits(scope_e)", $bits(scope_e), 1);
     expect_eq("$bits(cause_e)", $bits(cause_e), 2);
+    expect_eq("$bits(bypass_e)", $bits(bypass_e), 2);
     expect_eq("DUAL_MODE", DUAL_MODE, dgc_cfg_pkg::CFG_MODE == dgc_cfg_pkg::CFG_MODE_DUAL);
     expect_eq("$bits(region_presence_t)", $bits(region_presence_t),
               DUAL_MODE ? dgc_cfg_pkg::CFG_REGION_LINES : 1);
@@ -258,17 +274,23 @@ module pkg_check_tb;
     expect_enum("Cause::CacheReplacement", CAUSE_CACHE_REPLACEMENT);
     expect_enum("Cause::DirectoryReplacement", CAUSE_DIRECTORY_REPLACEMENT);
     expect_enum("Cause::SplitReplacement", CAUSE_SPLIT_REPLACEMENT);
+    expect_enum("BypassState::None", BYPASS_NONE);
+    expect_enum("BypassState::Granted", BYPASS_GRANTED);
+    expect_enum("BypassState::Revoked", BYPASS_REVOKED);
 
     check_msg_names();
 
     // 4. Struct widths, by hand: op 3, agent agent_w (1 at 2 agents), id 32,
     //    address 32, scope 1, last_line 1, line data 512, seq 32, size 32,
-    //    word 64, and 1 each for a grant's has_data bit, a probe's forward bit,
-    //    ProbeDone's forwarded bit and FwdData's dirty flag. The comments give
-    //    the 2-agent totals.
+    //    word 64, 1 each for a grant's has_data and bypass_grant bits, a
+    //    probe's forward and revoke bits, ProbeDone's forwarded bit and
+    //    FwdData's dirty flag, and a probe's sweep mask of R bits in dual mode
+    //    (1 bit otherwise). The comments give the 2-agent totals outside dual.
     expect_eq("$bits(req_t)", $bits(req_t), 3 + agent_w + 32 + 32 + 512 + 1);  // 581
-    expect_eq("$bits(grant_t)", $bits(grant_t), 3 + agent_w + 32 + 1 + 32 + 512 + 1);  // 582
-    expect_eq("$bits(probe_t)", $bits(probe_t), 3 + agent_w + 32 + 1 + 32 + 1);  // 70
+    expect_eq("$bits(grant_t)", $bits(grant_t), 3 + agent_w + 32 + 1 + 32 + 512 + 1 + 1);  // 583
+    sweep_mask_w = DUAL_MODE ? parsed_field("region_lines") : 1;
+    expect_eq("$bits(probe_t)", $bits(probe_t),
+              3 + agent_w + 32 + 1 + 32 + 1 + 1 + sweep_mask_w);  // 72
     expect_eq("$bits(presp_t)", $bits(presp_t),
               3 + agent_w + 32 + agent_w + 1 + 32 + 512 + 1);  // 583
     expect_eq("$bits(fwd_t)", $bits(fwd_t), agent_w + 32 + agent_w + 32 + 512 + 1);  // 579

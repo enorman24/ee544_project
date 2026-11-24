@@ -83,7 +83,10 @@ void write_cfg_package(std::ostream& out, const Config& c, const std::string& sh
     flag(out, "CFG_DIRTY_TRANSFER_FORWARD", c.dirty_transfer);
     flag(out, "CFG_UPGRADE_GRANT_PERMISSION", c.upgrade_grant);
     flag(out, "CFG_CLEAN_EVICTION_SILENT", c.clean_eviction);
+    u64(out, "CFG_OWNER_BYPASS_ENTRIES", c.owner_bypass_entries);
+    u64(out, "CFG_OWNER_BYPASS_WAYS", c.owner_bypass_ways);
     flag(out, "CFG_REGION_ENTRY_SECTORED", c.region_entry);
+    flag(out, "CFG_DUAL_MERGE_LAZY", c.dual_merge);
     u64(out, "CFG_DUAL_POOL_ENTRIES", c.dual_pool_entries);
     u64(out, "CFG_DUAL_POOL_WAYS", c.dual_pool_ways);
     u32(out, "CFG_SEED", c.seed);

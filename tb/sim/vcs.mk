@@ -198,7 +198,7 @@ rtl-test:
 # RTL latency across modes (scripts/rtl_latency.py): the experiment's presets on
 # the line, region and dual RTL at make compare's equal-storage capacities, in
 # rtl-test's pool and under its locks; latency.md and latency.csv go to RTL_LATENCY_OUT.
-RTL_LATENCY_EXPERIMENT ?= configs/experiments/mode-compare-tiny.yml
+RTL_LATENCY_EXPERIMENT ?= configs/experiments/rtl-latency-tiny.yml
 RTL_LATENCY_SEEDS ?= 1,2,3
 RTL_LATENCY_OUT ?= runs/rtl-latency
 .PHONY: rtl-latency

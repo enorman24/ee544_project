@@ -1,0 +1,16 @@
+# Adversarial (target 1, split storm). Needs configs/workloads/workloads-headline.yml
+# (4 CPUs with 4096-line caches, 1 accelerator with 16384 lines, 16-line regions). 128
+# regions per CPU (2048 lines) and 704 for the accelerator (11264 lines); a CPU also reads
+# one line of each of the 1088 other regions per pass (3136 lines cached, 0.77), the
+# accelerator one of each of the 512 CPU regions (0.72). After 4 passes all 19456 owned
+# lines have been split, above dual's 15072 line entries at x1 and within line mode's 32768.
+pattern: adversarial
+max_records: 4000000
+buffer_align: 4096
+target: 1
+region_lines: 16
+cpu_regions: 128
+accel_regions: 704
+passes: 20
+structure_handoffs: 1
+access_bytes: 8

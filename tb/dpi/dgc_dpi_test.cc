@@ -154,7 +154,9 @@ int report(const Fake& f, const Config& c) {
         return rc;
     for (std::size_t s = 0; s < f.snap.dual_regions.size(); ++s) {
         const auto& e = f.snap.dual_regions[s];
-        if (const int rc = dgc_region_entry(static_cast<unsigned>(s), e.valid, e.base, e.owner)) return rc;
+        if (const int rc = dgc_region_entry(static_cast<unsigned>(s), e.valid, e.base, e.owner,
+                                            static_cast<unsigned>(e.bypass)))
+            return rc;
         for (std::size_t word = 0; word * 32 < e.presence.size(); ++word) {
             unsigned bits = 0;
             for (std::size_t i = 0; i < 32 && word * 32 + i < e.presence.size(); ++i)
@@ -169,6 +171,17 @@ int report(const Fake& f, const Config& c) {
                                        f.snap.dual_regions.size() / c.directory_region_ways,
                                        c.directory_region_ways, dgc_region_replacement))
             return rc;
+    for (std::uint32_t a = 0; a < f.snap.bypass_tables.size(); ++a) {
+        const auto& table = f.snap.bypass_tables[a];
+        for (std::size_t s = 0; s < table.slots.size(); ++s)
+            if (const int rc = dgc_bypass_tag(a, static_cast<unsigned>(s), table.slots[s].valid, table.slots[s].base))
+                return rc;
+        if (const int rc = report_sets(table.replacement, c, table.slots.size() / c.owner_bypass_ways,
+                                       c.owner_bypass_ways, [a](unsigned set, unsigned word, unsigned bits) {
+                                           return dgc_bypass_replacement(a, set, word, bits);
+                                       }))
+            return rc;
+    }
     for (const auto& name : counter_names)
         if (name != f.skip_counter)
             if (const int rc = dgc_counter(name.c_str(), counter(f, name))) return rc;
@@ -240,8 +253,9 @@ struct Session {
             // A sectored entry's demand probes have LINE scope; probe_scope pins this.
             if (e.kind == EventKind::ProbeS || e.kind == EventKind::ProbeI)
                 f.probes.emplace_back(e.agent, e.line, e.kind == EventKind::ProbeI ? 1u : 0u,
-                                      cfg.mode == Mode::Region &&
-                                              !(sectored_region(cfg) && e.cause == Cause::Coherence)
+                                      (cfg.mode == Mode::Region &&
+                                       !(sectored_region(cfg) && e.cause == Cause::Coherence)) ||
+                                              e.sweep
                                           ? 1u
                                           : 0u);
             // The RTL's dirty flag comes from the probe: ProbeI, sent for a WRITE's GetM.
@@ -508,20 +522,24 @@ void dual() {
                     "directory slot 15 not reported", dual_config, private_trace);
     {
         Session s(dual_config, private_trace);
-        expect_fail(dgc_region_entry(4, 0, 0, 0), "region slot 4 out of range");
+        expect_fail(dgc_region_entry(4, 0, 0, 0, 0), "region slot 4 out of range");
     }
     {
         Session s(dual_config, private_trace);
-        expect_fail(dgc_region_entry(0, 1, 0x1000, 2), "invalid valid 1 or owner 2");
+        expect_fail(dgc_region_entry(0, 1, 0x1000, 2, 0), "invalid valid 1, owner 2 or bypass 0");
     }
     {
         Session s(dual_config, private_trace);
-        CHECK(dgc_region_entry(1, 0, 0, 0) == 0);
-        expect_fail(dgc_region_entry(1, 0, 0, 0), "region slot 1 reported twice");
+        expect_fail(dgc_region_entry(0, 1, 0x1000, 0, 3), "invalid valid 1, owner 0 or bypass 3");
     }
     {
         Session s(dual_config, private_trace);
-        CHECK(dgc_region_entry(1, 0, 0, 0) == 0);
+        CHECK(dgc_region_entry(1, 0, 0, 0, 0) == 0);
+        expect_fail(dgc_region_entry(1, 0, 0, 0, 0), "region slot 1 reported twice");
+    }
+    {
+        Session s(dual_config, private_trace);
+        CHECK(dgc_region_entry(1, 0, 0, 0, 0) == 0);
         CHECK(dgc_region_presence(1, 0, 0) == 0);
         expect_fail(dgc_region_presence(1, 0, 0), "region slot 1 presence word 0 reported twice");
     }
@@ -531,12 +549,12 @@ void dual() {
     }
     {
         Session s(dual_config, private_trace);
-        CHECK(dgc_region_entry(1, 0, 0, 0) == 0);
+        CHECK(dgc_region_entry(1, 0, 0, 0, 0) == 0);
         expect_fail(dgc_region_presence(1, 1, 0), "presence word 1 out of range");
     }
     {
         Session s(dual_config, private_trace);
-        CHECK(dgc_region_entry(1, 0, 0, 0) == 0);
+        CHECK(dgc_region_entry(1, 0, 0, 0, 0) == 0);
         expect_fail(dgc_region_presence(1, 0, 0x10), "set at or above line 4");
     }
     {
@@ -551,7 +569,7 @@ void dual() {
         f.snap.dual_regions.clear();
         CHECK(report(f, s.cfg) == 0);
         for (unsigned slot = 0; slot < 4; ++slot) {
-            CHECK(dgc_region_entry(slot, 0, 0, 0) == 0);
+            CHECK(dgc_region_entry(slot, 0, 0, 0, 0) == 0);
             if (slot != 2) CHECK(dgc_region_presence(slot, 0, 0) == 0);
         }
         CHECK(dgc_region_replacement(0, 0, 1) == 0);
@@ -560,7 +578,7 @@ void dual() {
     // Outside dual mode there is no region table.
     {
         Session s(handoff_config, handoff_trace);
-        expect_fail(dgc_region_entry(0, 0, 0, 0), "region slot 0 out of range");
+        expect_fail(dgc_region_entry(0, 0, 0, 0, 0), "region slot 0 out of range");
     }
     {
         Session s(handoff_config, handoff_trace);
@@ -568,7 +586,7 @@ void dual() {
     }
     {
         Session s("configs/region/region-default.yml", handoff_trace);
-        expect_fail(dgc_region_entry(0, 0, 0, 0), "region slot 0 out of range");
+        expect_fail(dgc_region_entry(0, 0, 0, 0, 0), "region slot 0 out of range");
     }
 
     // R = 64 needs two presence words. The trace owns lines 1 and 33 of region
@@ -603,9 +621,155 @@ void dual() {
                     "region slot 0 presence line 1: rtl 0 model 1", wide_config, wide_trace);
     {
         Session s(wide_config, wide_trace);
-        CHECK(dgc_region_entry(0, 0, 0, 0) == 0);
+        CHECK(dgc_region_entry(0, 0, 0, 0, 0) == 0);
         CHECK(dgc_region_presence(0, 1, 0xffffffff) == 0);
         expect_fail(dgc_region_presence(0, 2, 0), "presence word 2 out of range");
+    }
+}
+
+// The owner bypass (0008): each agent's bypass table and its replacement state
+// are reported exactly when the bypass is on, and the region entry's bypass
+// state is compared. The traces are two hand-counted bypass traces on their
+// replay_test configs (workloads/tests/README.md, Owner bypass): one
+// round_robin table of four ways, and tree_plru tables of two sets.
+void bypass() {
+    const auto config = [](const std::string& name, const std::vector<std::pair<std::string, std::string>>& fields) {
+        auto text = read_file("configs/dual/dual-default.yml");
+        for (const auto& field : fields) {
+            const auto begin = text.find("\n" + field.first + ": ") + 1;
+            text.replace(begin, text.find('\n', begin) - begin, field.first + ": " + field.second);
+        }
+        return write_file(name, text);
+    };
+    const auto grant_config = config("bypass4w4.yml", {{"owner_bypass_entries", "4"}, {"owner_bypass_ways", "4"}});
+    const auto plru_config = config("bypass2w2-plru.yml",
+        {{"owner_bypass_entries", "2"}, {"owner_bypass_ways", "2"}, {"directory_region_entries", "8"},
+         {"directory_region_ways", "8"}, {"cpu_cache_lines", "16"}, {"accel_cache_lines", "4"},
+         {"cache_ways", "4"}, {"replacement", "tree_plru"}});
+    const std::string grant = "workloads/tests/owner-bypass-grant-v1.trace";
+    for (const auto& item : std::vector<std::pair<std::string, std::string>>{
+             {grant_config, grant}, {plru_config, "workloads/tests/owner-bypass-tag-replacement-v1.trace"}}) {
+        Session s(item.first, item.second);
+        CHECK(s.model.snapshot().bypass_tables.size() == 2);
+        s.run_all();
+        const auto path = env("DGC_DPI_TEST_DIR") + "/bypass-result.json";
+        check(dgc_finish(1, 1, 0, path.c_str()) == 0, item.second + ": " + err());
+    }
+    // Sweeps: REGION-scope ProbeIs whose header carries the R-bit mask. At
+    // R = 16 that header is 12 bytes against 10, so the derived bytes depend on
+    // the sweeps the adapter takes from the model.
+    const auto sweep_trace = std::string("workloads/tests/owner-bypass-sweep-v1.trace");
+    const auto small_e = [](const std::string& name, const std::string& lines) {
+        auto text = read_file("configs/dual/dual-small-e.yml");
+        for (const auto& field : std::vector<std::pair<std::string, std::string>>{
+                 {"owner_bypass_entries", "4"}, {"owner_bypass_ways", "4"}, {"region_lines", lines}}) {
+            const auto begin = text.find("\n" + field.first + ": ") + 1;
+            text.replace(begin, text.find('\n', begin) - begin, field.first + ": " + field.second);
+        }
+        return write_file(name, text);
+    };
+    for (const auto& sweep_config : {small_e("sweep-r4.yml", "4"), small_e("sweep-r16.yml", "16")}) {
+        {
+            Session s(sweep_config, sweep_trace);
+            s.run_all();
+            const auto path = env("DGC_DPI_TEST_DIR") + "/sweep-result.json";
+            check(dgc_finish(1, 1, 0, path.c_str()) == 0, sweep_config + ": " + err());
+        }
+        // The first record with a sweep: its scope reported as line fails, and so
+        // do fewer ProbeI messages of the sweep's cause than the model's sweeps.
+        // mutate returns the expected error after "seq <seq> ".
+        const auto first_sweep = [&](const std::function<std::string(Fake&, std::size_t)>& mutate) {
+            Session s(sweep_config, sweep_trace);
+            while (s.i < s.recs.size()) {
+                auto f = s.next();
+                for (std::size_t k = 0, probe = 0; k < f.step.events.size(); ++k) {
+                    const auto& e = f.step.events[k];
+                    if (e.kind != EventKind::ProbeS && e.kind != EventKind::ProbeI) continue;
+                    if (e.sweep) {
+                        const auto what = mutate(f, probe);
+                        expect_fail(s.submit(f), "seq " + std::to_string(f.rec.seq) + " " + what);
+                        return;
+                    }
+                    ++probe;
+                }
+                CHECK(s.submit(f) == 0);
+            }
+            check(false, "no sweep in " + sweep_trace);
+        };
+        first_sweep([](Fake& f, std::size_t probe) {
+            std::get<3>(f.probes.at(probe)) = 0;
+            return "probe " + std::to_string(probe) + " scope: rtl line model region";
+        });
+        first_sweep([](Fake& f, std::size_t) {
+            f.v4.traffic_by_opcode[static_cast<std::size_t>(Opcode::ProbeI)]
+                                  [static_cast<std::size_t>(Cause::DirectoryReplacement)].messages = 0;
+            return std::string("counter traffic_by_opcode.ProbeI.directory_replacement.messages 0 is below the "
+                               "model's");
+        });
+    }
+    // After seq 0 the CPU holds tag 0x1000 in slot 0, its set's pointer is at
+    // way 1, and region slot 0 is granted.
+    expect_mismatch(0, [](Fake& f) { f.snap.dual_regions.at(0).bypass = BypassState::None; },
+                    "region slot 0 bypass: rtl none model granted", grant_config, grant);
+    expect_mismatch(0, [](Fake& f) { f.snap.bypass_tables.at(0).slots.at(0).valid = false; },
+                    "bypass table 0 slot 0 valid: rtl 0 model 1", grant_config, grant);
+    expect_mismatch(0, [](Fake& f) { f.snap.bypass_tables.at(0).slots.at(0).base = 0x2000; },
+                    "bypass table 0 slot 0 base: rtl 0x2000 model 0x1000", grant_config, grant);
+    expect_mismatch(0, [](Fake& f) { f.snap.bypass_tables.at(1).slots.at(2).valid = true; },
+                    "bypass table 1 slot 2 valid: rtl 1 model 0", grant_config, grant);
+    expect_mismatch(0, [](Fake& f) { f.snap.bypass_tables.at(0).replacement.next_way[0] = 0; },
+                    "bypass table 0 set 0 pointer: rtl 0 model 1", grant_config, grant);
+    expect_mismatch(0, [](Fake& f) { f.snap.bypass_tables.at(1).slots.pop_back(); },
+                    "bypass table 1 slot 3 not reported", grant_config, grant);
+    // Stale bases of invalid slots are allowed.
+    {
+        Session s(grant_config, grant);
+        auto f = s.next();
+        f.snap.bypass_tables.at(1).slots.at(0).base = 0x4000;
+        check(s.submit(f) == 0, err());
+    }
+    {
+        Session s(grant_config, grant);
+        expect_fail(dgc_bypass_tag(2, 0, 0, 0), "bypass table 2 slot 0 out of range");
+    }
+    {
+        Session s(grant_config, grant);
+        expect_fail(dgc_bypass_tag(0, 4, 0, 0), "bypass table 0 slot 4 out of range");
+    }
+    {
+        Session s(grant_config, grant);
+        expect_fail(dgc_bypass_tag(0, 0, 2, 0), "bypass table 0 slot 0: invalid valid 2");
+    }
+    {
+        Session s(grant_config, grant);
+        CHECK(dgc_bypass_tag(0, 1, 0, 0) == 0);
+        expect_fail(dgc_bypass_tag(0, 1, 0, 0), "bypass table 0 slot 1 reported twice");
+    }
+    {
+        Session s(grant_config, grant);
+        CHECK(dgc_bypass_replacement(1, 0, 0, 0) == 0);
+        expect_fail(dgc_bypass_replacement(1, 0, 0, 0), "bypass table 1 set 0 replacement word 0 reported twice");
+    }
+    {
+        Session s(plru_config, "workloads/tests/owner-bypass-tag-replacement-v1.trace");
+        expect_fail(dgc_bypass_replacement(0, 0, 0, 2), "set at or above tree node 1");
+    }
+    // Without the bypass there is no table to report, also in dual mode.
+    {
+        Session s("configs/dual/dual-default.yml", "workloads/tests/dual-private-v1.trace");
+        expect_fail(dgc_bypass_tag(0, 0, 0, 0), "bypass tag reported with the owner bypass off");
+    }
+    {
+        Session s(handoff_config, handoff_trace);
+        expect_fail(dgc_bypass_replacement(0, 0, 0, 0), "bypass replacement reported with the owner bypass off");
+    }
+    // Inactive outside dual mode: a line config with a nonzero table has none.
+    {
+        auto text = read_file(handoff_config);
+        text.replace(text.find("owner_bypass_entries: 0"), 23, "owner_bypass_entries: 4");
+        Session s(write_file("line-bypass.yml", text), handoff_trace);
+        CHECK(s.model.snapshot().bypass_tables.empty());
+        expect_fail(dgc_bypass_tag(0, 0, 0, 0), "bypass tag reported with the owner bypass off");
     }
 }
 
@@ -877,8 +1041,8 @@ void agents() {
     }
     {
         Session s("configs/dual/dual-a4.yml", sharers);
-        CHECK(dgc_region_entry(0, 1, 0x1000, 3) == 0);
-        expect_fail(dgc_region_entry(1, 1, 0x1000, 4), "or owner 4");
+        CHECK(dgc_region_entry(0, 1, 0x1000, 3, 0) == 0);
+        expect_fail(dgc_region_entry(1, 1, 0x1000, 4, 0), ", owner 4 or");
     }
     // Slots follow the role: with every agent a CPU, the inactive
     // accel_cache_lines (16) sizes no cache, so cache 3 has 8 slots.
@@ -1310,27 +1474,30 @@ void errors() {
         expect_fail(dgc_open(path.c_str(), handoff_trace.c_str(), &n), "mode: the RTL runs only");
     }
     {
-        auto unsupported = text;
+        // The RTL runs silent clean evictions.
+        auto silent = text;
         const std::string notify = "clean_eviction: notify";
-        unsupported.replace(unsupported.find(notify), notify.size(), "clean_eviction: silent");
-        const auto path = write_file("option.yml", unsupported);
-        expect_fail(dgc_open(path.c_str(), handoff_trace.c_str(), &n), "clean_eviction: the RTL runs only");
+        silent.replace(silent.find(notify), notify.size(), "clean_eviction: silent");
+        const auto path = write_file("silent.yml", silent);
+        check(dgc_open(path.c_str(), handoff_trace.c_str(), &n) == 0, "silent: " + err());
     }
     {
-        auto unsupported = text;
+        // The RTL runs the owner bypass.
+        auto bypass = text;
         const std::string off = "owner_bypass_entries: 0";
-        unsupported.replace(unsupported.find(off), off.size(), "owner_bypass_entries: 4");
-        unsupported.replace(unsupported.find("owner_bypass_ways: 1"), 20, "owner_bypass_ways: 4");
-        unsupported.replace(unsupported.find("mode: line"), 10, "mode: dual");
-        const auto path = write_file("bypass.yml", unsupported);
-        expect_fail(dgc_open(path.c_str(), handoff_trace.c_str(), &n), "owner_bypass_entries: the RTL runs only");
+        bypass.replace(bypass.find(off), off.size(), "owner_bypass_entries: 4");
+        bypass.replace(bypass.find("owner_bypass_ways: 1"), 20, "owner_bypass_ways: 4");
+        bypass.replace(bypass.find("mode: line"), 10, "mode: dual");
+        const auto path = write_file("bypass.yml", bypass);
+        check(dgc_open(path.c_str(), handoff_trace.c_str(), &n) == 0, "bypass: " + err());
     }
     {
-        auto unsupported = text;
-        unsupported.replace(unsupported.find("dual_merge: none"), 16, "dual_merge: lazy");
-        unsupported.replace(unsupported.find("mode: line"), 10, "mode: dual");
-        const auto path = write_file("merge.yml", unsupported);
-        expect_fail(dgc_open(path.c_str(), handoff_trace.c_str(), &n), "dual_merge: the RTL runs only none");
+        // The RTL runs lazy merge.
+        auto merge = text;
+        merge.replace(merge.find("dual_merge: none"), 16, "dual_merge: lazy");
+        merge.replace(merge.find("mode: line"), 10, "mode: dual");
+        const auto path = write_file("merge.yml", merge);
+        check(dgc_open(path.c_str(), handoff_trace.c_str(), &n) == 0, "merge: " + err());
     }
     expect_fail(dgc_open(nullptr, handoff_trace.c_str(), &n), "null argument");
     // A failed open leaves no run, and later calls repeat its error.
@@ -1556,7 +1723,7 @@ void cycles() {
 int main(int argc, char** argv) {
     const std::vector<std::pair<std::string, std::function<void()>>> tests{
         {"handoff", handoff}, {"presets", presets}, {"region", region}, {"dual", dual}, {"pool", pool},
-        {"exclusive", exclusive},
+        {"bypass", bypass}, {"exclusive", exclusive},
         {"forward", forward}, {"upgrade", upgrade}, {"agents", agents}, {"sets", sets}, {"probe-scope", probe_scope},
         {"mutations", mutations}, {"dont-care", dont_care}, {"shared-counters", shared_counter_mismatches},
         {"completeness", completeness}, {"errors", errors}, {"cycles", cycles}};

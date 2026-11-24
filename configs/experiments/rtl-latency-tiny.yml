@@ -1,0 +1,26 @@
+# The default experiment of make rtl-latency: every tiny preset the RTL regression
+# replays on default.yml (all but random-tiny, which it replays only on its eviction
+# configs), on the default.yml geometry, one seed. mode-compare-tiny.yml's modes, grants
+# and budgets. Full YAML, read only by scripts/compare_modes.py and
+# scripts/rtl_latency.py.
+base_config: configs/default.yml
+workloads:
+  - handoff-tiny
+  - bulk_shared-tiny
+  - gemm-tiny
+  - llm_decode-tiny
+  - sparse_gather-tiny
+  - flag_queue-tiny
+  - read_shared-tiny
+  - partitioned_reuse-tiny
+  - llm_serve_paged-tiny
+  - agentic_colocate-tiny
+  - taskq_steal-tiny
+  - embed_zipf-tiny
+seeds: [1]
+modes: [line, region, dual]
+read_grants: [exclusive, shared]
+budgets:
+  full: 1
+  half: 0.5
+full_check_every: 1000

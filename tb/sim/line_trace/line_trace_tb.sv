@@ -5,7 +5,7 @@
 //   every config field must equal the compiled dgc_cfg_pkg.
 // - Global serial loop: record i goes to its agent's cache on op_req; after
 //   op_done the testbench checks that no work is pending, reports every cache slot, pointer,
-//   directory entry and counter through DPI, then dgc_complete(i, rdata)
+//   directory entry, owner bypass tag and counter through DPI, then dgc_complete(i, rdata)
 //   compares them and the read data with the model after record i. The
 //   memory reports each MemWrite as it happens (dgc_tb_mem), and the testbench
 //   each accepted probe and FwdData.
@@ -22,6 +22,8 @@ module line_trace_tb;
   import dgc_dpi_pkg::*;
 
   localparam int DirEntries = int'(DIRECTORY_ENTRIES);
+  // clean_eviction: silent makes registration covering instead of exact.
+  localparam bit Silent = dgc_cfg_pkg::CFG_CLEAN_EVICTION_SILENT;
   // The shared pool's sets and region size, for its registration check.
   localparam int PoolSets = DirEntries / DIRECTORY_WAYS;
   localparam longint unsigned PoolRegionBytes =
@@ -34,14 +36,15 @@ module line_trace_tb;
   // P=2*AGENTS probes for replacement plus demand, M=2+P*K memory operations
   // for dirty release, target read and every match dirty. Dual mode adds a
   // region replacement: one ProbeI per present line, at most min(R, largest cache)
-  // because the owner holds each in M (K is 1 there). Each memory service
+  // because the owner holds each (K is 1 there), or R under silent, where
+  // a presence bit may be stale. Each memory service
   // costs at most 2*F+8 cycles; 2*K+4 covers scan/data and setup/done per probe.
   // The remaining 64 covers release/grant/commit and completion backpressure.
   // With forwarding, each probe target may add its FwdData state and handshake.
   localparam longint unsigned ProbeLines = (MAX_CACHE_LINES < UNIT_LINES) ?
       MAX_CACHE_LINES : UNIT_LINES;
   localparam longint unsigned RegionProbes = !DUAL_MODE ? 64'd0 :
-      (MAX_CACHE_LINES < 64'(PRESENCE_W)) ? MAX_CACHE_LINES : 64'(PRESENCE_W);
+      (!Silent && MAX_CACHE_LINES < 64'(PRESENCE_W)) ? MAX_CACHE_LINES : 64'(PRESENCE_W);
   localparam longint unsigned ProbeCount = 64'd2 * AGENTS + RegionProbes;
   localparam longint unsigned MemoryOps = 64'd2 + ProbeCount * ProbeLines;
   localparam longint unsigned ForwardCycles = DIRTY_TRANSFER_FORWARD ? 64'd2 * ProbeCount : 64'd0;
@@ -122,7 +125,8 @@ module line_trace_tb;
   typedef enum int unsigned {
     TableCache,
     TableDirectory,
-    TableRegion
+    TableRegion,
+    TableBypass
   } table_e;
   localparam int PlruWords = (PLRU_NODES + 1 + 31) / 32;
 
@@ -143,7 +147,8 @@ module line_trace_tb;
       unique case (table_kind)
         TableCache: must(c_dpi_dgc_cache_replacement(agent, set, w, word_bits));
         TableDirectory: must(c_dpi_dgc_dir_replacement(set, w, word_bits));
-        default: must(c_dpi_dgc_region_replacement(set, w, word_bits));
+        TableRegion: must(c_dpi_dgc_region_replacement(set, w, word_bits));
+        default: must(c_dpi_dgc_bypass_replacement(agent, set, w, word_bits));
       endcase
     end
   endfunction
@@ -156,6 +161,7 @@ module line_trace_tb;
   for (genvar a = 0; a < AGENTS; a++) begin : g_report
     localparam int CacheSlots = int'(cache_lines_of(a));
     localparam int CacheSets = CacheSlots / CACHE_WAYS;
+    localparam int BypassSlots = int'(BYPASS_ENTRIES);
 
     // This cache holds line in a valid slot of the line's set.
     function automatic bit holds(addr_t line);
@@ -176,7 +182,8 @@ module line_trace_tb;
           dut.g_cache[a].u_cache.u_sva.probe_active_q ||
           dut.g_cache[a].u_cache.u_sva.out_req_q || dut.g_cache[a].u_cache.u_sva.op_active_q ||
           dut.g_cache[a].u_cache.u_sva.answered_q || dut.g_cache[a].u_cache.u_sva.fwd_sent_q ||
-          dut.g_cache[a].u_cache.u_sva.fwd_data_sent_q) begin
+          dut.g_cache[a].u_cache.u_sva.fwd_data_sent_q || dut.g_cache[a].u_cache.u_sva.mem_pend_q)
+      begin
         $fatal(1, "cache %0d: controller or checker still active at completion", a);
       end
       for (int s = 0; s < CacheSlots; s++) begin
@@ -204,13 +211,31 @@ module line_trace_tb;
         report_replacement(TableCache, a, s, dut.g_cache[a].u_cache.next_way_q[s],
                            dut.g_cache[a].u_cache.plru_q[s], CACHE_WAYS);
       end
+      // The owner bypass table, which the DPI requires exactly when it is on.
+      for (int s = 0; s < BypassSlots && OWNER_BYPASS; s++) begin
+        if ($isunknown(
+                {dut.g_cache[a].u_cache.bypass_valid_q[s], dut.g_cache[a].u_cache.bypass_base_q[s]}
+            )) begin
+          $fatal(1, "cache %0d bypass slot %0d holds X/Z", a, s);
+        end
+        must(c_dpi_dgc_bypass_tag(
+             a, s, dut.g_cache[a].u_cache.bypass_valid_q[s], dut.g_cache[a].u_cache.bypass_base_q[s]
+             ));
+      end
+      for (int s = 0; s < BypassSlots / BYPASS_WAYS && OWNER_BYPASS; s++) begin
+        report_replacement(TableBypass, a, s, dut.g_cache[a].u_cache.bypass_next_way_q[s],
+                           dut.g_cache[a].u_cache.bypass_plru_q[s], BYPASS_WAYS);
+      end
       // Sectored entries: dgc_dir_entry compares only valid and base (the
       // model's snapshot keeps their state U and mask {}), so the per-line bits
-      // are pinned here. Under clean_eviction: notify, the RTL's only setting,
-      // registration is exact: this cache is in a line's mask exactly when it
-      // holds the line, and is that line's M owner exactly when it holds it in
-      // M. The model's invariants say the same of its caches, which the DPI
-      // compares with these, so the bits equal the model's.
+      // are checked here. Under clean_eviction: notify registration is exact:
+      // this cache is in a line's mask exactly when it holds the line, and is
+      // that line's M owner exactly when it holds it in M. The model's
+      // invariants say the same of its caches, which the DPI compares with
+      // these, so the bits equal the model's. Under silent registration is only
+      // covering: a held line must be registered, with the M bit exactly when
+      // held in M, but a registered cache may hold nothing, so the bits are
+      // not pinned to the model's.
       if (SECTORED) begin
         for (int s = 0; s < DirEntries; s++) begin
           for (int l = 0; l < SECTOR_LINES; l++) begin
@@ -229,7 +254,8 @@ module line_trace_tb;
             end
             registered = dut.u_dir.dir_line_mask_q[s][l][a];
             owner = registered && dut.u_dir.dir_line_m_q[s][l];
-            if (registered != (held != CACHE_I) || owner != (held == CACHE_M)) begin
+            if ((!Silent || held != CACHE_I) &&
+                (registered != (held != CACHE_I) || owner != (held == CACHE_M))) begin
               $fatal(1, "cache %0d holds 0x%h in %s; slot %0d line %0d mask bit %0d M %0d", a,
                      line, held.name(), s, l, registered, dut.u_dir.dir_line_m_q[s][l]);
             end
@@ -257,34 +283,49 @@ module line_trace_tb;
           end
         end
       end
-      // Shared pool (protocol "Variant invariants"): under notify registration
-      // is exact. A slot's two views decode one stored type bit, so they cannot
-      // both be valid; the directory's PoolOneType_A checks that a slot is never
-      // given both types (slot SVA builds only). Every line this cache holds is
-      // registered exactly once, by a line entry naming this cache or by a region
-      // entry it owns with the line's bit set, and every such registration is a
-      // line this cache holds. The sets are computed here, not with the
+      // Shared pool (protocol "Variant invariants"). A slot's two views decode
+      // one stored type bit, so they cannot both be valid; the directory's
+      // PoolOneType_A checks that a slot is never given both types (slot SVA
+      // builds only). Every line this cache holds is registered exactly once,
+      // by a line entry naming this cache or by a region entry it owns with the
+      // line's bit set, whatever the copy's state (S or M under lazy merge, which
+      // moves a registration from one to the other). With the owner bypass a
+      // held line that no line entry tracks may instead be unseen: in a region
+      // the cache owns, granted or revoked, with its bit clear. Under notify
+      // and no bypass registration is exact, so every such registration is
+      // also a line this cache holds; under silent it may name a line dropped
+      // silently, and with the bypass a split's line entry may name an owner
+      // that holds nothing. The sets are computed here, not with the
       // directory's functions.
       if (DUAL_POOL) begin
         for (int c = 0; c < CacheSlots; c++) begin
           if (dut.g_cache[a].u_cache.state_q[c] != CACHE_I) begin
             addr_t line, region;
             int registrations;
+            bit tracked;
             line = dut.g_cache[a].u_cache.tag_q[c];
             region = line - line % addr_t'(PoolRegionBytes);
             registrations = 0;
+            tracked = 1'b0;
             for (int w = 0; w < DIRECTORY_WAYS; w++) begin
-              int e, r;
+              int e;
               e = int'((line / LINE_BYTES) % PoolSets) * DIRECTORY_WAYS + w;
-              r = int'((region / PoolRegionBytes) % PoolSets) * DIRECTORY_WAYS + w;
-              if (dut.u_dir.dir_valid_q[e] && dut.u_dir.dir_tag_q[e] == line &&
-                  dut.u_dir.dir_mask_q[e][a]) begin
-                registrations++;
+              if (dut.u_dir.dir_valid_q[e] && dut.u_dir.dir_tag_q[e] == line) begin
+                tracked = 1'b1;
+                if (dut.u_dir.dir_mask_q[e][a]) begin
+                  registrations++;
+                end
               end
+            end
+            for (int w = 0; w < DIRECTORY_WAYS; w++) begin
+              int r;
+              r = int'((region / PoolRegionBytes) % PoolSets) * DIRECTORY_WAYS + w;
               if (dut.u_dir.region_valid_q[r] && dut.u_dir.region_base_q[r] == region &&
-                  dut.u_dir.region_owner_q[r] == agent_t'(a) &&
-                  dut.u_dir.region_presence_q[r][(line-region)/LINE_BYTES]) begin
-                registrations++;
+                  dut.u_dir.region_owner_q[r] == agent_t'(a)) begin
+                if (dut.u_dir.region_presence_q[r][(line-region)/LINE_BYTES] ||
+                    (!tracked && dut.u_dir.region_bypass_q[r] != BYPASS_NONE)) begin
+                  registrations++;
+                end
               end
             end
             if (registrations != 1) begin
@@ -293,7 +334,7 @@ module line_trace_tb;
             end
           end
         end
-        for (int e = 0; e < DirEntries; e++) begin
+        for (int e = 0; e < DirEntries && !Silent && !OWNER_BYPASS; e++) begin
           if (dut.u_dir.dir_valid_q[e] && dut.u_dir.dir_mask_q[e][a]) begin
             if (!holds(dut.u_dir.dir_tag_q[e])) begin
               $fatal(1, "pool slot %0d registers cache %0d for 0x%h, which it does not hold", e, a,
@@ -333,14 +374,19 @@ module line_trace_tb;
                   dut.u_dir.region_valid_q[s],
                   dut.u_dir.region_base_q[s],
                   dut.u_dir.region_owner_q[s],
-                  dut.u_dir.region_presence_q[s]
+                  dut.u_dir.region_presence_q[s],
+                  dut.u_dir.region_bypass_q[s]
                 }
             )) begin
           $fatal(1, "region slot %0d holds X/Z", s);
         end
         presence = dut.u_dir.region_presence_q[s];
         must(c_dpi_dgc_region_entry(
-             s, dut.u_dir.region_valid_q[s], dut.u_dir.region_base_q[s], dut.u_dir.region_owner_q[s]
+             s,
+             dut.u_dir.region_valid_q[s],
+             dut.u_dir.region_base_q[s],
+             dut.u_dir.region_owner_q[s],
+             dut.u_dir.region_bypass_q[s]
              ));
         for (int w = 0; w < PresenceWords; w++) begin
           must(c_dpi_dgc_region_presence(s, w, presence[32*w+:32]));
@@ -450,13 +496,12 @@ module line_trace_tb;
     report_counter("peak_region_entries_live", dut.u_cnt.cnt_q.peak_region_entries_live);
     report_counter("split_line_allocations", dut.u_cnt.cnt_q.split_line_allocations);
     report_counter("split_owner_transfers", dut.u_cnt.cnt_q.split_owner_transfers);
-    // The RTL subset (notify, no software mode) never evicts silently or sends
-    // a software-cause message.
+    // The RTL has no software mode, so it never sends a software-cause message.
     report_counter("invalidated_lines.software", '0);
     report_counter("dirty_writeback_lines.software", '0);
     report_counter("forwarded_lines", dut.u_cnt.cnt_q.forwarded_lines);
     report_counter("permission_only_grants", dut.u_cnt.cnt_q.permission_only_grants);
-    report_counter("silent_evictions", '0);
+    report_counter("silent_evictions", dut.u_cnt.cnt_q.silent_evictions);
     report_counter("empty_probe_targets", dut.u_cnt.cnt_q.empty_probe_targets);
     report_traffic();
   endtask
@@ -504,8 +549,15 @@ module line_trace_tb;
   // Every accepted probe and FwdData goes to the model comparison in acceptance
   // order, like the memory's MemWrite log. Sampled at the handshake edge,
   // before that edge's updates. The model names a probe by its scope's base.
+  // The same process checks the owner bypass's no-deadlock premise: no
+  // directory transaction while a cache's MemRead is valid, so a fill waits
+  // only on memory.
   always @(posedge clk) begin
     if (rst_n) begin
+      if (dut.cache_mem_req_valid != '0 && dut.u_dir.tx_q.valid) begin
+        $fatal(1, "cache MemRead %b while a directory transaction is active",
+               dut.cache_mem_req_valid);
+      end
       for (int a = 0; a < AGENTS; a++) begin
         if (dut.probe_valid[a] && dut.probe_ready[a]) begin
           if ($isunknown(dut.probe[a])) begin
@@ -615,7 +667,10 @@ module line_trace_tb;
     expect_field("dirty_transfer", dgc_cfg_pkg::CFG_DIRTY_TRANSFER_FORWARD);
     expect_field("upgrade_grant", dgc_cfg_pkg::CFG_UPGRADE_GRANT_PERMISSION);
     expect_field("clean_eviction", dgc_cfg_pkg::CFG_CLEAN_EVICTION_SILENT);
+    expect_field("owner_bypass_entries", dgc_cfg_pkg::CFG_OWNER_BYPASS_ENTRIES);
+    expect_field("owner_bypass_ways", dgc_cfg_pkg::CFG_OWNER_BYPASS_WAYS);
     expect_field("region_entry", dgc_cfg_pkg::CFG_REGION_ENTRY_SECTORED);
+    expect_field("dual_merge", dgc_cfg_pkg::CFG_DUAL_MERGE_LAZY);
     expect_field("dual_pool_entries", dgc_cfg_pkg::CFG_DUAL_POOL_ENTRIES);
     expect_field("dual_pool_ways", dgc_cfg_pkg::CFG_DUAL_POOL_WAYS);
     expect_field("seed", dgc_cfg_pkg::CFG_SEED);

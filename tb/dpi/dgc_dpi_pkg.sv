@@ -68,12 +68,23 @@ package dgc_dpi_pkg;
     input int unsigned     slot,
     input int unsigned     valid,
     input longint unsigned base,
-    input int unsigned     owner);
+    input int unsigned     owner,
+    input int unsigned     bypass);
   import "DPI-C" dgc_region_presence = function int c_dpi_dgc_region_presence(
     input int unsigned slot,
     input int unsigned word,
     input int unsigned bits);
   import "DPI-C" dgc_region_replacement = function int c_dpi_dgc_region_replacement(
+    input int unsigned set,
+    input int unsigned word,
+    input int unsigned bits);
+  import "DPI-C" dgc_bypass_tag = function int c_dpi_dgc_bypass_tag(
+    input int unsigned     agent,
+    input int unsigned     slot,
+    input int unsigned     valid,
+    input longint unsigned base);
+  import "DPI-C" dgc_bypass_replacement = function int c_dpi_dgc_bypass_replacement(
+    input int unsigned agent,
     input int unsigned set,
     input int unsigned word,
     input int unsigned bits);

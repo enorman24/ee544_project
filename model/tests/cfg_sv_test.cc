@@ -94,7 +94,10 @@ const std::string expected_output =
     "  localparam bit CFG_DIRTY_TRANSFER_FORWARD = 1'b0;\n"
     "  localparam bit CFG_UPGRADE_GRANT_PERMISSION = 1'b0;\n"
     "  localparam bit CFG_CLEAN_EVICTION_SILENT = 1'b0;\n"
+    "  localparam longint unsigned CFG_OWNER_BYPASS_ENTRIES = 64'd0;\n"
+    "  localparam longint unsigned CFG_OWNER_BYPASS_WAYS = 64'd1;\n"
     "  localparam bit CFG_REGION_ENTRY_SECTORED = 1'b0;\n"
+    "  localparam bit CFG_DUAL_MERGE_LAZY = 1'b0;\n"
     "  localparam longint unsigned CFG_DUAL_POOL_ENTRIES = 64'd0;\n"
     "  localparam longint unsigned CFG_DUAL_POOL_WAYS = 64'd1;\n"
     "  localparam int unsigned CFG_SEED = 32'd0;\n"
@@ -158,8 +161,10 @@ void sets() {
     CHECK(r.err.empty());
     CHECK(r.out == expected);
     // Each value the RTL used to reject: two sets in the accelerator caches only,
-    // sets in every cache, sets in each table, and tree_plru with one set.
+    // sets in every cache, sets in each table, tree_plru with one set, and
+    // silent clean evictions.
     const std::vector<std::tuple<std::string, std::string, std::string>> cases{
+        {"clean_eviction", "silent", "CFG_CLEAN_EVICTION_SILENT = 1'b1;\n"},
         {"accel_cache_lines", "16", "CFG_ACCEL_CACHE_LINES = 64'd16;\n"},
         {"cache_ways", "4", "CFG_CACHE_WAYS = 64'd4;\n"},
         {"directory_line_ways", "8", "CFG_DIRECTORY_LINE_WAYS = 64'd8;\n"},
@@ -210,6 +215,27 @@ void dual_pool() {
     CHECK(contains(line, "localparam longint unsigned CFG_DUAL_POOL_ENTRIES = 64'd2;\n"));
 }
 
+// Lazy merge runs in the RTL, with two tables and with the pool: the package
+// carries its bit, also outside dual mode, where the field is inactive.
+void dual_merge() {
+    const auto dual = changed(changed(config_text, "mode", "dual"), "dual_merge", "lazy");
+    CHECK(contains(package(dual), "localparam bit CFG_DUAL_MERGE_LAZY = 1'b1;\n"));
+    CHECK(contains(package(changed(changed(dual, "dual_pool_entries", "4"), "dual_pool_ways", "4")),
+                   "localparam bit CFG_DUAL_MERGE_LAZY = 1'b1;\n"));
+    CHECK(contains(package(changed(config_text, "dual_merge", "lazy")), "localparam bit CFG_DUAL_MERGE_LAZY = 1'b1;\n"));
+}
+
+// The owner bypass runs in the RTL: the package carries both fields, also
+// outside dual mode, where they are inactive but still validated.
+void owner_bypass() {
+    const auto dual = changed(changed(changed(config_text, "mode", "dual"), "owner_bypass_entries", "4"),
+                              "owner_bypass_ways", "4");
+    CHECK(contains(package(dual), "localparam longint unsigned CFG_OWNER_BYPASS_ENTRIES = 64'd4;\n"));
+    CHECK(contains(package(dual), "localparam longint unsigned CFG_OWNER_BYPASS_WAYS = 64'd4;\n"));
+    CHECK(contains(package(changed(config_text, "owner_bypass_entries", "1")),
+                   "localparam longint unsigned CFG_OWNER_BYPASS_ENTRIES = 64'd1;\n"));
+}
+
 void wide_values() {
     auto text = changed(config_text, "memory_bytes", "2147483648");
     text = changed(text, "line_bytes", "8");
@@ -243,16 +269,7 @@ void wide_values() {
 // before anything is written.
 void rtl_subset() {
     const std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> cases{
-        {"mode", {{"mode", "software"}}},
-        {"clean_eviction", {{"clean_eviction", "silent"}}},
-        {"owner_bypass_entries", {{"mode", "dual"}, {"owner_bypass_entries", "4"}}},
-        // Inactive outside dual mode, but the RTL parses no bypass table at all.
-        {"owner_bypass_entries", {{"owner_bypass_entries", "1"}}},
-        {"dual_merge", {{"mode", "dual"}, {"dual_merge", "lazy"}}},
-        {"dual_merge", {{"dual_merge", "lazy"}}},
-        // The pool runs, but not with merge.
-        {"dual_merge", {{"mode", "dual"}, {"dual_merge", "lazy"}, {"dual_pool_entries", "4"},
-                        {"dual_pool_ways", "4"}}}};
+        {"mode", {{"mode", "software"}}}};
     for (const auto& c : cases) {
         auto text = config_text;
         for (const auto& field : c.second) text = changed(text, field.first, field.second);
@@ -322,7 +339,8 @@ int main(int argc, char** argv) {
     const std::vector<std::pair<std::string, std::function<void()>>> tests{
         {"expected-output", default_output}, {"agents", agents}, {"sets", sets}, {"modes", modes},
         {"read-grant", read_grant}, {"dirty-transfer", dirty_transfer}, {"upgrade-grant", upgrade_grant},
-        {"region-entry", region_entry}, {"dual-pool", dual_pool}, {"wide", wide_values},
+        {"region-entry", region_entry}, {"dual-pool", dual_pool}, {"dual-merge", dual_merge},
+        {"owner-bypass", owner_bypass}, {"wide", wide_values},
         {"rtl-subset", rtl_subset},
         {"usage", usage_errors}, {"input", input_errors}, {"output", output_errors}};
     unsigned ran = 0;

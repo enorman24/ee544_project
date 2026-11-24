@@ -1,0 +1,21 @@
+# Owner bypass: the victim is the owner's last line of the target's own granted
+# region (present at seq 2, unseen and dirty at seq 5), so its release frees the
+# entry and drops the tag and the miss is granted again in the same record.
+# Config: dual-default.yml with cpu_cache_lines: 2, accel_cache_lines: 2,
+# cache_ways: 2, owner_bypass_entries: 4 and owner_bypass_ways: 4.
+# G 0x1000 (lines 0x1000-0x10c0), H 0x1100.
+# Expected values come from the model, not a hand count (workloads/tests/README.md).
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 0 WRITE 0x1100 8 0x2222222222222222 -
+2 0 WRITE 0x1040 8 0x3333333333333333 -
+3 0 WRITE 0x1080 8 0x4444444444444444 -
+4 0 WRITE 0x1140 8 0x5555555555555555 -
+5 0 WRITE 0x10c0 8 0x6666666666666666 -
+6 0 READ 0x1000 8 0x1111111111111111 -
+7 0 READ 0x1080 8 0x4444444444444444 -
+8 1 READ 0x1040 8 0x3333333333333333 -
+9 0 READ 0x10c0 8 0x6666666666666666 -
+10 0 WRITE 0x1040 8 0x7777777777777777 -
+11 1 READ 0x1040 8 0x7777777777777777 -

@@ -1,0 +1,18 @@
+# Needs configs/workloads/workloads-headline.yml (4 CPUs with 4096-line caches, 1
+# accelerator with 16384 lines, 16-line regions). 144 regions (2304 lines, 0.56) per CPU,
+# 640 (10240 lines, 0.63) for the accelerator: 19456 lines, within x1's 32768 line
+# entries. A CPU also reads 4 lines of 160 accelerator regions and of 108 other CPUs'
+# regions per phase (about 0.82 of its cache in all). 15 lines per region can be split
+# (18240), above dual's 15072 line entries at x1; 4864 are split per phase, so the
+# reclaimed entries fill dual's line table in the fourth phase.
+pattern: phase_reclaim
+max_records: 4000000
+buffer_align: 4096
+region_lines: 16
+cpu_regions: 144
+accel_regions: 640
+phases: 10
+passes: 2
+split_lines: 4
+structure_handoffs: 1
+access_bytes: 8

@@ -1,0 +1,23 @@
+# Owner bypass with four agents: agents 3, 2 and 1 each get a grant and fill a
+# second line of the region themselves (MemData routed to a cache other than
+# cache 0), and another agent's split then revokes the non-zero owner.
+# Configs: dual-sets-a4-evict.yml (R = 2) with owner_bypass_entries: 4 and
+# owner_bypass_ways: 2; and dual-sets-a4.yml (R = 4) with read_grant:
+# exclusive, dirty_transfer: forward, upgrade_grant: permission,
+# clean_eviction: silent, dual_merge: lazy, dual_pool_entries: 8,
+# dual_pool_ways: 4, accel_cache_lines: 4, cache_ways: 2,
+# owner_bypass_entries: 4 and owner_bypass_ways: 2.
+# Regions: G 0x1000, H 0x1100, K 0x2000; lines 0x40 apart.
+# Expected values come from the model, not a hand count (workloads/tests/README.md).
+DGTRACE 1
+# seq agent op address size value peer
+0 3 WRITE 0x1000 8 0x1111111111111111 -
+1 3 WRITE 0x1040 8 0x2222222222222222 -
+2 2 READ 0x1040 8 0x2222222222222222 -
+3 2 WRITE 0x1100 8 0x3333333333333333 -
+4 2 WRITE 0x1140 8 0x4444444444444444 -
+5 1 READ 0x1140 8 0x4444444444444444 -
+6 3 READ 0x1000 8 0x1111111111111111 -
+7 1 WRITE 0x2000 8 0x5555555555555555 -
+8 1 READ 0x2040 8 0x0 -
+9 0 READ 0x2040 8 0x0 -

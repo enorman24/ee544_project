@@ -114,6 +114,10 @@ package dgc_pkg;
   // are its two entry types, P slots each in the same P / W sets, and a slot
   // holds at most one of them. dual_pool_entries is inactive outside dual mode.
   parameter bit DUAL_POOL = DUAL_MODE && dgc_cfg_pkg::CFG_DUAL_POOL_ENTRIES != 64'd0;
+  // Dual mode's lazy merge (protocol "Lazy merge"): a replaced line entry whose
+  // one holder owns its region's entry becomes a presence bit there instead of
+  // being probed. dual_merge is inactive outside dual mode.
+  parameter bit DUAL_MERGE = DUAL_MODE && dgc_cfg_pkg::CFG_DUAL_MERGE_LAZY;
   parameter longint unsigned UNIT_LINES = REGION_MODE ? dgc_cfg_pkg::CFG_REGION_LINES : 64'd1;
   parameter longint unsigned UNIT_BYTES = dgc_cfg_pkg::CFG_LINE_BYTES * UNIT_LINES;
   parameter longint unsigned DIRECTORY_ENTRIES =
@@ -138,9 +142,29 @@ package dgc_pkg;
       !DUAL_MODE ? 64'd0 :
       DUAL_POOL ? dgc_cfg_pkg::CFG_DUAL_POOL_ENTRIES : dgc_cfg_pkg::CFG_DIRECTORY_REGION_ENTRIES;
   parameter int PRESENCE_W = DUAL_MODE ? int'(dgc_cfg_pkg::CFG_REGION_LINES) : 1;
-  // Bit i: the owner holds line i of the region (address order) in M, tracked
-  // by no line entry.
+  // Bit i: only the owner may hold line i of the region (address order),
+  // tracked by no line entry: in M, or with lazy merge in S or M.
   typedef logic [PRESENCE_W-1:0] region_presence_t;
+  parameter longint unsigned REGION_BYTES =
+      dgc_cfg_pkg::CFG_LINE_BYTES * dgc_cfg_pkg::CFG_REGION_LINES;
+
+  // Dual mode's owner bypass (protocol "Owner bypass"): each cache keeps a
+  // table of BYPASS_ENTRIES region tags in BYPASS_WAYS ways and reads memory
+  // itself on a data miss in a tagged region. owner_bypass_entries is inactive
+  // outside dual mode; with the bypass off each table is one placeholder slot
+  // that never becomes valid.
+  parameter bit OWNER_BYPASS = DUAL_MODE && dgc_cfg_pkg::CFG_OWNER_BYPASS_ENTRIES != 64'd0;
+  parameter longint unsigned BYPASS_ENTRIES =
+      OWNER_BYPASS ? dgc_cfg_pkg::CFG_OWNER_BYPASS_ENTRIES : 64'd1;
+  parameter int BYPASS_WAYS = OWNER_BYPASS ? int'(dgc_cfg_pkg::CFG_OWNER_BYPASS_WAYS) : 1;
+  // A dual region entry's bypass state, with dgc::BypassState's values. None:
+  // every dual rule holds. Granted: the owner may hold the tag and lines whose
+  // presence bits are clear. Revoked: no tag, but such lines may remain.
+  typedef enum logic [1:0] {
+    BYPASS_NONE = 2'd0,
+    BYPASS_GRANTED = 2'd1,
+    BYPASS_REVOKED = 2'd2
+  } bypass_e;
 
   // Lines in an agent's cache: agents below cpu_agents are CPUs, the rest
   // accelerators (dgc::cache_lines in the model). 64-bit, like the config;
@@ -188,6 +212,7 @@ package dgc_pkg;
     int ways = CACHE_WAYS;
     if (DIRECTORY_WAYS > ways) ways = DIRECTORY_WAYS;
     if (REGION_TABLE_WAYS > ways) ways = REGION_TABLE_WAYS;
+    if (BYPASS_WAYS > ways) ways = BYPASS_WAYS;
     return ways;
   endfunction
   parameter int PLRU_NODES = (max_ways() > 1) ? max_ways() - 1 : 1;
@@ -222,14 +247,21 @@ package dgc_pkg;
     return address & ~addr_t'(UNIT_BYTES - 64'd1);
   endfunction
 
+  // The base of address's region, the owner bypass's and dual mode's region.
+  function automatic addr_t region_of(addr_t address);
+    return address & ~addr_t'(REGION_BYTES - 64'd1);
+  endfunction
+
+  // REGION scope is always the region: the unit in region mode, and in dual
+  // mode the owner bypass's sweep, which covers R lines.
   function automatic logic in_scope(addr_t line, addr_t base, scope_e scope);
-    return (scope == SCOPE_REGION) ? unit_of(line) == base : line == base;
+    return (scope == SCOPE_REGION) ? region_of(line) == base : line == base;
   endfunction
 
   // The base of a probe's scope, from its address: a demand probe carries its
   // target line, a replacement probe the victim's base.
   function automatic addr_t probe_base(addr_t addr, scope_e scope);
-    return (scope == SCOPE_REGION) ? unit_of(addr) : addr;
+    return (scope == SCOPE_REGION) ? region_of(addr) : addr;
   endfunction
 
   // ---- Protocol channels ----
@@ -249,7 +281,9 @@ package dgc_pkg;
   // dir -> cache: GrantS, GrantM, ReleaseAck. scope is configured LINE/REGION;
   // line always names the individual target line. has_data is 1 on GrantS and
   // on a GrantM that carries data, and 0 on ReleaseAck and on the GrantM that
-  // answers an Upgrade; data is zero when has_data is 0.
+  // answers an Upgrade; data is zero when has_data is 0. bypass_grant, only on
+  // a region-routed GrantM: the requester installs its bypass tag for the
+  // line's region.
   typedef struct packed {
     grant_op_e op;
     agent_t requester;
@@ -258,6 +292,7 @@ package dgc_pkg;
     addr_t line;
     line_data_t data;
     logic has_data;
+    logic bypass_grant;
   } grant_t;
 
   // dir -> cache: ProbeS, ProbeI. The target cache is the channel's array index.
@@ -265,7 +300,11 @@ package dgc_pkg;
   // replacement probe; probe_base gives the scope's base either way. forward
   // asks the holder to send a dirty target line to requester in FwdData; it is
   // set on every demand probe under DIRTY_TRANSFER_FORWARD, never on a
-  // replacement probe, whose scope cannot cover the target.
+  // replacement probe, whose scope cannot cover the target. Owner bypass:
+  // revoke, only on a split's demand probe to the owner of a granted region,
+  // drops the owner's tag; sweep_mask, only on a sweep (a dual REGION ProbeI
+  // to the owner of a granted or revoked victim), has bit i set where a line
+  // entry tracks line i of the region, so the owner keeps that line.
   typedef struct packed {
     probe_op_e op;
     agent_t requester;
@@ -273,6 +312,8 @@ package dgc_pkg;
     scope_e scope;
     addr_t addr;
     logic forward;
+    logic revoke;
+    region_presence_t sweep_mask;
   } probe_t;
 
   // cache -> dir: ProbeData, ProbeDone. addr is the dirty line for ProbeData
@@ -316,7 +357,8 @@ package dgc_pkg;
     addr_t line;
   } commit_ack_t;
 
-  // dir -> memory: MemRead, MemWrite. data only for MemWrite.
+  // dir or cache -> memory: MemRead, MemWrite. data only for MemWrite. A cache
+  // sends only MemRead, for an owner bypass fill.
   typedef struct packed {
     mem_op_e op;
     agent_t requester;
@@ -325,7 +367,7 @@ package dgc_pkg;
     line_data_t data;
   } mem_req_t;
 
-  // memory -> dir: MemData, MemAck. data only for MemData.
+  // memory -> dir or cache: MemData, MemAck. data only for MemData.
   typedef struct packed {
     mem_resp_op_e op;
     agent_t requester;
@@ -409,7 +451,6 @@ package dgc_pkg;
   typedef struct packed {
     logic demand_lookup;   // GetS, GetM or Upgrade accepted
     logic release_lookup;  // PutS or PutM accepted
-    logic mem_read;        // MemRead accepted
     logic mem_write;       // MemWrite accepted
     logic wb_probe;        // ProbeData accepted; cause from cause
     logic wb_put;          // PutM accepted (cause cache_replacement)

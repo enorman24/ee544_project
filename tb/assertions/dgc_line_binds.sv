@@ -17,6 +17,7 @@ module dgc_line_binds;
     .tx_op_i           (tx_q.op),
     .tx_region_routed_i(tx_q.region_routed),
     .tx_replacement_i  (tx_q.replacement),
+    .tx_sweep_i        (tx_q.sweep),
     .tx_probe_todo_i   (tx_q.probe_todo),
     .tx_new_state_i    (tx_q.new_state),
     .tx_new_mask_i     (tx_q.new_mask),

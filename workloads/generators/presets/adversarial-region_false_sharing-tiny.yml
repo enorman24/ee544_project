@@ -1,0 +1,13 @@
+# Adversarial (target 0, region false sharing). Fits configs/default.yml (8 cache lines
+# per agent, 4-line regions): 2 regions per agent, each shared half and half with the
+# other agent, so 8 lines cached per agent.
+pattern: adversarial
+max_records: 10000
+buffer_align: 4096
+target: 0
+region_lines: 4
+cpu_regions: 2
+accel_regions: 2
+passes: 4
+structure_handoffs: 1
+access_bytes: 8
