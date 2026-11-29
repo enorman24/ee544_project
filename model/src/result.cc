@@ -161,6 +161,25 @@ void add_cycle_members(Members& members, const std::vector<RecordCycles>& record
     if (gaps.count != 0) members.emplace_back("driver_gap_cycles", gaps.json());
 }
 
+std::string cxl_traffic(const CxlTraffic& traffic) {
+    Members opcodes;
+    for (const auto opcode : {Opcode::GetS, Opcode::GetM, Opcode::PutS, Opcode::PutM,
+                              Opcode::GrantS, Opcode::GrantM, Opcode::ReleaseAck,
+                              Opcode::ProbeS, Opcode::ProbeI, Opcode::ProbeData,
+                              Opcode::ProbeDone}) {
+        const auto op = static_cast<std::size_t>(opcode);
+        Members causes;
+        for (std::size_t cause = 0; cause < traffic_cause_count; ++cause)
+            causes.emplace_back(traffic_cause_names[cause],
+                                std::to_string(traffic.events_by_opcode[op][cause]));
+        opcodes.emplace_back(opcode_names[op], object(causes, "      "));
+    }
+    return object({
+        {"events_by_opcode", object(opcodes, "    ")},
+        {"host_to_device_payload_bytes", std::to_string(traffic.host_to_device_payload_bytes)},
+        {"device_to_host_payload_bytes", std::to_string(traffic.device_to_host_payload_bytes)}}, "  ");
+}
+
 } // namespace
 
 void write_result_json(std::ostream& out, const Config& config, const ReplayResult& result,
@@ -227,6 +246,8 @@ void write_result_json(std::ostream& out, const Config& config, const ReplayResu
     fields.emplace_back("counters", object(counters, "  "));
     if (model_run)
         fields.emplace_back("model_only_counters", model_only(*result.model_only_counters));
+    if (result.cxl_traffic)
+        fields.emplace_back("cxl_traffic", cxl_traffic(*result.cxl_traffic));
     if (rtl) {
         Members members{{"fairness_bound_cycles", std::to_string(rtl->fairness_bound_cycles)},
                         {"watchdog_cycles", std::to_string(rtl->watchdog_cycles)},

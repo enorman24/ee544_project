@@ -92,6 +92,15 @@ struct TrafficCounts {
     std::uint64_t messages{}, control_bytes{}, payload_bytes{}, logical_bytes{};
 };
 
+// Logical model events on the host-to-accelerator link.
+struct CxlTraffic {
+    std::array<std::array<std::uint64_t, traffic_cause_count>, opcode_count> events_by_opcode{};
+    std::uint64_t host_to_device_payload_bytes{};
+    std::uint64_t device_to_host_payload_bytes{};
+
+    void observe(const StepResult&, const Config&);
+};
+
 // The diagnostics_v4 additions to Counters, in result-JSON order. They are
 // kept apart from Counters, whose fields are the diagnostics_v3 set. The first two
 // are the software cause of the nested invalidated_lines and

@@ -20,6 +20,7 @@ struct ReplayResult {
     // the RTL does not count these, so its result JSON omits them.
     std::optional<ModelOnlyCounters> model_only_counters{};
     WarmupCounts warmup{}; // Model results only.
+    std::optional<CxlTraffic> cxl_traffic{}; // Only with ReplayOptions::cxl_traffic.
 };
 
 // A model run's choices outside the configuration (docs/metrics.md, Warm-up and
@@ -31,6 +32,7 @@ struct ReplayOptions {
     std::uint64_t timeseries_every{};
     std::ostream* timeseries{};
     std::ostream* event_log{}; // One JSON line per record, if set.
+    bool cxl_traffic{};        // Count the modeled CXL.cache link traffic.
 };
 
 // The longest trace the event log accepts.

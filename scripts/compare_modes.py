@@ -118,7 +118,8 @@ OPTIONAL_EXPERIMENT_KEYS = {"sufficient_threshold": 0.05, "owner_bypass_entries"
                             "dual_line_shares": [], "workloads": [], "real_traces": [], "seeds": [],
                             "region_sizes": [], "warmup_records": 0, "timeseries_every": 0,
                             "split_filter_bits": 0, "split_filter_period": 1, "bypass_filter_sizes": [],
-                            "hidden_filter_buckets": 0, "hidden_filter_counter_bits": 4}
+                            "hidden_filter_buckets": 0, "hidden_filter_counter_bits": 4,
+                            "cxl_traffic": False}
 MODES = ("line", "region", "dual")  # the modes with a directory, so a storage budget
 # Dual mode with the owner bypass (docs/metrics.md, Owner bypass storage), as the
 # experiment's owner_bypass_entries and owner_bypass_ways. Both count g = 2 bits
@@ -161,6 +162,9 @@ REGION_FILL = "region_fill"
 # dual_line_shares, is plain dual mode with p% of the budget for the line table. All
 # their runs are dual-mode configurations.
 VARIANT_MODES = ("dual_merge", "dual_pool", "dual_pool_merge")
+# The modes whose runs are region or software configurations, which the CXL traffic
+# count does not support (docs/metrics.md, Modeled CXL.cache traffic).
+NOT_LINE_OR_DUAL_MODES = ("region", SECTORED, REGION_FILL, "software") + REGION_BUFFER_MODES
 LINE_SHARE = "dual_line"
 VARIANT_OFF = {"dual_merge": "none", "dual_pool_entries": 0, "dual_pool_ways": 1}
 # Line and dual mode with the non-inclusive filter of the experiment's hidden_filter_buckets
@@ -287,6 +291,13 @@ SOFTWARE_VERSUS_LINE = (
     ("data misses only", "cache_data_misses"), ("coherence-caused misses", "coherence_caused_misses"),
     ("invalidated", "invalidated_lines.total"), ("dirty writebacks", "dirty_writeback_lines.total"),
     ("mem reads", "memory_line_reads"), ("mem writes", "memory_line_writes"),
+)
+CXL_HEADLINE = (
+    ("remote requests", "cxl_traffic.requests"),
+    ("remote snoops", "cxl_traffic.snoops"),
+    ("replacement snoops", "cxl_traffic.replacement_snoops"),
+    ("host → device bytes", "cxl_traffic.host_to_device_payload_bytes"),
+    ("device → host bytes", "cxl_traffic.device_to_host_payload_bytes"),
 )
 TRACE_STAT_HEADLINE = (
     "lines_touched", "lines_touched_by_both", "regions_touched", "regions_touched_by_both",
@@ -618,6 +629,8 @@ def load_experiment(path):
                          f"{sorted(OPTIONAL_EXPERIMENT_KEYS)}")
     experiment_keys = set(experiment)
     experiment = OPTIONAL_EXPERIMENT_KEYS | experiment
+    if type(experiment["cxl_traffic"]) is not bool:
+        raise ValueError(f"{path}: cxl_traffic must be a boolean")
 
     def positive_number(value):
         return type(value) in (int, float) and value > 0
@@ -681,6 +694,8 @@ def load_experiment(path):
             {"hidden_filter_buckets", "hidden_filter_counter_bits"} <= experiment_keys and buckets > 0):
         raise ValueError(f"{path}: {', '.join(HIDDEN_MODES)} need a nonzero hidden_filter_buckets and a "
                          "hidden_filter_counter_bits")
+    if experiment["cxl_traffic"] and set(NOT_LINE_OR_DUAL_MODES) & set(experiment["modes"]):
+        raise ValueError(f"{path}: cxl_traffic supports only modes that run as line or dual configurations")
     choices("read_grants", READ_GRANTS)
     workloads, real = experiment["workloads"], experiment["real_traces"]
     if not isinstance(workloads, list) or not all(
@@ -847,9 +862,11 @@ def run_one(run, trace, args, experiment, work):
     config_path = work / "configs" / f"{run['run_id']}.yml"
     config_path.write_text(flat_config_text(run), encoding="utf-8")
     output_root = work / "model" / run["run_id"]
-    # The warm-up and time series apply to every run of the experiment.
+    # The warm-up, time series and CXL traffic count apply to every run of the experiment.
     outputs = [f"--{key.replace('_', '-')}={experiment[key]}" for key in ("warmup_records", "timeseries_every")
                if experiment[key]]
+    if experiment["cxl_traffic"]:
+        outputs.append("--cxl-traffic")
     process = subprocess.run(
         [sys.executable, str(RUN_MODEL), "--binary", args.binary, "--shared-binary",
          "--build-info", args.build_info,
@@ -944,6 +961,16 @@ def raw_row(outcome):
     }
     row.update(flatten_counters(result["counters"]))
     row.update(flatten_counters(result["model_only_counters"]))
+    if "cxl_traffic" in result:
+        traffic = result["cxl_traffic"]
+        row.update(flatten_counters(traffic, "cxl_traffic."))
+        events = traffic["events_by_opcode"]
+        # Every cause, including prefetch, which CAUSES leaves out.
+        row["cxl_traffic.requests"] = sum(sum(events[op].values()) for op in ("GetS", "GetM"))
+        row["cxl_traffic.snoops"] = sum(sum(events[op].values()) for op in ("ProbeS", "ProbeI"))
+        row["cxl_traffic.replacement_snoops"] = sum(
+            events[op][cause] for op in ("ProbeS", "ProbeI")
+            for cause in ("directory_replacement", "split_replacement"))
     for name, value in manifest["trace_statistics"].items():
         if isinstance(value, list):
             row.update({f"trace_{name}_agent{i}": v for i, v in enumerate(value)})
@@ -951,6 +978,10 @@ def raw_row(outcome):
             row[f"trace_{name}"] = value
     row["result_path"] = display_path(outcome["result_path"])
     return row
+
+
+def per_1k_metrics(row):
+    return PER_1K + tuple(metric for _, metric in CXL_HEADLINE if metric in row)
 
 
 def derived(row):
@@ -966,7 +997,7 @@ def derived(row):
         "cache_misses.total": row["cache_data_misses"] + row["cache_permission_misses"],
     }
     numbers = {}
-    for name in PER_1K:
+    for name in per_1k_metrics(row):
         count = totals[name] if name in totals else row[name]
         numbers[f"{name}_per_1k"] = 1000 * count / operations if operations else None
     numbers["peak_line_over_capacity"] = (
@@ -1031,18 +1062,20 @@ def summarize(rows, threshold=OPTIONAL_EXPERIMENT_KEYS["sufficient_threshold"], 
                   "tracking_bits": members[0]["tracking_bits"],
                   "bypass_table_bits": members[0]["bypass_table_bits"],
                   "hidden_filter_bits": members[0]["hidden_filter_bits"]}
-        for name in PEAKS + SHARES + tuple(f"{n}_per_1k" for n in PER_1K):
+        for name in PEAKS + SHARES + tuple(f"{n}_per_1k" for n in per_1k_metrics(members[0])):
             values = [n[name] for n in numbers]
             for stat, value in spread(values).items():
                 entry[f"{name}_{stat}"] = value
             if name.removesuffix("_per_1k") in INTERVAL_METRICS:
                 entry[f"{name}_ci95_low"], entry[f"{name}_ci95_high"] = median_interval(values)
         summary[key] = entry
-    for (workload, mode, grant, budget, _), entry in summary.items():
+    for key, entry in summary.items():
+        workload, mode, grant, budget, _ = key
+        metrics = per_1k_metrics(groups[key][0])
         line = summary.get((workload, "line", grant, budget, ""))
         entry["tracking_bits_ratio_to_line"] = ratio(entry["tracking_bits"],
                                                      line["tracking_bits"] if line else None)
-        for name in PER_1K:
+        for name in metrics:
             column = f"{name}_per_1k"
             entry[f"{column}_ratio_to_line"] = ratio(
                 entry[f"{column}_median"], line[f"{column}_median"] if line else None)
@@ -1206,8 +1239,13 @@ def summary_markdown(experiment_name, command, rows, summary, failures, threshol
     if seed_invariant:
         text += [f"{', '.join(seed_invariant)} choose no addresses by seed, so one seed stands for all "
                  f"{seeds} of the experiment: their min and max equal the median.", ""]
+    headline_columns = HEADLINE
+    if rows and "cxl_traffic.requests" in rows[0]:
+        headline_columns += CXL_HEADLINE
+        text += ["CXL.cache columns count modeled coherence events and payload bytes "
+                 "([CXL.cache traffic](../../docs/metrics.md#modeled-cxlcache-traffic)).", ""]
     text += [f"Command: `{command}`", ""]
-    heads = run_heads(summary) + ["L / E", "tracking bits"] + [h for h, _ in HEADLINE]
+    heads = run_heads(summary) + ["L / E", "tracking bits"] + [h for h, _ in headline_columns]
     cause_heads = (run_heads(summary) + [f"data: {c.replace('_', ' ')}" for c in DATA_MISS_CAUSES]
                    + [f"perm.: {c.replace('_', ' ')}" for c in PERMISSION_MISS_CAUSES])
     raw_by_key = {group_key(r): r for r in rows}
@@ -1239,7 +1277,7 @@ def summary_markdown(experiment_name, command, rows, summary, failures, threshol
             run = run_cells(entry)
             covered = f" ({sample['lines_covered']} lines covered)" if sample["lines_covered"] != "" else ""
             headline.append(run + [table_sizes(sample) + covered, entry["tracking_bits"]]
-                            + [median_cell(entry, metric) for _, metric in HEADLINE])
+                            + [median_cell(entry, metric) for _, metric in headline_columns])
             causes.append(run + [fmt(entry[f"{kind}_miss_causes.{c}_per_1k_median"])
                                  for kind, names in (("data", DATA_MISS_CAUSES),
                                                      ("permission", PERMISSION_MISS_CAUSES))

@@ -87,6 +87,9 @@ HIDDEN_FILTER_COUNTERS = ["hidden_victims", "hidden_victim_copies", "hidden_over
 DATA_MISS_CAUSES = ["cold", "cache_replacement", "coherence", "false_invalidation", "directory_replacement",
                     "split_replacement", "software"]
 PERMISSION_MISS_CAUSES = ["shared_grant", "coherence", "collateral_downgrade", "sharer_present", "region_sharer"]
+# The opcodes of the optional cxl_traffic object's events_by_opcode.
+CXL_OPCODES = ["GetS", "GetM", "PutS", "PutM", "GrantS", "GrantM", "ReleaseAck", "ProbeS",
+               "ProbeI", "ProbeData", "ProbeDone"]
 RESULT_FIELDS = {
     "schema_version": 1, "status": "success", "backend": "model",
     "measurement_scope": "diagnostics_v4",
@@ -180,10 +183,27 @@ def check_model_only(model_only, counters):
         raise RunFailure("result", "model_only_counters.hidden_filter: expected the non-inclusive filter counters")
 
 
-def check_result(result, warmup_records=0):
+def check_cxl_traffic(report):
+    byte_fields = {"host_to_device_payload_bytes", "device_to_host_payload_bytes"}
+    if not isinstance(report, dict) or set(report) != byte_fields | {"events_by_opcode"}:
+        raise RunFailure("result", "cxl_traffic: unexpected fields")
+    if not all(count(report[key]) for key in byte_fields):
+        raise RunFailure("result", "cxl_traffic: expected nonnegative payload byte counts")
+    events = report["events_by_opcode"]
+    if not isinstance(events, dict) or set(events) != set(CXL_OPCODES):
+        raise RunFailure("result", "cxl_traffic.events_by_opcode: unexpected fields")
+    for op, causes in events.items():
+        if (not isinstance(causes, dict) or set(causes) != set(TRAFFIC_CAUSES)
+                or not all(map(count, causes.values()))):
+            raise RunFailure("result", f"cxl_traffic.events_by_opcode.{op}: expected counts by cause")
+
+
+def check_result(result, warmup_records=0, cxl_traffic=False):
     """Check that the JSON fields match the C++ result format."""
     expected_keys = set(RESULT_FIELDS) | {"mode", "completed_records", "warmup", "configuration", "counters",
                                           "model_only_counters"}
+    if cxl_traffic:
+        expected_keys.add("cxl_traffic")
     if not isinstance(result, dict) or set(result) != expected_keys:
         raise RunFailure("result", "unexpected result fields")
     for key, value in RESULT_FIELDS.items():
@@ -222,6 +242,8 @@ def check_result(result, warmup_records=0):
         elif not count(value):
             raise RunFailure("result", f"counters.{key}: expected a nonnegative integer")
     check_model_only(result["model_only_counters"], counters)
+    if cxl_traffic:
+        check_cxl_traffic(result["cxl_traffic"])
 
 
 def capture(run_dir, name, source, copy=True):
@@ -274,6 +296,8 @@ def execute(run_dir, args, provenance):
         argv += ["--timeseries-every", str(args.timeseries_every), "--timeseries", str(run_dir / "timeseries.csv")]
     if args.event_log:
         argv += ["--event-log", str(run_dir / "events.jsonl")]
+    if args.cxl_traffic:
+        argv.append("--cxl-traffic")
     provenance["invocation"]["runner_argv"] = argv
     try:
         process = subprocess.run(argv, capture_output=True, cwd=run_dir)
@@ -288,7 +312,7 @@ def execute(run_dir, args, provenance):
         result = json.loads(process.stdout.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise RunFailure("result", f"runner output is not JSON: {error}") from error
-    check_result(result, args.warmup_records)
+    check_result(result, args.warmup_records, args.cxl_traffic)
     for wanted, name in ((args.timeseries_every, "timeseries.csv"), (args.event_log, "events.jsonl")):
         if wanted and not (run_dir / name).is_file():
             raise RunFailure("result", f"the runner wrote no {name}")
@@ -388,6 +412,8 @@ def main(argv=None):
     parser.add_argument("--trace", required=True)
     parser.add_argument("--output-root", required=True)
     parser.add_argument("--trace-manifest", help="generator manifest.json for --trace")
+    parser.add_argument("--cxl-traffic", action="store_true",
+                        help="report modeled CXL.cache link traffic")
     parser.add_argument("--full-check-every", type=int, default=1, metavar="N",
                         help="full scoreboard check every N records (default 1: every record)")
     parser.add_argument("--warmup-records", type=int, default=0, metavar="N",

@@ -1,5 +1,5 @@
 // model_runner --config PATH --trace PATH [--full-check-every N] [--warmup-records N]
-//              [--timeseries-every N --timeseries PATH] [--event-log PATH]
+//              [--timeseries-every N --timeseries PATH] [--event-log PATH] [--cxl-traffic]
 // Parses both complete inputs, replays them through the model in the
 // configuration's mode with the byte scoreboard, and prints one success JSON
 // object only after every record passes. The time series and event log
@@ -19,7 +19,7 @@ namespace {
 
 const char* const usage =
     "usage: model_runner --config PATH --trace PATH [--full-check-every N] [--warmup-records N]\n"
-    "                    [--timeseries-every N --timeseries PATH] [--event-log PATH]\n";
+    "                    [--timeseries-every N --timeseries PATH] [--event-log PATH] [--cxl-traffic]\n";
 
 template<class Parse> auto parse_file(const std::string& path, Parse parse) {
     std::ifstream input(path, std::ios::binary); // Parsers handle LF/CRLF themselves.
@@ -57,12 +57,19 @@ int main(int argc, char** argv) {
     const std::set<std::string> options{"--config", "--trace", "--full-check-every", "--warmup-records",
                                         "--timeseries-every", "--timeseries", "--event-log"};
     std::map<std::string, std::string> arguments;
-    for (int i = 1; i < argc; i += 2) {
+    dgc::ReplayOptions replay_options;
+    for (int i = 1; i < argc;) {
         const std::string option = argv[i];
+        if (option == "--cxl-traffic" && !replay_options.cxl_traffic) { // The only option without a value.
+            replay_options.cxl_traffic = true;
+            ++i;
+            continue;
+        }
         if (!options.count(option) || i + 1 == argc || !arguments.emplace(option, argv[i + 1]).second) {
             std::cerr << "model_runner: invalid or duplicate argument '" << option << "'\n" << usage;
             return 2;
         }
+        i += 2;
     }
     if (arguments.count("--config") == 0 || arguments.count("--trace") == 0) {
         std::cerr << "model_runner: --config and --trace are required\n" << usage;
@@ -73,7 +80,6 @@ int main(int argc, char** argv) {
         return 2;
     }
     std::uint64_t full_check_every = 1;
-    dgc::ReplayOptions replay_options;
     for (const auto& [option, value, positive] :
          {std::tuple{"--full-check-every", &full_check_every, true},
           std::tuple{"--warmup-records", &replay_options.warmup_records, false},

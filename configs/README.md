@@ -162,7 +162,9 @@ budget every directory mode gets; software mode runs once per workload and seed,
 without a budget or read grant ([storage budgets](../docs/metrics.md#storage-budgets),
 [comparison summaries](../docs/metrics.md#comparison-summaries)). The base config may
 have any agent count and cache sizes; `compare_modes` keeps the ways of a
-set-associative base table. The achieved bits are saved with every run.
+set-associative base table. The achieved bits are saved with every run. The optional
+boolean `cxl_traffic` enables [modeled CXL.cache metrics](../docs/metrics.md#modeled-cxlcache-traffic)
+in line and dual modes.
 
 - [mode-compare.yml](experiments/mode-compare.yml): the nine `-small` workloads on
   [workloads-small.yml](workloads/workloads-small.yml), three modes, both read grants, budgets
@@ -199,6 +201,9 @@ set-associative base table. The achieved bits are saved with every run.
   `dual_pool_merge`, with `dual_line_shares: [25, 75]`
   ([0009](../docs/decisions/0009-mgd-dual-variant.md)), budgets x2 to x0.25, the ones
   where every mode fits a set: 756 runs.
+- [cxl-cache.yml](experiments/cxl-cache.yml) compares line and dual modes on
+  the tiny and small handoff and bulk-sharing workloads at both directory
+  budgets. Run `make compare COMPARE_EXPERIMENT=configs/experiments/cxl-cache.yml`.
 - [latency-coefficients.yml](experiments/latency-coefficients.yml): the coefficient sets
   `make latency-estimate` applies to saved results (`LATENCY_COEFFICIENTS=`).
 

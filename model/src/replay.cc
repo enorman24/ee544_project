@@ -16,6 +16,19 @@ void check_replay_options(std::uint64_t warmup_records, bool event_log, std::siz
 ReplayResult replay(const Config& config, const std::vector<TraceRecord>& records,
                     std::uint64_t full_check_every, const ReplayOptions& options) {
     if (full_check_every == 0) throw InputError("full_check_every: must be at least 1");
+    std::optional<CxlTraffic> link;
+    if (options.cxl_traffic) {
+        if ((config.mode != Mode::Line && config.mode != Mode::Dual) ||
+            config.agent_count != 2 || config.cpu_agents != 1 || config.line_bytes != 64 ||
+            config.dirty_transfer != DirtyTransfer::Memory ||
+            config.upgrade_grant != UpgradeGrant::Data ||
+            config.clean_eviction != CleanEviction::Notify) {
+            throw InputError("CXL traffic requires line or dual mode, one CPU and one accelerator, "
+                             "64-byte lines, dirty_transfer: memory, upgrade_grant: data, and "
+                             "clean_eviction: notify");
+        }
+        link.emplace();
+    }
     CoherenceModel model(config); // Validates the configuration and mode.
     // Typed callers get the same all-or-nothing guarantee as the trace parser.
     for (std::size_t i = 0; i < records.size(); ++i) {
@@ -44,17 +57,19 @@ ReplayResult replay(const Config& config, const std::vector<TraceRecord>& record
         const auto result = model.apply(records[i], false);
         board.observe(records[i], result, model.snapshot(), full_check);
         metrics.observe(result);
+        if (link) link->observe(result, config);
         if (series) series->observe(result);
         if (log) log->write(records[i], result, model.snapshot(), metrics.miss_cause());
         if (i + 1 == options.warmup_records) {
             const auto& c = metrics.counters();
             warmup = {options.warmup_records, c.read_ops, c.write_ops, c.handoff_ops};
             metrics.start_measurement();
+            if (link) link.emplace(); // Like every counter, link traffic skips the warm-up.
         }
     }
     if (series) series->finish();
     return {metrics.counters(), metrics.v4_counters(), records.size(), model.snapshot(),
-            metrics.model_only_counters(), warmup};
+            metrics.model_only_counters(), warmup, link};
 }
 
 } // namespace dgc
