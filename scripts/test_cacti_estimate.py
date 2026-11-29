@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import cacti_estimate as ce  # noqa: E402
 import compare_modes as cm  # noqa: E402
+import test_latency_estimate as tle  # noqa: E402
 
 DEFAULT = cm.read_flat_config(ROOT / "configs/default.yml")
 TEMPLATE = "\n".join(f"{key} 0" for key in (
@@ -39,10 +40,18 @@ open(sys.argv[2] + ".out", "w").write({header!r} + chr(10) +
 
 
 def result(mode, **fields):
+    # Counters from the latency test's hand-built result: 1316 modeled cycles at the base
+    # coefficients and 20 READ and WRITE records.
     configuration = {**DEFAULT, "mode": mode, "directory_line_entries": 64, "directory_line_ways": 4,
                      "directory_region_entries": 64, "directory_region_ways": 64, **fields}
-    return {"configuration": configuration,
-            "counters": {"directory_demand_lookups": 70, "directory_release_lookups": 30}}
+    # Searches: line mode 100 in the line table, region mode 100 in the region table,
+    # dual 100 and 120.
+    none = {"demand": 0, "release": 0, "internal": 0}
+    line = {"demand": 70, "release": 30, "internal": 0} if mode in ("line", "dual") else none
+    region = ({"demand": 70, "release": 10, "internal": 20} if mode == "region" else
+              {"demand": 70, "release": 10, "internal": 40} if mode == "dual" else none)
+    return dict(tle.result(), configuration=configuration,
+                model_only_counters={"directory_line_probes": line, "directory_region_probes": region})
 
 
 class CactiTest(unittest.TestCase):
@@ -103,24 +112,30 @@ class CactiTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             ce.substitute("-size (bytes) 1\n", "-block size (bytes)", 1)
 
-    def test_dynamic_energy_by_hand(self):
-        # Fake CACTI: read 0.002 nJ, write 0.004 nJ. 100 lookups, 1 update each:
-        # 100 * 0.002 + 100 * 0.004 = 0.6 nJ; with 0.5 updates per lookup 0.4 nJ.
+    def test_energy_by_hand(self):
+        # Fake CACTI: read 0.002 nJ, write 0.004 nJ, leakage 3 mW. 100 searches, 1 update each:
+        # 100 * 0.002 + 100 * 0.004 = 0.6 nJ; with 0.5 updates per search 0.4 nJ.
+        # Leakage over 1316 ns: 3 mW * 1316 ns = 3948 pJ = 3.948 nJ.
         row = {"Dynamic read energy (nJ)": "0.002", "Dynamic write energy (nJ)": "0.004",
                "Dynamic search energy (nJ)": "N/A", "Standby leakage per bank(mW)": "3",
                "Area (mm2)": "0.1"}
-        config = result("line")["configuration"]
-        table = self.table(config, "line")
-        counters = result("line")["counters"]
-        self.assertAlmostEqual(ce.estimate_table(table, row, counters, 1)["dynamic_nj"], 0.6)
-        self.assertAlmostEqual(ce.estimate_table(table, row, counters, 0.5)["dynamic_nj"], 0.4)
+        line = result("line")
+        table = self.table(line["configuration"], "line")
+        model_only = line["model_only_counters"]
+        estimate = ce.estimate_table(table, row, model_only, 1, 1316)
+        self.assertAlmostEqual(estimate["dynamic_nj"], 0.6)
+        self.assertAlmostEqual(estimate["leakage_nj"], 3.948)
+        self.assertAlmostEqual(ce.estimate_table(table, row, model_only, 0.5, 1316)["dynamic_nj"], 0.4)
 
-    def test_lookup_sources(self):
-        table = self.table(result("dual")["configuration"], "region")
-        # Dual mode: demand + release lookups, an upper bound.
-        self.assertEqual(ce.lookups(table, {"directory_demand_lookups": 1, "directory_release_lookups": 1}), 2)
-        region = self.table(result("region")["configuration"], "region")
-        self.assertEqual(ce.lookups(region, {"directory_demand_lookups": 5, "directory_release_lookups": 2}), 7)
+    def test_search_sources(self):
+        # Each table sums its own counter's three classes; the pool is one array read by both.
+        model_only = {"directory_line_probes": {"demand": 5, "release": 2, "internal": 1},
+                      "directory_region_probes": {"demand": 5, "release": 1, "internal": 3}}
+        dual = result("dual")["configuration"]
+        self.assertEqual(ce.searches(self.table(dual, "line"), model_only), 8)
+        self.assertEqual(ce.searches(self.table(dual, "region"), model_only), 9)
+        pool = dict(dual, dual_pool_entries=16, dual_pool_ways=4)
+        self.assertEqual(ce.searches(self.table(pool, "pool"), model_only), 17)
 
     def run_main(self, *modes):
         paths = []
@@ -137,19 +152,48 @@ class CactiTest(unittest.TestCase):
         self.assertEqual(code, 0)
         for expected in ("CACTI estimate, not synthesized area", "no tag-only directory array",
                          "native file for this node", "tracking_bits 1728", "## line (line)",
-                         # line table: 64 bytes -> area 0.064, read/write 0.002/0.004, 100 lookups:
-                         # 100 * 0.002 + 100 * 0.004 = 0.6
-                         "| line | 64 | 4 | 16 | 22 | 1 | 0.064 | 0.002 | 0.004 |  | 0.64 | 100 | 100 | 0.6 |",
+                         "Updates per search: 1.0 (assumed)", "assumed 1.0 GHz clock",
+                         "Agent-side tables", "reported apart from dynamic energy",
+                         # line table: 64 bytes -> area 0.064, read/write 0.002/0.004, leakage
+                         # 0.64 mW; 100 searches: 100 * 0.002 + 100 * 0.004 = 0.6 nJ; leakage
+                         # 0.64 mW * 1316 ns = 0.8422 nJ
+                         "| line | 64 | 4 | 16 | 22 | 1 | 0.064 | 0.002 | 0.004 |  | 0.64 | 100 | 100 | 0.6 "
+                         "| 0.8422 |",
+                         "Modeled trace time 1316 cycles, 1316 ns. 20 READ and WRITE records.",
+                         # per 1,000 records: 0.6 * 50 = 30, 0.8422 * 50 = 42.11, total 72.11
+                         "| dynamic | 0.6 | 30 |", "| leakage | 0.8422 | 42.11 |", "| total | 1.442 | 72.11 |",
                          # region table, one set: search energy shown
                          "| region | 64 | 64 | 1 | 24 | 1 | 0.064 | 0.002 | 0.004 | 0.5 |", "tracking_bits 1856"):
             self.assertIn(expected, text)
+        self.assertNotIn("lookup", text)
 
-    def test_dual_report_labels_the_lookup_assumption(self):
+    def test_dual_tables_use_their_own_searches(self):
         code, text = self.run_main("dual")
         self.assertEqual(code, 0)
-        self.assertIn("upper bound", text)
-        # Both dual tables get 100 lookups (70 demand + 30 release).
-        self.assertEqual(text.count("| 100 | 100 |"), 2)
+        # Line table 100 searches, region table 120, each with one update per search.
+        self.assertIn("| 100 | 100 | 0.6 |", text)
+        self.assertIn("| 120 | 120 | 0.72 |", text)
+
+    def test_clock_and_updates_settings(self):
+        (self.directory / "line").mkdir()
+        path = self.directory / "line/result.json"
+        path.write_text(json.dumps(result("line")))
+        out = self.directory / "out.md"
+        code = ce.main(["--cacti-dir", str(self.fake), "--out", str(out), "--clock-ghz", "2",
+                        "--updates-per-search", "0", str(path)])
+        self.assertEqual(code, 0)
+        text = out.read_text()
+        # 1316 cycles at 2 GHz is 658 ns, so half the leakage; no updates, so reads only.
+        self.assertIn("| 100 | 0 | 0.2 | 0.4211 |", text)
+        self.assertIn("Modeled trace time 1316 cycles, 658 ns.", text)
+
+    def test_result_without_search_counters_refused(self):
+        rtl = result("line")
+        del rtl["model_only_counters"]
+        (self.directory / "rtl").mkdir()
+        path = self.directory / "rtl/result.json"
+        path.write_text(json.dumps(rtl))
+        self.assertEqual(ce.main(["--cacti-dir", str(self.fake), str(path)]), 1)
 
     def test_software_has_no_tables(self):
         code, text = self.run_main("software", "line")

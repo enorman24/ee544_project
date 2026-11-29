@@ -75,11 +75,25 @@ SILENT_CASES = 21 + 12 + 5 + 51 + 1
 # seeds 1-3 (39), four model-checked directed pairs at seeds 1-3 (12), random on
 # eleven 2-agent and three 4-agent configs at seeds 1-3 (42), and pkg_check.
 MERGE_CASES = 39 + 12 + 42 + 1
-# The owner bypass cases, all named bypass/, last: 23 hand-counted pairs at
-# seeds 1-3 (69), two presets on six twins at seed 1 (12), four more preset
-# runs at seed 1, four model-checked directed pairs at seeds 1-3 (12), and
-# pkg_check on two twins.
+# The owner bypass cases, all named bypass/: 23 hand-counted pairs at seeds 1-3
+# (69), two presets on six twins at seed 1 (12), four more preset runs at seed
+# 1, four model-checked directed pairs at seeds 1-3 (12), and pkg_check on two
+# twins.
 BYPASS_CASES = 69 + 12 + 4 + 12 + 2
+# The region buffer cases, all named buffer/: twelve hand-counted pairs at
+# seeds 1-3 (36), one model-checked directed pair at seed 1, two presets on four
+# twins at seeds 1-3 (24), four more preset runs at seed 1, and pkg_check on four
+# twins.
+BUFFER_CASES = 36 + 1 + 24 + 4 + 4
+# The probe filter cases, all named filter/, last: seven hand-counted resync
+# pairs and seven split-filter pairs at seeds 1-3 (42), two model-checked pool
+# pairs at seeds 1-3 (6), at seed 1 two presets on six resync twins and six
+# split twins (24) and seven more preset runs (7), and pkg_check on four twins.
+FILTER_CASES = 42 + 6 + 24 + 7 + 4
+# The non-inclusive line directory cases, all named hidden/, last: eight
+# hand-counted line-mode pairs and eleven dual-mode pairs at seeds 1-3 (57),
+# eight line and twelve dual preset runs at seed 1, and pkg_check on three twins.
+HIDDEN_CASES = 57 + 20 + 3
 # The environment for running the real script: without these it exits before
 # clearing an output directory or taking a lock.
 NO_VCS_ENV = {name: value for name, value in os.environ.items()
@@ -844,17 +858,24 @@ class CasesTest(unittest.TestCase):
         self.assertEqual(len(merge), MERGE_CASES)
         bypass = [name for name in names if name.startswith("bypass/")]
         self.assertEqual(len(bypass), BYPASS_CASES)
-        tail = pool + silent + merge + bypass
+        buffer = [name for name in names if name.startswith("buffer/")]
+        self.assertEqual(len(buffer), BUFFER_CASES)
+        filters = [name for name in names if name.startswith("filter/")]
+        self.assertEqual(len(filters), FILTER_CASES)
+        hidden = [name for name in names if name.startswith("hidden/")]
+        self.assertEqual(len(hidden), HIDDEN_CASES)
+        tail = pool + silent + merge + bypass + buffer + filters + hidden
         self.assertEqual(names[-len(tail):], tail)
         newer_presets = [name for name in names if any(f"/{p}/" in name for p in NEWER_PRESETS) and
                          name not in sectored and name not in pool]
         self.assertEqual(len(newer_presets), NEWER_PRESET_CASES)
         self.assertEqual(len(names), BASE_COUNT + len(NEWER_CASES) + NEWER_PRESET_CASES + SECTORED_CASES +
-                         POOL_CASES + SILENT_CASES + MERGE_CASES + BYPASS_CASES)
+                         POOL_CASES + SILENT_CASES + MERGE_CASES + BYPASS_CASES + BUFFER_CASES + FILTER_CASES +
+                         HIDDEN_CASES)
         self.assertLessEqual(set(NEWER_CASES), set(names))
         base = [name for name in names if name not in NEWER_CASES and name not in newer_presets and
                 name not in sectored and name not in pool and name not in silent and name not in merge and
-                name not in bypass]
+                name not in bypass and name not in buffer and name not in filters and name not in hidden]
         self.assertEqual(hashlib.sha256("\n".join(base).encode()).hexdigest(), BASE_DIGEST)
 
     def test_named_cases_exist(self):
@@ -868,7 +889,7 @@ class CasesTest(unittest.TestCase):
         self.assertEqual({rt.config_mode(case) for case in self.smoke}, {None, "line", "region", "dual"})
 
     def test_core_size(self):
-        self.assertTrue(60 <= len(self.core) <= 170, len(self.core))
+        self.assertTrue(60 <= len(self.core) <= 220, len(self.core))
 
     def test_core_covers_every_family(self):
         configs = [flat_config(case.config) for case in self.core if case.config]

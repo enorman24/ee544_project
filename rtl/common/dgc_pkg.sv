@@ -150,13 +150,19 @@ package dgc_pkg;
 
   // Dual mode's owner bypass (protocol "Owner bypass"): each cache keeps a
   // table of BYPASS_ENTRIES region tags in BYPASS_WAYS ways and reads memory
-  // itself on a data miss in a tagged region. owner_bypass_entries is inactive
-  // outside dual mode; with the bypass off each table is one placeholder slot
-  // that never becomes valid.
+  // itself on a data miss in a tagged region. With neither feature on, each
+  // table is one placeholder slot that never becomes valid.
   parameter bit OWNER_BYPASS = DUAL_MODE && dgc_cfg_pkg::CFG_OWNER_BYPASS_ENTRIES != 64'd0;
+  // Coarse region mode's region buffer (protocol "Region buffer"): the same
+  // per-cache table, each tag with a permission bit, and no directory change,
+  // so OWNER_BYPASS stays dual only. BYPASS_TABLE: each cache has the table
+  // and its memory port.
+  parameter bit REGION_BUFFER = REGION_MODE && !SECTORED &&
+      dgc_cfg_pkg::CFG_OWNER_BYPASS_ENTRIES != 64'd0;
+  parameter bit BYPASS_TABLE = OWNER_BYPASS || REGION_BUFFER;
   parameter longint unsigned BYPASS_ENTRIES =
-      OWNER_BYPASS ? dgc_cfg_pkg::CFG_OWNER_BYPASS_ENTRIES : 64'd1;
-  parameter int BYPASS_WAYS = OWNER_BYPASS ? int'(dgc_cfg_pkg::CFG_OWNER_BYPASS_WAYS) : 1;
+      BYPASS_TABLE ? dgc_cfg_pkg::CFG_OWNER_BYPASS_ENTRIES : 64'd1;
+  parameter int BYPASS_WAYS = BYPASS_TABLE ? int'(dgc_cfg_pkg::CFG_OWNER_BYPASS_WAYS) : 1;
   // A dual region entry's bypass state, with dgc::BypassState's values. None:
   // every dual rule holds. Granted: the owner may hold the tag and lines whose
   // presence bits are clear. Revoked: no tag, but such lines may remain.
@@ -165,6 +171,56 @@ package dgc_pkg;
     BYPASS_GRANTED = 2'd1,
     BYPASS_REVOKED = 2'd2
   } bypass_e;
+
+  // The owner bypass's probe filters (protocol "Owner bypass probe filters"),
+  // active only with the bypass on, as the model's bypass_resync and
+  // split_filter. The resync: the owner's ProbeDone to a revoke probe carries
+  // the region lines it holds, its region entry's presence becomes exact and
+  // the entry none, so no entry is ever revoked and the pool stores
+  // BYPASS_STATE_W bits of bypass state.
+  parameter bit BYPASS_RESYNC = OWNER_BYPASS && dgc_cfg_pkg::CFG_BYPASS_RESYNC_HELD_MASK;
+  parameter int BYPASS_STATE_W = BYPASS_RESYNC ? 1 : 2;
+  // The recently-split filter: SPLIT_FILTER_BITS bits over region numbers, set
+  // when a split revokes the region's grant and all cleared every
+  // SPLIT_FILTER_PERIOD demand Commits; a hit refuses a new entry's grant.
+  // When off it is one placeholder bit that never sets.
+  parameter bit SPLIT_FILTER = OWNER_BYPASS && dgc_cfg_pkg::CFG_SPLIT_FILTER_BITS != 64'd0;
+  parameter int SPLIT_FILTER_BITS = SPLIT_FILTER ? int'(dgc_cfg_pkg::CFG_SPLIT_FILTER_BITS) : 1;
+  parameter int unsigned SPLIT_FILTER_PERIOD = 32'(dgc_cfg_pkg::CFG_SPLIT_FILTER_PERIOD);
+  parameter int FILTER_HASHES = int'(dgc_cfg_pkg::CFG_FILTER_HASHES);
+
+  // The non-inclusive line directory (protocol "Non-inclusive line
+  // directory"), the model's non_inclusive: an S line entry whose copies fit in
+  // its counter is dropped without probes, its copies counted as hidden; a
+  // demand that finds no entry but a nonzero counter probes every other agent.
+  // HIDDEN_BUCKETS counters of HIDDEN_BITS bits; when off, one placeholder
+  // counter that stays 0.
+  parameter bit NON_INCLUSIVE = !REGION_MODE && dgc_cfg_pkg::CFG_HIDDEN_FILTER_BUCKETS != 64'd0;
+  parameter int HIDDEN_BUCKETS = NON_INCLUSIVE ? int'(dgc_cfg_pkg::CFG_HIDDEN_FILTER_BUCKETS) : 1;
+  parameter int HIDDEN_BITS = NON_INCLUSIVE ? int'(dgc_cfg_pkg::CFG_HIDDEN_FILTER_COUNTER_BITS) : 1;
+  parameter int HIDDEN_MAX = (1 << HIDDEN_BITS) - 1;
+  typedef logic [HIDDEN_BITS-1:0] hidden_count_t;
+
+  // A line's counter, the model's hidden_bucket: the line number mod
+  // HIDDEN_BUCKETS, a power of two, so its low bits.
+  function automatic int unsigned bucket_of(logic [31:0] line);
+    return (line >> OFFSET_W) & (HIDDEN_BUCKETS - 1);
+  endfunction
+
+  // Bucket of H3 hash `hash` (0 or 1) of the number x in a filter of `bits`
+  // bits, a power of two (the model's filter_bucket, protocol "Filter hash"):
+  // the XOR of row j over the set bits j of x, cut to its low log2(bits) bits.
+  // The rows are constants, so each index bit is a fixed XOR of bits of x.
+  function automatic int unsigned filter_bucket(logic [31:0] x, int hash, int unsigned bits);
+    logic [31:0] value;
+    value = '0;
+    for (int j = 0; j < 32; j++) begin
+      if (x[j]) begin
+        value ^= dgc_cfg_pkg::CFG_H3_ROWS[hash][j];
+      end
+    end
+    return value & (bits - 1);
+  endfunction
 
   // Lines in an agent's cache: agents below cpu_agents are CPUs, the rest
   // accelerators (dgc::cache_lines in the model). 64-bit, like the config;
@@ -268,7 +324,10 @@ package dgc_pkg;
   // Commit and CommitAck each have one message type, so their structs carry
   // no opcode.
 
-  // cache -> dir: GetS, GetM, PutS, PutM, Upgrade. data only for PutM.
+  // cache -> dir: GetS, GetM, PutS, PutM, Upgrade. data only for PutM. held,
+  // only with NON_INCLUSIVE on a GetM: the requester holds the target in S (a
+  // write to an S copy under upgrade_grant: data; an Upgrade says so by its
+  // opcode).
   typedef struct packed {
     req_op_e op;
     agent_t requester;
@@ -276,6 +335,7 @@ package dgc_pkg;
     addr_t line;
     line_data_t data;
     logic last_line;  // releases: no other valid line of this unit remains
+    logic held;
   } req_t;
 
   // dir -> cache: GrantS, GrantM, ReleaseAck. scope is configured LINE/REGION;
@@ -305,6 +365,8 @@ package dgc_pkg;
   // drops the owner's tag; sweep_mask, only on a sweep (a dual REGION ProbeI
   // to the owner of a granted or revoked victim), has bit i set where a line
   // entry tracks line i of the region, so the owner keeps that line.
+  // search, only on a non-inclusive search's probes: its ProbeDone carries
+  // held.
   typedef struct packed {
     probe_op_e op;
     agent_t requester;
@@ -313,12 +375,18 @@ package dgc_pkg;
     addr_t addr;
     logic forward;
     logic revoke;
+    logic search;
     region_presence_t sweep_mask;
   } probe_t;
 
   // cache -> dir: ProbeData, ProbeDone. addr is the dirty line for ProbeData
   // and the probe base for ProbeDone; data only for ProbeData. forwarded, on
   // ProbeDone only: this probe's target line went to the requester in FwdData.
+  // held_mask, only on the ProbeDone that answers a revoke probe under the
+  // resync: bit i set when the responder held line i of the probe's region, S
+  // or M, when it accepted the probe. held, only on the ProbeDone that answers
+  // a probe with search: the responder had the target when it accepted the
+  // probe.
   typedef struct packed {
     presp_op_e op;
     agent_t requester;
@@ -328,6 +396,8 @@ package dgc_pkg;
     addr_t addr;
     line_data_t data;
     logic forwarded;
+    logic held;
+    region_presence_t held_mask;
   } presp_t;
 
   // cache -> cache: FwdData, one message type, so no opcode. The holder

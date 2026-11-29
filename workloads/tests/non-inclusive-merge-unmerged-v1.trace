@@ -1,0 +1,15 @@
+# Non-inclusive line directory (0013), dual mode: with lazy merge on, a
+# one-sharer line-entry victim whose region entry another agent owns fails the
+# merge check and is hidden; it counts as unmerged and its check searches the
+# region table. Config: dual-small-l.yml with dual_merge: lazy,
+# hidden_filter_buckets: 4 and hidden_filter_counter_bits: 2.
+# Region G is 0x000-0x0c0 (G0-G3), counters 0-3.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x000 8 0x1111111111111111 -
+1 1 READ 0x040 8 0x0 -
+2 1 READ 0x080 8 0x0 -
+3 1 READ 0x040 8 0x0 -
+4 0 WRITE 0x040 8 0x2222222222222222 -
+5 1 READ 0x040 8 0x2222222222222222 -

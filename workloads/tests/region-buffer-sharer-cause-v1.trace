@@ -1,0 +1,13 @@
+# Region buffer with read_grant: exclusive. A bypassed S fill gets its
+# permission-miss cause from the directory state at the bypass: the later write
+# is region_sharer, because the other agent in the mask does not hold the line.
+# Config: region-exclusive.yml plus owner_bypass_entries: 4 and
+# owner_bypass_ways: 4. Accelerator is agent 1.
+# Region 0x1000 uses lines 0x1000, 0x1040 and 0x1080.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 1 READ 0x1000 8 0x0 -
+1 0 READ 0x1040 8 0x0 -
+2 0 READ 0x1080 8 0x0 -
+3 0 WRITE 0x1080 8 0x3333333333333333 -

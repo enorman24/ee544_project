@@ -10,7 +10,11 @@
 // agent field width from a hand table; another line size stops the test.
 // 3. Each table's ways and the tree_plru widths against the parsed fields, and
 //    plru_victim and plru_touch against trees worked out by hand from the
-//    protocol's heap numbering.
+//    protocol's heap numbering. The probe filters' flags and constants against
+//    the parsed fields, their H3 rows against splitmix64 computed here, and
+//    filter_bucket against decision 0012's bucket table. The non-inclusive
+//    filter's flag and constants against the parsed fields, and bucket_of on
+//    the first 2H lines.
 // Run it with configs/default.yml, configs/workloads/workloads-small.yml,
 // tb/sim/pkg_check/wide.yml, tb/sim/pkg_check/agents16.yml and
 // tb/sim/pkg_check/sets.yml.
@@ -89,12 +93,61 @@ module pkg_check_tb;
     expect_eq("MSGS vs model opcodes", MSGS, c_dpi_pkg_check_opcode_count());
   endfunction
 
+  // The H3 rows: output 32h + j + 1 of splitmix64 from seed 0, low 32 bits
+  // (decision 0012, H3 constants), re-derived here with the definition's
+  // wrapping 64-bit arithmetic.
+  function automatic void check_h3_rows();
+    longint unsigned state, z;
+    state = 0;
+    for (int h = 0; h < 2; h++) begin
+      for (int j = 0; j < 32; j++) begin
+        state += 64'h9e3779b97f4a7c15;
+        z = state;
+        z = (z ^ (z >> 30)) * 64'hbf58476d1ce4e5b9;
+        z = (z ^ (z >> 27)) * 64'h94d049bb133111eb;
+        z = z ^ (z >> 31);
+        expect_eq($sformatf("CFG_H3_ROWS[%0d][%0d]", h, j), dgc_cfg_pkg::CFG_H3_ROWS[h][j],
+                  z[31:0]);
+      end
+    end
+  endfunction
+
+  // filter_bucket against decision 0012's bucket table, typed from it: row x
+  // for x = 0 to 15, m = 8 under hashes 0 and 1, then m = 16 under both.
+  function automatic void check_filter_buckets();
+    int unsigned buckets[16][4] = '{
+        '{0, 0, 0, 0},
+        '{7, 0, 15, 0},
+        '{4, 1, 4, 9},
+        '{3, 1, 11, 9},
+        '{7, 7, 15, 7},
+        '{0, 7, 0, 7},
+        '{3, 6, 11, 14},
+        '{4, 6, 4, 14},
+        '{4, 3, 12, 3},
+        '{3, 3, 3, 3},
+        '{0, 2, 8, 10},
+        '{7, 2, 7, 10},
+        '{3, 4, 3, 4},
+        '{4, 4, 12, 4},
+        '{7, 5, 7, 13},
+        '{0, 5, 8, 13}
+    };
+    for (int x = 0; x < 16; x++) begin
+      for (int k = 0; k < 4; k++) begin
+        expect_eq($sformatf("filter_bucket(%0d, %0d, %0d)", x, k % 2, k < 2 ? 8 : 16),
+                  filter_bucket(x, k % 2, k < 2 ? 8 : 16), buckets[x][k]);
+      end
+    end
+  endfunction
+
   int agent_w;
   longint unsigned cpu_agents, cpu_lines, accel_lines;
   longint unsigned cache_ways, directory_ways, region_table_ways, widest, levels;
   longint unsigned directory_entries, region_table_entries;
-  longint unsigned bypass_entries, bypass_ways, sweep_mask_w;
-  bit pool, bypass;
+  longint unsigned bypass_entries, bypass_ways, sweep_mask_w, split_filter_bits;
+  longint unsigned hidden_buckets, hidden_bits;
+  bit pool, bypass, region_buffer, bypass_table, resync, split_filter, non_inclusive;
 
   initial begin
     if (!$value$plusargs("config=%s", config_path)) $fatal(1, "missing +config=");
@@ -130,6 +183,12 @@ module pkg_check_tb;
     expect_field("dual_merge", dgc_cfg_pkg::CFG_DUAL_MERGE_LAZY);
     expect_field("dual_pool_entries", dgc_cfg_pkg::CFG_DUAL_POOL_ENTRIES);
     expect_field("dual_pool_ways", dgc_cfg_pkg::CFG_DUAL_POOL_WAYS);
+    expect_field("bypass_resync", dgc_cfg_pkg::CFG_BYPASS_RESYNC_HELD_MASK);
+    expect_field("split_filter_bits", dgc_cfg_pkg::CFG_SPLIT_FILTER_BITS);
+    expect_field("split_filter_period", dgc_cfg_pkg::CFG_SPLIT_FILTER_PERIOD);
+    expect_field("filter_hashes", dgc_cfg_pkg::CFG_FILTER_HASHES);
+    expect_field("hidden_filter_buckets", dgc_cfg_pkg::CFG_HIDDEN_FILTER_BUCKETS);
+    expect_field("hidden_filter_counter_bits", dgc_cfg_pkg::CFG_HIDDEN_FILTER_COUNTER_BITS);
     expect_field("seed", dgc_cfg_pkg::CFG_SEED);
     expect_eq("READ_GRANT_EXCLUSIVE", READ_GRANT_EXCLUSIVE, dgc_cfg_pkg::CFG_READ_GRANT_EXCLUSIVE);
     expect_eq("DIRTY_TRANSFER_FORWARD", DIRTY_TRANSFER_FORWARD,
@@ -182,16 +241,51 @@ module pkg_check_tb;
     expect_eq("CACHE_WAYS", CACHE_WAYS, cache_ways);
     expect_eq("DIRECTORY_WAYS", DIRECTORY_WAYS, directory_ways);
     expect_eq("REGION_TABLE_WAYS", REGION_TABLE_WAYS, region_table_ways);
-    // The owner bypass runs only in dual mode with a table; off, each cache's
+    // The owner bypass runs only in dual mode with a table, and the region
+    // buffer only in coarse region mode with one; with neither, each cache's
     // table is one 1-way placeholder slot.
     bypass = parsed_field("mode") == 64'(dgc_cfg_pkg::CFG_MODE_DUAL) &&
              parsed_field("owner_bypass_entries") != 0;
-    bypass_entries = bypass ? parsed_field("owner_bypass_entries") : 1;
-    bypass_ways = bypass ? parsed_field("owner_bypass_ways") : 1;
+    region_buffer = parsed_field("mode") == 64'(dgc_cfg_pkg::CFG_MODE_REGION) &&
+                    parsed_field("region_entry") == 0 && parsed_field("owner_bypass_entries") != 0;
+    bypass_table = bypass || region_buffer;
+    bypass_entries = bypass_table ? parsed_field("owner_bypass_entries") : 1;
+    bypass_ways = bypass_table ? parsed_field("owner_bypass_ways") : 1;
     expect_eq("OWNER_BYPASS", OWNER_BYPASS, bypass);
+    expect_eq("REGION_BUFFER", REGION_BUFFER, region_buffer);
+    expect_eq("BYPASS_TABLE", BYPASS_TABLE, bypass_table);
     expect_eq("BYPASS_ENTRIES", BYPASS_ENTRIES, bypass_entries);
     expect_eq("BYPASS_WAYS", BYPASS_WAYS, bypass_ways);
     expect_eq("REGION_BYTES", REGION_BYTES, 64 * parsed_field("region_lines"));
+    // The probe filters run only with the owner bypass: the resync, whose
+    // bypass state is 1 bit, and the recently-split filter, one placeholder
+    // bit when off. The rows and the hash are in every package.
+    resync = bypass && parsed_field("bypass_resync") == 1;
+    split_filter = bypass && parsed_field("split_filter_bits") != 0;
+    expect_eq("BYPASS_RESYNC", BYPASS_RESYNC, resync);
+    expect_eq("BYPASS_STATE_W", BYPASS_STATE_W, resync ? 1 : 2);
+    expect_eq("SPLIT_FILTER", SPLIT_FILTER, split_filter);
+    split_filter_bits = split_filter ? parsed_field("split_filter_bits") : 1;
+    expect_eq("SPLIT_FILTER_BITS", SPLIT_FILTER_BITS, split_filter_bits);
+    expect_eq("SPLIT_FILTER_PERIOD", SPLIT_FILTER_PERIOD, parsed_field("split_filter_period"));
+    expect_eq("FILTER_HASHES", FILTER_HASHES, parsed_field("filter_hashes"));
+    check_h3_rows();
+    check_filter_buckets();
+    // The non-inclusive filter runs in line and dual mode; when off, one
+    // placeholder 1-bit counter. A line's counter is its line number mod H, so
+    // line i x LINE_BYTES is counter i mod H.
+    non_inclusive = parsed_field("mode") != 64'(dgc_cfg_pkg::CFG_MODE_REGION) &&
+                    parsed_field("hidden_filter_buckets") != 0;
+    hidden_buckets = non_inclusive ? parsed_field("hidden_filter_buckets") : 1;
+    hidden_bits = non_inclusive ? parsed_field("hidden_filter_counter_bits") : 1;
+    expect_eq("NON_INCLUSIVE", NON_INCLUSIVE, non_inclusive);
+    expect_eq("HIDDEN_BUCKETS", HIDDEN_BUCKETS, hidden_buckets);
+    expect_eq("HIDDEN_BITS", HIDDEN_BITS, hidden_bits);
+    expect_eq("$bits(hidden_count_t)", $bits(hidden_count_t), hidden_bits);
+    expect_eq("HIDDEN_MAX", HIDDEN_MAX, (64'd1 << hidden_bits) - 1);
+    for (int i = 0; i < 2 * hidden_buckets; i++) begin
+      expect_eq($sformatf("bucket_of(0x%h)", i * 64), bucket_of(32'(i * 64)), i % hidden_buckets);
+    end
     widest = cache_ways;
     if (directory_ways > widest) widest = directory_ways;
     if (region_table_ways > widest) widest = region_table_ways;
@@ -282,17 +376,19 @@ module pkg_check_tb;
 
     // 4. Struct widths, by hand: op 3, agent agent_w (1 at 2 agents), id 32,
     //    address 32, scope 1, last_line 1, line data 512, seq 32, size 32,
-    //    word 64, 1 each for a grant's has_data and bypass_grant bits, a
-    //    probe's forward and revoke bits, ProbeDone's forwarded bit and
-    //    FwdData's dirty flag, and a probe's sweep mask of R bits in dual mode
-    //    (1 bit otherwise). The comments give the 2-agent totals outside dual.
-    expect_eq("$bits(req_t)", $bits(req_t), 3 + agent_w + 32 + 32 + 512 + 1);  // 581
+    //    word 64, 1 each for a request's held bit, a grant's has_data and
+    //    bypass_grant bits, a probe's forward, revoke and search bits,
+    //    ProbeDone's forwarded and held bits and FwdData's dirty flag, and a
+    //    probe's sweep mask and ProbeDone's held mask of R bits each in dual
+    //    mode (1 bit otherwise). The comments give the 2-agent totals outside
+    //    dual.
+    expect_eq("$bits(req_t)", $bits(req_t), 3 + agent_w + 32 + 32 + 512 + 1 + 1);  // 582
     expect_eq("$bits(grant_t)", $bits(grant_t), 3 + agent_w + 32 + 1 + 32 + 512 + 1 + 1);  // 583
     sweep_mask_w = DUAL_MODE ? parsed_field("region_lines") : 1;
     expect_eq("$bits(probe_t)", $bits(probe_t),
-              3 + agent_w + 32 + 1 + 32 + 1 + 1 + sweep_mask_w);  // 72
+              3 + agent_w + 32 + 1 + 32 + 1 + 1 + 1 + sweep_mask_w);  // 73
     expect_eq("$bits(presp_t)", $bits(presp_t),
-              3 + agent_w + 32 + agent_w + 1 + 32 + 512 + 1);  // 583
+              3 + agent_w + 32 + agent_w + 1 + 32 + 512 + 1 + 1 + sweep_mask_w);  // 585
     expect_eq("$bits(fwd_t)", $bits(fwd_t), agent_w + 32 + agent_w + 32 + 512 + 1);  // 579
     expect_eq("$bits(commit_t)", $bits(commit_t), agent_w + 32 + 32);  // 65
     expect_eq("$bits(commit_ack_t)", $bits(commit_ack_t), agent_w + 32 + 32);  // 65

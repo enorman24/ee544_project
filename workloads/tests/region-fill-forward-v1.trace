@@ -1,0 +1,10 @@
+# Region fill with dirty_transfer: forward. A clean FwdData takes the GrantS's
+# place and the fill follows it, reading lines the owner just wrote back or
+# downgraded. Config: region-forward.yml with region_fill: region.
+# Region 0x1000 uses lines 0x1000, 0x1040, 0x1080 and 0x10c0.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 1 READ 0x1000 8 0x1111111111111111 -
+2 1 READ 0x1040 8 0x0 -

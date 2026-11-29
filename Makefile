@@ -15,7 +15,7 @@ include workloads/workloads.mk
 include mk/verible.mk
 include mk/cacti.mk
 
-.PHONY: help setup venv check dirs clean compare plots estimate-test latency-estimate cacti-estimate quick
+.PHONY: help setup venv check dirs clean compare plots estimate-test latency-estimate cacti-estimate quick viz viz-serve
 
 # One-time setup of a fresh checkout: the Python environment, CACTI, and the
 # real input data for the spmv and bfs presets.
@@ -61,12 +61,29 @@ latency-estimate: | $(VENV)/.installed
 
 cacti-estimate: $(CACTI) | $(VENV)/.installed
 	test -n "$(RESULTS)" || { echo 'set RESULTS="path/result.json ..."'; exit 1; }
-	$(PYTHON) scripts/cacti_estimate.py --cacti-dir $(CACTI_DIR) --tech-nm $(CACTI_TECH_NM) $(RESULTS)
+	$(PYTHON) scripts/cacti_estimate.py --cacti-dir $(CACTI_DIR) --tech-nm $(CACTI_TECH_NM) \
+	  --coefficients $(LATENCY_COEFFICIENTS) $(RESULTS)
 
 estimate-test: | $(VENV)/.installed
 	$(PYTHON) scripts/test_latency_estimate.py
 	$(PYTHON) scripts/test_cacti_estimate.py
 	$(PYTHON) scripts/test_rtl_latency.py
+	$(PYTHON) scripts/test_rtl_run.py
+
+# Run viewer (scripts/viz/): VIZ_RESULT is a model run directory; the page and its
+# data go to VIZ_OUT, which viz-serve serves on 127.0.0.1 only.
+VIZ_RESULT ?=
+VIZ_OUT ?= runs/viz
+VIZ_PORT ?= 8765
+
+viz: | $(VENV)/.installed
+	test -n "$(VIZ_RESULT)" || { echo 'set VIZ_RESULT=runs/model/<run>'; exit 1; }
+	$(PYTHON) scripts/viz/build_viz.py $(VIZ_RESULT) --out $(VIZ_OUT)
+
+viz-serve: | $(VENV)/.installed
+	test -f $(VIZ_OUT)/data.json || { echo 'run make viz VIZ_RESULT=<run dir> first'; exit 1; }
+	@echo 'Serving $(VIZ_OUT) at http://127.0.0.1:$(VIZ_PORT)/; Ctrl-C stops it.'
+	$(PYTHON) -m http.server $(VIZ_PORT) --bind 127.0.0.1 --directory $(VIZ_OUT)
 
 help:
 	@printf '%s\n' 'Available commands:'
@@ -83,18 +100,21 @@ help:
 	  'make model-cfg-sv-test' 'Test config-to-SystemVerilog conversion' \
 	  'make model-dpi-test'    'Test DPI adapter (no VCS)' \
 	  'make model-runner-test' 'Test runner and saved run details' \
-	  'make model-run'         'Replay MODEL_TRACE with MODEL_CONFIG' \
+	  'make model-run'         'Replay MODEL_TRACE with MODEL_CONFIG (MODEL_WARMUP_RECORDS=, MODEL_TIMESERIES_EVERY=, MODEL_EVENT_LOG=1)' \
 	  'make workload-fetch'    'Download input data for the spmv and bfs presets' \
 	  'make workload-gen'      'Generate WORKLOAD_PRESET with WORKLOAD_CONFIG/SEED' \
 	  'make workload-run'      'Generate and replay a workload (WORKLOAD_FULL_CHECK_EVERY=N)' \
 	  'make workload-test'     'Test generators and real traces (WORKLOAD_SLOW=1 adds small presets)' \
 	  'make real-trace'        'Trace REAL_PROGRAM under Valgrind into REAL_TRACE_DIR (REAL_ARGS=, REAL_SCALESIM=1)' \
 	  'make llama-trace'       'Trace llama2.c LLM decode into LLAMA_TRACE_DIR (LLAMA_DIR=, LLAMA_CONFIG=, LLAMA_STEPS=)' \
+	  'make final-traces'      'Trace the 12 final-workloads programs into FINAL_TRACE_ROOT (default runs/real; use make -j4)' \
 	  'make compare'           'Compare modes on the model (COMPARE_EXPERIMENT=, COMPARE_JOBS=, COMPARE_REAL_ROOT=)' \
 	  'make plots'             'Plot a comparison (PLOT_RESULTS=results/<experiment>)' \
 	  'make latency-estimate'  'Modeled latency from RESULTS="result.json ..." (LATENCY_COEFFICIENTS=)' \
 	  'make cacti-estimate'    'CACTI area and energy from RESULTS="result.json ..." (CACTI_TECH_NM=)' \
-	  'make estimate-test'     'Test the latency and CACTI estimate scripts and rtl_latency.py' \
+	  'make estimate-test'     'Test the latency and CACTI estimate scripts, rtl_latency.py and rtl_run.py' \
+	  'make viz'               'Build the run viewer for VIZ_RESULT=<run dir> into VIZ_OUT (runs/viz)' \
+	  'make viz-serve'         'Serve VIZ_OUT on 127.0.0.1:VIZ_PORT (8765) for an ssh port forward' \
 	  'make dirs'              'Create build/ and runs/' \
 	  'make env'               'Show tool paths and license server' \
 	  'make sim-build'         'Compile TEST with VCS' \
@@ -102,6 +122,7 @@ help:
 	  'make line-rtl-test'     'Run all line-mode RTL test traces' \
 	  'make rtl-test'          'Run the RTL regression (RTL_TEST_TIER=, _JOBS=, _CASE_JOBS=, _FILTER=)' \
 	  'make rtl-latency'       'RTL latency per mode on tiny presets (RTL_LATENCY_OUT=, _EXPERIMENT=, _SEEDS=)' \
+	  'make rtl-run'           'Save one SIM_TRACE/SIM_CONFIG RTL run with run details (RTL_RUN_ROOT=, _NAME=, _REPLACE=1, _TRACE_MANIFEST=)' \
 	  'make quick'             'Checks for the changed files; not the full regression' \
 	  'make view'              'Open TEST waveform in Verdi' \
 	  'make sv-lint'           'Lint SystemVerilog with Verible' \

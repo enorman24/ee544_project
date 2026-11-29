@@ -1,0 +1,18 @@
+# Non-inclusive line directory (0013), dual mode with the shared pool under
+# tree_plru: a hidden-line allocation by the owner of the target's region entry,
+# which shares the line's set. The demand touches its region entry before the
+# victim choice, so the victim is the other way.
+# Config: dual-default.yml with dual_pool_entries: 2 and dual_pool_ways: 2 (one
+# set), replacement: tree_plru, hidden_filter_buckets: 4 and
+# hidden_filter_counter_bits: 2.
+# Region G is 0x000-0x0c0 (G0-G3, counters 0-3). Agent 0 is the CPU C, agent 1
+# the accelerator A.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x000 8 0x0 -
+1 0 READ 0x040 8 0x0 -
+2 1 READ 0x040 8 0x0 -
+3 1 READ 0x080 8 0x0 -
+4 0 WRITE 0x040 8 0x6666666666666666 -
+5 1 READ 0x040 8 0x6666666666666666 -

@@ -100,6 +100,34 @@
 // or revoked victim gets one REGION ProbeI to its owner, the sweep, whose mask
 // names the lines a line entry tracks.
 //
+// The resync (bypass_resync: held_mask, protocol "Resync at revocation"): the
+// owner's ProbeDone to a split's revoke probe carries its held mask, the lines
+// of the region it holds. At that ProbeDone the owner leaves the split's
+// proposed line entry if its mask lacks the target; at Commit the region
+// entry's presence becomes the mask less the target and its state none, and it
+// is freed if no bit is left. No entry is ever revoked.
+//
+// The recently-split filter (split_filter_bits > 0, protocol "Recently-split
+// filter"): a bit array over region numbers, outside both tables. A "Neither"
+// allocation whose line-table check passes is still refused the grant (starts
+// none) when every one of its region's H3 buckets is set. Each Commit counts
+// toward split_filter_period; the period's last one clears the array, then a
+// split that revokes a granted entry sets its region's buckets.
+//
+// The non-inclusive line directory (hidden_filter_buckets > 0, line and dual
+// mode, protocol "Non-inclusive line directory"): H counters outside the
+// tables count hidden copies, valid copies of lines with no line entry and no
+// set bit. A line victim that is S and whose copies fit in its counter is
+// hidden: no probe, its popcount added (after the merge check with lazy
+// merge). A demand that finds no line entry, no set bit and a nonzero counter
+// searches: it takes a line entry starting U (in dual mode a split when
+// another agent owns the region entry, else a hidden-line allocation, which
+// changes no region entry), probes every other agent with the search bit, and
+// rebuilds the entry from the ProbeDones' held bits; Commit takes those
+// holders and the requester's own hidden copy (an Upgrade, or a GetM with
+// held) from the counter. A PutS that finds neither is a hidden release: minus
+// 1, ReleaseAck, no entry change. So an Upgrade may then allocate, and split.
+//
 // Dual mode's shared pool (protocol "Shared pool") puts both entry types in one
 // table of P slots in P / W sets. Each slot is {valid, type, tag, body}, the body
 // as wide as the larger entry (g_pool_slots below). The dir_* and region_* arrays
@@ -198,6 +226,13 @@ module dgc_line_dir
   bypass_e region_bypass_d[NumRegions], region_bypass_q[NumRegions];  // none without the bypass
   region_way_t region_next_way_d[RegionSets], region_next_way_q[RegionSets];
   region_tree_t region_plru_d[RegionSets], region_plru_q[RegionSets];
+  // The recently-split filter's bits and its demand Commits since the last
+  // clear (below the period, at most 2^32 - 1, so the count + 1 fits 32 bits).
+  logic [SPLIT_FILTER_BITS-1:0] split_filter_d, split_filter_q;
+  logic [31:0] split_filter_commits_d, split_filter_commits_q;
+  // The non-inclusive filter's counters, each the number of hidden copies of
+  // its lines, outside both tables and the pool like replacement state.
+  hidden_count_t hidden_count_d[HIDDEN_BUCKETS], hidden_count_q[HIDDEN_BUCKETS];
 
   // ---- The active transaction ----
   typedef enum logic [3:0] {
@@ -240,6 +275,7 @@ module dgc_line_dir
     logic unseen;
     logic revoke;
     logic sweep;
+    region_presence_t held;  // the resync: the revoke probe's held mask, from its ProbeDone
     logic replacement;   // probing a victim entry (region_slot's if region_routed) before reuse
     logic victim_region;  // the victim is a region entry; in the pool, of either allocation
     region_presence_t presence_todo;  // region victim's present lines still to probe
@@ -248,6 +284,14 @@ module dgc_line_dir
     logic merge;
     region_slot_t merge_slot;
     presence_index_t merge_offset;
+    // Non-inclusive: the demand searches (its probes go to every other agent
+    // and carry the search bit); the requester's own copy was hidden (an
+    // Upgrade, or a GetM with held), which Commit also counts; the agents whose
+    // search ProbeDone had held (Q); and the line victim is hidden (no probes).
+    logic search;
+    logic requester_held;
+    mask_t search_holders;
+    logic hide;
     addr_t probe_line;    // address of the probes being sent: the target line, or a victim's base
     logic probe_invalidate;  // ProbeI, else ProbeS
     mask_t probe_todo;    // holders still to probe
@@ -352,6 +396,27 @@ module dgc_line_dir
     return tracked;
   endfunction
 
+  // Whether line slot s, a victim, is hidden: an S entry whose copies fit in
+  // its counter as the counter stands before this transaction's Commit. The
+  // sum is in int, so it cannot wrap.
+  function automatic logic hide_fits(slot_t s);
+    return NON_INCLUSIVE && dir_state_q[s] == DIR_S &&
+        int'(hidden_count_q[bucket_of(dir_tag_q[s])]) + $countones(dir_mask_q[s]) <= HIDDEN_MAX;
+  endfunction
+
+  // Whether the recently-split filter may hold line's region: every one of its
+  // FILTER_HASHES buckets set. Read ports on the registered array.
+  function automatic logic split_filter_hit(addr_t line);
+    logic hit;
+    hit = 1'b1;
+    for (int h = 0; h < FILTER_HASHES; h++) begin
+      if (!split_filter_q[filter_bucket(32'(line>>RegionShift), h, SPLIT_FILTER_BITS)]) begin
+        hit = 1'b0;
+      end
+    end
+    return hit;
+  endfunction
+
   // The demand transition table for an entry (protocol "Demand transitions").
   typedef struct packed {
     mask_t todo;  // holders to probe
@@ -441,6 +506,12 @@ module dgc_line_dir
   addr_t selected_region;
   presence_index_t presence_next;
   logic split_demand, split_transfer, split_unseen;
+  // Non-inclusive: the accepted demand searches; region_row: dual mode's
+  // region-routed row (no line entry, not a split, not a search); the accepted
+  // PutS is a hidden release; a hide is decided this cycle, of line slot
+  // hide_slot.
+  logic search, region_row, hidden_release, hide_now;
+  slot_t hide_slot;
   dir_state_e new_entry_state, fresh_entry_state;
   mask_t new_entry_mask, fresh_entry_mask;
   decide_t decide_accepted, decide_fresh;
@@ -468,8 +539,9 @@ module dgc_line_dir
   region_way_t region_touch_way;
   // A presence bit cleared this cycle, by an owner release or at a split's
   // Commit, and the region entry after it; region_free: the entry is freed.
-  // release_last is the release's last_line bit.
-  logic presence_clear, region_free, release_last;
+  // release_last is the release's last_line bit. resync_commit: the Commit of a
+  // revoking split under the resync, which sets the presence from the mask.
+  logic presence_clear, region_free, release_last, resync_commit;
   region_slot_t clear_region_slot;
   region_presence_t cleared_presence;
   // Lazy merge (StMerge): the published region entry of the line victim being
@@ -525,12 +597,33 @@ module dgc_line_dir
     merge_lookup_slot = region_slot_of(region_set_of(region_of(tx_q.probe_line)), int'(merge_way));
     merge_ok = merge_found && $onehot(tx_q.probe_todo) &&
                tx_q.probe_todo == (mask_t'(1) << region_owner_q[merge_lookup_slot]);
+    // Non-inclusive: a demand that finds no line entry and no set bit for its
+    // target reads its counter. Above 0 another copy may be hidden, so it
+    // searches. The registered counter already holds the requester's victim
+    // release, and a victim hidden in this transaction cannot change it.
+    search = NON_INCLUSIVE && selected_demand && !lookup_found &&
+             !(DUAL_MODE && region_found &&
+               region_presence_q[region_lookup_slot][region_offset(selected_req.line)]) &&
+             hidden_count_q[bucket_of(selected_req.line)] != '0;
+    // A non-owner demand on a region entry's line that no line entry tracks.
+    // An Upgrade only when it searches: otherwise its S line has a line entry,
+    // or with lazy merge a set bit in the requester's own region entry, which
+    // is not a split.
+    split_demand = DUAL_MODE &&
+                   (selected_req.op == GET_S || selected_req.op == GET_M ||
+                    (selected_req.op == UPGRADE && search)) &&
+                   !lookup_found && region_found &&
+                   region_owner_q[region_lookup_slot] != req_selected;
+    // A dual demand's other rows are region routed; a search that is not a
+    // split is a hidden-line allocation, by the line path.
+    region_row = DUAL_MODE && !lookup_found && !split_demand && !search;
     // The way a new entry would take in each set: a free way if the set has one,
-    // else the victim the policy names. Only a split allocates a line entry in
-    // dual mode. In the pool, a split's victim is chosen after the demand's
-    // touch of the region entry it splits, which may share the line's set:
-    // tree_plru then points away from that entry, and round_robin, with the
-    // pointer at it, takes the next way, so a split never evicts it.
+    // else the victim the policy names. Only a split, or a search, allocates a
+    // line entry in dual mode. In the pool, a split's victim is chosen after
+    // the demand's touch of the region entry it splits, which may share the
+    // line's set: tree_plru then points away from that entry, and round_robin,
+    // with the pointer at it, takes the next way, so a split never evicts it.
+    // A hidden-line allocation has no such exception.
     region_in_line_set = DUAL_POOL && region_found && int'(region_lookup_set) == int'(lookup_set);
     line_set_tree = dir_plru_q[lookup_set];
     if (region_in_line_set) begin
@@ -556,7 +649,8 @@ module dgc_line_dir
           alloc_way = w;
         end
       end
-      if (region_in_line_set && !invalid_found && int'(alloc_way) == int'(region_lookup_way)) begin
+      if (split_demand && region_in_line_set && !invalid_found &&
+          int'(alloc_way) == int'(region_lookup_way)) begin
         alloc_way = following(alloc_way);
       end
     end
@@ -590,12 +684,6 @@ module dgc_line_dir
       end
     end
     region_alloc_slot = region_slot_of(region_lookup_set, int'(region_alloc_way));
-    // A non-owner demand on a region entry's line that no line entry tracks.
-    // Never an Upgrade: its S line has a line entry, or with lazy merge a set
-    // bit in the requester's own region entry, which is not a split.
-    split_demand = DUAL_MODE && (selected_req.op == GET_S || selected_req.op == GET_M) &&
-                   !lookup_found && region_found &&
-                   region_owner_q[region_lookup_slot] != req_selected;
     split_transfer = split_demand &&
                      region_presence_q[region_lookup_slot][region_offset(selected_req.line)];
     // A granted or revoked owner may hold the target unseen, even dirty, with
@@ -646,8 +734,16 @@ module dgc_line_dir
     // the unit is the line but with the owner bypass the bit covers the
     // region), or from the sectored line's mask (always), or the line's
     // presence bit cleared in the region entry.
+    // Non-inclusive: a PutS that finds no line entry, and is not the owner's
+    // release of a set-bit line, releases a hidden copy. It lowers its counter
+    // and updates no entry: without it, release_update would edit the set's
+    // first way, which a miss leaves in lookup_slot.
+    hidden_release = NON_INCLUSIVE && req_accepted && selected_req.op == PUT_S && !lookup_found &&
+                     !(DUAL_MODE && region_found &&
+                       region_owner_q[region_lookup_slot] == req_selected &&
+                       region_presence_q[region_lookup_slot][region_offset(selected_req.line)]);
     if (tx_q.phase == StIdle) begin
-      release_update = req_accepted && selected_req.op == PUT_S;
+      release_update = req_accepted && selected_req.op == PUT_S && !hidden_release;
       release_by_region = DUAL_MODE && !lookup_found;
       release_last = selected_req.last_line;
       release_slot = lookup_slot;
@@ -679,6 +775,11 @@ module dgc_line_dir
       end
       clear_region_slot = tx_q.region_slot;
       cleared_presence = region_presence_q[tx_q.region_slot];
+      // The resync makes presence exact: the held lines but the target, which
+      // its line entry tracks from this Commit.
+      if (BYPASS_RESYNC && tx_q.revoke) begin
+        cleared_presence = tx_q.held;
+      end
       cleared_presence[region_offset(tx_q.line)] = 1'b0;
       // A victim merged into the region being split is set in the same Commit,
       // so the entry stays if that bit is the only one left.
@@ -689,15 +790,17 @@ module dgc_line_dir
     release_masks = dir_line_mask_q[release_slot];
     release_masks[release_offset] = release_mask;
     release_empty = SECTORED ? release_masks == '0 : release_mask == '0;
+    resync_commit = BYPASS_RESYNC && commit_hs && tx_q.revoke;
     presence_clear = (release_update && release_by_region) ||
-                     (commit_hs && tx_q.split && tx_q.transfer);
+                     (commit_hs && tx_q.split && tx_q.transfer) || resync_commit;
     // A none entry is freed when its bits empty. A granted or revoked entry
     // lingers: the owner may hold unseen lines, so only a release it handles
     // with the last_line bit set, which proves the owner holds nothing else in
-    // the region, frees it (or region replacement).
+    // the region, frees it (or region replacement). The resync's mask proves
+    // the same of a granted entry when no bit is left.
     region_free = presence_clear &&
-                  (region_bypass_q[clear_region_slot] == BYPASS_NONE ? cleared_presence == '0 :
-                   release_update && release_by_region && release_last);
+                  ((resync_commit || region_bypass_q[clear_region_slot] == BYPASS_NONE) ?
+                   cleared_presence == '0 : release_update && release_by_region && release_last);
   end
 
   // ---- Outputs ----
@@ -731,6 +834,7 @@ module dgc_line_dir
       // lines a line entry tracks, which the line table, unchanged during the
       // victim's probe, gives (zero for a granted victim).
       probe_o[probe_agent_next].revoke = tx_q.revoke && !tx_q.replacement;
+      probe_o[probe_agent_next].search = tx_q.search && !tx_q.replacement;
       if (tx_q.sweep) begin
         probe_o[probe_agent_next].sweep_mask = tracked_lines(tx_q.probe_line);
       end
@@ -787,12 +891,12 @@ module dgc_line_dir
     ev_o.wb_probe = presp_hs && probe_resp.op == PROBE_DATA;
     // The dir_* table is the line table in line and dual mode and the region
     // table in region mode. Dual mode's region table drives the region
-    // pulses; there a line entry is allocated only for a split. A victim counts
-    // by its own type and the reused slot by the new entry's, which differ only
-    // in the pool.
+    // pulses; there a line entry is allocated only for a split or a search. A
+    // victim counts by its own type and the reused slot by the new entry's,
+    // which differ only in the pool. A hidden victim's reuse pulses too.
     entry_evicted = victim_done && !tx_q.victim_region;
     entry_allocated = (ev_o.demand_lookup && !lookup_found && invalid_found &&
-                       (!DUAL_MODE || split_demand)) || line_victim_done;
+                       (!DUAL_MODE || split_demand || search)) || line_victim_done;
     entry_freed = release_update && !release_by_region && release_empty;
     if (REGION_MODE) begin
       ev_o.region_allocated = entry_allocated;
@@ -802,8 +906,8 @@ module dgc_line_dir
       ev_o.line_allocated = entry_allocated;
       ev_o.line_freed = entry_freed;
       ev_o.line_evicted = entry_evicted;
-      ev_o.region_allocated = (ev_o.demand_lookup && DUAL_MODE && !lookup_found &&
-                               !region_found && region_invalid_found) || region_victim_done;
+      ev_o.region_allocated = (ev_o.demand_lookup && region_row && !region_found &&
+                               region_invalid_found) || region_victim_done;
       ev_o.region_freed = region_free;
       ev_o.region_evicted = victim_done && tx_q.victim_region;
       ev_o.split = commit_hs && tx_q.split;
@@ -812,9 +916,9 @@ module dgc_line_dir
     // Every message of a transaction takes its cause from the transaction's
     // current part: a release's messages are cache replacement; while a victim
     // entry is probed, its probes, responses, MemWrites and MemAcks are
-    // directory replacement, or split replacement when a dual split needed the
-    // slot (a line-table victim, or in the pool a victim of either type);
-    // everything else is coherence. A request's own cycle is StIdle, before
+    // directory replacement, or split replacement when a dual line-entry
+    // allocation (a split, or a search) needed the slot (a line-table victim,
+    // or in the pool a victim of either type); everything else is coherence. A request's own cycle is StIdle, before
     // tx_q holds it.
     if (tx_q.phase == StIdle) begin
       releasing = selected_req.op == PUT_S || selected_req.op == PUT_M;
@@ -824,7 +928,8 @@ module dgc_line_dir
     if (releasing) begin
       ev_o.cause = CAUSE_CACHE_REPLACEMENT;
     end else if (tx_q.replacement) begin
-      ev_o.cause = tx_q.split ? CAUSE_SPLIT_REPLACEMENT : CAUSE_DIRECTORY_REPLACEMENT;
+      ev_o.cause = (DUAL_MODE && !tx_q.region_routed) ? CAUSE_SPLIT_REPLACEMENT :
+                                                        CAUSE_DIRECTORY_REPLACEMENT;
     end else begin
       ev_o.cause = CAUSE_COHERENCE;
     end
@@ -848,6 +953,9 @@ module dgc_line_dir
     region_bypass_d = region_bypass_q;
     region_next_way_d = region_next_way_q;
     region_plru_d = region_plru_q;
+    split_filter_d = split_filter_q;
+    split_filter_commits_d = split_filter_commits_q;
+    hidden_count_d = hidden_count_q;
     dir_touch = 1'b0;
     dir_allocate = 1'b0;
     dir_touch_set = lookup_set;
@@ -875,11 +983,15 @@ module dgc_line_dir
           tx_d.line = selected_req.line;
           tx_d.op = selected_req.op;
           tx_d.last_line = selected_req.last_line;
-          tx_d.region_routed = DUAL_MODE && !lookup_found && !split_demand;
+          tx_d.region_routed = region_row;
           tx_d.split = split_demand;
           tx_d.transfer = split_transfer;
           tx_d.region_slot = region_lookup_slot;
-          tx_d.region_new = DUAL_MODE && !lookup_found && !split_demand && !region_found;
+          tx_d.region_new = region_row && !region_found;
+          tx_d.search = search;
+          tx_d.requester_held = search && (selected_req.op == UPGRADE || selected_req.held);
+          tx_d.search_holders = '0;
+          tx_d.hide = 1'b0;
           tx_d.grant_bypass = 1'b0;
           tx_d.unseen = split_unseen;
           tx_d.revoke = split_demand && region_bypass_q[region_lookup_slot] == BYPASS_GRANTED;
@@ -897,7 +1009,7 @@ module dgc_line_dir
             end else begin
               tx_d.phase = StReleaseAck;  // the entry is updated below
             end
-          end else if (DUAL_MODE && !lookup_found && !split_demand) begin
+          end else if (region_row) begin
             // Region routed: the line is private to the region's owner, so
             // even a read gets M and a later write hits.
             tx_d.grant_modified = 1'b1;
@@ -926,6 +1038,11 @@ module dgc_line_dir
               if (DUAL_POOL && dir_valid_q[region_alloc_slot]) begin
                 tx_d.probe_line = dir_tag_q[region_alloc_slot];
                 tx_d.probe_todo = dir_mask_q[region_alloc_slot];
+                // Without lazy merge a hide is decided here, else in StMerge.
+                if (!DUAL_MERGE && hide_fits(slot_t'(region_alloc_slot))) begin
+                  tx_d.hide = 1'b1;
+                  tx_d.probe_todo = '0;
+                end
                 tx_d.phase = DUAL_MERGE ? StMerge : StProbe;
               end else begin
                 tx_d.victim_region = 1'b1;
@@ -956,8 +1073,10 @@ module dgc_line_dir
             end
             tx_d.slot = lookup_found ? lookup_slot : alloc_slot;
             tx_d.probe_line = selected_req.line;
-            tx_d.probe_invalidate = decide_accepted.inv;
-            tx_d.probe_todo = decide_accepted.todo;
+            // A search's entry starts U, whose row gives the grant and the
+            // proposal; its probes ask every other agent (ProbeS for a GetS).
+            tx_d.probe_invalidate = search ? selected_req.op != GET_S : decide_accepted.inv;
+            tx_d.probe_todo = search ? ~(mask_t'(1) << req_selected) : decide_accepted.todo;
             tx_d.grant_modified = decide_accepted.grant_modified;
             tx_d.new_state = decide_accepted.state;
             tx_d.new_mask = decide_accepted.mask;
@@ -985,6 +1104,11 @@ module dgc_line_dir
               tx_d.probe_line = dir_tag_q[alloc_slot];
               tx_d.probe_todo = SECTORED ? sector_holders(dir_line_mask_q[alloc_slot]) :
                                            dir_mask_q[alloc_slot];
+              // A hidden victim's slot is reused in StProbe as a merged one is.
+              if (!DUAL_MERGE && hide_fits(alloc_slot)) begin
+                tx_d.hide = 1'b1;
+                tx_d.probe_todo = '0;
+              end
               tx_d.phase = DUAL_MERGE ? StMerge : StProbe;
             end
           end
@@ -993,11 +1117,16 @@ module dgc_line_dir
       // StMerge: lazy merge's check of a line victim, one cycle. If its mask names
       // one agent that owns its region's published entry, it merges: no probe,
       // and Commit sets its presence bit. StProbe then reuses the slot.
+      // With the non-inclusive filter, a victim that does not merge may then be
+      // hidden.
       StMerge: begin
         if (merge_ok) begin
           tx_d.merge = 1'b1;
           tx_d.merge_slot = merge_lookup_slot;
           tx_d.merge_offset = region_offset(tx_q.probe_line);
+          tx_d.probe_todo = '0;
+        end else if (hide_fits(tx_q.region_routed ? slot_t'(tx_q.region_slot) : tx_q.slot)) begin
+          tx_d.hide = 1'b1;
           tx_d.probe_todo = '0;
         end
         tx_d.phase = StProbe;
@@ -1046,8 +1175,8 @@ module dgc_line_dir
             tx_d.replacement = 1'b0;
             tx_d.sweep = 1'b0;
             tx_d.probe_line = tx_q.line;
-            tx_d.probe_invalidate = decide_fresh.inv;
-            tx_d.probe_todo = decide_fresh.todo;
+            tx_d.probe_invalidate = tx_q.search ? tx_q.op != GET_S : decide_fresh.inv;
+            tx_d.probe_todo = tx_q.search ? ~(mask_t'(1) << tx_q.requester) : decide_fresh.todo;
             tx_d.grant_modified = decide_fresh.grant_modified;
             tx_d.new_state = decide_fresh.state;
             tx_d.new_mask = decide_fresh.mask;
@@ -1078,6 +1207,26 @@ module dgc_line_dir
             if (probe_resp.forwarded) begin
               tx_d.forwarded = 1'b1;
             end
+            // The resync: a revoking split's line entry starts M, {owner}, so
+            // its one demand probe goes to the owner, and its ProbeDone carries
+            // the held mask. An owner that lacked the target leaves the
+            // proposal; a GetM's is M, {requester} either way.
+            if (BYPASS_RESYNC && tx_q.revoke && !tx_q.replacement) begin
+              tx_d.held = probe_resp.held_mask;
+              if (!probe_resp.held_mask[region_offset(tx_q.line)]) begin
+                tx_d.new_mask[region_owner_q[tx_q.region_slot]] = 1'b0;
+              end
+            end
+            // A search's holder joins Q; for a GetS it also joins the
+            // proposal, which becomes S, Q + {requester}, with GrantS.
+            if (tx_q.search && !tx_q.replacement && probe_resp.held) begin
+              tx_d.search_holders[tx_q.probe_agent] = 1'b1;
+              if (tx_q.op == GET_S) begin
+                tx_d.new_state = DIR_S;
+                tx_d.new_mask[tx_q.probe_agent] = 1'b1;
+                tx_d.grant_modified = 1'b0;
+              end
+            end
             tx_d.phase = StProbe;  // ProbeDone: next holder, or move on
           end
         end
@@ -1102,14 +1251,18 @@ module dgc_line_dir
       // region: line entries outlive region entries, and an owner bypassing to
       // M beside another agent's copy would break coherence. Any victim is
       // gone by now, as the protocol requires. None and revoked entries are
-      // never granted, and an Upgrade never reaches here.
+      // never granted, and an Upgrade never reaches here. The recently-split
+      // filter refuses a new entry's grant on a hit; it changes only at a
+      // Commit, and the next one is this transaction's, so it is the filter
+      // the demand met at acceptance.
       StMemData: begin
         if (mem_resp_hs) begin
           buf_data_d = mem_resp_i.data;
           tx_d.grant_bypass = OWNER_BYPASS && tx_q.region_routed &&
                               (tx_q.region_new ||
                                region_bypass_q[tx_q.region_slot] == BYPASS_GRANTED) &&
-                              tracked_lines(region_of(tx_q.line)) == '0;
+                              tracked_lines(region_of(tx_q.line)) == '0 &&
+                              !(SPLIT_FILTER && tx_q.region_new && split_filter_hit(tx_q.line));
           tx_d.phase = StGrant;
         end
       end
@@ -1135,9 +1288,11 @@ module dgc_line_dir
             region_bypass_d[tx_q.region_slot] = BYPASS_GRANTED;
           end
           // A split revokes a granted entry, which is never freed (the owner
-          // may still hold unseen lines).
+          // may still hold unseen lines). Under the resync it becomes none,
+          // with exact presence (presence_clear, below, which frees it if no
+          // bit is left).
           if (tx_q.revoke) begin
-            region_bypass_d[tx_q.region_slot] = BYPASS_REVOKED;
+            region_bypass_d[tx_q.region_slot] = BYPASS_RESYNC ? BYPASS_NONE : BYPASS_REVOKED;
           end
           tx_d.phase = StCommitAck;
         end
@@ -1180,6 +1335,44 @@ module dgc_line_dir
       end
     end
 
+    // The recently-split filter ages by demand Commits (every Commit is a
+    // demand's; a bypass fill has none). The period's last one clears it
+    // before its own insert; this demand's grant check saw the filter before
+    // the clear. A split that revokes a granted entry inserts its region, with
+    // the resync too, which publishes the entry none.
+    if (SPLIT_FILTER && commit_hs) begin
+      if (split_filter_commits_q + 32'd1 == SPLIT_FILTER_PERIOD) begin
+        split_filter_d = '0;
+        split_filter_commits_d = '0;
+      end else begin
+        split_filter_commits_d = split_filter_commits_q + 32'd1;
+      end
+      if (tx_q.revoke) begin
+        for (int h = 0; h < FILTER_HASHES; h++) begin
+          split_filter_d[filter_bucket(32'(tx_q.line>>RegionShift), h, SPLIT_FILTER_BITS)] = 1'b1;
+        end
+      end
+    end
+
+    // The non-inclusive counters, at most one update per cycle since each is in
+    // its own phase: a hide adds its victim's copies (StIdle, or StMerge with
+    // lazy merge), a hidden release takes its copy (StIdle), and a search's
+    // Commit takes the copies it confirmed removed, the holders' and the
+    // requester's own.
+    hide_now = tx_d.hide && !tx_q.hide;
+    hide_slot = tx_d.region_routed ? slot_t'(tx_d.region_slot) : tx_d.slot;
+    if (hide_now) begin
+      hidden_count_d[bucket_of(dir_tag_q[hide_slot])] +=
+          hidden_count_t'($countones(dir_mask_q[hide_slot]));
+    end
+    if (hidden_release) begin
+      hidden_count_d[bucket_of(selected_req.line)] -= 1'b1;
+    end
+    if (commit_hs && tx_q.search) begin
+      hidden_count_d[bucket_of(tx_q.line)] -=
+          hidden_count_t'($countones(tx_q.search_holders) + int'(tx_q.requester_held));
+    end
+
     // A release or a split updates its entry, freeing it by region_free's rule.
     if (presence_clear) begin
       if (region_free) begin
@@ -1216,6 +1409,11 @@ module dgc_line_dir
         region_next_way_q[s] <= '0;
         region_plru_q[s] <= '0;
       end
+      split_filter_q <= '0;
+      split_filter_commits_q <= '0;
+      for (int b = 0; b < HIDDEN_BUCKETS; b++) begin
+        hidden_count_q[b] <= '0;
+      end
       tx_q <= '0;
       wb_line_q <= '0;
       buf_data_q <= '0;
@@ -1224,6 +1422,9 @@ module dgc_line_dir
       dir_plru_q <= dir_plru_d;
       region_next_way_q <= region_next_way_d;
       region_plru_q <= region_plru_d;
+      split_filter_q <= split_filter_d;
+      split_filter_commits_q <= split_filter_commits_d;
+      hidden_count_q <= hidden_count_d;
       tx_q <= tx_d;
       wb_line_q <= wb_line_d;
       buf_data_q <= buf_data_d;
@@ -1236,10 +1437,11 @@ module dgc_line_dir
   // as the larger of a line entry's {state, mask} (the state's two low bits
   // hold U, S or M) and a region entry's {owner, presence}, with the owner
   // bypass {bypass, owner, presence}, so with it off the width is unchanged.
-  // Outside the pool each table keeps its own arrays and pool_slot_q has one
-  // unused, zero slot.
+  // The bypass state is BYPASS_STATE_W bits: 1 under the resync, which never
+  // revokes, so only none and granted are stored. Outside the pool each table
+  // keeps its own arrays and pool_slot_q has one unused, zero slot.
   localparam int LineBodyW = 2 + AGENTS;
-  localparam int RegionBodyW = (OWNER_BYPASS ? 2 : 0) + AGENT_W + PRESENCE_W;
+  localparam int RegionBodyW = (OWNER_BYPASS ? BYPASS_STATE_W : 0) + AGENT_W + PRESENCE_W;
   localparam int PoolBodyW = (LineBodyW > RegionBodyW) ? LineBodyW : RegionBodyW;
   localparam int PoolSlots = DUAL_POOL ? NumEntries : 1;
   typedef struct packed {
@@ -1260,7 +1462,7 @@ module dgc_line_dir
           pool_slot_d[s].tag = region_base_d[s];
           if (OWNER_BYPASS) begin
             pool_slot_d[s].body = PoolBodyW'({
-              region_bypass_d[s], region_owner_d[s], region_presence_d[s]
+              region_bypass_d[s][BYPASS_STATE_W-1:0], region_owner_d[s], region_presence_d[s]
             });
           end else begin
             pool_slot_d[s].body = PoolBodyW'({region_owner_d[s], region_presence_d[s]});
@@ -1299,7 +1501,7 @@ module dgc_line_dir
             is_region ? pool_slot_q[s].body[AGENT_W+PRESENCE_W-1:0] : '0;
         region_bypass_q[s] = BYPASS_NONE;
         if (OWNER_BYPASS && is_region) begin
-          region_bypass_q[s] = bypass_e'(pool_slot_q[s].body[RegionBodyW-1-:2]);
+          region_bypass_q[s] = bypass_e'(2'(pool_slot_q[s].body[RegionBodyW-1-:BYPASS_STATE_W]));
         end
       end
     end
@@ -1371,18 +1573,55 @@ module dgc_line_dir
     release_only = '0;
     release_only[release_offset] = mask_t'(1) << releaser;
   end
+  // The non-inclusive filter's checks (protocol "Non-inclusive line
+  // directory") use the checker's own searches of every slot and its own
+  // bucket (line / LINE_BYTES mod H), not the design's set lookups and
+  // bucket_of: chk_line_any, a valid line slot holds the request's line;
+  // chk_region_any, a valid region slot holds its region, owned by
+  // chk_region_owner, with the line's bit set (chk_region_bit); chk_counter,
+  // its counter; and from these the request's search and hidden release.
+  logic chk_line_any, chk_region_any, chk_region_bit, chk_search, chk_hidden_release;
+  agent_t chk_region_owner;
+  int chk_counter;
+  always_comb begin
+    chk_line_any = 1'b0;
+    for (int s = 0; s < NumEntries; s++) begin
+      if (dir_valid_q[s] && dir_tag_q[s] == selected_req.line) begin
+        chk_line_any = 1'b1;
+      end
+    end
+    chk_region_any = 1'b0;
+    chk_region_bit = 1'b0;
+    chk_region_owner = '0;
+    for (int r = 0; r < NumRegions && DUAL_MODE; r++) begin
+      if (region_valid_q[r] &&
+          region_base_q[r] / REGION_BYTES == selected_req.line / REGION_BYTES) begin
+        chk_region_any = 1'b1;
+        chk_region_owner = region_owner_q[r];
+        chk_region_bit = region_presence_q[r][(selected_req.line%REGION_BYTES)/LINE_BYTES];
+      end
+    end
+    chk_counter = int'(hidden_count_q[(selected_req.line/LINE_BYTES)%HIDDEN_BUCKETS]);
+    chk_search = NON_INCLUSIVE && req_accepted && selected_demand && !chk_line_any &&
+                 !chk_region_bit && chk_counter != 0;
+    chk_hidden_release = NON_INCLUSIVE && req_accepted && selected_req.op == PUT_S &&
+                         !chk_line_any && !(chk_region_bit && chk_region_owner == req_selected);
+  end
   // verilog_format: off (the formatter breaks multi-line assertions badly)
   // A release must name a line this directory tracks, with the releaser
   // registered (the model's "release has no directory coverage" and
   // "releasing agent is not registered"): in its line entry (in the line's
   // mask, if sectored), or in dual mode, without one, as the region's owner
-  // with the line present. An unexpected message ends the run.
+  // with the line present. With the non-inclusive filter a PutS that neither
+  // covers is a hidden copy's release, legal while its counter is above 0
+  // (HiddenRelease_A checks the rule). An unexpected message ends the run.
   ReleaseCovered_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
       req_accepted && (selected_req.op == PUT_S || selected_req.op == PUT_M) |->
           (lookup_found ? found_mask[req_selected] :
            DUAL_MODE && region_found && region_owner_q[region_lookup_slot] == req_selected &&
            (region_presence_q[region_lookup_slot][region_offset(selected_req.line)] ||
-            region_bypass_q[region_lookup_slot] != BYPASS_NONE)))
+            region_bypass_q[region_lookup_slot] != BYPASS_NONE)) ||
+          (NON_INCLUSIVE && selected_req.op == PUT_S && !lookup_found && chk_counter != 0))
     else $fatal(1, "release of 0x%h by cache %0d: no directory coverage",
                 $sampled(selected_req.line), $sampled(req_selected));
   // An Upgrade's requester holds the line in S, so its line entry (the one
@@ -1391,29 +1630,235 @@ module dgc_line_dir
   // a registered sharer"). With lazy merge an S copy may instead be covered by
   // the target's set bit in the requester's own region entry, which is none or
   // revoked: a granted entry has no line entries, so nothing merged into it.
+  // With the non-inclusive filter a GetM with held says the same, and either
+  // may instead come from a hidden copy, which searches (the checker's own
+  // search decision below).
   UpgradeFromSharer_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
-      req_accepted && selected_req.op == UPGRADE |->
+      req_accepted &&
+      (selected_req.op == UPGRADE || (selected_req.op == GET_M && selected_req.held)) |->
           (lookup_found && found_state == DIR_S && found_mask[req_selected]) ||
           (DUAL_MERGE && !lookup_found && region_found &&
            region_owner_q[region_lookup_slot] == req_selected &&
            region_bypass_q[region_lookup_slot] != BYPASS_GRANTED &&
-           region_presence_q[region_lookup_slot][region_offset(selected_req.line)]))
-    else $fatal(1, "Upgrade of 0x%h by cache %0d: not a registered sharer",
+           region_presence_q[region_lookup_slot][region_offset(selected_req.line)]) ||
+          chk_search)
+    else $fatal(1, "%s of 0x%h by cache %0d: not a registered sharer, and no search",
+                $sampled(selected_req.op == UPGRADE) ? "Upgrade" : "GetM with held",
                 $sampled(selected_req.line), $sampled(req_selected));
+  // At a demand's acceptance it searches exactly when the filter is on and it
+  // finds no line entry, no set bit and a counter above 0. A search is never
+  // region routed, and it is a split exactly when another agent owns the
+  // region entry.
+  SearchDecision_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+      req_accepted && selected_demand |->
+          tx_d.search == chk_search &&
+          (!chk_search ||
+           (!tx_d.region_routed &&
+            tx_d.split == (chk_region_any && chk_region_owner != req_selected))))
+    else $fatal(1, "demand for 0x%h by cache %0d: search %0d split %0d, expected %0d (counter %0d)",
+                $sampled(selected_req.line), $sampled(req_selected), $sampled(tx_d.search),
+                $sampled(tx_d.split), $sampled(chk_search), $sampled(chk_counter));
+  // A PutS is a hidden release exactly when it finds no line entry and is not
+  // the owner's release of a set bit, and then its counter is above 0.
+  HiddenRelease_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+      req_accepted && selected_req.op == PUT_S |->
+          hidden_release == chk_hidden_release && (!chk_hidden_release || chk_counter != 0))
+    else $fatal(1, "PutS of 0x%h by cache %0d: hidden release %0d, expected %0d (counter %0d)",
+                $sampled(selected_req.line), $sampled(req_selected), $sampled(hidden_release),
+                $sampled(chk_hidden_release), $sampled(chk_counter));
+  // A hidden release changes its counter and no entry. The per-slot release
+  // checks also catch an edit, but DGC_NO_SLOT_SVA builds leave them out.
+  HiddenReleaseNoEdit_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+      chk_hidden_release |-> !release_update && !presence_clear && !entry_freed)
+    else $fatal(1, "hidden release of 0x%h by cache %0d updates an entry",
+                $sampled(selected_req.line), $sampled(req_selected));
+  // A search's probes: the search bit is set exactly on a search's demand
+  // probes, which go to agents other than the requester, ProbeS exactly for
+  // a GetS, at the target. search_probed_q collects them, and at the search's
+  // Commit it is every agent but the requester (ProbeOnce_A rules out repeats,
+  // so A - 1 probes). The checker latches Q (search_held_q) from each search
+  // ProbeDone's held bit, and the requester's own held copy (an Upgrade, or a
+  // GetM with held) from the accepted request.
+  mask_t search_probed_q, search_held_q;
+  logic chk_requester_held_q, search_probe_hs, search_done_hs;
+  always_comb begin
+    search_probe_hs = tx_q.search && !tx_q.replacement && |(probe_valid_o & probe_ready_i);
+    search_done_hs = tx_q.phase == StProbeResp && presp_hs && probe_resp.op == PROBE_DONE &&
+                     tx_q.search && !tx_q.replacement;
+  end
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      search_probed_q <= '0;
+      search_held_q <= '0;
+      chk_requester_held_q <= 1'b0;
+    end else if (tx_q.phase == StIdle) begin
+      search_probed_q <= '0;
+      search_held_q <= '0;
+      chk_requester_held_q <= selected_req.op == UPGRADE ||
+                              (selected_req.op == GET_M && selected_req.held);
+    end else begin
+      if (search_probe_hs) search_probed_q[probe_agent_next] <= 1'b1;
+      if (search_done_hs && probe_resp.held) search_held_q[tx_q.probe_agent] <= 1'b1;
+    end
+  end
+  SearchProbes_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+      (probe_valid_o[probe_agent_next] |->
+           probe_o[probe_agent_next].search == (tx_q.search && !tx_q.replacement) &&
+           (!probe_o[probe_agent_next].search ||
+            (probe_agent_next != tx_q.requester && probe_o[probe_agent_next].addr == tx_q.line &&
+             probe_o[probe_agent_next].scope == SCOPE_LINE &&
+             probe_o[probe_agent_next].op == (tx_q.op == GET_S ? PROBE_S : PROBE_I)))) and
+      (commit_hs && tx_q.search |-> search_probed_q == ~(mask_t'(1) << tx_q.requester)))
+    else $fatal(1, "search for 0x%h: probe to %0d search bit %0d, op %0d; probed %b at Commit",
+                $sampled(tx_q.line), $sampled(probe_agent_next),
+                $sampled(probe_o[probe_agent_next].search), $sampled(probe_o[probe_agent_next].op),
+                $sampled(search_probed_q));
+  // Every copy a search reaches is a hidden clean S copy: no ProbeData and no
+  // forward answers its demand probes.
+  SearchNoData_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+      presp_hs && tx_q.search && !tx_q.replacement |->
+          probe_resp.op == PROBE_DONE && !probe_resp.forwarded)
+    else $fatal(1, "search for 0x%h: cache %0d answered with op %0d forwarded %0d",
+                $sampled(tx_q.line), $sampled(tx_q.probe_agent), $sampled(probe_resp.op),
+                $sampled(probe_resp.forwarded));
+  // At a search's Commit the proposal is the search row from the checker's Q:
+  // a GetS with Q gets S, Q + {a} after GrantS; a GetS without Q the U row for
+  // read_grant; a GetM or Upgrade M, {a}.
+  logic search_row_ok;
+  mask_t search_requester;
+  always_comb begin
+    search_requester = mask_t'(1) << tx_q.requester;
+    if (tx_q.op != GET_S || (search_held_q == '0 && READ_GRANT_EXCLUSIVE)) begin
+      search_row_ok = tx_q.new_state == DIR_M && tx_q.new_mask == search_requester &&
+                      tx_q.grant_modified;
+    end else begin
+      search_row_ok = tx_q.new_state == DIR_S &&
+                      tx_q.new_mask == (search_held_q | search_requester) && !tx_q.grant_modified;
+    end
+  end
+  SearchPublish_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+      commit_hs && tx_q.search |-> search_row_ok)
+    else $fatal(1, "search for 0x%h: proposal state %0d mask %b GrantM %0d, Q %b",
+                $sampled(tx_q.line), $sampled(tx_q.new_state), $sampled(tx_q.new_mask),
+                $sampled(tx_q.grant_modified), $sampled(search_held_q));
+  // A line victim is hidden exactly when it is S, did not merge, and its
+  // counter plus its mask's popcount is at most HIDDEN_MAX, decided where its
+  // probes are set: at acceptance without lazy merge, in StMerge with it. A
+  // hide sends nothing. The victim is the split's or search's line slot, or in
+  // the pool a region-routed demand's region slot.
+  slot_t chk_victim;
+  logic chk_line_victim, chk_fits;
+  always_comb begin
+    chk_victim = tx_d.region_routed ? slot_t'(tx_d.region_slot) : tx_d.slot;
+    chk_line_victim = tx_d.replacement && !tx_d.victim_region;
+    chk_fits = NON_INCLUSIVE && dir_valid_q[chk_victim] && dir_state_q[chk_victim] == DIR_S &&
+               int'(hidden_count_q[(dir_tag_q[chk_victim]/LINE_BYTES)%HIDDEN_BUCKETS]) +
+                   $countones(dir_mask_q[chk_victim]) <= (1 << HIDDEN_BITS) - 1;
+  end
+  HideDecision_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+      (tx_q.phase == StIdle && req_accepted && selected_demand) || tx_q.phase == StMerge |->
+          tx_d.hide == (chk_line_victim && !tx_d.merge && chk_fits &&
+                        (tx_q.phase == StMerge || !DUAL_MERGE)) &&
+          (!tx_d.hide || tx_d.probe_todo == '0))
+    else $fatal(1, "victim 0x%h in slot %0d: hide %0d, state %0d, mask %b, counter %0d",
+                $sampled(dir_tag_q[chk_victim]), $sampled(chk_victim), $sampled(tx_d.hide),
+                $sampled(dir_state_q[chk_victim]), $sampled(dir_mask_q[chk_victim]),
+                $sampled(hidden_count_q[(dir_tag_q[chk_victim]/LINE_BYTES)%HIDDEN_BUCKETS]));
+  // The counters change only by the rules: plus the victim's popcount in a
+  // hide's cycle, minus 1 at a hidden release, minus (|Q| + r) at a search's
+  // Commit, each from the checker's own values; and no update wraps.
+  logic hidden_count_ok;
+  int hidden_expected[HIDDEN_BUCKETS];
+  always_comb begin
+    for (int b = 0; b < HIDDEN_BUCKETS; b++) begin
+      hidden_expected[b] = int'(hidden_count_q[b]);
+    end
+    if (tx_d.hide && !tx_q.hide) begin
+      hidden_expected[(dir_tag_q[chk_victim]/LINE_BYTES)%HIDDEN_BUCKETS] +=
+          $countones(dir_mask_q[chk_victim]);
+    end
+    if (chk_hidden_release) begin
+      hidden_expected[(selected_req.line/LINE_BYTES)%HIDDEN_BUCKETS] -= 1;
+    end
+    if (commit_hs && tx_q.search) begin
+      hidden_expected[(tx_q.line/LINE_BYTES)%HIDDEN_BUCKETS] -=
+          $countones(search_held_q) + int'(chk_requester_held_q);
+    end
+    hidden_count_ok = 1'b1;
+    for (int b = 0; b < HIDDEN_BUCKETS; b++) begin
+      if (hidden_expected[b] < 0 || hidden_expected[b] > (1 << HIDDEN_BITS) - 1 ||
+          int'(hidden_count_d[b]) != hidden_expected[b]) begin
+        hidden_count_ok = 1'b0;
+      end
+    end
+  end
+  HiddenCountUpdate_A: assert property (@(posedge clk_i) disable iff (!rst_ni) hidden_count_ok)
+    else $fatal(1, "hidden counters changed outside their rules (demand 0x%h, phase %0d)",
+                $sampled(tx_q.line), $sampled(tx_q.phase));
   // The region table's part of dgc_line_dir_sva's PublishAtCommit_A, checked
   // here where the table is visible: at Commit a region-routed demand sets the
   // target's presence bit while a split clears it (freeing an emptied entry).
   // A split frees its region entry only if it is in state none and empties.
   // A granted demand publishes its entry granted and a revoking split revoked.
+  // Under the resync a revoking split publishes none instead, and its entry
+  // stays exactly when the held mask less the target (resync_presence) is
+  // nonzero, with that as its presence.
+  region_presence_t resync_presence;
+  assign resync_presence = tx_q.held & ~(region_presence_t'(1) << region_offset(tx_q.line));
   RegionPublishAtCommit_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
       commit_hs && (tx_q.region_routed || tx_q.transfer || tx_q.revoke) |->
           region_presence_d[tx_q.region_slot][region_offset(tx_q.line)] == tx_q.region_routed &&
           (tx_q.region_routed ||
            region_valid_d[tx_q.region_slot] ==
-               (region_bypass_q[tx_q.region_slot] != BYPASS_NONE || cleared_presence != '0)) &&
+               ((BYPASS_RESYNC && tx_q.revoke) ? resync_presence != '0 :
+                region_bypass_q[tx_q.region_slot] != BYPASS_NONE || cleared_presence != '0)) &&
+          (!(BYPASS_RESYNC && tx_q.revoke) || !region_valid_d[tx_q.region_slot] ||
+           region_presence_d[tx_q.region_slot] == resync_presence) &&
           (!tx_q.grant_bypass || region_bypass_d[tx_q.region_slot] == BYPASS_GRANTED) &&
-          (!tx_q.revoke || region_bypass_d[tx_q.region_slot] == BYPASS_REVOKED))
+          (!tx_q.revoke ||
+           region_bypass_d[tx_q.region_slot] == (BYPASS_RESYNC ? BYPASS_NONE : BYPASS_REVOKED)))
     else $fatal(1, "region entry for 0x%h not published at Commit", $sampled(tx_q.line));
+  // The resync removes the owner from the split's line entry exactly when its
+  // mask lacks the target; a GetM's proposal is M, {requester} either way.
+  ResyncOwner_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+      BYPASS_RESYNC && commit_hs && tx_q.revoke |->
+          tx_q.new_mask[region_owner_q[tx_q.region_slot]] ==
+              (tx_q.op == GET_S && tx_q.held[region_offset(tx_q.line)]))
+    else $fatal(1, "resync split of 0x%h: owner %0d in the proposal %b, held mask %b",
+                $sampled(tx_q.line), $sampled(region_owner_q[tx_q.region_slot]),
+                $sampled(tx_q.new_mask), $sampled(tx_q.held));
+  // With the resync no region entry is revoked, so only granted entries take
+  // the "granted or revoked" rules, and every sweep's mask is zero (SweepMask_A).
+  logic any_revoked;
+  always_comb begin
+    any_revoked = 1'b0;
+    for (int s = 0; s < NumRegions; s++) begin
+      any_revoked |= region_bypass_q[s] == BYPASS_REVOKED;
+    end
+  end
+  NoRevokedWithResync_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+      BYPASS_RESYNC |-> !any_revoked)
+    else $fatal(1, "a region slot is revoked under the resync");
+  // The filter invariant (protocol "Filter invariants"): at the revoke
+  // ProbeDone the held mask names no line besides the target that a valid line
+  // entry tracks, by the checker's own search of every line slot (the target's
+  // line entry exists by then).
+  region_presence_t held_tracked;
+  always_comb begin
+    held_tracked = '0;
+    for (int s = 0; s < NumEntries && BYPASS_RESYNC; s++) begin
+      if (dir_valid_q[s] && region_of(dir_tag_q[s]) == region_of(tx_q.line) &&
+          dir_tag_q[s] != tx_q.line) begin
+        held_tracked[(dir_tag_q[s]-region_of(tx_q.line))>>OFFSET_W] = 1'b1;
+      end
+    end
+  end
+  HeldMaskUntracked_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+      BYPASS_RESYNC && tx_q.phase == StProbeResp && presp_hs && probe_resp.op == PROBE_DONE &&
+      tx_q.revoke && !tx_q.replacement |->
+          (probe_resp.held_mask & held_tracked) == '0)
+    else $fatal(1, "resync split of 0x%h: held mask %b names lines %b that line entries track",
+                $sampled(tx_q.line), $sampled(probe_resp.held_mask), $sampled(held_tracked));
   // The revoke bit is set exactly on a split's demand probes to the owner of a
   // granted entry, whose state stays granted until Commit; the sweep exactly on
   // a granted or revoked region victim's one probe, REGION scope, with the
@@ -1460,9 +1905,12 @@ module dgc_line_dir
       tx_q.phase == StMerge && tx_d.merge |-> region_bypass_q[tx_d.merge_slot] != BYPASS_GRANTED)
     else $fatal(1, "victim merged into granted region slot %0d", $sampled(tx_d.merge_slot));
   // The grant bit is set exactly on the GrantM of a region-routed demand on a
-  // new or granted entry whose region no line entry tracks. The checker's own
-  // search covers every line slot, not the R set searches of tracked_lines.
-  logic grant_region_tracked;
+  // new or granted entry whose region no line entry tracks, and for a new
+  // entry the recently-split filter misses. The checker's own search covers
+  // every line slot, not the R set searches of tracked_lines, and its filter
+  // test takes the region number by division.
+  logic grant_region_tracked, grant_filtered;
+  logic [31:0] chk_region_number;  // the transaction's region number
   always_comb begin
     grant_region_tracked = 1'b0;
     for (int s = 0; s < NumEntries && OWNER_BYPASS; s++) begin
@@ -1470,17 +1918,55 @@ module dgc_line_dir
         grant_region_tracked = 1'b1;
       end
     end
+    chk_region_number = 32'(tx_q.line / REGION_BYTES);
+    grant_filtered = SPLIT_FILTER;
+    for (int h = 0; h < FILTER_HASHES; h++) begin
+      if (!split_filter_q[filter_bucket(chk_region_number, h, SPLIT_FILTER_BITS)]) begin
+        grant_filtered = 1'b0;
+      end
+    end
   end
   GrantBit_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
       grant_valid_o[tx_q.requester] |->
           grant_o[tx_q.requester].bypass_grant ==
               (OWNER_BYPASS && tx_q.phase == StGrant && tx_q.region_routed && tx_q.op != UPGRADE &&
-               (tx_q.region_new || region_bypass_q[tx_q.region_slot] == BYPASS_GRANTED) &&
+               ((tx_q.region_new && !grant_filtered) ||
+                region_bypass_q[tx_q.region_slot] == BYPASS_GRANTED) &&
                !grant_region_tracked))
-    else $fatal(1, "grant for 0x%h: bypass bit %0d, region new %0d, state %0d, line entries %0d",
+    else $fatal(1, "grant for 0x%h: bypass bit %0d, new %0d, state %0d, tracked %0d, filtered %0d",
                 $sampled(tx_q.line), $sampled(grant_o[tx_q.requester].bypass_grant),
                 $sampled(tx_q.region_new), $sampled(region_bypass_q[tx_q.region_slot]),
-                $sampled(grant_region_tracked));
+                $sampled(grant_region_tracked), $sampled(grant_filtered));
+  // The recently-split filter's count stays below its period and changes only
+  // at a Commit.
+  SplitCountBelowPeriod_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+      split_filter_commits_q < SPLIT_FILTER_PERIOD &&
+      (split_filter_commits_d == split_filter_commits_q || (SPLIT_FILTER && commit_hs)))
+    else $fatal(1, "split filter count %0d (period %0d) or changed outside a Commit",
+                $sampled(split_filter_commits_q), SPLIT_FILTER_PERIOD);
+  // Its bits change only at a Commit: cleared if the registered count reaches
+  // the period there, then OR the insert's buckets. The insert is the
+  // checker's own "split of a region whose registered state is granted", not
+  // tx_q.revoke, hashed by its own region number.
+  logic [SPLIT_FILTER_BITS-1:0] split_filter_expected;
+  always_comb begin
+    split_filter_expected = split_filter_q;
+    if (SPLIT_FILTER && commit_hs) begin
+      if (split_filter_commits_q + 32'd1 == SPLIT_FILTER_PERIOD) begin
+        split_filter_expected = '0;
+      end
+      if (tx_q.split && region_bypass_q[tx_q.region_slot] == BYPASS_GRANTED) begin
+        for (int h = 0; h < FILTER_HASHES; h++) begin
+          split_filter_expected[filter_bucket(chk_region_number, h, SPLIT_FILTER_BITS)] = 1'b1;
+        end
+      end
+    end
+  end
+  SplitFilterUpdate_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+      split_filter_d == split_filter_expected)
+    else $fatal(1, "split filter %b after Commit of 0x%h, expected %b (count %0d)",
+                $sampled(split_filter_d), $sampled(tx_q.line), $sampled(split_filter_expected),
+                $sampled(split_filter_commits_q));
   // Lazy merge's decision, re-derived from the line victim's slot, which is
   // unchanged at StMerge: a split's victim is tx_q.slot, and in the pool a
   // region-routed demand's line victim is its region slot. A search of the whole
@@ -1518,8 +2004,9 @@ module dgc_line_dir
   // until Commit. So from the cycle the demand is accepted until its Commit is
   // accepted, no entry of either table changes except:
   // - a lookup miss takes a free way as a new entry: a line or region-mode entry
-  //   {U, {}}, or {M, {owner}} for a dual split whose owner holds the target; a
-  //   region-routed dual demand's region entry {owner the requester, none present};
+  //   {U, {}} (a search's too), or {M, {owner}} for a dual split whose owner
+  //   holds the target; a region-routed dual demand's region entry {owner the
+  //   requester, none present};
   // - a replaced entry's slot is reused with the same values once its probes
   //   and writebacks are done;
   // - in the Commit cycle the transaction's entry takes the proposal
@@ -1546,14 +2033,20 @@ module dgc_line_dir
     if (tx_q.merge && s == tx_q.merge_slot) begin
       bits |= merge_bit;
     end
+    // The resync sets a revoking split's region presence from the held mask
+    // (RegionPublishAtCommit_A checks the value).
+    if (BYPASS_RESYNC && tx_q.revoke && s == tx_q.region_slot) begin
+      bits = '1;
+    end
     return bits;
   endfunction
   // Region slot s's bypass state after a Commit that keeps its entry: granted
-  // by a granted demand, revoked by a revoking split, otherwise unchanged.
+  // by a granted demand, revoked by a revoking split (none under the resync),
+  // otherwise unchanged.
   function automatic bypass_e commit_bypass(region_slot_t s);
     if (s != tx_q.region_slot) return region_bypass_q[s];
     if (tx_q.grant_bypass) return BYPASS_GRANTED;
-    if (tx_q.revoke) return BYPASS_REVOKED;
+    if (tx_q.revoke) return BYPASS_RESYNC ? BYPASS_NONE : BYPASS_REVOKED;
     return region_bypass_q[s];
   endfunction
   always_comb begin
@@ -1564,9 +2057,10 @@ module dgc_line_dir
       in_demand = tx_q.op == GET_S || tx_q.op == GET_M || tx_q.op == UPGRADE;
       demand_line = tx_q.line;
     end
-    line_alloc = tx_q.phase == StIdle && !lookup_found && (!DUAL_MODE || split_demand);
+    line_alloc = tx_q.phase == StIdle && !lookup_found &&
+                 (!DUAL_MODE || split_demand || chk_search);
     region_alloc = DUAL_MODE && tx_q.phase == StIdle && !lookup_found && !split_demand &&
-                   !region_found;
+                   !chk_search && !region_found;
     // A split of a granted or revoked entry starts M, {owner} even with the
     // target's bit clear.
     alloc_state = (split_transfer || (split_demand && region_bypass_q[region_lookup_slot] !=
@@ -1628,8 +2122,12 @@ module dgc_line_dir
              ((region_valid_d[s] == region_valid_q[s] && region_base_d[s] == region_base_q[s] &&
                region_owner_d[s] == region_owner_q[s] &&
                region_bypass_d[s] == commit_bypass(region_slot_t'(s))) ||
-              (region_bypass_q[s] == BYPASS_NONE && !region_valid_d[s] &&
-               region_presence_d[s] == '0 && region_bypass_d[s] == BYPASS_NONE))) ||
+              // A none entry that empties is freed, and so may a granted one
+              // under the resync.
+              ((region_bypass_q[s] == BYPASS_NONE ||
+                (BYPASS_RESYNC && tx_q.revoke && region_slot_t'(s) == tx_q.region_slot)) &&
+               !region_valid_d[s] && region_presence_d[s] == '0 &&
+               region_bypass_d[s] == BYPASS_NONE))) ||
             // In the pool a reused victim's slot loses its region entry to the
             // split's new line entry.
             (DUAL_POOL && line_victim_done && s == int'(tx_q.slot) && !region_valid_d[s] &&
@@ -1741,12 +2239,14 @@ module dgc_line_dir
     // Replacement reuses a slot without clearing its valid bit, so a region
     // entry is freed only by a release or a split clearing a bit: a none entry
     // when its bits empty, a granted or revoked one only by an owner release
-    // with last_line set. In the pool a slot reused by a split's line entry
-    // also loses its region entry.
+    // with last_line set, or under the resync by a revoking split whose held
+    // mask has no line but the target. In the pool a slot reused by a split's
+    // line entry also loses its region entry.
     RegionFreeRule_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
         region_valid_q[s] && !region_valid_d[s] |->
             (presence_clear && clear_region_slot == region_slot_t'(s) &&
-             (region_bypass_q[s] == BYPASS_NONE ? region_presence_d[s] == '0 :
+             ((BYPASS_RESYNC && commit_hs && tx_q.revoke) ? (tx_q.held & ~target_bit) == '0 :
+              region_bypass_q[s] == BYPASS_NONE ? region_presence_d[s] == '0 :
               release_update && release_by_region && release_last)) ||
             (DUAL_POOL && line_victim_done && s == int'(tx_q.slot)))
       else $fatal(1, "region slot %0d (0x%h, bypass state %0d) freed outside its free rule", s,
@@ -1928,13 +2428,14 @@ module dgc_line_dir
 
     // The accepted request's line-type and region-type entries in their sets,
     // whether each set is full, and the victim the policy names there: for a
-    // split after its touch of the region entry, which a round_robin split
-    // never takes.
+    // line-entry allocation (a split, or a search) after its touch of the
+    // region entry, which a round_robin split, but not a search that is not
+    // one, never takes.
     addr_t chk_line, chk_region;
     int chk_line_set, chk_region_set, chk_line_way, chk_region_way;
     int split_victim_way, region_victim_way;
     logic chk_line_hit, chk_region_hit, chk_line_full, chk_region_full, chk_split, chk_neither;
-    logic same_set;
+    logic chk_pool_search, same_set;
     plru_tree_t split_tree;
     always_comb begin
       chk_line = selected_req.line;
@@ -1962,10 +2463,17 @@ module dgc_line_dir
           chk_region_way = w;
         end
       end
-      chk_split = (selected_req.op == GET_S || selected_req.op == GET_M) && !chk_line_hit &&
+      // A search: no line entry, no set bit for the line in its region
+      // entry's body, and the line's counter above 0.
+      chk_pool_search = NON_INCLUSIVE && selected_demand && !chk_line_hit &&
+                        !(chk_region_hit && pool_slot_q[chk_region_set*Ways+chk_region_way].body[
+                              (chk_line-chk_region)/LINE_BYTES]) &&
+                        hidden_count_q[(chk_line/LINE_BYTES)%HIDDEN_BUCKETS] != 0;
+      chk_split = (selected_req.op == GET_S || selected_req.op == GET_M ||
+                   (selected_req.op == UPGRADE && chk_pool_search)) && !chk_line_hit &&
                   chk_region_hit &&
                   slot_owner(pool_slot_q[chk_region_set*Ways+chk_region_way]) != req_selected;
-      chk_neither = selected_demand && !chk_line_hit && !chk_region_hit;
+      chk_neither = selected_demand && !chk_line_hit && !chk_region_hit && !chk_pool_search;
       same_set = chk_region_hit && chk_line_set == chk_region_set;
       split_tree = plru_tree_t'(dir_plru_q[chk_line_set]);
       if (same_set) begin
@@ -1976,7 +2484,7 @@ module dgc_line_dir
         region_victim_way = plru_victim(plru_tree_t'(dir_plru_q[chk_region_set]), Ways);
       end else begin
         split_victim_way = int'(dir_next_way_q[chk_line_set]);
-        if (same_set && split_victim_way == chk_region_way) begin
+        if (chk_split && same_set && split_victim_way == chk_region_way) begin
           split_victim_way = (split_victim_way + 1) % Ways;
         end
         region_victim_way = int'(dir_next_way_q[chk_region_set]);
@@ -1994,13 +2502,15 @@ module dgc_line_dir
                   $sampled(region_found), $sampled(region_lookup_way), $sampled(chk_line_hit),
                   $sampled(chk_line_way), $sampled(chk_region_hit), $sampled(chk_region_way));
     // A full set's victim is the way its one replacement state names, among all
-    // ways whatever their types; a split's is after its region touch, and never
-    // the region entry it splits.
+    // ways whatever their types; a line-entry allocation's is after its region
+    // touch, and a split's is never the region entry it splits.
     PoolVictimChoice_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
-        req_accepted && ((chk_split && chk_line_full) || (chk_neither && chk_region_full)) |->
+        req_accepted && (((chk_split || chk_pool_search) && chk_line_full) ||
+                         (chk_neither && chk_region_full)) |->
             tx_d.replacement &&
-            (chk_split ? int'(tx_d.slot) == chk_line_set * Ways + split_victim_way :
-                         int'(tx_d.region_slot) == chk_region_set * Ways + region_victim_way))
+            ((chk_split || chk_pool_search) ?
+                 int'(tx_d.slot) == chk_line_set * Ways + split_victim_way :
+                 int'(tx_d.region_slot) == chk_region_set * Ways + region_victim_way))
       else $fatal(1, "pool victim for 0x%h: slot %0d or %0d, expected way %0d or %0d",
                   $sampled(chk_line), $sampled(tx_d.slot), $sampled(tx_d.region_slot),
                   $sampled(split_victim_way), $sampled(region_victim_way));
@@ -2016,19 +2526,22 @@ module dgc_line_dir
 
     // From a split's acceptance until its Commit, the region entry it splits
     // stays in the next state, and every victim message has the cause of the
-    // allocation (split_replacement for a split, directory_replacement for a
-    // new region entry), whatever the victim's type.
-    logic split_q;
+    // allocation (split_replacement for a line entry, a split's or a search's,
+    // directory_replacement for a new region entry), whatever the victim's
+    // type. A search that is not a split keeps no region entry.
+    logic split_q, line_alloc_q;
     addr_t split_region_q;
     agent_t split_owner_q;
     logic split_region_kept;
     always_ff @(posedge clk_i or negedge rst_ni) begin
       if (!rst_ni) begin
         split_q <= 1'b0;
+        line_alloc_q <= 1'b0;
         split_region_q <= '0;
         split_owner_q <= '0;
       end else if (tx_q.phase == StIdle) begin
         split_q <= req_accepted && chk_split;
+        line_alloc_q <= req_accepted && (chk_split || chk_pool_search);
         split_region_q <= chk_region;
         split_owner_q <= slot_owner(pool_slot_q[chk_region_set*Ways+chk_region_way]);
       end
@@ -2049,9 +2562,9 @@ module dgc_line_dir
       else $fatal(1, "a split of 0x%h replaced the region entry it splits", $sampled(tx_q.line));
     PoolVictimCause_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
         tx_q.replacement |->
-            ev_o.cause == (split_q ? CAUSE_SPLIT_REPLACEMENT : CAUSE_DIRECTORY_REPLACEMENT))
-      else $fatal(1, "pool victim traffic for 0x%h has cause %0d, split %0d", $sampled(tx_q.line),
-                  $sampled(ev_o.cause), $sampled(split_q));
+            ev_o.cause == (line_alloc_q ? CAUSE_SPLIT_REPLACEMENT : CAUSE_DIRECTORY_REPLACEMENT))
+      else $fatal(1, "pool victim traffic for 0x%h has cause %0d, line-entry allocation %0d",
+                  $sampled(tx_q.line), $sampled(ev_o.cause), $sampled(line_alloc_q));
 
     // Each slot holds at most one entry type, and a valid slot's address is
     // aligned for its type and in the set its type selects.

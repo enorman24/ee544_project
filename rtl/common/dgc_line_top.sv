@@ -278,6 +278,46 @@ module dgc_line_top
       fill_pend_q != '0 |-> req_valid == '0 && !u_dir.tx_q.valid)
     else $fatal(1, "caches %b filling while requests %b or a directory transaction %0d",
                 $sampled(fill_pend_q), $sampled(req_valid), $sampled(u_dir.tx_q.valid));
+  // The region buffer invariant (protocol "Region buffer"): whenever the
+  // directory is idle, each valid tag's region has an entry, found here by its
+  // own set arithmetic, that registers the agent, in M for an M tag. It holds
+  // only between transactions: a tag installs at the grant, but the entry is
+  // published at Commit. One assertion per agent, so DGC_NO_SLOT_SVA keeps it.
+  if (REGION_BUFFER) begin : g_buffer_check
+    localparam int DirSets = int'(DIRECTORY_ENTRIES) / DIRECTORY_WAYS;
+    for (genvar a = 0; a < AGENTS; a++) begin : g_agent
+      logic tags_registered;
+      addr_t unregistered_base;
+      always_comb begin
+        tags_registered = 1'b1;
+        unregistered_base = '0;
+        for (int s = 0; s < int'(BYPASS_ENTRIES); s++) begin
+          if (g_cache[a].u_cache.bypass_valid_q[s]) begin
+            addr_t base;
+            logic registered;
+            base = g_cache[a].u_cache.bypass_base_q[s];
+            registered = 1'b0;
+            for (int w = 0; w < DIRECTORY_WAYS; w++) begin
+              int e;
+              e = int'((base / REGION_BYTES) % addr_t'(DirSets)) * DIRECTORY_WAYS + w;
+              if (u_dir.dir_valid_q[e] && u_dir.dir_tag_q[e] == base && u_dir.dir_mask_q[e][a] &&
+                  (!g_cache[a].u_cache.bypass_m_q[s] || u_dir.dir_state_q[e] == DIR_M)) begin
+                registered = 1'b1;
+              end
+            end
+            if (!registered) begin
+              tags_registered = 1'b0;
+              unregistered_base = base;
+            end
+          end
+        end
+      end
+      BufferInvariant_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+          !u_dir.tx_q.valid |-> tags_registered)
+        else $fatal(1, "cache %0d holds region buffer tag 0x%h, not registered at its permission",
+                    a, $sampled(unregistered_base));
+    end
+  end
   // The route above is a mux, not an arbiter: it relies on one forwarder.
   OneForward_A: assert property (@(posedge clk_i) disable iff (!rst_ni) $onehot0(fwd_valid))
     else $fatal(1, "two caches send FwdData at once: %b", $sampled(fwd_valid));

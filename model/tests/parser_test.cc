@@ -27,7 +27,9 @@ const std::string config_text =
     "directory_region_entries: 4\ndirectory_region_ways: 4\nreplacement: round_robin\n"
     "read_grant: shared\ndirty_transfer: memory\nupgrade_grant: data\nclean_eviction: notify\n"
     "owner_bypass_entries: 0\nowner_bypass_ways: 1\nregion_entry: coarse\n"
-    "dual_merge: none\ndual_pool_entries: 0\ndual_pool_ways: 1\nseed: 0\n";
+    "dual_merge: none\ndual_pool_entries: 0\ndual_pool_ways: 1\nregion_fill: none\n"
+    "bypass_resync: none\nbypass_filter_bits: 0\nsplit_filter_bits: 0\nsplit_filter_period: 1\n"
+    "filter_hashes: 2\nhidden_filter_buckets: 0\nhidden_filter_counter_bits: 4\nseed: 0\n";
 
 std::string changed(const std::string& key, const std::string& value, std::string text = config_text) {
     const auto begin = text.find(key + ": ");
@@ -73,6 +75,10 @@ void handoff_parsing() {
     CHECK(cfg.owner_bypass_entries == 0 && cfg.owner_bypass_ways == 1);
     CHECK(cfg.region_entry == dgc::RegionEntryFormat::Coarse && !dgc::sectored_region(cfg));
     CHECK(cfg.dual_merge == dgc::DualMerge::None && cfg.dual_pool_entries == 0 && cfg.dual_pool_ways == 1);
+    CHECK(cfg.region_fill == dgc::RegionFill::None && !dgc::region_fill(cfg));
+    CHECK(cfg.bypass_resync == dgc::BypassResync::None && cfg.bypass_filter_bits == 0 && cfg.split_filter_bits == 0 &&
+          cfg.split_filter_period == 1 && cfg.filter_hashes == 2);
+    CHECK(cfg.hidden_filter_buckets == 0 && cfg.hidden_filter_counter_bits == 4 && !dgc::non_inclusive(cfg));
     std::ifstream input("workloads/tests/producer-consumer-v1.trace");
     CHECK(input.is_open());
     const auto rows = dgc::parse_trace(input, cfg);
@@ -124,11 +130,20 @@ void config_valid_forms() {
     CHECK(config(changed("upgrade_grant", "permission")).upgrade_grant == dgc::UpgradeGrant::Permission);
     CHECK(config(changed("clean_eviction", "silent")).clean_eviction == dgc::CleanEviction::Silent);
     // The owner bypass fields: off (0 entries) is valid with any ways; a table
-    // is a multiple of its ways, also outside dual mode, where it is inactive.
+    // is a multiple of its ways, also in line mode and with sectored entries,
+    // where it is inactive. Dual mode runs it as the owner bypass, coarse region
+    // mode as the region buffer.
     cfg = config(changed("owner_bypass_ways", "4", changed("owner_bypass_entries", "12")));
-    CHECK(cfg.owner_bypass_entries == 12 && cfg.owner_bypass_ways == 4 && !dgc::owner_bypass(cfg));
-    CHECK(dgc::owner_bypass(config(changed("mode", "dual", changed("owner_bypass_entries", "1")))));
+    CHECK(cfg.owner_bypass_entries == 12 && cfg.owner_bypass_ways == 4 && !dgc::owner_bypass(cfg) &&
+          !dgc::region_buffer(cfg));
+    cfg = config(changed("mode", "dual", changed("owner_bypass_entries", "1")));
+    CHECK(dgc::owner_bypass(cfg) && !dgc::region_buffer(cfg));
     CHECK(!dgc::owner_bypass(config(changed("mode", "dual", changed("owner_bypass_ways", "3")))));
+    cfg = config(changed("mode", "region", changed("owner_bypass_entries", "1")));
+    CHECK(dgc::region_buffer(cfg) && !dgc::owner_bypass(cfg));
+    CHECK(!dgc::region_buffer(config(changed("mode", "region", changed("owner_bypass_ways", "3")))));
+    CHECK(!dgc::region_buffer(
+        config(changed("mode", "region", changed("region_entry", "sectored", changed("owner_bypass_entries", "1"))))));
     // region_entry is inactive outside region mode, but still parsed.
     cfg = config(changed("region_entry", "sectored"));
     CHECK(cfg.region_entry == dgc::RegionEntryFormat::Sectored && !dgc::sectored_region(cfg));
@@ -142,6 +157,63 @@ void config_valid_forms() {
                                                                                  changed("dual_pool_entries", "2")))));
     CHECK(dgc::lazy_merge(cfg) && dgc::dual_pool(cfg));
     CHECK(config(changed("dual_pool_ways", "3")).dual_pool_entries == 0);
+    // region_fill runs only in coarse region mode; line, software and sectored
+    // configs accept it inactive.
+    for (const auto* mode : {"line", "software"}) {
+        cfg = config(changed("mode", mode, changed("region_fill", "region")));
+        CHECK(cfg.region_fill == dgc::RegionFill::Region && !dgc::region_fill(cfg));
+    }
+    CHECK(dgc::region_fill(config(changed("mode", "region", changed("region_fill", "region")))));
+    CHECK(!dgc::region_fill(
+        config(changed("mode", "region", changed("region_entry", "sectored", changed("region_fill", "region"))))));
+    // The resync runs only in dual mode with the owner bypass; elsewhere it is
+    // inactive but parsed. The period and hash count take their whole ranges.
+    for (const auto* mode : {"line", "region", "dual", "software"}) {
+        cfg = config(changed("mode", mode, changed("bypass_resync", "held_mask")));
+        CHECK(cfg.bypass_resync == dgc::BypassResync::HeldMask && !dgc::bypass_resync(cfg));
+    }
+    CHECK(dgc::bypass_resync(
+        config(changed("mode", "dual", changed("owner_bypass_entries", "1", changed("bypass_resync", "held_mask"))))));
+    // The recently-split filter likewise, at every valid size.
+    for (const auto* bits : {"1", "8", "16777216"})
+        for (const auto* mode : {"line", "region", "dual", "software"}) {
+            cfg = config(changed("mode", mode, changed("split_filter_bits", bits)));
+            CHECK(cfg.split_filter_bits == std::stoull(bits) && !dgc::split_filter(cfg));
+        }
+    CHECK(dgc::split_filter(
+        config(changed("mode", "dual", changed("owner_bypass_entries", "1", changed("split_filter_bits", "8"))))));
+    // The bypassed-line filter likewise.
+    for (const auto* bits : {"1", "8", "16777216"})
+        for (const auto* mode : {"line", "region", "dual", "software"}) {
+            cfg = config(changed("mode", mode, changed("bypass_filter_bits", bits)));
+            CHECK(cfg.bypass_filter_bits == std::stoull(bits) && !dgc::bypass_filter(cfg));
+        }
+    CHECK(dgc::bypass_filter(
+        config(changed("mode", "dual", changed("owner_bypass_entries", "1", changed("bypass_filter_bits", "8"))))));
+    CHECK(config(changed("split_filter_period", "4294967295")).split_filter_period == 4294967295U);
+    CHECK(config(changed("filter_hashes", "1")).filter_hashes == 1);
+    // The non-inclusive filter runs in line and dual mode; region and software
+    // modes parse it inactive and check nothing else against it, so silent and
+    // the region buffer pass there. Line mode accepts the inactive owner bypass
+    // and region fill fields.
+    for (const auto* buckets : {"1", "64", "65536"})
+        for (const auto* bits : {"1", "8"}) {
+            for (const auto* mode : {"line", "dual"}) {
+                cfg = config(changed("mode", mode, changed("hidden_filter_buckets", buckets,
+                                                           changed("hidden_filter_counter_bits", bits))));
+                CHECK(cfg.hidden_filter_buckets == std::stoull(buckets) &&
+                      cfg.hidden_filter_counter_bits == std::stoull(bits) && dgc::non_inclusive(cfg));
+            }
+            for (const auto* mode : {"region", "software"})
+                CHECK(!dgc::non_inclusive(config(changed("mode", mode, changed("clean_eviction", "silent",
+                    changed("owner_bypass_entries", "1", changed("hidden_filter_buckets", buckets,
+                        changed("hidden_filter_counter_bits", bits))))))));
+        }
+    CHECK(!dgc::non_inclusive(config(changed("mode", "region", changed("region_entry", "sectored",
+        changed("clean_eviction", "silent", changed("hidden_filter_buckets", "4")))))));
+    cfg = config(changed("owner_bypass_entries", "1", changed("region_fill", "region",
+                                                              changed("hidden_filter_buckets", "4"))));
+    CHECK(dgc::non_inclusive(cfg) && cfg.owner_bypass_entries == 1 && cfg.region_fill == dgc::RegionFill::Region);
     // accel_cache_lines is still validated when every agent is a CPU.
     rejects([] { config(changed("accel_cache_lines", "0", changed("cpu_agents", "2"))); }, "accel_cache_lines");
 }
@@ -190,9 +262,46 @@ void config_semantic_rejections() {
         {"replacement", "lru"}, {"replacement", "1"}, {"dirty_transfer", "other"},
         {"upgrade_grant", "other"}, {"clean_eviction", "other"}, {"owner_bypass_ways", "0"},
         {"owner_bypass_entries", "word"}, {"region_entry", "other"}, {"region_entry", "1"},
-        {"dual_merge", "eager"}, {"dual_merge", "0"}, {"dual_pool_entries", "none"}, {"dual_pool_ways", "0"}};
+        {"dual_merge", "eager"}, {"dual_merge", "0"}, {"dual_pool_entries", "none"}, {"dual_pool_ways", "0"},
+        {"region_fill", "line"}, {"region_fill", "1"}, {"bypass_resync", "sweep"}, {"bypass_resync", "0"},
+        {"bypass_filter_bits", "3"}, {"bypass_filter_bits", "33554432"}, {"bypass_filter_bits", "none"},
+        {"split_filter_bits", "12"}, {"split_filter_bits", "33554432"}, {"split_filter_period", "0"},
+        {"split_filter_period", "4294967296"}, {"filter_hashes", "0"}, {"filter_hashes", "3"},
+        {"filter_hashes", "two"}, {"hidden_filter_buckets", "3"}, {"hidden_filter_buckets", "131072"},
+        {"hidden_filter_buckets", "none"}, {"hidden_filter_counter_bits", "0"}, {"hidden_filter_counter_bits", "9"},
+        {"hidden_filter_counter_bits", "four"}};
     for (const auto& item : cases)
         rejects([&] { config(changed(item.first, item.second)); }, item.first);
+    // Both filter fields are validated in every mode, active or not.
+    for (const auto* mode : {"region", "software"}) {
+        rejects([&] { config(changed("mode", mode, changed("hidden_filter_buckets", "3"))); }, "hidden_filter_buckets");
+        rejects([&] { config(changed("mode", mode, changed("hidden_filter_counter_bits", "9"))); },
+                "hidden_filter_counter_bits");
+    }
+    rejects([] { config(changed("hidden_filter_counter_bits", "0", changed("hidden_filter_buckets", "0"))); },
+            "hidden_filter_counter_bits");
+    // With the filter on, line and dual mode need notify; dual mode also needs
+    // the owner bypass and the region fill off, each named (the fill by 0014's rule).
+    for (const auto* mode : {"line", "dual"})
+        rejects([&] { config(changed("mode", mode, changed("clean_eviction", "silent",
+                                                           changed("hidden_filter_buckets", "4")))); },
+                "clean_eviction: silent is rejected with the non-inclusive filter");
+    // The probe filters need the owner bypass, so each is rejected with it; with
+    // a zero table they are inactive and pass.
+    const auto bypass_on = changed("mode", "dual", changed("hidden_filter_buckets", "4"));
+    for (const auto& probe_filter : std::vector<std::pair<std::string, std::string>>{
+             {"seed", "0"}, {"bypass_resync", "held_mask"}, {"bypass_filter_bits", "8"}, {"split_filter_bits", "8"}}) {
+        const auto text = changed(probe_filter.first, probe_filter.second, bypass_on);
+        CHECK(dgc::non_inclusive(config(text)));
+        rejects([&] { config(changed("owner_bypass_entries", "1", text)); },
+                "owner_bypass_entries: the owner bypass is rejected with the non-inclusive filter");
+    }
+    rejects([] { config(changed("mode", "dual", changed("region_fill", "region",
+                                                        changed("hidden_filter_buckets", "4")))); },
+            "region_fill: region is not specified in dual mode");
+    // Dual-mode fill is not specified yet (decision 0014 row 6).
+    rejects([] { config(changed("mode", "dual", changed("region_fill", "region"))); },
+            "region_fill: region is not specified in dual mode");
     rejects([] { config(changed("owner_bypass_entries", "3", changed("owner_bypass_ways", "2"))); },
             "owner_bypass_entries: must be a multiple of owner_bypass_ways");
     rejects([] { config(changed("dual_pool_entries", "6", changed("dual_pool_ways", "4"))); },
@@ -234,6 +343,16 @@ void config_semantic_rejections() {
     cfg = config();
     cfg.dual_merge = static_cast<dgc::DualMerge>(99);
     rejects([&] { dgc::validate_config(cfg); }, "dual_merge");
+    cfg = config();
+    cfg.region_fill = static_cast<dgc::RegionFill>(99);
+    rejects([&] { dgc::validate_config(cfg); }, "region_fill");
+    cfg = config();
+    cfg.bypass_resync = static_cast<dgc::BypassResync>(99);
+    rejects([&] { dgc::validate_config(cfg); }, "bypass_resync");
+    cfg = config();
+    cfg.mode = dgc::Mode::Dual;
+    cfg.region_fill = dgc::RegionFill::Region;
+    rejects([&] { dgc::validate_config(cfg); }, "region_fill: region is not specified in dual mode");
 }
 
 void encoding_and_line_endings() {
@@ -250,7 +369,7 @@ void encoding_and_line_endings() {
         rejects([&] { config(std::string(prefix) + config_text); }, "line 1");
     auto lone_cr = config_text;
     lone_cr.back() = '\r';
-    rejects([&] { config(lone_cr); }, "line 25");
+    rejects([&] { config(lone_cr); }, "line 33"); // seed, the last of the 33 fields
     rejects([] { trace("DGTRACE 1\r"); }, "line 1");
     rejects([] { trace(u8"# café\nDGTRACE 1\n"); }, "line 1");
 }

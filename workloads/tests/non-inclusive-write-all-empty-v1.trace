@@ -1,0 +1,13 @@
+# Non-inclusive line directory (0013): as non-inclusive-write-all, but agent 3
+# never read the line, so the last probe of the write's search is empty.
+# Config: line-a4.yml with directory_line_entries: 1, directory_line_ways: 1,
+# hidden_filter_buckets: 4 and hidden_filter_counter_bits: 2.
+# Lines: X 0x000 (counter 0), Y 0x040 (counter 1).
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 1 READ 0x000 8 0x0 -
+1 2 READ 0x000 8 0x0 -
+2 1 READ 0x040 8 0x0 -
+3 0 WRITE 0x000 8 0x1111111111111111 -
+4 3 READ 0x000 8 0x1111111111111111 -

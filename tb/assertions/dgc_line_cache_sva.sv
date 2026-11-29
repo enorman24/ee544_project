@@ -7,9 +7,10 @@
 // Statements"), so a renamed RTL port fails at compile time.
 //
 // - ready/valid stability on op_req, op_done and the FwdData output;
-// - transaction IDs: 0, 1, 2, ... per cache, one per request or owner bypass
+// - transaction IDs: 0, 1, 2, ... per cache, one per request or bypass
 //   MemRead (+1 each), and never past 2^32-1;
-// - owner bypass fills: ready/valid stability on the memory request; a MemRead
+// - owner bypass and region buffer fills: ready/valid stability on the memory
+//   request; a MemRead
 //   only for the active operation's line, with no request outstanding, one at a
 //   time and without data; its MemData echoes it;
 // - one request at a time: a Put waits for its ReleaseAck, a Get for its
@@ -230,7 +231,7 @@ module dgc_line_cache_sva
   // A bypass fill reads the active operation's line, in place of a directory
   // request: none outstanding, and one memory read at a time.
   MemReadMatch_A: assert property (mem_req_valid_o |->
-      OWNER_BYPASS && !req_valid_o && !out_req_q && !mem_pend_q && op_active_q &&
+      BYPASS_TABLE && !req_valid_o && !out_req_q && !mem_pend_q && op_active_q &&
       mem_req_o.op == MEM_READ && mem_req_o.line == (op_q.addr & ~addr_t'(LINE_BYTES - 1)) &&
       mem_req_o.data == '0)
     else $fatal(1, "cache %0d: MemRead op %0d line 0x%h for operation 0x%h, request pending %0d",

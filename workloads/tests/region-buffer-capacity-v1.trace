@@ -1,0 +1,11 @@
+# Region buffer: a one-entry tag table drops a tag for capacity; the next miss
+# in that region goes to the directory and installs the tag again. Config:
+# region-default.yml plus owner_bypass_entries: 1 and owner_bypass_ways: 1.
+# Region G 0x1000 uses lines 0x1000, 0x1040 and 0x1080; region H 0x1100.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1100 8 0x0 -
+2 0 READ 0x1040 8 0x0 -
+3 0 READ 0x1080 8 0x0 -

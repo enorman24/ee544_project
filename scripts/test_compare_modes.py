@@ -44,6 +44,33 @@ class TrackingBitsTest(unittest.TestCase):
         self.assertEqual((cm.tracking_bits(dict(bypass, mode="line")), cm.bypass_table_bits(dict(bypass, mode="line"))),
                          (496, 0))
 
+    def test_region_buffer_storage(self):
+        # docs/metrics.md, Region buffer storage: the directory is unchanged (116 bits); a 16-entry,
+        # one-set table adds a permission bit, 16 * (2 + 24) = 416 bits per agent, 832 for two.
+        # Sectored entries leave the table inactive.
+        buffer = dict(DEFAULT, mode="region", owner_bypass_entries=16, owner_bypass_ways=16)
+        self.assertEqual((cm.tracking_bits(buffer), cm.bypass_table_bits(buffer)), (116, 832))
+        self.assertEqual(cm.bypass_table_bits(dict(buffer, owner_bypass_ways=4)), 2 * 16 * (2 + 22))
+        self.assertEqual(cm.bypass_table_bits(dict(buffer, region_entry="sectored")), 0)
+        self.assertEqual(cm.bypass_table_bits(dict(DEFAULT, mode="region")), 0)
+
+    def test_region_buffer_budgets(self):
+        # Budget 496 at L = 16; a coarse region entry is 29 bits. region and region_buffer get 17
+        # entries; charged with 2 * 4 * 26 = 208 table bits, the region table gets 288 bits: 9 entries.
+        base = dict(DEFAULT, owner_bypass_entries=4, owner_bypass_ways=4)
+        _, region = cm.budget_capacities(base, "region", 16)
+        self.assertEqual((region["directory_region_entries"], region["owner_bypass_entries"]), (17, 0))
+        _, buffer = cm.budget_capacities(base, "region_buffer", 16)
+        self.assertEqual((buffer["mode"], buffer["region_entry"], buffer["directory_region_entries"],
+                          buffer["owner_bypass_entries"], cm.bypass_table_bits(buffer)), ("region", "coarse", 17, 4, 208))
+        _, charged = cm.budget_capacities(base, "region_buffer_charged", 16)
+        self.assertEqual(charged["directory_region_entries"], 9)
+        self.assertLessEqual(cm.tracking_bits(charged) + cm.bypass_table_bits(charged), 496)
+        with self.assertRaises(ValueError):
+            cm.budget_capacities(DEFAULT, "region_buffer", 16)  # no table named
+        with self.assertRaises(ValueError):  # 2 * 16 * 26 = 832 bits leave no region entry
+            cm.budget_capacities(dict(base, owner_bypass_entries=16, owner_bypass_ways=16), "region_buffer_charged", 16)
+
     def test_bypass_budgets(self):
         # Budget 496 at L = 16. Each dual table gets 248 bits; with g a dual region entry costs 32,
         # so 7 entries, not 8. Charged with 2 * 4 * 25 = 200 table bits, each table gets 148:
@@ -61,6 +88,140 @@ class TrackingBitsTest(unittest.TestCase):
             cm.budget_capacities(DEFAULT, "dual_bypass", 16)  # no table named
         with self.assertRaises(ValueError):
             cm.budget_capacities(dict(base, owner_bypass_entries=64, owner_bypass_ways=64), "dual_bypass_charged", 16)
+
+    def test_resync_storage_and_budgets(self):
+        # docs/metrics.md, Probe filter storage: the resync's g = 1 makes the example dual 616 + 4 = 620.
+        # At budget 496 each table gets 248 bits and a region entry costs 31, so 8 of each; charged
+        # with the same 200 table bits as dual_bypass_charged, each table gets 148: 4 and 4.
+        bypass = dict(DEFAULT, mode="dual", owner_bypass_entries=16, owner_bypass_ways=16)
+        self.assertEqual(cm.tracking_bits(dict(bypass, bypass_resync="held_mask")), 620)
+        self.assertEqual(cm.tracking_bits(dict(DEFAULT, mode="dual", bypass_resync="held_mask")), 616)
+        old = dict(bypass)
+        del old["bypass_resync"]  # a saved result from before the resync ran without it
+        self.assertEqual(cm.tracking_bits(old), 624)
+        base = dict(DEFAULT, owner_bypass_entries=4, owner_bypass_ways=4)
+        budget, resync = cm.budget_capacities(base, "dual_bypass_resync", 16)
+        self.assertEqual((resync["mode"], resync["bypass_resync"], resync["directory_line_entries"],
+                          resync["directory_region_entries"], resync["owner_bypass_entries"]), ("dual", "held_mask", 8, 8, 4))
+        self.assertEqual(cm.tracking_bits(resync), 496)
+        _, charged = cm.budget_capacities(base, "dual_bypass_resync_charged", 16)
+        self.assertEqual((charged["bypass_resync"], charged["directory_line_entries"],
+                          charged["directory_region_entries"]), ("held_mask", 4, 4))
+        self.assertLessEqual(cm.tracking_bits(charged) + cm.bypass_table_bits(charged), budget)
+        # Every other mode runs with the probe filters off, whatever the base says.
+        on = dict(base, bypass_resync="held_mask")
+        for mode in cm.MODES + ("dual_bypass", "dual_bypass_charged", "region_buffer", "dual_merge", "region_fill"):
+            _, config = cm.budget_capacities(on, mode, 16)
+            self.assertEqual({k: config[k] for k in cm.PROBE_FILTERS_OFF}, cm.PROBE_FILTERS_OFF, mode)
+
+    def test_split_storage_and_budgets(self):
+        # docs/metrics.md, Probe filter storage: the recently-split filter's bits are tracking bits,
+        # counted only where the filter is active. At budget 496 the uncharged split mode keeps
+        # dual_bypass's tables (8 line, 7 region entries of 32 bits) and exceeds the budget by the
+        # 64 filter bits; the charged twin's tables share 496 - 200 - 64 = 232: 3 line entries of
+        # 31 bits and 3 region entries of 32, 116 bits each. With the resync, a region
+        # entry is 31 bits, and the uncharged form has 8 of each.
+        bypass = dict(DEFAULT, mode="dual", owner_bypass_entries=16, owner_bypass_ways=16)
+        self.assertEqual(cm.tracking_bits(dict(bypass, split_filter_bits=128)), 624 + 128)
+        self.assertEqual(cm.tracking_bits(dict(DEFAULT, mode="dual", split_filter_bits=128)), 616)
+        self.assertEqual(cm.tracking_bits(dict(DEFAULT, mode="line", split_filter_bits=128)), 496)
+        old = dict(bypass)
+        del old["split_filter_bits"]
+        self.assertEqual(cm.tracking_bits(old), 624)
+        base = dict(DEFAULT, owner_bypass_entries=4, owner_bypass_ways=4, split_filter_bits=64, split_filter_period=32)
+        expected = {"dual_bypass_split": ("none", 8, 7, 8 * 31 + 7 * 32 + 64),
+                    "dual_bypass_split_charged": ("none", 3, 3, 3 * 31 + 3 * 32 + 64),
+                    "dual_bypass_resync_split": ("held_mask", 8, 8, 8 * 31 + 8 * 31 + 64),
+                    "dual_bypass_resync_split_charged": ("held_mask", 3, 3, 3 * 31 + 3 * 31 + 64)}
+        for mode, (resync, line, region, bits) in expected.items():
+            budget, config = cm.budget_capacities(base, mode, 16)
+            self.assertEqual((config["mode"], config["bypass_resync"], config["split_filter_bits"],
+                              config["split_filter_period"], config["directory_line_entries"],
+                              config["directory_region_entries"], cm.tracking_bits(config)),
+                             ("dual", resync, 64, 32, line, region, bits), mode)
+            if mode.endswith("_charged"):
+                self.assertLessEqual(cm.tracking_bits(config) + cm.bypass_table_bits(config), budget)
+        # Every other mode runs with the filter off, whatever the base says.
+        for mode in cm.MODES + ("dual_bypass", "dual_bypass_resync_charged", "region_buffer", "dual_merge"):
+            _, config = cm.budget_capacities(base, mode, 16)
+            self.assertEqual({k: config[k] for k in cm.PROBE_FILTERS_OFF},
+                             dict(cm.PROBE_FILTERS_OFF, bypass_resync=config["bypass_resync"]), mode)
+        with self.assertRaises(ValueError):
+            cm.budget_capacities(dict(base, split_filter_bits=0), "dual_bypass_split", 16)  # no filter named
+
+    def test_bloom_storage_and_budgets(self):
+        # docs/metrics.md, Probe filter storage: A * bypass_filter_bits are tracking bits, counted only
+        # with the owner bypass. At budget 496 the uncharged bloom16 keeps dual_bypass's tables (8 line,
+        # 7 region entries) and exceeds the budget by 2 * 16 bits; the charged twin's tables share
+        # 496 - 200 - 32 = 264: 4 line entries of 31 bits and 4 region entries of 32.
+        bypass = dict(DEFAULT, mode="dual", owner_bypass_entries=16, owner_bypass_ways=16)
+        self.assertEqual(cm.tracking_bits(dict(bypass, bypass_filter_bits=16)), 624 + 32)
+        self.assertEqual(cm.tracking_bits(dict(DEFAULT, mode="dual", bypass_filter_bits=16)), 616)
+        base = dict(DEFAULT, owner_bypass_entries=4, owner_bypass_ways=4)
+        for mode, (line, region) in {"dual_bypass_bloom16": (8, 7), "dual_bypass_bloom16_charged": (4, 4)}.items():
+            budget, config = cm.budget_capacities(base, mode, 16)
+            self.assertEqual((config["mode"], config["bypass_filter_bits"], config["directory_line_entries"],
+                              config["directory_region_entries"], cm.tracking_bits(config)),
+                             ("dual", 16, line, region, line * 31 + region * 32 + 32), mode)
+        self.assertLessEqual(cm.tracking_bits(config) + cm.bypass_table_bits(config), budget)
+        self.assertEqual([cm.bloom_bits(m) for m in ("dual_bypass_bloom8", "dual_bypass_bloom8_charged",
+                                                     "dual_bypass_bloom12", "dual_bypass_bloom08",
+                                                     "dual_bypass_bloom", "dual_bypass")], [8, 8, None, None, None, None])
+        # Decision 0012's sizing arithmetic for the largest charged bloom modes: workloads-v2-bypass
+        # x0.5 (B = 1,728, tables 736 bits) leaves 368 bits per table, 3 line and 2 region sets of 4
+        # ways; headline x0.25 (B = 204,800, 16 tags of 4 ways: 1,680 bits) leaves 19,640, 42 line
+        # and 30 region sets of 16 ways.
+        for path, factor, m, budget_bits, tables, sets in (
+                ("configs/workloads/workloads-small-plru.yml", 0.5, 128, 1728, 736, (3, 2)),
+                ("configs/workloads/workloads-headline.yml", 0.25, 32768, 204800, 1680, (42, 30))):
+            base = dict(cm.read_flat_config(ROOT / path), owner_bypass_entries=16, owner_bypass_ways=4)
+            budget, config = cm.budget_capacities(base, f"dual_bypass_bloom{m}_charged",
+                                                  cm.budget_line_entries(base, factor))
+            self.assertEqual((budget, cm.bypass_table_bits(config), cm.filter_bits(config)),
+                             (budget_bits, tables, base["agent_count"] * m))
+            self.assertEqual((config["directory_line_entries"] // config["directory_line_ways"],
+                              config["directory_region_entries"] // config["directory_region_ways"]), sets)
+        with self.assertRaises(ValueError):  # 200 table bits and 512 filter bits leave nothing of 496
+            cm.budget_capacities(dict(base, split_filter_bits=512), "dual_bypass_split_charged", 16)
+
+    def test_hidden_storage_and_budgets(self):
+        # docs/metrics.md, Non-inclusive filter storage: F = 64 * 4 = 256 makes line mode's 496
+        # bits 752 and dual's 616 872; region and software mode leave the filter inactive, and a
+        # saved result without the fields ran without it.
+        hidden = dict(DEFAULT, hidden_filter_buckets=64, hidden_filter_counter_bits=4)
+        self.assertEqual([cm.tracking_bits(dict(hidden, mode=m)) for m in cm.MODES + ("software",)],
+                         [752, 116, 872, 0])
+        self.assertEqual(cm.hidden_filter_bits(dict(hidden, mode="dual", dual_pool_entries=4, dual_pool_ways=2)), 256)
+        old = dict(DEFAULT)
+        del old["hidden_filter_buckets"], old["hidden_filter_counter_bits"]
+        self.assertEqual(cm.tracking_bits(old), 496)
+        # At budget 496 with F = 4 * 2 = 8, line_hidden's fully associative table gets
+        # (496 - 8) // 31 = 15 entries; dual_hidden's tables share 488, 244 each: 7 line
+        # entries of 31 bits and 8 region entries of 30.
+        base = dict(DEFAULT, hidden_filter_buckets=4, hidden_filter_counter_bits=2)
+        expected = {"line_hidden": ("line", 15, 15 * 31 + 8), "dual_hidden": ("dual", 7, 7 * 31 + 8 * 30 + 8)}
+        for mode, (config_mode, line, bits) in expected.items():
+            budget, config = cm.budget_capacities(base, mode, 16)
+            self.assertEqual((budget, config["mode"], config["hidden_filter_buckets"],
+                              config["hidden_filter_counter_bits"], config["directory_line_entries"],
+                              config["directory_line_ways"], cm.tracking_bits(config)),
+                             (496, config_mode, 4, 2, line, line, bits), mode)
+        self.assertEqual(cm.budget_capacities(base, "dual_hidden", 16)[1]["directory_region_entries"], 8)
+        # 64 * 4 = 256 bits leave 240: 7 line entries, or two halves of 120: 3 and 4.
+        _, config = cm.budget_capacities(hidden, "line_hidden", 16)
+        self.assertEqual(config["directory_line_entries"], 7)
+        _, config = cm.budget_capacities(hidden, "dual_hidden", 16)
+        self.assertEqual((config["directory_line_entries"], config["directory_region_entries"]), (3, 4))
+        # Every other mode runs with the filter off, whatever the base says.
+        for mode in cm.MODES + ("dual_merge", "dual_pool", "region_fill", "region_sectored"):
+            _, config = cm.budget_capacities(base, mode, 16)
+            self.assertEqual({k: config[k] for k in cm.HIDDEN_FILTER_OFF}, cm.HIDDEN_FILTER_OFF, mode)
+        with self.assertRaisesRegex(ValueError, "needs hidden_filter_buckets"):
+            cm.budget_capacities(DEFAULT, "line_hidden", 16)
+        with self.assertRaisesRegex(ValueError, "needs clean_eviction: notify"):
+            cm.budget_capacities(dict(base, clean_eviction="silent"), "dual_hidden", 16)
+        with self.assertRaises(ValueError):  # 512 filter bits leave nothing of 496
+            cm.budget_capacities(dict(base, hidden_filter_buckets=256), "line_hidden", 16)
 
     def test_sectored_storage(self):
         # docs/metrics.md, Sectored region storage: 1 + 24 + 4 * (2 + 1) = 37 bits per one-set entry,
@@ -450,6 +611,114 @@ class ExpansionTest(unittest.TestCase):
         with self.assertRaises(ValueError):  # Four tags per agent leave the charged half budget 24 bits.
             cm.expand(dict(experiment, owner_bypass_entries=4, owner_bypass_ways=4), DEFAULT)
 
+    def test_resync_modes_expand_to_dual_configs(self):
+        modes = ["dual", "dual_bypass", "dual_bypass_resync", "dual_bypass_resync_charged"]
+        experiment = self.experiment(modes=modes, owner_bypass_entries=1, owner_bypass_ways=1)
+        runs = cm.expand(experiment, DEFAULT)
+        self.assertEqual([r["mode"] for r in runs[:4]], modes)
+        for run in runs:
+            self.assertEqual(run["config"]["mode"], "dual")
+            self.assertEqual(run["config"]["bypass_resync"], "held_mask" if "resync" in run["mode"] else "none")
+            self.assertLessEqual(cm.tracking_bits(run["config"]), run["budget_bits"])
+        # The summary's owner bypass table lists the resync modes beside dual mode.
+        rows = []
+        for run in runs[:4]:
+            outcome = fake_outcome("dual", 1, 100)
+            outcome["run"]["mode"] = run["mode"]
+            outcome["result"]["configuration"] = run["config"]
+            rows.append(cm.raw_row(outcome))
+        markdown = cm.summary_markdown("demo", "cmd", rows, cm.summarize(rows), [], 0.05, [])
+        bypass_table = markdown[markdown.index("Owner bypass:"):]
+        self.assertIn("dual_bypass_resync |", bypass_table)
+        self.assertIn("dual_bypass_resync_charged |", bypass_table)
+
+    def test_split_modes_expand_to_dual_configs(self):
+        modes = ["dual", "dual_bypass", "dual_bypass_split", "dual_bypass_split_charged",
+                 "dual_bypass_resync_split", "dual_bypass_resync_split_charged"]
+        experiment = self.experiment(modes=modes, owner_bypass_entries=1, owner_bypass_ways=1,
+                                     split_filter_bits=8, split_filter_period=16)
+        runs = cm.expand(experiment, DEFAULT)
+        self.assertEqual([r["mode"] for r in runs[:6]], modes)
+        for run in runs:
+            split = "split" in run["mode"]
+            self.assertEqual((run["config"]["mode"], run["config"]["split_filter_bits"],
+                              run["config"]["split_filter_period"]), ("dual",) + ((8, 16) if split else (0, 1)))
+            self.assertEqual(run["config"]["bypass_resync"], "held_mask" if "resync" in run["mode"] else "none")
+            if not split or run["mode"].endswith("_charged"):
+                self.assertLessEqual(cm.tracking_bits(run["config"]) + (cm.bypass_table_bits(run["config"])
+                                                                        if split else 0), run["budget_bits"])
+        # The summary's owner bypass table lists the split modes beside dual mode, with filtered grants.
+        rows = []
+        for run in runs[:6]:
+            outcome = fake_outcome("dual", 1, 100)
+            outcome["run"]["mode"] = run["mode"]
+            outcome["result"]["configuration"] = run["config"]
+            rows.append(cm.raw_row(outcome))
+        markdown = cm.summary_markdown("demo", "cmd", rows, cm.summarize(rows), [], 0.05, [])
+        bypass_table = markdown[markdown.index("Owner bypass:"):]
+        self.assertIn("| filtered grants |", bypass_table)
+        for mode in modes[2:]:
+            self.assertIn(f"{mode} |", bypass_table)
+
+    def test_bloom_modes_expand_to_dual_configs(self):
+        # bypass_filter_sizes adds dual_bypass_bloom<m> and its twin per m, after the listed modes.
+        experiment = self.experiment(modes=["dual", "dual_bypass"], owner_bypass_entries=1, owner_bypass_ways=1,
+                                     bypass_filter_sizes=[8, 32], split_filter_bits=8, split_filter_period=16)
+        runs = cm.expand(experiment, DEFAULT)
+        modes = ["dual", "dual_bypass", "dual_bypass_bloom8", "dual_bypass_bloom8_charged",
+                 "dual_bypass_bloom32", "dual_bypass_bloom32_charged"]
+        self.assertEqual([r["mode"] for r in runs[:6]], modes)
+        for run in runs:
+            m = cm.bloom_bits(run["mode"]) or 0
+            # The bloom modes are the bypassed-line filter alone: no resync, no recently-split filter.
+            self.assertEqual((run["config"]["mode"], run["config"]["bypass_filter_bits"],
+                              run["config"]["bypass_resync"], run["config"]["split_filter_bits"]),
+                             ("dual", m, "none", 0))
+            if run["mode"].endswith("_charged"):
+                self.assertLessEqual(cm.tracking_bits(run["config"]) + cm.bypass_table_bits(run["config"]),
+                                     run["budget_bits"])
+        # The summary's owner bypass table lists the bloom modes beside dual mode, with skips,
+        # messages and bytes.
+        rows = []
+        for run in runs[:6]:
+            outcome = fake_outcome("dual", 1, 100)
+            outcome["run"]["mode"] = run["mode"]
+            outcome["result"]["configuration"] = run["config"]
+            rows.append(cm.raw_row(outcome))
+        markdown = cm.summary_markdown("demo", "cmd", rows, cm.summarize(rows), [], 0.05, [])
+        bypass_table = markdown[markdown.index("Owner bypass:"):]
+        self.assertIn("| empty probes | messages | logical bytes | filter skips | filtered grants |", bypass_table)
+        for mode in modes[2:]:
+            self.assertIn(f"{mode} |", bypass_table)
+
+    def test_region_buffer_modes_expand_to_region_configs(self):
+        # One tag per agent: 2 * 26 = 52 table bits. Budget 496: 17 region entries of 29 bits, and
+        # 15 charged (444 bits); budget 248: 8, and 6 charged (196 bits).
+        experiment = self.experiment(modes=["region", "region_buffer", "region_buffer_charged"],
+                                     owner_bypass_entries=1, owner_bypass_ways=1)
+        runs = cm.expand(experiment, DEFAULT)
+        self.assertEqual([r["mode"] for r in runs[:3]], ["region", "region_buffer", "region_buffer_charged"])
+        by_budget = {(r["budget"], r["mode"]): r["config"] for r in runs}
+        for run in runs:
+            config = run["config"]
+            self.assertEqual((config["mode"], config["region_entry"]), ("region", "coarse"))
+            self.assertEqual(config["owner_bypass_entries"], 0 if run["mode"] == "region" else 1)
+        for budget, plain, charged in (("full", 17, 15), ("half", 8, 6)):
+            self.assertEqual([by_budget[budget, m]["directory_region_entries"] for m in experiment["modes"]],
+                             [plain, plain, charged])
+        outcome = fake_outcome("region", 1, 100)
+        outcome["run"]["mode"] = "region_buffer_charged"
+        outcome["result"]["configuration"] = by_budget["full", "region_buffer_charged"]
+        row = cm.raw_row(outcome)
+        self.assertEqual((row["mode"], row["L"], row["E"], row["tracking_bits"], row["bypass_table_bits"]),
+                         ("region_buffer_charged", "", 15, 15 * 29, 52))
+        rows = [cm.raw_row(fake_outcome("region", 1, 100)), row]
+        markdown = cm.summary_markdown("demo", "cmd", rows, cm.summarize(rows), [], 0.05, [])
+        self.assertIn("Region buffer:", markdown)
+        self.assertIn("| region_buffer_charged |", markdown.split("Region buffer:")[1])
+        with self.assertRaises(ValueError):  # No table named.
+            cm.expand(dict(experiment, owner_bypass_entries=0), DEFAULT)
+
     def test_sectored_mode_expands_to_region_configs(self):
         # Budget 496 at L = 16: 13 sectored entries of 37 bits (481); 248 at L = 8: 6 (222).
         runs = cm.expand(self.experiment(modes=["region", "region_sectored"]), DEFAULT)
@@ -507,7 +776,8 @@ class ExpansionTest(unittest.TestCase):
         # the fixed splits and the bypass modes run with both off.
         base = dict(DEFAULT, dual_merge="lazy", dual_pool_entries=8, dual_pool_ways=4)
         modes = list(cm.MODES) + list(cm.BYPASS_MODES) + list(cm.VARIANT_MODES)
-        experiment = self.experiment(modes=modes, owner_bypass_entries=1, owner_bypass_ways=1, dual_line_shares=[25])
+        experiment = self.experiment(modes=modes, owner_bypass_entries=1, owner_bypass_ways=1, dual_line_shares=[25],
+                                     split_filter_bits=8, split_filter_period=16)
         runs = cm.expand(experiment, base)
         self.assertIn("dual_line25", {r["mode"] for r in runs})
         for run in runs:
@@ -539,7 +809,7 @@ class ExpansionTest(unittest.TestCase):
 
     def test_only_the_sectored_mode_runs_sectored(self):
         # A base saying sectored, with an owner bypass, changes no other mode, and the
-        # sectored mode drops the bypass, which is inactive outside dual mode.
+        # sectored mode drops the table, which is inactive with sectored entries.
         base = dict(DEFAULT, region_entry="sectored", owner_bypass_entries=4, owner_bypass_ways=4)
         modes = list(cm.MODES) + ["dual_bypass", "region_sectored"]
         experiment = self.experiment(modes=modes, owner_bypass_entries=1, owner_bypass_ways=1)
@@ -553,6 +823,67 @@ class ExpansionTest(unittest.TestCase):
         outcome = fake_outcome("dual", 1, 100)
         outcome["result"]["configuration"] = dict(outcome["result"]["configuration"], region_entry="sectored")
         self.assertEqual(cm.raw_row(outcome)["lines_covered"], "")
+
+    def test_region_fill_mode(self):
+        # region_fill is coarse region mode at region's tables with the fill on; a base with
+        # the fill on changes no other mode.
+        modes = list(cm.MODES) + ["region_buffer", "region_sectored", "region_fill", "software"]
+        experiment = self.experiment(modes=modes, owner_bypass_entries=1, owner_bypass_ways=1)
+        runs = cm.expand(experiment, dict(DEFAULT, region_fill="region"))
+        by_budget = {(r["budget"], r["mode"]): r["config"] for r in runs if r["mode"] != "software"}
+        for budget in ("full", "half"):
+            fill, region = by_budget[budget, "region_fill"], by_budget[budget, "region"]
+            self.assertEqual(fill, dict(region, region_fill="region"))
+            self.assertEqual((fill["mode"], fill["region_entry"], fill["owner_bypass_entries"]), ("region", "coarse", 0))
+        for run in runs:
+            if run["mode"] not in ("region_fill", "software"):
+                self.assertEqual(run["config"]["region_fill"], "none", run["mode"])
+        # The summary sets the fill's prefetch reads and unused prefetches beside plain region.
+        def row(mode, prefetch, unused):
+            outcome = fake_outcome("region", 1, 100)
+            outcome["run"]["mode"] = mode
+            outcome["result"]["configuration"] = by_budget["full", mode]
+            outcome["result"]["counters"]["traffic_by_opcode"] = {"MemRead": {"prefetch": {
+                "messages": prefetch, "control_bytes": 10 * prefetch, "payload_bytes": 0,
+                "logical_bytes": 10 * prefetch}}}
+            outcome["result"]["model_only_counters"]["unused_prefetched_lines"] = unused
+            return cm.raw_row(outcome)
+        rows = [row("region", 0, 0), row("region_fill", 300, 40)]
+        markdown = cm.summary_markdown("demo", "cmd", rows, cm.summarize(rows), [], 0.05, [])
+        self.assertIn("Region fill:", markdown)
+        self.assertIn("| 300 | 40 |", markdown.split("Region fill:")[1])
+
+    def test_hidden_modes(self):
+        # line_hidden and dual_hidden take the experiment's filter; every other mode, and the
+        # software run, keep the base's off values. With region_sizes line_hidden runs once, as line does.
+        modes = list(cm.MODES) + ["line_hidden", "dual_hidden", "software"]
+        experiment = self.experiment(modes=modes, hidden_filter_buckets=4, hidden_filter_counter_bits=2)
+        runs = cm.expand(experiment, DEFAULT)
+        by_budget = {(r["budget"], r["mode"]): r["config"] for r in runs if r["mode"] != "software"}
+        self.assertEqual({(c["mode"], c["hidden_filter_buckets"], c["hidden_filter_counter_bits"])
+                          for (_, mode), c in by_budget.items() if mode.endswith("_hidden")},
+                         {("line", 4, 2), ("dual", 4, 2)})
+        for run in runs:
+            if not run["mode"].endswith("_hidden"):
+                self.assertEqual({k: run["config"][k] for k in cm.HIDDEN_FILTER_OFF}, cm.HIDDEN_FILTER_OFF, run["mode"])
+        self.assertEqual(by_budget["full", "line_hidden"]["directory_line_entries"], 15)
+        sized = cm.expand(self.experiment(modes=["line", "line_hidden", "dual_hidden"], region_sizes=[4, 8],
+                                          hidden_filter_buckets=4, hidden_filter_counter_bits=2), DEFAULT)
+        self.assertEqual([(r["mode"], r["region_lines"]) for r in sized[:4]],
+                         [("line", ""), ("line_hidden", ""), ("dual_hidden", 4), ("dual_hidden", 8)])
+        # The summary reports F beside the tracking bits, and the filter's counters.
+        def row(mode, victims):
+            outcome = fake_outcome(by_budget["full", mode]["mode"], 1, 100)
+            outcome["run"]["mode"] = mode
+            outcome["result"]["configuration"] = by_budget["full", mode]
+            outcome["result"]["model_only_counters"]["hidden_filter"]["hidden_victims"] = victims
+            return cm.raw_row(outcome)
+        rows = [row("line", 0), row("line_hidden", 300)]
+        self.assertEqual([r["hidden_filter_bits"] for r in rows], [0, 8])
+        markdown = cm.summary_markdown("demo", "cmd", rows, cm.summarize(rows), [], 0.05, [])
+        self.assertIn("Non-inclusive filter:", markdown)
+        self.assertIn("| 15 / - | 473 | 8 |", markdown.split("Non-inclusive filter:")[1])
+        self.assertIn("| 300 |", markdown.split("Non-inclusive filter:")[1])
 
     def test_region_sizes(self):
         modes = ["line", "region", "region_sectored", "dual", "dual_pool", "software"]
@@ -624,7 +955,7 @@ class ExpansionTest(unittest.TestCase):
         run = cm.expand(self.experiment(), DEFAULT)[1]
         lines = cm.flat_config_text(run).splitlines()
         self.assertTrue(all(FLAT_LINE.match(line) for line in lines), lines)
-        self.assertEqual(len([l for l in lines if not l.startswith("#")]), 25)
+        self.assertEqual(len([l for l in lines if not l.startswith("#")]), 33)
         self.assertEqual(cm.yaml.safe_load(cm.flat_config_text(run)), run["config"])
 
     def test_experiment_files_load(self):
@@ -676,6 +1007,8 @@ class ExpansionTest(unittest.TestCase):
                            ("bad budget", good.replace("full: 1", "full: 0")),
                            ("bad seeds", good.replace("seeds: [1]", "seeds: []")),
                            ("bypass mode without a table", good.replace("[line, region, dual]", "[dual_bypass]")),
+                           ("region buffer mode without a table",
+                            good.replace("[line, region, dual]", "[region, region_buffer_charged]")),
                            ("bypass entries not a multiple of ways",
                             good + "owner_bypass_entries: 3\nowner_bypass_ways: 2\n"),
                            ("line share of 0", good + "dual_line_shares: [0]\n"),
@@ -689,7 +1022,41 @@ class ExpansionTest(unittest.TestCase):
                            ("region size not a power of two", good + "region_sizes: [4, 12]\n"),
                            ("region size 0", good + "region_sizes: [0]\n"),
                            ("no region sizes", good + "region_sizes: []\n"),
-                           ("duplicate region size", good + "region_sizes: [8, 8]\n")):
+                           ("duplicate region size", good + "region_sizes: [8, 8]\n"),
+                           ("negative warm-up", good + "warmup_records: -1\n"),
+                           ("time series not an integer", good + "timeseries_every: 2.5\n"),
+                           ("split mode without filter keys", good.replace("[line, region, dual]", "[dual_bypass_split]")
+                            + "owner_bypass_entries: 4\nowner_bypass_ways: 4\n"),
+                           ("split mode without a period",
+                            good.replace("[line, region, dual]", "[dual_bypass_resync_split_charged]")
+                            + "owner_bypass_entries: 4\nowner_bypass_ways: 4\nsplit_filter_bits: 8\n"),
+                           ("split mode with a zero filter",
+                            good.replace("[line, region, dual]", "[dual_bypass_split]")
+                            + "owner_bypass_entries: 4\nowner_bypass_ways: 4\nsplit_filter_bits: 0\n"
+                              "split_filter_period: 8\n"),
+                           ("split filter not a power of two", good + "split_filter_bits: 12\n"),
+                           ("split filter over 2^24", good + "split_filter_bits: 33554432\n"),
+                           ("bloom sizes without a table", good + "bypass_filter_sizes: [8]\n"),
+                           ("bloom size not a power of two",
+                            good + "owner_bypass_entries: 4\nowner_bypass_ways: 4\nbypass_filter_sizes: [12]\n"),
+                           ("bloom size 0", good + "owner_bypass_entries: 4\nowner_bypass_ways: 4\nbypass_filter_sizes: [0]\n"),
+                           ("bloom size over 2^24",
+                            good + "owner_bypass_entries: 4\nowner_bypass_ways: 4\nbypass_filter_sizes: [33554432]\n"),
+                           ("duplicate bloom size",
+                            good + "owner_bypass_entries: 4\nowner_bypass_ways: 4\nbypass_filter_sizes: [8, 8]\n"),
+                           ("bloom mode listed", good.replace("[line, region, dual]", "[dual_bypass_bloom8]")
+                            + "owner_bypass_entries: 4\nowner_bypass_ways: 4\n"),
+                           ("hidden mode without filter keys", good.replace("[line, region, dual]", "[line_hidden]")),
+                           ("hidden mode without counter bits",
+                            good.replace("[line, region, dual]", "[dual_hidden]") + "hidden_filter_buckets: 4\n"),
+                           ("hidden mode with no buckets", good.replace("[line, region, dual]", "[line_hidden]")
+                            + "hidden_filter_buckets: 0\nhidden_filter_counter_bits: 4\n"),
+                           ("hidden buckets not a power of two", good + "hidden_filter_buckets: 12\n"),
+                           ("hidden buckets over 65,536", good + "hidden_filter_buckets: 131072\n"),
+                           ("hidden counter bits 0", good + "hidden_filter_counter_bits: 0\n"),
+                           ("hidden counter bits 9", good + "hidden_filter_counter_bits: 9\n"),
+                           ("split period 0", good + "split_filter_period: 0\n"),
+                           ("split period 2^32", good + "split_filter_period: 4294967296\n")):
             with self.subTest(name):
                 path = directory / "bad.yml"
                 path.write_text(text)
@@ -709,6 +1076,14 @@ COUNTERS = {
     "false_invalidated_lines": 6, "collateral_downgraded_lines": 3, "line_directory_evictions": 2,
     "region_directory_evictions": 0, "peak_line_entries_live": 10, "peak_region_entries_live": 0,
     "split_line_allocations": 0, "split_owner_transfers": 0, "empty_probe_targets": 0,
+    # The traffic entries the summaries read: 30 messages and 500 logical bytes in all.
+    "traffic_by_opcode": {"MemRead": {"prefetch": {"messages": 0, "control_bytes": 0, "payload_bytes": 0,
+                                                   "logical_bytes": 0}}},
+    "traffic_by_link": {link: {"messages": messages, "control_bytes": 10 * messages,
+                               "payload_bytes": payload, "logical_bytes": 10 * messages + payload}
+                        for link, messages, payload in (("cache_to_directory", 20, 0), ("directory_to_cache", 10, 200),
+                                                        ("cache_to_cache", 0, 0), ("directory_to_memory", 0, 0),
+                                                        ("memory_to_directory", 0, 0))},
 }
 STATS = {"region_lines": 4, "lines_touched": 40, "lines_touched_by_agent": [30, 20],
          "lines_touched_by_both": 10, "regions_touched": 12, "regions_touched_by_both": 6,
@@ -728,7 +1103,9 @@ def fake_outcome(mode, seed, lookups, workload="w", grant="exclusive", budget="f
     return {"run": run, "result_path": ROOT / f"runs/fake/{run['run_id']}/result.json",
             "trace": {"manifest": {"synthetic": True, "pattern": "p", "preset": {"sha256": "ab"},
                                    "trace": {"sha256": f"cd{seed}"}, "trace_statistics": STATS}},
-            "result": {"backend": "model", "completed_records": 1007, "configuration": config,
+            "result": {"backend": "model", "completed_records": 1007,
+                       "warmup": {"records": 0, "read_ops": 0, "write_ops": 0, "handoff_ops": 0},
+                       "configuration": config,
                        "counters": counters, "model_only_counters": model_only_counters(),
                        "provenance": {"full_check_every": 1000}}}
 
@@ -743,10 +1120,18 @@ def model_only_counters(**data_causes):
             "bypass_eligible_lookups": 20, "owner_region_lookups": 30,
             "bypass": {"bypassed_misses": 0, "bypass_grants": 0, "bypass_grants_refused": 0,
                        "bypass_revocations": {"split": 0, "region_replacement": 0}, "bypass_stale_probes": 0,
-                       "bypass_sweep_probes": 0, "bypass_unseen_releases": 0, "bypass_table_evictions": 0},
+                       "bypass_sweep_probes": 0, "bypass_unseen_releases": 0, "bypass_table_evictions": 0,
+                       "bypass_filter_skips": 0, "bypass_grants_filtered": 0, "bypass_filter_clears": 0},
             "dual_variant": {"line_entry_merges": 0, "unmerged_single_sharer_victims": 0, "merged_line_upgrades": 0,
                              "pool_peak_entries_live": 0, "region_entries_evicted_by_splits": 0,
-                             "line_entries_evicted_by_region_allocations": 0}}
+                             "line_entries_evicted_by_region_allocations": 0},
+            "directory_line_probes": {"demand": 100, "release": 0, "internal": 0},
+            "directory_region_probes": {"demand": 0, "release": 0, "internal": 0},
+            "unused_prefetched_lines": 0,
+            "hidden_filter": {"hidden_victims": 0, "hidden_victim_copies": 0, "hidden_overflow_victims": 0,
+                              "hidden_releases": 0, "hidden_searches": 0, "hidden_search_holders": 0,
+                              "hidden_requester_copies": 0, "hidden_empty_searches": 0,
+                              "hidden_line_allocations": 0, "peak_hidden_copies": 0}}
 
 
 class AggregationTest(unittest.TestCase):
@@ -765,6 +1150,7 @@ class AggregationTest(unittest.TestCase):
         self.assertEqual(row["dirty_writeback_lines.cache_replacement"], 1)
         self.assertEqual(row["trace_lines_touched_by_agent_agent1"], 20)
         self.assertEqual((row["trace_sha256"], row["full_check_every"], row["backend"]), ("cd1", 1000, "model"))
+        self.assertEqual((row["warmup_records"], row["directory_line_probes.demand"]), (0, 100))
         self.assertEqual(self.rows[1]["tracking_bits"], 116)
         self.assertEqual((self.rows[1]["L"], self.rows[1]["E"]), ("", 4))
         self.assertEqual(row["result_path"], "runs/fake/w.s1.full.exclusive.line/result.json")
@@ -797,6 +1183,8 @@ class AggregationTest(unittest.TestCase):
         self.assertEqual(line["invalidated_lines.total_per_1k_median"], 36)
         self.assertEqual(line["dirty_writeback_lines.total_per_1k_median"], 10)
         self.assertEqual(line["false_invalidated_lines_per_1k_median"], 6)
+        # Messages and logical bytes sum every link.
+        self.assertEqual((line["messages.total_per_1k_median"], line["logical_bytes.total_per_1k_median"]), (30, 500))
         self.assertEqual(line["seeds"], 3)
 
     def test_ratio_to_line_uses_medians(self):
@@ -1331,6 +1719,66 @@ class SavedResultsTest(unittest.TestCase):
         stranger = self.run_and_save("w", [fake_outcome("line", 1, 100)])  # workload w
         with self.assertRaisesRegex(ValueError, "workload w is not in the experiment"):
             cm.summarize_saved([stranger], self.experiment_path, self.directory / "re", "cmd")
+
+    def test_warmup_column(self):
+        # summary.md states N; a raw.csv without the column was run with N = 0,
+        # and files with different N are not one experiment.
+        raw = self.run_and_save("ran", self.outcomes("handoff-tiny", (1, 2, 3)))
+        self.assertIn("No warm-up: every record is counted.", (raw.parent / "summary.md").read_text())
+        with open(raw, newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        old = self.directory / "old.csv"
+        with open(old, "w", newline="") as handle:
+            writer = csv.DictWriter(handle, [c for c in rows[0] if c != "warmup_records"])
+            writer.writeheader()
+            writer.writerows([{k: v for k, v in r.items() if k != "warmup_records"} for r in rows])
+        results_dir, count, _ = cm.summarize_saved([old], self.experiment_path, self.directory / "re", "cmd")
+        self.assertEqual((results_dir / "raw.csv").read_text(), raw.read_text())
+        warm = self.outcomes("gemm-tiny", (1, 2, 3))
+        for outcome in warm:
+            outcome["result"]["warmup"]["records"] = 100
+        warm_raw = self.run_and_save("warm", warm)
+        self.assertIn("Warm-up: the first 100 records", (warm_raw.parent / "summary.md").read_text())
+        with self.assertRaisesRegex(ValueError, "different warmup_records"):
+            cm.summarize_saved([raw, warm_raw], self.experiment_path, self.directory / "mixed", "cmd")
+
+    def test_raw_csv_from_before_the_region_fill(self):
+        # A raw.csv without the fill's columns read no fill line, so it summarizes with them at 0;
+        # likewise one without the probe filters' columns filtered no grant and skipped or cleared nothing.
+        fill_columns = ("traffic_by_opcode.MemRead.prefetch.messages", "unused_prefetched_lines",
+                        "bypass.bypass_grants_filtered", "bypass.bypass_filter_skips", "bypass.bypass_filter_clears")
+        raw = self.run_and_save("ran", self.outcomes("handoff-tiny", (1, 2, 3)))
+        with open(raw, newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        old = self.directory / "old-fill.csv"
+        with open(old, "w", newline="") as handle:
+            writer = csv.DictWriter(handle, [c for c in rows[0] if c not in fill_columns])
+            writer.writeheader()
+            writer.writerows([{k: v for k, v in r.items() if k not in fill_columns} for r in rows])
+        results_dir, _, _ = cm.summarize_saved([old], self.experiment_path, self.directory / "re-fill", "cmd")
+        with open(results_dir / "summary.csv", newline="") as handle:
+            summary = list(csv.DictReader(handle))
+        self.assertTrue(summary and all(float(s["unused_prefetched_lines_per_1k_median"]) == 0 and
+                                        float(s["bypass.bypass_grants_filtered_per_1k_median"]) == 0 and
+                                        float(s["bypass.bypass_filter_skips_per_1k_median"]) == 0 and
+                                        float(s["bypass.bypass_filter_clears_per_1k_median"]) == 0
+                                        for s in summary))
+
+    def test_run_passes_warmup_and_timeseries(self):
+        calls = []
+        experiment = cm.load_experiment(self.experiment_path) | {"warmup_records": 5, "timeseries_every": 10}
+        work = self.directory / "work"
+        (work / "configs").mkdir(parents=True)
+        run = cm.expand(experiment, cm.read_flat_config(ROOT / "configs/default.yml"))[0]
+        failed = type("Process", (), {"returncode": 1, "stderr": "not run"})()
+        args = type("Args", (), {"binary": "b", "build_info": "i"})()
+        original = cm.subprocess.run
+        cm.subprocess.run = lambda argv, **kwargs: calls.append(argv) or failed
+        try:
+            cm.run_one(run, {"trace": "t", "manifest_path": "m"}, args, experiment, work)
+        finally:
+            cm.subprocess.run = original
+        self.assertEqual(calls[0][-3:], ["1000", "--warmup-records=5", "--timeseries-every=10"])
 
     def test_old_raw_csv_takes_the_base_region_size(self):
         raw = self.run_and_save("ran", self.outcomes("handoff-tiny", (1, 2, 3)))

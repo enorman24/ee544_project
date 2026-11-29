@@ -4,6 +4,7 @@
 
 #include <array>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace dgc {
@@ -70,17 +71,22 @@ constexpr std::size_t opcode_count = static_cast<std::size_t>(Opcode::MemAck) + 
 enum class Link { CacheToDirectory, DirectoryToCache, CacheToCache, DirectoryToMemory, MemoryToDirectory };
 constexpr std::size_t link_count = static_cast<std::size_t>(Link::MemoryToDirectory) + 1;
 // One per Cause, in Cause order.
-constexpr std::size_t traffic_cause_count = static_cast<std::size_t>(Cause::Software) + 1;
+constexpr std::size_t traffic_cause_count = static_cast<std::size_t>(Cause::Prefetch) + 1;
 
 // Result-JSON keys, indexed by Opcode, by Cause and by Link.
 constexpr std::array<const char*, opcode_count> opcode_names{
     "GetS", "GetM", "Upgrade", "PutS", "PutM", "GrantS", "GrantM", "ReleaseAck", "ProbeS", "ProbeI",
     "ProbeData", "ProbeDone", "FwdData", "Commit", "CommitAck", "MemRead", "MemWrite", "MemData", "MemAck"};
 constexpr std::array<const char*, traffic_cause_count> traffic_cause_names{
-    "coherence", "cache_replacement", "directory_replacement", "split_replacement", "software"};
+    "coherence", "cache_replacement", "directory_replacement", "split_replacement", "software", "prefetch"};
 constexpr std::array<const char*, link_count> link_names{
     "cache_to_directory", "directory_to_cache", "cache_to_cache", "directory_to_memory",
     "memory_to_directory"};
+
+// The message an event is, or none for local outcomes and directory bookkeeping.
+std::optional<Opcode> message_opcode(EventKind);
+// Whether the message carries a line of data (B payload bytes).
+bool carries_line(Opcode, const Event&);
 
 struct TrafficCounts {
     std::uint64_t messages{}, control_bytes{}, payload_bytes{}, logical_bytes{};
@@ -124,12 +130,23 @@ struct BypassCounters {
     std::uint64_t bypassed_misses{}, bypass_grants{}, bypass_grants_refused{};
     BypassRevocations bypass_revocations;
     std::uint64_t bypass_stale_probes{}, bypass_sweep_probes{}, bypass_unseen_releases{}, bypass_table_evictions{};
+    // The probe filters' (docs/metrics.md, Probe filter counters): skips and
+    // clears are the bypassed-line filter's, filtered grants the recently-split
+    // filter's; each is 0 with its filter off.
+    std::uint64_t bypass_filter_skips{}, bypass_grants_filtered{}, bypass_filter_clears{};
 };
 // The dual variant counters (docs/metrics.md, Dual variant counters), in
 // result-JSON order; all 0 with lazy merge and the pool off.
 struct DualVariantCounters {
     std::uint64_t line_entry_merges{}, unmerged_single_sharer_victims{}, merged_line_upgrades{},
         pool_peak_entries_live{}, region_entries_evicted_by_splits{}, line_entries_evicted_by_region_allocations{};
+};
+// The non-inclusive filter counters (docs/metrics.md, Non-inclusive filter
+// counters), in result-JSON order; all 0 with the filter off.
+struct HiddenFilterCounters {
+    std::uint64_t hidden_victims{}, hidden_victim_copies{}, hidden_overflow_victims{}, hidden_releases{},
+        hidden_searches{}, hidden_search_holders{}, hidden_requester_copies{}, hidden_empty_searches{},
+        hidden_line_allocations{}, peak_hidden_copies{};
 };
 struct ModelOnlyCounters {
     DataMissCauses data_miss_causes;
@@ -138,6 +155,12 @@ struct ModelOnlyCounters {
     std::uint64_t owner_region_lookups{};
     BypassCounters bypass;
     DualVariantCounters dual_variant;
+    TableSearches directory_line_probes;
+    TableSearches directory_region_probes;
+    // Region fill lines that left the cache before their first use (docs/metrics.md,
+    // Region fill counters); 0 with the fill off.
+    std::uint64_t unused_prefetched_lines{};
+    HiddenFilterCounters hidden_filter;
 };
 
 // Flat result-JSON paths, such as data_miss_causes.cold, in result-JSON order.
@@ -150,9 +173,20 @@ public:
     explicit Metrics(const Config&);
     void reset();
     void observe(const StepResult&);
+    // Ends the warm-up (docs/metrics.md, Warm-up): every counter restarts from
+    // 0, except that the peaks restart from the entries (and hidden copies)
+    // live now. The history
+    // behind the miss causes, the stale-owner marks and the unused-fill marks
+    // carries on.
+    void start_measurement();
     const Counters& counters() const;
     const V4Counters& v4_counters() const;
     const ModelOnlyCounters& model_only_counters() const;
+    // Valid entries of each type after the last observed step.
+    std::uint64_t line_entries_live() const;
+    std::uint64_t region_entries_live() const;
+    // The miss-cause key of the last observed step's miss, or null without one.
+    const char* miss_cause() const;
 
 private:
     // The latest change to a line in one agent's cache: filled by the agent's
@@ -172,9 +206,11 @@ private:
     Mode mode_;
     bool sectored_; // Region mode with sectored entries: miss causes follow the line-entry rules.
     bool pool_; // The dual shared pool: its peak counts both entry types together.
+    bool resync_; // The owner bypass's resync: a split never leaves a stale owner registered.
     ReadGrant read_grant_;
     std::uint64_t header_bytes_;
-    std::uint64_t sweep_header_bytes_; // The header plus the sweep's R-bit exclusion mask.
+    // The header plus R mask bits: the sweep's exclusion mask or the resync's held mask.
+    std::uint64_t sweep_header_bytes_;
     std::uint64_t line_bytes_;
     std::uint64_t region_lines_;
     Counters counters_;
@@ -182,6 +218,9 @@ private:
     ModelOnlyCounters model_only_;
     std::uint64_t line_entries_live_{};
     std::uint64_t region_entries_live_{};
+    // The sum of the non-inclusive filter's counters after the last observed step.
+    std::uint64_t hidden_copies_live_{};
+    const char* miss_cause_{};
     // Per agent, by line address; a line the agent never held has no entry.
     std::vector<std::unordered_map<std::uint64_t, LineChange>> line_changes_;
     // Per agent, the lines whose line entry names it only because a bypass
@@ -189,6 +228,8 @@ private:
     // true while a lazy merge has moved that registration into the presence
     // bit of the agent's region entry, until a split moves it back.
     std::vector<std::unordered_map<std::uint64_t, bool>> stale_owner_lines_;
+    // Per agent, the region fill lines it holds and has not yet read or written.
+    std::vector<std::unordered_set<std::uint64_t>> unused_fill_lines_;
 };
 
 } // namespace dgc

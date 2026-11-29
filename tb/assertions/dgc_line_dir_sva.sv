@@ -288,14 +288,16 @@ module dgc_line_dir_sva
         (req_i[a].op == PUT_M || req_i[a].data == '0) &&
         (req_i[a].op != UPGRADE || UPGRADE_PERMISSION) &&
         ((req_i[a].op == GET_S || req_i[a].op == GET_M || req_i[a].op == UPGRADE) ?
-         !req_i[a].last_line : (REGION_MODE || OWNER_BYPASS || req_i[a].last_line)))
+         !req_i[a].last_line : (REGION_MODE || OWNER_BYPASS || req_i[a].last_line)) &&
+        (!req_i[a].held || (NON_INCLUSIVE && req_i[a].op == GET_M)))
       else $fatal(1, "req from cache %0d: op %0d requester %0d line 0x%h, nonzero data needs PutM",
                   a, $sampled(req_i[a].op), $sampled(req_i[a].requester), $sampled(req_i[a].line));
     ProbeKey_A: assert property (probe_valid_o[a] |->
         tx_valid_i && probe_o[a].requester == tx_requester_i && probe_o[a].id == tx_id_i &&
         probe_o[a].scope == (tx_sweep_i ? SCOPE_REGION :
                              tx_replacement_i ? REPLACEMENT_SCOPE : TRACKING_SCOPE) &&
-        aligned(probe_o[a].addr) && (tx_sweep_i || probe_o[a].sweep_mask == '0))
+        aligned(probe_o[a].addr) && (tx_sweep_i || probe_o[a].sweep_mask == '0) &&
+        (!probe_o[a].search || (NON_INCLUSIVE && !tx_replacement_i)))
       else $fatal(1, "probe to cache %0d: key %0d:%0d, active %0d:%0d, address 0x%h", a,
                   $sampled(probe_o[a].requester), $sampled(probe_o[a].id),
                   $sampled(tx_requester_i), $sampled(tx_id_i), $sampled(probe_o[a].addr));
@@ -332,7 +334,8 @@ module dgc_line_dir_sva
          (in_scope(presp_i[a].addr, accepted_base[a], accepted_probe_q[a].scope) &&
           (!data_seen_q[a] || presp_i[a].addr > last_data_q[a])) :
          (presp_i[a].op == PROBE_DONE && presp_i[a].addr == accepted_base[a] &&
-          presp_i[a].data == '0)))
+          presp_i[a].data == '0)) &&
+        (!presp_i[a].held || (presp_i[a].op == PROBE_DONE && accepted_probe_q[a].search)))
       else $fatal(1, "probe resp from cache %0d: op %0d key %0d:%0d responder %0d, active %0d:%0d",
                   a, $sampled(presp_i[a].op), $sampled(presp_i[a].requester),
                   $sampled(presp_i[a].id), $sampled(presp_i[a].responder),

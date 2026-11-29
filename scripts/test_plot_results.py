@@ -157,6 +157,45 @@ class PlotResultsTest(unittest.TestCase):
             self.assertEqual(names, ["misses-vs-budget", "misses-vs-budget-owner-bypass",
                                      "misses-vs-budget-sectored", "misses-vs-budget-variants"])
 
+    def test_every_compare_mode_is_drawn(self):
+        rows = fake_rows()
+        added = ["region_buffer", "region_buffer_charged", "region_fill", "line_hidden", "dual_hidden"]
+        added += [f"dual_bypass{kind}{charged}" for kind in ("", "_resync", "_split", "_resync_split")
+                  for charged in ("", "_charged")]
+        added += [f"dual_bypass_bloom{m}{charged}" for m in (1024, 65536) for charged in ("", "_charged")]
+        rows += [dict(row, mode=mode, bypass_table_bits=7) for mode in added for row in fake_rows()
+                 if row["mode"] == ("line" if mode == "line_hidden" else "region" if mode.startswith("region") else "dual")]
+        pr.check_modes(rows)
+        names = {"misses-vs-budget-region-buffer": ["region", "region_buffer_charged", "region_buffer"],
+                 "misses-vs-budget-region-fill": ["region", "region_fill"],
+                 "misses-vs-budget-probe-filters-charged":
+                     ["dual", "dual_bypass_charged", "dual_bypass_resync_charged", "dual_bypass_split_charged",
+                      "dual_bypass_resync_split_charged", "dual_bypass_bloom1024_charged",
+                      "dual_bypass_bloom65536_charged"],
+                 "misses-vs-budget-probe-filters":
+                     ["dual", "dual_bypass", "dual_bypass_resync", "dual_bypass_split",
+                      "dual_bypass_resync_split", "dual_bypass_bloom1024", "dual_bypass_bloom65536"],
+                 "misses-vs-budget-non-inclusive": ["line", "dual", "line_hidden", "dual_hidden"]}
+        for family in pr.FAMILIES:
+            if family[0] in names:
+                self.assertEqual(pr.family_modes(family, rows), (names[family[0]], True))
+        self.assertLessEqual(set(names), {family[0] for family in pr.FAMILIES})
+        for family in pr.FAMILIES:  # each figure tells its modes apart by color or marker
+            modes, _ = pr.family_modes(family, rows)
+            looks = {(pr.MODE_STYLE[m]["color"], pr.MODE_STYLE[m]["marker"], pr.MODE_STYLE[m].get("linestyle", "-"))
+                     for m in modes}
+            self.assertEqual(len(looks), len(modes), family[0])
+        self.assertEqual(pr.legend_label("dual_bypass_bloom1024_charged"), "dual_bypass_bloom1024_charged (equal storage)")
+        self.assertIn("outside budget", pr.legend_label("dual_bypass_bloom1024"))
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            write_summary(folder, rows=rows)
+            run_main(folder)
+            drawn = {p.stem for p in (folder / "plots").glob("*.png")}
+            self.assertEqual(drawn, set(FIGURES) | {"misses-vs-budget-owner-bypass"} | set(names))
+            with open(folder / "plots/storage-vs-misses.csv", newline="") as handle:
+                self.assertEqual({p["mode"] for p in csv.DictReader(handle)}, {"line", "region", "dual"} | set(added))
+
     def test_unknown_mode_fails(self):
         rows = fake_rows() + [dict(fake_rows()[0], mode="dual_mystery")]
         with self.assertRaisesRegex(ValueError, "dual_mystery"):

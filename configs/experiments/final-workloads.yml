@@ -1,0 +1,30 @@
+# Final presentation workloads: two real programs traced under Valgrind Lackey with baton
+# passing (workloads/real/hash_index.c, stencil_tiles.c), on the unchanged 5-agent headline
+# configuration (4 CPUs with 4096-line caches, 1 accelerator with 16384 lines, 16-line
+# regions). Full YAML, read only by scripts/compare_modes.py. Build the traces first with
+# make final-traces (workloads/real/README.md). Each trace runs once per configuration;
+# seed variation is hash_index's SEED argument, one trace directory per seed, so seeds is
+# unused. Software is left out: its column would measure the handoff rule.
+base_config: configs/workloads/workloads-headline.yml
+real_traces:
+  - hash_index-ycsbc-64k-s1
+  - hash_index-ycsbc-64k-s2
+  - hash_index-ycsbc-64k-s3
+  - hash_index-ycsbb-64k-s1
+  - hash_index-ycsbb-64k-s2
+  - hash_index-ycsbb-64k-s3
+  - hash_index-put1-64k-s1
+  - hash_index-ycsbc-128k-s1
+  - hash_index-ycsbb-128k-s1
+  - stencil_tiles-w32
+  - stencil_tiles-w32-unpadded
+  - stencil_tiles-w8
+modes: [line, region, region_sectored, dual, dual_pool]
+read_grants: [exclusive]
+budgets:
+  x2: 2
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+sufficient_threshold: 0.05
+full_check_every: 1000

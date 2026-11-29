@@ -8,6 +8,7 @@ ScalesimProgramTest does the same with --scalesim and also skips without
 SCALE-Sim (`make venv` installs it).
 """
 
+import contextlib
 import importlib.metadata
 import importlib.util
 import io
@@ -43,11 +44,12 @@ VALGRIND = shutil.which("valgrind")
 SCALESIM = importlib.util.find_spec("scalesim") is not None
 
 
-def convert(*lines, agents=(2, 1), memory=MEMORY, accelerator=None, phase_gemm=None):
+def convert(*lines, agents=(2, 1), memory=MEMORY, accelerator=None, phase_gemm=None,
+            acquire_buffers=False):
     """Convert Lackey log lines; marker lines are written without the **pid** prefix."""
     log = [f"**1** {text}\n" if text.startswith("DGC") else f"{text}\n" for text in lines]
     return real_trace.convert(log, LINE, memory, *agents, 0, accelerator=accelerator,
-                              phase_gemm=phase_gemm)
+                              phase_gemm=phase_gemm, acquire_buffers=acquire_buffers)
 
 
 def records(builder):
@@ -160,6 +162,35 @@ class ConvertTest(unittest.TestCase):
             convert(*TABLE, "DGC PHASE 0", " S 00010000,8", "DGC PHASE 1", "DGC PHASE 2",
                     " L 00010000,8", "DGC END", agents=(3, 1))
 
+    def test_acquire_buffers_hands_the_buffer_to_every_reader(self):
+        # Agent 0 writes one line of A; agents 1 and 2 each read it. Each hand-over
+        # covers all of A (two lines), made just before the reader's first access.
+        builder, details = convert(*TABLE, "DGC PHASE 0", " S 00010000,8", "DGC PHASE 1",
+                                   " L 00010000,8", " L 00010040,8", "DGC PHASE 2", " L 00010000,8",
+                                   "DGC END", agents=(3, 2), acquire_buffers=True)
+        self.assertEqual([(r[1], r[2], r[3], r[4]) for r in records(builder)[1:]],
+                         [("0", "HANDOFF", "0x0", "128"), ("1", "READ", "0x0", "8"),
+                          ("1", "READ", "0x40", "8"), ("0", "HANDOFF", "0x0", "128"),
+                          ("2", "READ", "0x0", "8")])
+        self.assertEqual([r[6] for r in records(builder) if r[2] == "HANDOFF"], ["1", "2"])
+        self.assertEqual([p["handed_over"] for p in details["phases"]], [[], [], []])
+
+    def test_acquire_buffers_covers_writers_of_different_halves(self):
+        # CPUs 0 and 1 write the two lines of A in turn; agent 2 then reads both
+        # and receives one HANDOFF from each writer.
+        builder, _ = convert(*TABLE, "DGC PHASE 0", " S 00010000,8", "DGC PHASE 1", " S 00010040,8",
+                             "DGC PHASE 2", " L 00010000,8", " L 00010040,8", "DGC END",
+                             agents=(3, 2), acquire_buffers=True)
+        handoffs = [(r[1], r[2], r[3], r[4], r[6]) for r in records(builder) if r[2] == "HANDOFF"]
+        self.assertEqual(handoffs, [("0", "HANDOFF", "0x0", "128", "1"),
+                                    ("0", "HANDOFF", "0x0", "128", "2"),
+                                    ("1", "HANDOFF", "0x0", "128", "2")])
+
+    def test_acquire_buffers_leaves_private_buffers_alone(self):
+        builder, _ = convert(*TABLE, "DGC PHASE 0", " S 00010100,8", "DGC PHASE 1", "DGC PHASE 0",
+                             " L 00010100,8", "DGC END", acquire_buffers=True)
+        self.assertEqual([r[2] for r in records(builder)], ["WRITE", "READ"])
+
     def test_access_errors(self):
         for lines, message in (
                 (("DGC PHASE 1", " L 00010100,8"), "private to agent 0"),
@@ -192,6 +223,16 @@ class ConvertTest(unittest.TestCase):
     def test_errors_name_the_log_line(self):
         with self.assertRaisesRegex(GenerationError, "^log line 5: "):
             convert(*TABLE, "DGC PHASE 1", " L 00010100,8", "DGC END")
+
+    def test_scalesim_needs_a_gemm_program(self):
+        with tempfile.TemporaryDirectory() as out:
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                status = real_trace.main(["--program", "hash_index", "--config",
+                                          str(MODE_CONFIGS["line"]), "--seed", "1",
+                                          "--out-dir", out, "--scalesim"])
+            self.assertEqual(status, 1)
+            self.assertIn("--scalesim does not apply to hash_index", stderr.getvalue())
 
 
 # A hand-written SCALE-Sim DRAM trace for M = N = K = 2: per row, a cycle and the
@@ -521,6 +562,63 @@ class ScalesimProgramTest(ProgramTest):
             self.assertEqual(phase["end_seq"] - phase["first_seq"], gemm["records"] // 2 + 1)
         self.assertGreater(manifest["filter_statistics"]["accelerator_accesses_replaced"], 0)
         self.assertIn("SCALE-Sim", (self.out / "trace").read_text().splitlines()[0])
+
+
+@unittest.skipUnless(CC and VALGRIND, "needs a C compiler (cc or gcc) and valgrind")
+class BatonProgramTest(TempDir):
+    """hash_index and stencil_tiles at tiny sizes on the 5-agent headline configuration."""
+
+    PROGRAMS = {"hash_index": ("1024", "8", "4", "5", "0.99", "16", "1"),
+                "stencil_tiles": ("16", "66", "0", "2", "2")}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.out = Path(tempfile.mkdtemp(prefix="dgc-real-baton-")).resolve()
+        headline = (ROOT / "configs/workloads/workloads-headline.yml").read_text()
+        cls.configs = {mode: cls.out / f"{mode}.yml" for mode in ("line", "region", "dual")}
+        for mode, path in cls.configs.items():
+            path.write_text(headline.replace("mode: line", f"mode: {mode}"))
+        cls.processes = {
+            program: subprocess.run(
+                [sys.executable, str(HERE / "real_trace.py"), "--program", program, "--config",
+                 str(cls.configs["line"]), "--seed", "0", "--out-dir", str(cls.out / program),
+                 "--cc", CC, "--valgrind", VALGRIND, "--", *args],
+                capture_output=True, text=True, env=dict(os.environ, PYTHONPATH=""))
+            for program, args in cls.PROGRAMS.items()}
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.out)
+
+    def test_traces_and_manifests(self):
+        for program, process in self.processes.items():
+            with self.subTest(program=program):
+                self.assertEqual(process.returncode, 0, process.stderr)
+                manifest = json.loads((self.out / program / "manifest.json").read_text())
+                self.assertIs(manifest["synthetic"], False)
+                self.assertEqual(manifest["agents"], {"agent_count": 5, "cpu_agents": 4})
+                self.assertEqual({p["agent"] for p in manifest["phases"]}, {0, 1, 2, 3, 4})
+                self.assertGreater(manifest["record_counts"]["HANDOFF"], 0)
+                self.assertIn("workloads/real/baton.h", manifest["generator_source"]["files"])
+
+    def test_replay_in_line_region_and_dual(self):
+        for program in self.PROGRAMS:
+            for mode, cfg in self.configs.items():
+                with self.subTest(program=program, mode=mode):
+                    run = replay(cfg, self.out / program / "trace")
+                    self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_the_seed_changes_hash_index_accesses(self):
+        # Another seed draws other keys; the program's other arguments are the same.
+        other = self.out / "hash_index-seed2"
+        process = subprocess.run(
+            [sys.executable, str(HERE / "real_trace.py"), "--program", "hash_index", "--config",
+             str(self.configs["line"]), "--seed", "0", "--out-dir", str(other), "--cc", CC,
+             "--valgrind", VALGRIND, "--", *self.PROGRAMS["hash_index"][:-1], "2"],
+            capture_output=True, text=True, env=dict(os.environ, PYTHONPATH=""))
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertNotEqual((self.out / "hash_index" / "trace").read_bytes(),
+                            (other / "trace").read_bytes())
 
 
 LLAMA_INPUTS = os.environ.get("DGC_LLAMA_INPUTS")

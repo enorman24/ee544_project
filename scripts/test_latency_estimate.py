@@ -22,17 +22,40 @@ def link(messages, payload_bytes):
             "logical_bytes": 10 * messages + payload_bytes}
 
 
+OPCODES = ("GetS", "GetM", "Upgrade", "PutS", "PutM", "GrantS", "GrantM", "ReleaseAck", "ProbeS",
+           "ProbeI", "ProbeData", "ProbeDone", "FwdData", "Commit", "CommitAck", "MemRead", "MemWrite",
+           "MemData", "MemAck")
+CAUSES = ("coherence", "cache_replacement", "directory_replacement", "split_replacement", "software",
+          "prefetch")
+
+
 def result(scope="diagnostics_v4"):
+    # traffic_by_opcode holds only the prefetch entries the tests set; the estimate
+    # reads no other cause from it.
     counters = {
         "read_ops": 10, "write_ops": 10, "cache_read_hits": 3, "cache_write_hits": 1,
         "directory_demand_lookups": 12, "directory_release_lookups": 4,
         "memory_line_reads": 5, "memory_line_writes": 2,
+        "traffic_by_opcode": {op: {cause: link(0, 0) for cause in CAUSES} for op in OPCODES},
         "traffic_by_link": {
             "cache_to_directory": link(12, 64), "directory_to_cache": link(12, 128),
             "cache_to_cache": link(0, 0), "directory_to_memory": link(7, 128),
             "memory_to_directory": link(5, 320)},
     }
-    return {"measurement_scope": scope, "configuration": {"mode": "line"}, "counters": counters}
+    return {"measurement_scope": scope, "configuration": {"mode": "line", "line_bytes": 64},
+            "counters": counters,
+            "model_only_counters": {"bypass": {"bypassed_misses": 0}, "unused_prefetched_lines": 0}}
+
+
+def add_memory_read(counters, cause):
+    """One more line read from memory without the directory: MemRead, MemData, a memory read."""
+    counters["memory_line_reads"] += 1
+    counters["traffic_by_link"]["directory_to_memory"]["messages"] += 1
+    counters["traffic_by_link"]["memory_to_directory"]["messages"] += 1
+    counters["traffic_by_link"]["memory_to_directory"]["payload_bytes"] += 64
+    counters["traffic_by_opcode"]["MemRead"][cause]["messages"] += 1
+    counters["traffic_by_opcode"]["MemData"][cause]["messages"] += 1
+    counters["traffic_by_opcode"]["MemData"][cause]["payload_bytes"] += 64
 
 
 class EstimateTest(unittest.TestCase):
@@ -73,6 +96,53 @@ class EstimateTest(unittest.TestCase):
         self.assertEqual(le.estimate(software, self.base)[0], 1316 + 250)
         hardware = dict(software, configuration={"mode": "line"})
         self.assertEqual(le.components(hardware, self.base)["software maintenance (C)"], 0)
+
+    def test_bypassed_miss_costs_its_memory_read_only(self):
+        # A miss served by a bypass adds a MemRead and a MemData, 64 payload bytes and a
+        # memory read, and no lookup: 10 + 100 + 10 + 64 * 0.125 = 128 cycles, the printed price.
+        bypass = result()
+        add_memory_read(bypass["counters"], "coherence")
+        bypass["model_only_counters"]["bypass"]["bypassed_misses"] = 1
+        self.assertEqual(le.memory_fetch_cycles(bypass, self.base), 128)
+        self.assertEqual(le.estimate(bypass, self.base)[0], 1316 + 128)
+        text = le.report(self.coefficients, [("run (dual)", bypass)])
+        self.assertIn("| bypassed misses (skip the directory) | 1 |", text)
+        self.assertIn("| modeled cycles of one bypassed miss | 128 |", text)
+
+    def test_overlapped_fill_total(self):
+        # Four filled lines, one never used: the additive total charges 4 * 128; the
+        # overlapped one removes them and adds back the unused line's read.
+        fill = result()
+        for _ in range(4):
+            add_memory_read(fill["counters"], "prefetch")
+        fill["model_only_counters"]["unused_prefetched_lines"] = 1
+        total = le.estimate(fill, self.base)[0]
+        self.assertEqual(total, 1316 + 4 * 128)
+        self.assertEqual(le.overlapped_fill_total(fill, self.base), 1316 + 128)
+        self.assertEqual(le.overlapped_fill_total(result(), self.base), 1316)
+        self.assertIn("| total with the region fill overlapped | 1444 |",
+                      le.report(self.coefficients, [("run (region)", fill)]))
+
+    def test_prefetch_outside_memory_reads_rejected(self):
+        stray = result()
+        stray["counters"]["traffic_by_opcode"]["GetS"]["prefetch"]["messages"] = 1
+        with self.assertRaises(ValueError):
+            le.overlapped_fill_total(stray, self.base)
+
+    def test_rtl_and_older_results_leave_cells_blank(self):
+        # An RTL result has no model_only_counters and a zero prefetch cause; a result
+        # from before the prefetch cause has no overlapped total.
+        rtl = result()
+        del rtl["model_only_counters"]
+        self.assertIsNone(le.bypassed_misses(rtl))
+        self.assertEqual(le.overlapped_fill_total(rtl, self.base), 1316)
+        older = result()
+        for causes in older["counters"]["traffic_by_opcode"].values():
+            del causes["prefetch"]
+        self.assertIsNone(le.overlapped_fill_total(older, self.base))
+        text = le.report(self.coefficients, [("rtl (line)", rtl), ("older (line)", older)])
+        self.assertIn("| bypassed misses (skip the directory) |  | 0 |", text)
+        self.assertIn("| total with the region fill overlapped | 1316 |  |", text)
 
     def test_report_states_assumption_and_sweeps(self):
         text = le.report(self.coefficients, [("run-a (line)", result()), ("run-b (line)", result())])

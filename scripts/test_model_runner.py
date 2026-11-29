@@ -27,7 +27,7 @@ OPCODES = ["GetS", "GetM", "Upgrade", "PutS", "PutM", "GrantS", "GrantM", "Relea
            "ProbeI", "ProbeData", "ProbeDone", "FwdData", "Commit", "CommitAck", "MemRead", "MemWrite",
            "MemData", "MemAck"]
 TRAFFIC_CAUSES = ["coherence", "cache_replacement", "directory_replacement", "split_replacement",
-                  "software"]
+                  "software", "prefetch"]
 LINKS = ["cache_to_directory", "directory_to_cache", "cache_to_cache", "directory_to_memory",
          "memory_to_directory"]
 TRAFFIC_COUNTS = ["messages", "control_bytes", "payload_bytes", "logical_bytes"]
@@ -82,11 +82,24 @@ HANDOFF_MODEL_ONLY = {
     "bypass_eligible_lookups": 0, "owner_region_lookups": 0,
     "bypass": {"bypassed_misses": 0, "bypass_grants": 0, "bypass_grants_refused": 0,
                "bypass_revocations": {"split": 0, "region_replacement": 0}, "bypass_stale_probes": 0,
-               "bypass_sweep_probes": 0, "bypass_unseen_releases": 0, "bypass_table_evictions": 0},
+               "bypass_sweep_probes": 0, "bypass_unseen_releases": 0, "bypass_table_evictions": 0,
+               "bypass_filter_skips": 0, "bypass_grants_filtered": 0, "bypass_filter_clears": 0},
     "dual_variant": {"line_entry_merges": 0, "unmerged_single_sharer_victims": 0, "merged_line_upgrades": 0,
                      "pool_peak_entries_live": 0, "region_entries_evicted_by_splits": 0,
                      "line_entries_evicted_by_region_allocations": 0},
+    # One search per demand lookup (docs/metrics.md, Table searches).
+    "directory_line_probes": {"demand": 4, "release": 0, "internal": 0},
+    "directory_region_probes": {"demand": 0, "release": 0, "internal": 0},
+    "unused_prefetched_lines": 0,
+    "hidden_filter": {"hidden_victims": 0, "hidden_victim_copies": 0, "hidden_overflow_victims": 0,
+                      "hidden_releases": 0, "hidden_searches": 0, "hidden_search_holders": 0,
+                      "hidden_requester_copies": 0, "hidden_empty_searches": 0, "hidden_line_allocations": 0,
+                      "peak_hidden_copies": 0},
 }
+# Region mode searches only its region table.
+REGION_MODEL_ONLY = dict(HANDOFF_MODEL_ONLY, directory_line_probes=HANDOFF_MODEL_ONLY["directory_region_probes"],
+                         directory_region_probes=HANDOFF_MODEL_ONLY["directory_line_probes"])
+NO_WARMUP = {"records": 0, "read_ops": 0, "write_ops": 0, "handoff_ops": 0}
 
 
 def sha256(path):
@@ -111,8 +124,8 @@ class RunnerTest(unittest.TestCase):
         return path
 
     def run_model(self, config=CONFIG, trace=TRACE, binary=RUNNER, build_info=BUILD_INFO,
-                  manifest=None, full_check_every=None):
-        extra = () if manifest is None else ("--trace-manifest", manifest)
+                  manifest=None, full_check_every=None, extra=()):
+        extra = tuple(extra) + (() if manifest is None else ("--trace-manifest", manifest))
         if full_check_every is not None:
             extra += ("--full-check-every", full_check_every)
         return python("run_model.py", "--binary", binary, "--build-info", build_info,
@@ -242,7 +255,10 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(result["completed_records"], 7)
         self.assertEqual(result["counters"], HANDOFF_COUNTERS)
         self.assertEqual(result["model_only_counters"], HANDOFF_MODEL_ONLY)
-        self.assertEqual(len(result["configuration"]), 25)
+        self.assertEqual(result["warmup"], NO_WARMUP)
+        self.assertEqual(list(result)[:7], ["schema_version", "status", "backend", "mode", "measurement_scope",
+                                            "completed_records", "warmup"])
+        self.assertEqual(len(result["configuration"]), 33)
         self.assertEqual(result["configuration"]["cpu_cache_lines"], 8)
         self.assertEqual(result["configuration"]["read_grant"], "shared")
         text = path.read_text()
@@ -262,6 +278,8 @@ class RunnerTest(unittest.TestCase):
         self.assertIn("8.5", compiler["version"])
         self.assertTrue(Path(compiler["path"]).is_absolute())
         self.assertEqual(provenance["config_seed"], 0)
+        self.assertEqual((provenance["timeseries_every"], provenance["event_log"]), (0, False))
+        self.assertFalse((run / "timeseries.csv").exists() or (run / "events.jsonl").exists())
         self.assertEqual(provenance["trace_generator"], "unspecified")
         self.assertEqual(provenance["invocation"]["runner_argv"][0], str(run / "model_runner"))
         self.assertTrue((run / "stdout.log").exists() and (run / "stderr.log").exists())
@@ -305,6 +323,73 @@ class RunnerTest(unittest.TestCase):
             self.assertEqual(raw.returncode, 2, bad)
             self.assertEqual(raw.stdout, "")
 
+    def test_warmup_timeseries_and_event_log(self):
+        trace, manifest = self.generated()
+        _, full = self.succeed(trace=trace, manifest=manifest)
+        process = python("run_model.py", "--binary", RUNNER, "--build-info", BUILD_INFO, "--config", CONFIG,
+                         "--trace", trace, "--trace-manifest", manifest, "--output-root", self.out,
+                         "--warmup-records", 3, "--timeseries-every", 4, "--event-log")
+        self.assertEqual(process.returncode, 0, process.stderr)
+        path = Path(process.stdout.strip())
+        result = json.loads(path.read_text())
+        provenance = result["provenance"]
+        self.assertEqual((provenance["timeseries_every"], provenance["event_log"]), (4, True))
+        self.assertEqual(provenance["invocation"]["runner_argv"][-8:-2],
+                         ["--warmup-records", "3", "--timeseries-every", "4", "--timeseries",
+                          str(path.parent / "timeseries.csv")])
+        # The manifest's record counts are the counted and warm-up operations together.
+        warmup = result["warmup"]
+        self.assertEqual(warmup["records"], 3)
+        self.assertEqual(warmup["read_ops"] + warmup["write_ops"] + warmup["handoff_ops"], 3)
+        for op in ("read_ops", "write_ops", "handoff_ops"):
+            self.assertEqual(result["counters"][op] + warmup[op], full["counters"][op])
+        self.assertEqual(result["completed_records"], full["completed_records"])
+        # Both files cover every record: the time series sums to the counters of
+        # the run without warm-up, and the log's messages to its traffic.
+        rows = (path.parent / "timeseries.csv").read_text().splitlines()
+        header = rows[0].split(",")
+        self.assertEqual(header[:3], ["window", "first_seq", "last_seq"])
+        values = [dict(zip(header, map(int, row.split(",")))) for row in rows[1:]]
+        self.assertEqual(len(values), (full["completed_records"] + 3) // 4)
+        counters, model_only = full["counters"], full["model_only_counters"]
+        for column in ("read_ops", "write_ops", "handoff_ops", "cache_data_misses", "directory_demand_lookups"):
+            self.assertEqual(sum(v[column] for v in values), counters[column], column)
+        self.assertEqual(sum(v["directory_line_probes"] for v in values),
+                         sum(model_only["directory_line_probes"].values()))
+        self.assertEqual(sum(v["messages"] for v in values),
+                         sum(link["messages"] for link in counters["traffic_by_link"].values()))
+        events = [json.loads(line) for line in (path.parent / "events.jsonl").read_text().splitlines()]
+        self.assertEqual([e["seq"] for e in events], list(range(full["completed_records"])))
+        self.assertEqual(list(events[0]), ["seq", "agent", "op", "address", "outcome", "miss_cause", "messages",
+                                           "entries"])
+        sent = {}
+        for event in events:
+            for message in event["messages"]:
+                key = (message["opcode"], message["cause"])
+                sent[key] = sent.get(key, 0) + 1
+        for opcode, causes in counters["traffic_by_opcode"].items():
+            for cause, traffic in causes.items():
+                self.assertEqual(sent.get((opcode, cause), 0), traffic["messages"], (opcode, cause))
+        # The runner refuses a warm-up as long as the trace, and the event log of
+        # a trace over 50,000 records, before replay and before writing any file.
+        run, _ = self.reject("warmup_records", trace=trace, manifest=None,
+                             extra=("--warmup-records", 99999, "--timeseries-every", 4))
+        self.assertFalse((run / "timeseries.csv").exists())
+        long_trace = self.write("long.trace", "DGTRACE 1\n" + "".join(
+            f"{seq} 0 READ 0x1000 8 - -\n" for seq in range(50001)))
+        log = self.temp / "events.jsonl"
+        raw = subprocess.run([str(RUNNER), "--config", str(CONFIG), "--trace", str(long_trace),
+                              "--event-log", str(log)], capture_output=True, text=True)
+        self.assertEqual(raw.returncode, 1)
+        self.assertIn("event log", raw.stderr)
+        self.assertFalse(log.exists())
+        for bad in (["--timeseries-every", "4"], ["--timeseries", "x.csv"], ["--timeseries-every", "0",
+                                                                            "--timeseries", "x.csv"],
+                    ["--warmup-records", "-1"]):
+            raw = subprocess.run([str(RUNNER), "--config", str(CONFIG), "--trace", str(TRACE), *bad],
+                                 capture_output=True, text=True)
+            self.assertEqual(raw.returncode, 2, bad)
+
     def test_trace_bytes_identify_runs(self):
         lf = TRACE.read_bytes()
         crlf = self.write("crlf.trace", lf.replace(b"\n", b"\r\n"))
@@ -333,11 +418,16 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(result["configuration"]["mode"], "region")
         self.assertEqual(result["measurement_scope"], "diagnostics_v4")
         self.assertEqual(result["counters"], REGION_COUNTERS)
-        self.assertEqual(result["model_only_counters"], HANDOFF_MODEL_ONLY)
+        self.assertEqual(result["model_only_counters"], REGION_MODEL_ONLY)
         sectored = self.write("sectored.yml", region.read_text().replace("region_entry: coarse",
                                                                          "region_entry: sectored"))
         _, result = self.succeed(config=sectored)
         self.assertEqual((result["mode"], result["configuration"]["region_entry"]), ("region", "sectored"))
+        # The region fill's reads have their own traffic cause.
+        fill = self.write("fill.yml", region.read_text().replace("region_fill: none", "region_fill: region"))
+        _, result = self.succeed(config=fill)
+        self.assertEqual(result["configuration"]["region_fill"], "region")
+        self.assertGreater(result["counters"]["traffic_by_opcode"]["MemRead"]["prefetch"]["messages"], 0)
 
     def test_dual_result(self):
         dual = self.write("dual.yml", CONFIG.read_text().replace("mode: line", "mode: dual"))
@@ -351,6 +441,34 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual([result["configuration"][k] for k in ("dual_merge", "dual_pool_entries", "dual_pool_ways")],
                          ["lazy", 8, 8])
         self.assertGreater(result["model_only_counters"]["dual_variant"]["pool_peak_entries_live"], 0)
+        resync = self.write("resync.yml", dual.read_text().replace("owner_bypass_entries: 0", "owner_bypass_entries: 4")
+                            .replace("owner_bypass_ways: 1", "owner_bypass_ways: 4")
+                            .replace("bypass_resync: none", "bypass_resync: held_mask"))
+        _, result = self.succeed(config=resync)
+        self.assertEqual(result["configuration"]["bypass_resync"], "held_mask")
+        self.assertEqual([result["configuration"][k] for k in ("bypass_filter_bits", "split_filter_bits",
+                                                               "split_filter_period", "filter_hashes",
+                                                               "hidden_filter_buckets", "hidden_filter_counter_bits")],
+                         [0, 0, 1, 2, 0, 4])
+        split = self.write("split.yml", resync.read_text().replace("split_filter_bits: 0", "split_filter_bits: 8")
+                           .replace("split_filter_period: 1", "split_filter_period: 6"))
+        _, result = self.succeed(config=split)
+        self.assertEqual([result["configuration"][k] for k in ("split_filter_bits", "split_filter_period")], [8, 6])
+        self.assertIn("bypass_grants_filtered", result["model_only_counters"]["bypass"])
+        hidden = self.write("hidden.yml", dual.read_text().replace("hidden_filter_buckets: 0", "hidden_filter_buckets: 4")
+                            .replace("hidden_filter_counter_bits: 4", "hidden_filter_counter_bits: 2"))
+        _, result = self.succeed(config=hidden)
+        self.assertEqual([result["configuration"][k] for k in ("hidden_filter_buckets", "hidden_filter_counter_bits")],
+                         [4, 2])
+        self.assertEqual(list(result["model_only_counters"])[-1], "hidden_filter")
+        # The bypassed-line filter is model only; the bloom-skip hand count skips seq 3.
+        bloom = self.write("bloom.yml", dual.read_text().replace("owner_bypass_entries: 0", "owner_bypass_entries: 4")
+                           .replace("owner_bypass_ways: 1", "owner_bypass_ways: 4")
+                           .replace("bypass_filter_bits: 0", "bypass_filter_bits: 8"))
+        _, result = self.succeed(config=bloom, trace=ROOT / "workloads/tests/probe-filter-bloom-skip-v1.trace")
+        self.assertEqual(result["configuration"]["bypass_filter_bits"], 8)
+        bypass = result["model_only_counters"]["bypass"]
+        self.assertEqual([bypass[k] for k in ("bypass_filter_skips", "bypass_filter_clears")], [1, 0])
 
     def test_software_result(self):
         # Hand counts from workloads/tests/README.md (Software mode, producer/consumer).
@@ -367,7 +485,7 @@ class RunnerTest(unittest.TestCase):
                                CONFIG.read_text().replace("read_grant: shared", "read_grant: exclusive"))
         _, result = self.succeed(config=exclusive)
         self.assertEqual(result["configuration"]["read_grant"], "exclusive")
-        self.assertEqual(len(result["configuration"]), 25)
+        self.assertEqual(len(result["configuration"]), 33)
 
     def test_rejected_runs_leave_no_result(self):
         rows = TRACE.read_text().splitlines()
@@ -454,6 +572,18 @@ class RunnerTest(unittest.TestCase):
         binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
         self.reject("unexpected result fields", binary=binary, build_info=info)
         result = json.loads(good)
+        del result["warmup"]  # also an RTL-style result
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("unexpected result fields", binary=binary, build_info=info)
+        result = json.loads(good)
+        result["warmup"]["records"] = 2
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("warmup.records", binary=binary, build_info=info)
+        result = json.loads(good)
+        del result["model_only_counters"]["directory_region_probes"]["internal"]
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("model_only_counters", binary=binary, build_info=info)
+        result = json.loads(good)
         result["model_only_counters"]["data_miss_causes"]["cold"] += 1
         binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
         self.reject("model_only_counters.data_miss_causes", binary=binary, build_info=info)
@@ -465,6 +595,26 @@ class RunnerTest(unittest.TestCase):
         result["model_only_counters"]["dual_variant"]["line_entry_merges"] = -1
         binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
         self.reject("model_only_counters.dual_variant", binary=binary, build_info=info)
+        result = json.loads(good)
+        result["model_only_counters"]["unused_prefetched_lines"] = -1
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("model_only_counters.unused_prefetched_lines", binary=binary, build_info=info)
+        result = json.loads(good)
+        del result["model_only_counters"]["hidden_filter"]["peak_hidden_copies"]
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("model_only_counters.hidden_filter", binary=binary, build_info=info)
+        result = json.loads(good)
+        result["configuration"]["region_fill"] = "line"
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("configuration.region_fill", binary=binary, build_info=info)
+        result = json.loads(good)
+        result["configuration"]["bypass_resync"] = "sweep"
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("configuration.bypass_resync", binary=binary, build_info=info)
+        result = json.loads(good)
+        del result["counters"]["traffic_by_opcode"]["MemRead"]["prefetch"]  # traffic from before the fill
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("traffic_by_opcode.MemRead", binary=binary, build_info=info)
 
     def test_runs_never_overwrite(self):
         first, _ = self.succeed()

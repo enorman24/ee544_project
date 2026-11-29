@@ -5,8 +5,8 @@
 //   every config field must equal the compiled dgc_cfg_pkg.
 // - Global serial loop: record i goes to its agent's cache on op_req; after
 //   op_done the testbench checks that no work is pending, reports every cache slot, pointer,
-//   directory entry, owner bypass tag and counter through DPI, then dgc_complete(i, rdata)
-//   compares them and the read data with the model after record i. The
+//   directory entry, owner bypass tag, recently-split filter bit and counter through DPI,
+//   then dgc_complete(i, rdata) compares them and the read data with the model after record i. The
 //   memory reports each MemWrite as it happens (dgc_tb_mem), and the testbench
 //   each accepted probe and FwdData.
 // - A per-record watchdog. Each record's issue and completion edges go to
@@ -129,6 +129,7 @@ module line_trace_tb;
     TableBypass
   } table_e;
   localparam int PlruWords = (PLRU_NODES + 1 + 31) / 32;
+  localparam int SplitFilterWords = (SPLIT_FILTER_BITS + 31) / 32;
 
   function automatic void report_replacement(table_e table_kind, int unsigned agent,
                                              int unsigned set, logic [31:0] next_way,
@@ -157,6 +158,9 @@ module line_trace_tb;
   // can't index it; one block per agent reports on report_go instead.
   logic report_go = 1'b0;
   bit report_done[AGENTS];
+  // In the pool with the non-inclusive filter, each agent's hidden copies per
+  // counter, counted by its block for report_state.
+  int unsigned pool_hidden[AGENTS][HIDDEN_BUCKETS];
 
   for (genvar a = 0; a < AGENTS; a++) begin : g_report
     localparam int CacheSlots = int'(cache_lines_of(a));
@@ -211,18 +215,27 @@ module line_trace_tb;
         report_replacement(TableCache, a, s, dut.g_cache[a].u_cache.next_way_q[s],
                            dut.g_cache[a].u_cache.plru_q[s], CACHE_WAYS);
       end
-      // The owner bypass table, which the DPI requires exactly when it is on.
-      for (int s = 0; s < BypassSlots && OWNER_BYPASS; s++) begin
+      // The owner bypass or region buffer table, which the DPI requires exactly
+      // when one is on.
+      for (int s = 0; s < BypassSlots && BYPASS_TABLE; s++) begin
         if ($isunknown(
-                {dut.g_cache[a].u_cache.bypass_valid_q[s], dut.g_cache[a].u_cache.bypass_base_q[s]}
+                {
+                  dut.g_cache[a].u_cache.bypass_valid_q[s],
+                  dut.g_cache[a].u_cache.bypass_base_q[s],
+                  dut.g_cache[a].u_cache.bypass_m_q[s]
+                }
             )) begin
           $fatal(1, "cache %0d bypass slot %0d holds X/Z", a, s);
         end
         must(c_dpi_dgc_bypass_tag(
-             a, s, dut.g_cache[a].u_cache.bypass_valid_q[s], dut.g_cache[a].u_cache.bypass_base_q[s]
+             a,
+             s,
+             dut.g_cache[a].u_cache.bypass_valid_q[s],
+             dut.g_cache[a].u_cache.bypass_base_q[s],
+             dut.g_cache[a].u_cache.bypass_m_q[s]
              ));
       end
-      for (int s = 0; s < BypassSlots / BYPASS_WAYS && OWNER_BYPASS; s++) begin
+      for (int s = 0; s < BypassSlots / BYPASS_WAYS && BYPASS_TABLE; s++) begin
         report_replacement(TableBypass, a, s, dut.g_cache[a].u_cache.bypass_next_way_q[s],
                            dut.g_cache[a].u_cache.bypass_plru_q[s], BYPASS_WAYS);
       end
@@ -295,18 +308,25 @@ module line_trace_tb;
       // and no bypass registration is exact, so every such registration is
       // also a line this cache holds; under silent it may name a line dropped
       // silently, and with the bypass a split's line entry may name an owner
-      // that holds nothing. The sets are computed here, not with the
+      // that holds nothing. With the non-inclusive filter a held line may
+      // instead be a hidden copy, registered nowhere: no line entry and no set
+      // bit for it in any region entry, and clean S. Its counter's sum is
+      // checked in report_state. The sets are computed here, not with the
       // directory's functions.
       if (DUAL_POOL) begin
+        for (int b = 0; b < HIDDEN_BUCKETS; b++) begin
+          pool_hidden[a][b] = 0;
+        end
         for (int c = 0; c < CacheSlots; c++) begin
           if (dut.g_cache[a].u_cache.state_q[c] != CACHE_I) begin
             addr_t line, region;
             int registrations;
-            bit tracked;
+            bit tracked, bit_set;
             line = dut.g_cache[a].u_cache.tag_q[c];
             region = line - line % addr_t'(PoolRegionBytes);
             registrations = 0;
             tracked = 1'b0;
+            bit_set = 1'b0;
             for (int w = 0; w < DIRECTORY_WAYS; w++) begin
               int e;
               e = int'((line / LINE_BYTES) % PoolSets) * DIRECTORY_WAYS + w;
@@ -320,6 +340,9 @@ module line_trace_tb;
             for (int w = 0; w < DIRECTORY_WAYS; w++) begin
               int r;
               r = int'((region / PoolRegionBytes) % PoolSets) * DIRECTORY_WAYS + w;
+              if (dut.u_dir.region_valid_q[r] && dut.u_dir.region_base_q[r] == region) begin
+                bit_set |= dut.u_dir.region_presence_q[r][(line-region)/LINE_BYTES];
+              end
               if (dut.u_dir.region_valid_q[r] && dut.u_dir.region_base_q[r] == region &&
                   dut.u_dir.region_owner_q[r] == agent_t'(a)) begin
                 if (dut.u_dir.region_presence_q[r][(line-region)/LINE_BYTES] ||
@@ -328,7 +351,14 @@ module line_trace_tb;
                 end
               end
             end
-            if (registrations != 1) begin
+            if (NON_INCLUSIVE && registrations == 0 && !tracked && !bit_set) begin
+              if (dut.g_cache[a].u_cache.state_q[c] != CACHE_S ||
+                  dut.g_cache[a].u_cache.dirty_q[c]) begin
+                $fatal(1, "cache %0d holds hidden copy 0x%h in state %0d, dirty %0d", a, line,
+                       dut.g_cache[a].u_cache.state_q[c], dut.g_cache[a].u_cache.dirty_q[c]);
+              end
+              pool_hidden[a][(line/LINE_BYTES)%HIDDEN_BUCKETS]++;
+            end else if (registrations != 1) begin
               $fatal(1, "cache %0d holds 0x%h, registered by %0d pool entries", a, line,
                      registrations);
             end
@@ -460,6 +490,37 @@ module line_trace_tb;
     for (int s = 0; s < DirEntries / DIRECTORY_WAYS; s++) begin
       report_replacement(TableDirectory, 0, s, dut.u_dir.dir_next_way_q[s], dut.u_dir.dir_plru_q[s],
                          DIRECTORY_WAYS);
+    end
+    // The recently-split filter's bits and count, which the DPI requires
+    // exactly when it is on.
+    if (SPLIT_FILTER) begin
+      bit [32*SplitFilterWords-1:0] filter_bits;
+      if ($isunknown({dut.u_dir.split_filter_q, dut.u_dir.split_filter_commits_q})) begin
+        $fatal(1, "recently-split filter holds X/Z");
+      end
+      filter_bits = dut.u_dir.split_filter_q;
+      for (int w = 0; w < SplitFilterWords; w++) begin
+        must(c_dpi_dgc_split_filter(w, filter_bits[32*w+:32]));
+      end
+      must(c_dpi_dgc_split_filter_count(dut.u_dir.split_filter_commits_q));
+    end
+    // The non-inclusive filter's counters, which the DPI requires exactly when
+    // it is on. In the pool each counter must also equal the hidden copies the
+    // agents' blocks counted in its bucket.
+    for (int b = 0; b < HIDDEN_BUCKETS && NON_INCLUSIVE; b++) begin
+      int unsigned copies;
+      if ($isunknown(dut.u_dir.hidden_count_q[b])) begin
+        $fatal(1, "hidden counter %0d holds X/Z", b);
+      end
+      copies = 0;
+      foreach (pool_hidden[a]) begin
+        copies += pool_hidden[a][b];
+      end
+      if (DUAL_POOL && copies != dut.u_dir.hidden_count_q[b]) begin
+        $fatal(1, "hidden counter %0d is %0d, but the caches hold %0d hidden copies in it", b,
+               dut.u_dir.hidden_count_q[b], copies);
+      end
+      must(c_dpi_dgc_hidden_counter(b, dut.u_dir.hidden_count_q[b]));
     end
 
     report_counter("read_ops", dut.u_cnt.cnt_q.read_ops);
@@ -673,6 +734,12 @@ module line_trace_tb;
     expect_field("dual_merge", dgc_cfg_pkg::CFG_DUAL_MERGE_LAZY);
     expect_field("dual_pool_entries", dgc_cfg_pkg::CFG_DUAL_POOL_ENTRIES);
     expect_field("dual_pool_ways", dgc_cfg_pkg::CFG_DUAL_POOL_WAYS);
+    expect_field("bypass_resync", dgc_cfg_pkg::CFG_BYPASS_RESYNC_HELD_MASK);
+    expect_field("split_filter_bits", dgc_cfg_pkg::CFG_SPLIT_FILTER_BITS);
+    expect_field("split_filter_period", dgc_cfg_pkg::CFG_SPLIT_FILTER_PERIOD);
+    expect_field("filter_hashes", dgc_cfg_pkg::CFG_FILTER_HASHES);
+    expect_field("hidden_filter_buckets", dgc_cfg_pkg::CFG_HIDDEN_FILTER_BUCKETS);
+    expect_field("hidden_filter_counter_bits", dgc_cfg_pkg::CFG_HIDDEN_FILTER_COUNTER_BITS);
     expect_field("seed", dgc_cfg_pkg::CFG_SEED);
     if (config_errors != 0) begin
       $fatal(1, "dgc_cfg_pkg does not match +config=%s: rebuild for this config", config_path);

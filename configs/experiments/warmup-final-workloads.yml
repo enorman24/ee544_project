@@ -1,0 +1,28 @@
+# final-workloads.yml with a warm-up of 131,072 records (docs/metrics.md, Warm-up; the
+# value of warmup-headline.yml, 2-4% of each trace). Compare with final-workloads.yml,
+# which counts from record 0. Real traces (Valgrind Lackey), model only. Full YAML, read
+# only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline.yml
+real_traces:
+  - hash_index-ycsbc-64k-s1
+  - hash_index-ycsbc-64k-s2
+  - hash_index-ycsbc-64k-s3
+  - hash_index-ycsbb-64k-s1
+  - hash_index-ycsbb-64k-s2
+  - hash_index-ycsbb-64k-s3
+  - hash_index-put1-64k-s1
+  - hash_index-ycsbc-128k-s1
+  - hash_index-ycsbb-128k-s1
+  - stencil_tiles-w32
+  - stencil_tiles-w32-unpadded
+  - stencil_tiles-w8
+modes: [line, region, region_sectored, dual, dual_pool]
+read_grants: [exclusive]
+budgets:
+  x2: 2
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+warmup_records: 131072
+sufficient_threshold: 0.05
+full_check_every: 1000

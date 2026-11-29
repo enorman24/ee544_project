@@ -32,16 +32,38 @@ value. A budget too small for one set of some table stops the experiment before
 any run. The modes dual_bypass and dual_bypass_charged are dual mode with the
 owner bypass tables the experiment names: g = 2 bits more per region entry, and
 for the charged variant the agents' bypass tables come out of the budget too.
+The modes dual_bypass_resync and dual_bypass_resync_charged are those two with
+bypass_resync: held_mask, which needs g = 1 bit. The modes dual_bypass_split and
+dual_bypass_resync_split, each with a _charged twin, add the recently-split
+filter of the experiment's split_filter_bits and split_filter_period, whose bits
+count in tracking_bits: the uncharged form exceeds the budget by them, and the
+charged twin takes them out of it too. The experiment key bypass_filter_sizes
+adds the modes dual_bypass_bloom<m> and dual_bypass_bloom<m>_charged for each m:
+dual_bypass and dual_bypass_charged with the bypassed-line filter of m bits per
+agent, whose A * m bits count the same way, and with the resync and the
+recently-split filter off. Every other mode runs with the probe
+filters off. The modes region_buffer and region_buffer_charged are coarse region mode with
+region buffer tables of that size: region_buffer keeps them outside the budget,
+and region_buffer_charged sizes its region table within the budget less them.
 The mode region_sectored is region mode with sectored entries (region_entry:
 sectored), sized like region mode with its larger entry; plain region is coarse.
-The modes dual_merge, dual_pool and dual_pool_merge are dual mode with lazy merge
+The mode region_fill is coarse region mode with region_fill: region at region
+mode's tables; every other directory mode runs with region_fill: none.
+The modes line_hidden and dual_hidden are line and dual mode with the non-inclusive
+filter of the experiment's hidden_filter_buckets and hidden_filter_counter_bits, whose
+F = buckets * bits count in tracking_bits: line_hidden gets the largest line table within
+B - F, dual_hidden each table within (B - F) / 2. Every other mode runs with the filter
+off, and line_hidden, like line, runs once with region_sizes. The modes dual_merge, dual_pool and dual_pool_merge are dual mode with lazy merge
 on dual's tables, and with the shared pool, which takes the most whole sets of
 the base line table's ways within all of B. The experiment key dual_line_shares
 adds a mode dual_line<p> for each p: plain dual mode with the largest line table
 within p% of B and the largest region table within the rest. The experiment key
 region_sizes runs every mode with regions once per region size R at the same
 budget, so their tables are resized at each R; line and software modes do not
-depend on R and run once, with a blank region_lines.
+depend on R and run once, with a blank region_lines. The experiment key
+warmup_records N leaves each trace's first N records out of every counter, and
+timeseries_every N saves each run's timeseries.csv (docs/metrics.md, Warm-up and
+Time series and event log).
 
 Outputs: <work-root>/<name>/ holds traces, configurations, and every run's saved
 inputs; <results-root>/<name>/ holds raw.csv (counters and run details per run),
@@ -87,21 +109,52 @@ CONFIG_FIELDS = ("mode", "memory_bytes", "line_bytes", "region_lines", "agent_co
                  "directory_line_ways", "directory_region_entries", "directory_region_ways",
                  "replacement", "read_grant", "dirty_transfer", "upgrade_grant", "clean_eviction",
                  "owner_bypass_entries", "owner_bypass_ways", "region_entry", "dual_merge",
-                 "dual_pool_entries", "dual_pool_ways", "seed")
+                 "dual_pool_entries", "dual_pool_ways", "region_fill", "bypass_resync", "bypass_filter_bits",
+                 "split_filter_bits", "split_filter_period", "filter_hashes", "hidden_filter_buckets",
+                 "hidden_filter_counter_bits", "seed")
 EXPERIMENT_KEYS = {"base_config", "modes", "read_grants", "budgets", "full_check_every"}
 # seeds is required only with workloads; a real-only experiment runs each trace once.
 OPTIONAL_EXPERIMENT_KEYS = {"sufficient_threshold": 0.05, "owner_bypass_entries": 0, "owner_bypass_ways": 1,
                             "dual_line_shares": [], "workloads": [], "real_traces": [], "seeds": [],
-                            "region_sizes": []}
+                            "region_sizes": [], "warmup_records": 0, "timeseries_every": 0,
+                            "split_filter_bits": 0, "split_filter_period": 1, "bypass_filter_sizes": [],
+                            "hidden_filter_buckets": 0, "hidden_filter_counter_bits": 4}
 MODES = ("line", "region", "dual")  # the modes with a directory, so a storage budget
 # Dual mode with the owner bypass (docs/metrics.md, Owner bypass storage), as the
 # experiment's owner_bypass_entries and owner_bypass_ways. Both count g = 2 bits
-# per region entry; the charged variant also pays for the agents' bypass tables
-# out of the budget. Their runs are dual-mode configurations.
-BYPASS_MODES = ("dual_bypass", "dual_bypass_charged")
+# per region entry; each _charged variant also pays for the agents' bypass tables
+# out of the budget. The probe filter modes (docs/metrics.md, Probe filter storage)
+# are the same with the resync (bypass_resync: held_mask, g = 1), the
+# recently-split filter (its bits charged in the _charged twins), or both. Their
+# runs are dual-mode configurations.
+RESYNC_MODES = ("dual_bypass_resync", "dual_bypass_resync_charged",
+                "dual_bypass_resync_split", "dual_bypass_resync_split_charged")
+SPLIT_MODES = ("dual_bypass_split", "dual_bypass_split_charged",
+               "dual_bypass_resync_split", "dual_bypass_resync_split_charged")
+BYPASS_MODES = ("dual_bypass", "dual_bypass_charged", "dual_bypass_resync", "dual_bypass_resync_charged",
+                "dual_bypass_split", "dual_bypass_split_charged",
+                "dual_bypass_resync_split", "dual_bypass_resync_split_charged")
+# dual_bypass_bloom<m> and its _charged twin, one pair per m of the experiment's
+# bypass_filter_sizes: dual_bypass with the bypassed-line filter alone (decision
+# 0012, Compare modes), its A * m bits charged in the twin.
+BLOOM = "dual_bypass_bloom"
+# The probe filters' off values, for every mode but the probe filter modes.
+PROBE_FILTERS_OFF = {"bypass_resync": "none", "bypass_filter_bits": 0, "split_filter_bits": 0,
+                     "split_filter_period": 1, "filter_hashes": 2}
+# Coarse region mode with the region buffer (docs/metrics.md, Region buffer storage), as
+# the experiment's owner_bypass_entries and owner_bypass_ways. The directory is unchanged;
+# the charged variant pays for the agents' tables out of the budget. Their runs are
+# region-mode configurations.
+REGION_BUFFER_MODES = ("region_buffer", "region_buffer_charged")
+# The modes that take the experiment's table fields.
+TABLE_MODES = BYPASS_MODES + REGION_BUFFER_MODES
 # Region mode with sectored entries (docs/metrics.md, Sectored region storage); its runs
 # are region-mode configurations.
 SECTORED = "region_sectored"
+# Coarse region mode with the region fill (docs/metrics.md, Region fill counters), at
+# region mode's tables, since the fill adds no bits. Every other directory mode runs
+# without it.
+REGION_FILL = "region_fill"
 # Dual mode's MGD-style variant (docs/metrics.md, Dual variant storage): lazy merge on
 # dual's two tables, and the shared pool, which gets the whole budget, without and with
 # merge. The fixed-split control dual_line<p>, one mode per p of the experiment's
@@ -110,12 +163,21 @@ SECTORED = "region_sectored"
 VARIANT_MODES = ("dual_merge", "dual_pool", "dual_pool_merge")
 LINE_SHARE = "dual_line"
 VARIANT_OFF = {"dual_merge": "none", "dual_pool_entries": 0, "dual_pool_ways": 1}
+# Line and dual mode with the non-inclusive filter of the experiment's hidden_filter_buckets
+# and hidden_filter_counter_bits (docs/metrics.md, Non-inclusive filter storage), its
+# F = buckets * bits charged: the tables fit within B - F. Every other mode runs with
+# the filter off. line_hidden, like line, has no regions.
+HIDDEN_MODES = ("line_hidden", "dual_hidden")
+HIDDEN_FILTER_OFF = {"hidden_filter_buckets": 0, "hidden_filter_counter_bits": 4}
+REGIONLESS = ("line", "line_hidden")
 SOFTWARE = "software"
 READ_GRANTS = ("shared", "exclusive")
 # random is a stress test without the handoffs software mode needs (decision 0007 row 15).
 NO_SOFTWARE_PATTERNS = ("random",)
 CAUSES = ("coherence", "cache_replacement", "directory_replacement", "split_replacement",
           "software")
+LINKS = ("cache_to_directory", "directory_to_cache", "cache_to_cache", "directory_to_memory",
+         "memory_to_directory")
 DATA_MISS_CAUSES = ("cold", "cache_replacement", "coherence", "false_invalidation",
                     "directory_replacement", "split_replacement", "software")
 PERMISSION_MISS_CAUSES = ("shared_grant", "coherence", "collateral_downgrade", "sharer_present",
@@ -129,8 +191,12 @@ COHERENCE_CAUSED = (
                                                "region_sharer")),
 )
 
+# The non-inclusive filter's counters that summary.csv gives per 1,000 records.
+HIDDEN_PER_1K = tuple(f"hidden_filter.{c}" for c in ("hidden_victims", "hidden_searches", "hidden_empty_searches",
+                                                     "hidden_releases"))
 # Derived numbers per 1,000 READ and WRITE records (plan decision 11). A name
-# ending in .total sums the counter's causes (or both tables' evictions).
+# ending in .total sums the counter's causes (or both tables' evictions, or every
+# link's messages or logical bytes).
 PER_1K = (
     "directory_demand_lookups",
     *(f"invalidated_lines.{c}" for c in CAUSES), "invalidated_lines.total",
@@ -143,11 +209,15 @@ PER_1K = (
     *(f"data_miss_causes.{c}" for c in DATA_MISS_CAUSES),
     *(f"permission_miss_causes.{c}" for c in PERMISSION_MISS_CAUSES),
     "coherence_caused_misses", "bypass_eligible_lookups", "owner_region_lookups",
-    "empty_probe_targets", "bypass.bypassed_misses", "bypass.bypass_grants", "bypass.bypass_stale_probes",
-    "bypass.bypass_sweep_probes", "bypass.bypass_unseen_releases",
+    "empty_probe_targets", "bypass.bypassed_misses", "bypass.bypass_grants", "bypass.bypass_grants_filtered",
+    "bypass.bypass_stale_probes",
+    "bypass.bypass_sweep_probes", "bypass.bypass_unseen_releases", "bypass.bypass_filter_skips",
+    "bypass.bypass_filter_clears", "messages.total", "logical_bytes.total",
+    "traffic_by_opcode.MemRead.prefetch.messages", "unused_prefetched_lines",
     *(f"dual_variant.{c}" for c in ("line_entry_merges", "unmerged_single_sharer_victims", "merged_line_upgrades",
                                     "region_entries_evicted_by_splits",
                                     "line_entries_evicted_by_region_allocations")),
+    *HIDDEN_PER_1K,
 )
 # Per-1,000 metrics with a bootstrap 95% interval of the median over seeds in summary.csv
 # (_ci95_low, _ci95_high): percentile bootstrap, a fixed number of resamples from a fixed
@@ -171,11 +241,27 @@ HEADLINE = (
     ("bypass-eligible (upper bound)", "bypass_eligible_lookups"),
     ("owner-region (dual)", "owner_region_lookups"),
 )
-# Dual mode against its owner bypass variants in summary.md: (heading, per-1,000 metric)
+# Dual mode against its owner bypass variants in summary.md: (heading, per-1,000 metric).
+# Messages, bytes and lookups sit beside the empty and stale probes, which the
+# probe filters trade for lookups (decision 0012 row 10).
 BYPASS_HEADLINE = (
     ("demand lookups", "directory_demand_lookups"), ("bypassed misses", "bypass.bypassed_misses"),
     ("data misses", "cache_data_misses"), ("stale probes", "bypass.bypass_stale_probes"),
     ("sweeps", "bypass.bypass_sweep_probes"), ("empty probes", "empty_probe_targets"),
+    ("messages", "messages.total"), ("logical bytes", "logical_bytes.total"),
+    ("filter skips", "bypass.bypass_filter_skips"), ("filtered grants", "bypass.bypass_grants_filtered"),
+)
+# Region mode against its region buffer variants in summary.md: (heading, per-1,000 metric)
+REGION_BUFFER_HEADLINE = (
+    ("demand lookups", "directory_demand_lookups"), ("bypassed misses", "bypass.bypassed_misses"),
+    ("bypass-eligible", "bypass_eligible_lookups"), ("data misses", "cache_data_misses"),
+    ("false inval.", "false_invalidated_lines"), ("dir. evictions", "directory_evictions.total"),
+)
+# Region mode against its region fill mode in summary.md: (heading, per-1,000 metric)
+REGION_FILL_HEADLINE = (
+    ("demand lookups", "directory_demand_lookups"), ("misses", "cache_misses.total"),
+    ("mem reads", "memory_line_reads"), ("prefetch reads", "traffic_by_opcode.MemRead.prefetch.messages"),
+    ("unused prefetches", "unused_prefetched_lines"), ("false inval.", "false_invalidated_lines"),
 )
 # Dual mode against its variant and fixed-split modes in summary.md: (heading, per-1,000 metric)
 VARIANT_HEADLINE = (
@@ -187,6 +273,14 @@ VARIANT_HEADLINE = (
     ("merged upgrades", "dual_variant.merged_line_upgrades"),
     ("region victims of splits", "dual_variant.region_entries_evicted_by_splits"),
     ("line victims of region allocations", "dual_variant.line_entries_evicted_by_region_allocations"),
+)
+# Line and dual mode against their non-inclusive modes in summary.md: (heading, per-1,000 metric)
+HIDDEN_HEADLINE = (
+    ("demand lookups", "directory_demand_lookups"), ("misses", "cache_misses.total"),
+    ("coherence-caused misses", "coherence_caused_misses"), ("invalidated", "invalidated_lines.total"),
+    ("messages", "messages.total"), ("hidden victims", "hidden_filter.hidden_victims"),
+    ("searches", "hidden_filter.hidden_searches"), ("empty searches", "hidden_filter.hidden_empty_searches"),
+    ("hidden releases", "hidden_filter.hidden_releases"),
 )
 # Software mode against line mode in summary.md: (heading, per-1,000 metric)
 SOFTWARE_VERSUS_LINE = (
@@ -221,6 +315,10 @@ def owner_bypass(config):
     return config["mode"] == "dual" and config["owner_bypass_entries"] > 0
 
 
+def region_buffer(config):
+    return config["mode"] == "region" and config["region_entry"] == "coarse" and config["owner_bypass_entries"] > 0
+
+
 def sectored(config):
     return config["mode"] == "region" and config["region_entry"] == "sectored"
 
@@ -238,26 +336,47 @@ def pool_slot_bits(config, sets):
 
 def other_bits(config, kind):
     """Bits of one entry besides its tag: valid, then state and permissions or owner, presence and,
-    with the owner bypass, g = 2 bypass-state bits; a sectored entry has a sharer mask and an M
-    bit per line instead."""
+    with the owner bypass, g bypass-state bits (2, or 1 with the resync, which never revokes); a
+    sectored entry has a sharer mask and an M bit per line instead. A saved result without
+    bypass_resync predates the resync, so it ran without it."""
     agents = config["agent_count"]
     if kind == "dual_region":
-        return 1 + pointer_bits(agents) + config["region_lines"] + (2 if owner_bypass(config) else 0)
+        g = (1 if config.get("bypass_resync") == "held_mask" else 2) if owner_bypass(config) else 0
+        return 1 + pointer_bits(agents) + config["region_lines"] + g
     if kind == "sectored_region":
         return 1 + config["region_lines"] * (agents + 1)
     return 1 + 2 + agents
 
 
 def bypass_table_bits(config):
-    """All agents' owner bypass tables: a valid bit and a region tag per entry, set index removed.
+    """All agents' owner bypass tables or region buffers: a valid bit and a region tag per entry,
+    set index removed, and in a region buffer a permission bit.
 
-    Cache-side state, so reported apart from tracking_bits; 0 with the bypass off.
+    Cache-side state, so reported apart from tracking_bits; 0 with both off.
     """
-    if not owner_bypass(config):
+    if not (owner_bypass(config) or region_buffer(config)):
         return 0
     entries, ways = config["owner_bypass_entries"], config["owner_bypass_ways"]
     return config["agent_count"] * entries * (
-        1 + stored_tag_bits(unit_tag_bits(config, "region"), entries // ways))
+        (2 if region_buffer(config) else 1) + stored_tag_bits(unit_tag_bits(config, "region"), entries // ways))
+
+
+def filter_bits(config):
+    """The probe filters' bits, A * bypass_filter_bits + split_filter_bits, counted in tracking_bits;
+    0 with the owner bypass off, where the filters are inactive. A saved result without the fields
+    predates the filters, so it ran without them."""
+    if not owner_bypass(config):
+        return 0
+    return config["agent_count"] * config.get("bypass_filter_bits", 0) + config.get("split_filter_bits", 0)
+
+
+def hidden_filter_bits(config):
+    """F, the non-inclusive filter's bits, hidden_filter_buckets * hidden_filter_counter_bits, counted
+    in tracking_bits; 0 outside line and dual mode, where the filter is inactive. A saved result
+    without the fields predates the filter, so it ran without it."""
+    if config["mode"] not in ("line", "dual"):
+        return 0
+    return config.get("hidden_filter_buckets", 0) * config.get("hidden_filter_counter_bits", 0)
 
 
 def stored_tag_bits(unit_tag, sets):
@@ -303,13 +422,15 @@ def directory_tables(config):
 
 
 def tracking_bits(config):
-    """Provisioned tracking bits of the active tables: entries times entry bits, nothing else.
+    """Provisioned tracking bits of the active tables, entries times entry bits, plus the probe
+    filters' and the non-inclusive filter's bits.
 
     Software mode has no directory, so it has none.
     """
     if config["mode"] == "software":
         return 0
-    return sum(t["entries"] * (t["tag_bits"] + t["other_bits"]) for t in directory_tables(config))
+    return (sum(t["entries"] * (t["tag_bits"] + t["other_bits"]) for t in directory_tables(config))
+            + filter_bits(config) + hidden_filter_bits(config))
 
 
 def largest_table(unit_tag, other, ways, budget):
@@ -355,6 +476,23 @@ def line_share(mode):
     return int(suffix) if suffix.isdigit() and str(int(suffix)) == suffix and 1 <= int(suffix) <= 99 else None
 
 
+def bloom_bits(mode):
+    """m of dual_bypass_bloom<m> or its _charged twin, or None for any other mode."""
+    suffix = mode[len(BLOOM):].removesuffix("_charged") if mode.startswith(BLOOM) else ""
+    m = int(suffix) if suffix.isdigit() and str(int(suffix)) == suffix else 0
+    return m if valid_filter_bits(m) and m > 0 else None
+
+
+def valid_filter_bits(bits):
+    """A probe filter size: 0 (off) or a power of two up to 2^24."""
+    return type(bits) is int and 0 <= bits <= 1 << 24 and bits & (bits - 1) == 0
+
+
+def bypass_mode(mode):
+    """Whether a mode is dual mode with the experiment's owner bypass tables."""
+    return mode in BYPASS_MODES or bloom_bits(mode) is not None
+
+
 def cached_lines(config):
     """Lines in all agents' caches together: what a line table must track to cover them."""
     accelerators = config["agent_count"] - config["cpu_agents"]
@@ -381,11 +519,13 @@ def budget_capacities(base, mode, line_entries):
     """Return (budget bits, config) for `mode` within line mode's tracking_bits at L = line_entries.
 
     Selection rules (fully associative tables, whole sets): docs/metrics.md, storage budgets.
-    A bypass mode needs the base's owner bypass fields set; its config is a dual one. The
-    sectored mode's config is a region one; the variant and fixed-split modes' are dual ones.
+    A bypass or region buffer mode needs the base's owner bypass fields set; its config is a
+    dual or coarse region one. The sectored mode's config is a region one; the variant and
+    fixed-split modes' are dual ones.
     """
-    share = line_share(mode)
-    if mode not in MODES + BYPASS_MODES + VARIANT_MODES + (SECTORED,) and share is None:
+    share, bloom = line_share(mode), bloom_bits(mode)
+    if (mode not in MODES + TABLE_MODES + VARIANT_MODES + HIDDEN_MODES + (SECTORED, REGION_FILL)
+            and share is None and bloom is None):
         raise ValueError(f"mode {mode} is not compared")
     ways = {t: None if base[f"directory_{t}_ways"] == base[f"directory_{t}_entries"]
             else base[f"directory_{t}_ways"] for t in ("line", "region")}
@@ -395,32 +535,60 @@ def budget_capacities(base, mode, line_entries):
     budget = line_entries * (other_bits(base, "line") + stored_tag_bits(
         unit_tag_bits(base, "line"), line_sets))
     no_bypass = {"owner_bypass_entries": 0, "owner_bypass_ways": 1}
-    if mode in BYPASS_MODES:
-        config = dict(base, mode="dual", region_entry="coarse", **VARIANT_OFF)
-        if not owner_bypass(config):
+    if mode in TABLE_MODES or bloom:
+        config = dict(base, mode="dual" if bypass_mode(mode) else "region", region_entry="coarse",
+                      **VARIANT_OFF)
+        if config["owner_bypass_entries"] == 0:
             raise ValueError(f"{mode} needs owner_bypass_entries")
     elif mode == SECTORED:
         config = dict(base, mode="region", region_entry="sectored", **no_bypass, **VARIANT_OFF)
     elif mode in VARIANT_MODES:
         config = dict(base, mode="dual", region_entry="coarse", **no_bypass,
                       **dict(VARIANT_OFF, dual_merge="none" if mode == "dual_pool" else "lazy"))
+    elif mode == REGION_FILL:
+        config = dict(base, mode="region", region_entry="coarse", **no_bypass, **VARIANT_OFF)
+    elif mode in HIDDEN_MODES:
+        config = dict(base, mode=mode.removesuffix("_hidden"), region_entry="coarse", **no_bypass, **VARIANT_OFF)
     else:
         config = dict(base, mode="dual" if share else mode, region_entry="coarse", **no_bypass, **VARIANT_OFF)
+    config["region_fill"] = "region" if mode == REGION_FILL else "none"
+    config.update(PROBE_FILTERS_OFF, bypass_resync="held_mask" if mode in RESYNC_MODES else "none")
+    if mode in SPLIT_MODES:
+        if base["split_filter_bits"] == 0:
+            raise ValueError(f"{mode} needs split_filter_bits")
+        config.update(split_filter_bits=base["split_filter_bits"], split_filter_period=base["split_filter_period"])
+    if bloom:
+        config["bypass_filter_bits"] = bloom
+    if mode in HIDDEN_MODES:
+        if config["hidden_filter_buckets"] == 0:
+            raise ValueError(f"{mode} needs hidden_filter_buckets")
+        if config["clean_eviction"] != "notify":
+            raise ValueError(f"{mode} needs clean_eviction: notify")
+    else:
+        config.update(HIDDEN_FILTER_OFF)
     if mode == "line":
         config["directory_line_entries"] = line_entries
         config["directory_line_ways"] = ways["line"] or line_entries
+    elif mode == "line_hidden":
+        config["directory_line_entries"], config["directory_line_ways"] = largest_table(
+            unit_tag_bits(base, "line"), other_bits(config, "line"), ways["line"], budget - hidden_filter_bits(config))
     elif mode in ("dual_pool", "dual_pool_merge"):
         # The pool gets whole sets within all of the budget, with the base line table's ways.
         config["dual_pool_entries"], config["dual_pool_ways"] = largest_pool(config, ways["line"], budget)
     else:
-        # Dual mode gives each table half of the budget; the charged variant first
-        # takes the agents' bypass tables out of it, and dual_line<p> gives the line
-        # table p% and the region table the rest.
-        half = (budget - (bypass_table_bits(config) if mode == "dual_bypass_charged" else 0)) // 2
+        # Dual mode gives each table half of the budget; a charged bypass variant
+        # first takes the agents' bypass tables and the probe filters out of it,
+        # dual_hidden the non-inclusive filter (0 in every other mode), and
+        # dual_line<p> gives the line table p% and the region table the rest.
+        charged = bypass_mode(mode) and mode.endswith("_charged")
+        outside = (bypass_table_bits(config) + filter_bits(config) if charged else 0) + hidden_filter_bits(config)
+        half = (budget - outside) // 2
         if half < 1:
-            raise ValueError(f"the bypass tables' {bypass_table_bits(config)} bits leave nothing of "
-                             f"{budget}")
-        tables = ((("region", "region", budget),) if mode == "region" else
+            raise ValueError(f"the bypass tables' and filters' {outside} bits leave nothing of {budget}")
+        # region_buffer_charged's one region table gets what the agents' tables
+        # leave; too little for one set stops the experiment, as for any table.
+        region_budget = budget - (bypass_table_bits(config) if mode == "region_buffer_charged" else 0)
+        tables = ((("region", "region", region_budget),) if mode in ("region", REGION_FILL) + REGION_BUFFER_MODES else
                   (("region", "sectored_region", budget),) if mode == SECTORED else
                   (("line", "line", share * budget // 100), ("region", "dual_region", (100 - share) * budget // 100))
                   if share else
@@ -473,7 +641,7 @@ def load_experiment(path):
 
     if experiment["workloads"] or "seeds" in experiment_keys:
         integers("seeds")
-    choices("modes", MODES + BYPASS_MODES + VARIANT_MODES + (SECTORED, SOFTWARE))
+    choices("modes", MODES + TABLE_MODES + VARIANT_MODES + HIDDEN_MODES + (SECTORED, REGION_FILL, SOFTWARE))
     shares = experiment["dual_line_shares"]
     if not isinstance(shares, list) or not all(type(p) is int and 1 <= p <= 99 for p in shares):
         raise ValueError(f"{path}: dual_line_shares must be a list of whole percentages from 1 to 99")
@@ -487,8 +655,32 @@ def load_experiment(path):
     if type(entries) is not int or type(ways) is not int or ways < 1 or entries < 0 or entries % ways:
         raise ValueError(f"{path}: owner_bypass_entries must be a nonnegative multiple of the positive "
                          "owner_bypass_ways")
-    if set(BYPASS_MODES) & set(experiment["modes"]) and entries == 0:
-        raise ValueError(f"{path}: {' and '.join(BYPASS_MODES)} need owner_bypass_entries")
+    if set(TABLE_MODES) & set(experiment["modes"]) and entries == 0:
+        raise ValueError(f"{path}: {', '.join(TABLE_MODES)} need owner_bypass_entries")
+    sizes = experiment["bypass_filter_sizes"]
+    if not (isinstance(sizes, list) and all(valid_filter_bits(m) and m > 0 for m in sizes)):
+        raise ValueError(f"{path}: bypass_filter_sizes must be a list of powers of two up to 2^24")
+    no_duplicates("bypass_filter_sizes")
+    if sizes and entries == 0:
+        raise ValueError(f"{path}: the {BLOOM}<m> modes of bypass_filter_sizes need owner_bypass_entries")
+    bits, period = experiment["split_filter_bits"], experiment["split_filter_period"]
+    if not valid_filter_bits(bits):
+        raise ValueError(f"{path}: split_filter_bits must be 0 or a power of two up to 2^24")
+    if type(period) is not int or not 1 <= period < 1 << 32:
+        raise ValueError(f"{path}: split_filter_period must be an integer from 1 to 2^32 - 1")
+    if set(SPLIT_MODES) & set(experiment["modes"]) and not (
+            {"split_filter_bits", "split_filter_period"} <= experiment_keys and bits > 0):
+        raise ValueError(f"{path}: {', '.join(SPLIT_MODES)} need a nonzero split_filter_bits and a "
+                         "split_filter_period")
+    buckets, counter_bits = experiment["hidden_filter_buckets"], experiment["hidden_filter_counter_bits"]
+    if type(buckets) is not int or not 0 <= buckets <= 1 << 16 or buckets & (buckets - 1):
+        raise ValueError(f"{path}: hidden_filter_buckets must be 0 or a power of two up to 65,536")
+    if type(counter_bits) is not int or not 1 <= counter_bits <= 8:
+        raise ValueError(f"{path}: hidden_filter_counter_bits must be an integer from 1 to 8")
+    if set(HIDDEN_MODES) & set(experiment["modes"]) and not (
+            {"hidden_filter_buckets", "hidden_filter_counter_bits"} <= experiment_keys and buckets > 0):
+        raise ValueError(f"{path}: {', '.join(HIDDEN_MODES)} need a nonzero hidden_filter_buckets and a "
+                         "hidden_filter_counter_bits")
     choices("read_grants", READ_GRANTS)
     workloads, real = experiment["workloads"], experiment["real_traces"]
     if not isinstance(workloads, list) or not all(
@@ -506,6 +698,9 @@ def load_experiment(path):
         raise ValueError(f"{path}: budgets must map labels to positive factors")
     if type(experiment["full_check_every"]) is not int or experiment["full_check_every"] < 1:
         raise ValueError(f"{path}: full_check_every must be a positive integer")
+    for key in ("warmup_records", "timeseries_every"):
+        if type(experiment[key]) is not int or experiment[key] < 0:
+            raise ValueError(f"{path}: {key} must be a nonnegative integer")
     threshold = experiment["sufficient_threshold"]
     if type(threshold) not in (int, float) or threshold < 0:
         raise ValueError(f"{path}: sufficient_threshold must be a nonnegative number")
@@ -561,20 +756,25 @@ def expand(experiment, base, real=None):
     those fields are blank, and its inactive fields keep the base values. real is
     load_real_traces' result; the real traces come after the synthetic workloads.
 
-    With region_sizes, line mode runs once per grant and then every other mode once per
-    region size, smallest first. Each run then has region_lines, blank for line and
-    software: their storage (T_L, the line entry) and their protocol have no regions.
+    With region_sizes, line and line_hidden run once per grant and then every other mode
+    once per region size, smallest first. Each run then has region_lines, blank for those
+    two and software: their storage (T_L, the line entry) and their protocol have no regions.
     The budget is line mode's, so it is the same at every R.
     """
     experiment = OPTIONAL_EXPERIMENT_KEYS | experiment
     hardware_modes = ([m for m in experiment["modes"] if m != SOFTWARE]
+                      + [f"{BLOOM}{m}{charged}" for m in experiment["bypass_filter_sizes"] for charged in ("", "_charged")]
                       + [f"{LINE_SHARE}{p}" for p in experiment["dual_line_shares"]])
     sizes = experiment["region_sizes"]
     sized_modes = ([(m, None) for m in hardware_modes] if not sizes else
-                   [("line", "") for m in hardware_modes if m == "line"]
-                   + [(m, r) for r in sizes for m in hardware_modes if m != "line"])
+                   [(m, "") for m in hardware_modes if m in REGIONLESS]
+                   + [(m, r) for r in sizes for m in hardware_modes if m not in REGIONLESS])
     bypass_base = dict(base, owner_bypass_entries=experiment["owner_bypass_entries"],
-                       owner_bypass_ways=experiment["owner_bypass_ways"])
+                       owner_bypass_ways=experiment["owner_bypass_ways"],
+                       split_filter_bits=experiment["split_filter_bits"],
+                       split_filter_period=experiment["split_filter_period"])
+    hidden_base = dict(base, hidden_filter_buckets=experiment["hidden_filter_buckets"],
+                       hidden_filter_counter_bits=experiment["hidden_filter_counter_bits"])
     software = SOFTWARE in experiment["modes"]
     sources = [(w, experiment["seeds"], software and has_software_trace(w)) for w in experiment["workloads"]]
     # A real trace runs once, under its write-value seed (the model only records the
@@ -588,7 +788,8 @@ def expand(experiment, base, real=None):
                 line_entries = budget_line_entries(base, factor)
                 for grant in experiment["read_grants"]:
                     for mode, region_lines in sized_modes:
-                        mode_base = bypass_base if mode in BYPASS_MODES else base
+                        mode_base = (bypass_base if mode in TABLE_MODES or bypass_mode(mode) else
+                                     hidden_base if mode in HIDDEN_MODES else base)
                         if region_lines:
                             mode_base = dict(mode_base, region_lines=region_lines)
                         try:
@@ -642,16 +843,19 @@ def generate_trace(workload, seed, base_config_path, work):
             "manifest": json.loads((trace_dir / "manifest.json").read_text(encoding="utf-8"))}
 
 
-def run_one(run, trace, args, full_check_every, work):
+def run_one(run, trace, args, experiment, work):
     config_path = work / "configs" / f"{run['run_id']}.yml"
     config_path.write_text(flat_config_text(run), encoding="utf-8")
     output_root = work / "model" / run["run_id"]
+    # The warm-up and time series apply to every run of the experiment.
+    outputs = [f"--{key.replace('_', '-')}={experiment[key]}" for key in ("warmup_records", "timeseries_every")
+               if experiment[key]]
     process = subprocess.run(
         [sys.executable, str(RUN_MODEL), "--binary", args.binary, "--shared-binary",
          "--build-info", args.build_info,
          "--config", str(config_path), "--trace", str(trace["trace"]),
          "--trace-manifest", str(trace["manifest_path"]), "--output-root", str(output_root),
-         "--full-check-every", str(full_check_every)],
+         "--full-check-every", str(experiment["full_check_every"]), *outputs],
         capture_output=True, text=True)
     outcome = {"run": run, "trace": trace}
     results = sorted(output_root.glob("*/result.json"))
@@ -677,7 +881,7 @@ def run_experiment(experiment, runs, base_config_path, args, work, real):
         print(f"generated {len(pairs)} traces, read {len(real)} real ones; running {len(runs)} "
               f"configurations with {args.jobs} jobs", flush=True)
         futures = [pool.submit(run_one, run, traces[(run["workload"], run["seed"])], args,
-                               experiment["full_check_every"], work) for run in runs]
+                               OPTIONAL_EXPERIMENT_KEYS | experiment, work) for run in runs]
         outcomes = []
         for done, future in enumerate(futures, 1):  # in run order, so tables are stable
             outcomes.append(future.result())
@@ -719,7 +923,7 @@ def raw_row(outcome):
     row = {
         "workload": run["workload"], "synthetic": manifest["synthetic"], "pattern": manifest["pattern"],
         "preset_sha256": manifest["preset"]["sha256"] if manifest["synthetic"] else "", "seed": run["seed"],
-        # The run's mode names a bypass variant; its configuration says dual.
+        # The run's mode names a variant; its configuration says dual or region.
         "mode": run["mode"], "read_grant": run["read_grant"], "budget": run["budget"],
         "budget_factor": run["budget_factor"], "budget_bits": run["budget_bits"],
     }
@@ -732,8 +936,10 @@ def raw_row(outcome):
         # The most lines a sectored table can track, when every line of every entry is in use.
         "lines_covered": config["directory_region_entries"] * config["region_lines"] if sectored(config) else "",
         "tracking_bits": tracking_bits(config), "bypass_table_bits": bypass_table_bits(config),
+        "hidden_filter_bits": hidden_filter_bits(config),
         "completed_records": result["completed_records"],
         "backend": result["backend"], "full_check_every": result["provenance"]["full_check_every"],
+        "warmup_records": result["warmup"]["records"],
         "trace_sha256": manifest["trace"]["sha256"],
     }
     row.update(flatten_counters(result["counters"]))
@@ -751,6 +957,8 @@ def derived(row):
     """Per-1,000-operation numbers and peak occupancy over capacity for one run."""
     operations = row["read_ops"] + row["write_ops"]
     totals = {
+        "messages.total": sum(row[f"traffic_by_link.{link}.messages"] for link in LINKS),
+        "logical_bytes.total": sum(row[f"traffic_by_link.{link}.logical_bytes"] for link in LINKS),
         "invalidated_lines.total": sum(row[f"invalidated_lines.{c}"] for c in CAUSES),
         "dirty_writeback_lines.total": sum(row[f"dirty_writeback_lines.{c}"] for c in CAUSES),
         "directory_evictions.total": row["line_directory_evictions"] + row["region_directory_evictions"],
@@ -821,7 +1029,8 @@ def summarize(rows, threshold=OPTIONAL_EXPERIMENT_KEYS["sufficient_threshold"], 
             entry["region_lines"] = key[4]
         entry |= {"budget_factor": members[0]["budget_factor"], "seeds": len(members),
                   "tracking_bits": members[0]["tracking_bits"],
-                  "bypass_table_bits": members[0]["bypass_table_bits"]}
+                  "bypass_table_bits": members[0]["bypass_table_bits"],
+                  "hidden_filter_bits": members[0]["hidden_filter_bits"]}
         for name in PEAKS + SHARES + tuple(f"{n}_per_1k" for n in PER_1K):
             values = [n[name] for n in numbers]
             for stat, value in spread(values).items():
@@ -977,6 +1186,10 @@ def summary_markdown(experiment_name, command, rows, summary, failures, threshol
         "and permission misses. Brackets after a median: its bootstrap 95% interval over seeds "
         f"({BOOTSTRAP_RESAMPLES:,} resamples), absent where every seed gives the same value.", "",
     ]
+    warmup = rows[0]["warmup_records"] if rows else 0
+    text += [f"Warm-up: the first {warmup} records of each trace are replayed but not counted, so per-1,000 "
+             "figures use the measured records ([warm-up](../../docs/metrics.md#warm-up))." if warmup
+             else "No warm-up: every record is counted.", ""]
     if any(e["mode"] == SOFTWARE for e in summary) or no_software:
         text += ["Software mode has no directory, so it runs once per workload and seed, with no "
                  "budget and no read grant (`-` below)."
@@ -1033,6 +1246,9 @@ def summary_markdown(experiment_name, command, rows, summary, failures, threshol
                                  for c in names])
         text += table(heads, headline)
         text += bypass_lines(entries, raw_by_key)
+        text += region_buffer_lines(entries, raw_by_key)
+        text += region_fill_lines(entries)
+        text += hidden_lines(entries, raw_by_key)
         text += variant_lines(entries, raw_by_key)
         text += smallest_sufficient_lines(entries)
         text += ["Miss causes:", ""] + table(cause_heads, causes)
@@ -1048,8 +1264,8 @@ def summary_markdown(experiment_name, command, rows, summary, failures, threshol
 
 def bypass_lines(entries, raw_by_key):
     """Plain dual mode beside its owner bypass variants, if the experiment has any."""
-    rows = [e for e in entries if e["mode"] in ("dual",) + BYPASS_MODES]
-    if not any(e["mode"] in BYPASS_MODES for e in rows):
+    rows = [e for e in entries if e["mode"] == "dual" or bypass_mode(e["mode"])]
+    if not any(bypass_mode(e["mode"]) for e in rows):
         return []
     cells = []
     for entry in rows:
@@ -1057,10 +1273,55 @@ def bypass_lines(entries, raw_by_key):
         cells.append(run_cells(entry) + [f"{sample['L']} / {sample['E']}",
                                          entry["tracking_bits"], entry["bypass_table_bits"]]
                      + [fmt(entry[f"{metric}_per_1k_median"]) for _, metric in BYPASS_HEADLINE])
-    return (["Owner bypass: bypass table bits are all agents' tables, outside tracking bits; the charged "
-             "variant's directory tables share what they leave of the budget.", ""]
+    return (["Owner bypass: bypass table bits are all agents' tables, outside tracking bits, which include "
+             "any probe filter's bits; the charged variants' directory tables share what the tables and "
+             "filters leave of the budget.", ""]
             + table(run_heads(rows) + ["L / E", "tracking bits", "bypass table bits"]
                     + [h for h, _ in BYPASS_HEADLINE], cells))
+
+
+def region_buffer_lines(entries, raw_by_key):
+    """Plain region mode beside its region buffer variants, if the experiment has any."""
+    rows = [e for e in entries if e["mode"] in ("region",) + REGION_BUFFER_MODES]
+    if not any(e["mode"] in REGION_BUFFER_MODES for e in rows):
+        return []
+    cells = []
+    for entry in rows:
+        cells.append(run_cells(entry) + [raw_by_key[group_key(entry)]["E"], entry["tracking_bits"],
+                                         entry["bypass_table_bits"]]
+                     + [fmt(entry[f"{metric}_per_1k_median"]) for _, metric in REGION_BUFFER_HEADLINE])
+    return (["Region buffer: buffer table bits are all agents' tables, outside tracking bits. "
+             "region_buffer_charged's region table fits within the budget less them, the equal-storage "
+             "comparison; region_buffer keeps them outside the budget.", ""]
+            + table(run_heads(rows) + ["E", "tracking bits", "buffer table bits"]
+                    + [h for h, _ in REGION_BUFFER_HEADLINE], cells))
+
+
+def region_fill_lines(entries):
+    """Plain region mode beside its region fill mode, if the experiment has it."""
+    rows = [e for e in entries if e["mode"] in ("region", REGION_FILL)]
+    if not any(e["mode"] == REGION_FILL for e in rows):
+        return []
+    cells = [run_cells(entry) + [fmt(entry[f"{metric}_per_1k_median"]) for _, metric in REGION_FILL_HEADLINE]
+             for entry in rows]
+    return (["Region fill: each region grant also reads the region's other lines the requester lacks "
+             "(prefetch reads, within mem reads), at region mode's tables. Unused prefetches left the "
+             "cache before their first use.", ""]
+            + table(run_heads(rows) + [h for h, _ in REGION_FILL_HEADLINE], cells))
+
+
+def hidden_lines(entries, raw_by_key):
+    """Line and dual mode beside their non-inclusive modes, if the experiment has any."""
+    rows = [e for e in entries if e["mode"] in ("line", "dual") + HIDDEN_MODES]
+    if not any(e["mode"] in HIDDEN_MODES for e in rows):
+        return []
+    cells = [run_cells(entry) + [table_sizes(raw_by_key[group_key(entry)]), entry["tracking_bits"],
+                                 entry["hidden_filter_bits"]]
+             + [fmt(entry[f"{metric}_per_1k_median"]) for _, metric in HIDDEN_HEADLINE] for entry in rows]
+    return (["Non-inclusive filter: F is the filter's counters times their bits, within tracking bits; "
+             "line_hidden's line table and dual_hidden's two tables fit within the budget less F. A hidden "
+             "victim's copies stay cached; a search asks every other agent, and an empty one found nobody.", ""]
+            + table(run_heads(rows) + ["L / E", "tracking bits", "F"] + [h for h, _ in HIDDEN_HEADLINE], cells))
 
 
 def table_sizes(sample):
@@ -1104,7 +1365,7 @@ def smallest_sufficient_lines(entries):
         largest = {key: max(sweep, key=lambda e: e["budget_factor"]) for key, sweep in by_mode.items()}
         for size in sizes:
             cells.append([grant] + ([size] if sized else [])
-                         + [smallest_sufficient_cell(by_mode, largest, mode, "" if mode == "line" else size)
+                         + [smallest_sufficient_cell(by_mode, largest, mode, "" if mode in REGIONLESS else size)
                             for mode in modes])
     return (["Smallest sufficient budget (coherence-caused misses there; at the mode's largest budget, "
              "and line mode's there). A mode's sufficient budget says where its own misses stop "
@@ -1185,6 +1446,7 @@ def write_results(results_dir, experiment_path, experiment, outcomes, command, a
         "command": command, "backend": "model",
         "synthetic": {w: True for w in experiment["workloads"]} | {r: False for r in experiment["real_traces"]},
         "full_check_every": experiment["full_check_every"], "jobs": args.jobs,
+        "warmup_records": experiment["warmup_records"], "timeseries_every": experiment["timeseries_every"],
         "runs": len(outcomes), "completed": len(successes), "failures": failures,
         "started_utc": timing["started"], "wall_seconds": round(timing["wall"], 1),
         "python": platform.python_version(), "git": git_state(),
@@ -1231,7 +1493,7 @@ def read_saved_rows(paths, experiment, base):
         with open(path, newline="", encoding="utf-8") as handle:
             reader = csv.DictReader(handle)
             file_rows = list(reader)
-            file_columns = [c for c in reader.fieldnames or [] if c != "region_lines"]
+            file_columns = [c for c in reader.fieldnames or [] if c not in ("region_lines", "warmup_records")]
         if columns is None:
             columns = file_columns
         elif set(file_columns) != set(columns):
@@ -1245,7 +1507,17 @@ def read_saved_rows(paths, experiment, base):
             for column, text in text_row.items():
                 row[column] = raw_value(column, text)
                 if column == "budget_bits" and sized and not has_size:
-                    row["region_lines"] = "" if row["mode"] in ("line", SOFTWARE) else base["region_lines"]
+                    row["region_lines"] = "" if row["mode"] in REGIONLESS + (SOFTWARE,) else base["region_lines"]
+                # A file without the column predates the warm-up, so it counted every record.
+                if column == "full_check_every" and "warmup_records" not in text_row:
+                    row["warmup_records"] = 0
+            # A file without the region fill's, the probe filters' or the non-inclusive
+            # filter's summary columns predates them, so it read no fill line, filtered
+            # no grant, skipped or cleared nothing, and hid nothing.
+            for name in ("traffic_by_opcode.MemRead.prefetch.messages", "unused_prefetched_lines",
+                         "bypass.bypass_grants_filtered", "bypass.bypass_filter_skips",
+                         "bypass.bypass_filter_clears", "hidden_filter_bits", *HIDDEN_PER_1K):
+                row.setdefault(name, 0)
             if row["workload"] not in order:
                 raise ValueError(f"{path}: workload {row['workload']} is not in the experiment")
             key = group_key(row) + (row["seed"],)
@@ -1253,6 +1525,8 @@ def read_saved_rows(paths, experiment, base):
                 raise ValueError(f"{path}: the run {'/'.join(map(str, key))} is in the files twice")
             seen.add(key)
             rows.append(row)
+    if len({row["warmup_records"] for row in rows}) > 1:
+        raise ValueError("the raw.csv files have runs with different warmup_records")
     rows.sort(key=lambda r: order[r["workload"]])
     return rows
 

@@ -41,20 +41,51 @@ MODE_STYLE = {
     "dual_merge": {"color": "#D55E00", "marker": "v"},
     "dual_pool": {"color": "#56B4E9", "marker": "P"},
     "dual_pool_merge": {"color": "#CC79A7", "marker": "D"},
+    # Region buffer, region fill and the non-inclusive modes. A _charged mode is solid and its
+    # twin that keeps its tables outside the budget is dotted, in the same color and marker.
+    "region_buffer_charged": {"color": "#7B3294", "marker": "<"},
+    "region_buffer": {"color": "#7B3294", "marker": "<", "linestyle": ":"},
+    "region_fill": {"color": "#D55E00", "marker": "X"},
+    "line_hidden": {"color": "#56B4E9", "marker": "H", "linestyle": "--"},
+    "dual_hidden": {"color": "#CC79A7", "marker": "h", "linestyle": "--"},
+    # The probe filters on dual_bypass (dual_bypass and dual_bypass_charged are above).
+    "dual_bypass_resync_charged": {"color": "#D55E00", "marker": ">"},
+    "dual_bypass_resync": {"color": "#D55E00", "marker": ">", "linestyle": ":"},
+    "dual_bypass_split_charged": {"color": "#0072B2", "marker": "<"},
+    "dual_bypass_split": {"color": "#0072B2", "marker": "<", "linestyle": ":"},
+    "dual_bypass_resync_split_charged": {"color": "#7B3294", "marker": "X"},
+    "dual_bypass_resync_split": {"color": "#7B3294", "marker": "X", "linestyle": ":"},
 }
-# Fixed line/region splits (dual_line<p>) get one of these in main(), by share order.
-# Dashed, so the controls stand apart from the variants they are compared with.
+# Generated modes, one per value in the experiment, get a style in check_modes by value order:
+# the fixed splits dual_line<p> (dashed, so the controls stand apart from the variants they are
+# compared with) and the bypassed-line filter modes dual_bypass_bloom<m> with their _charged
+# twin (the twin solid, the other dotted, sharing color and marker).
 SPLIT_STYLES = [{"color": "#000000", "marker": "p", "linestyle": "--"},
                 {"color": "#7B3294", "marker": "h", "linestyle": "--"},
                 {"color": "#8C6D31", "marker": "H", "linestyle": "--"},
                 {"color": "#1B7837", "marker": "d", "linestyle": "--"}]
+BLOOM_STYLES = [{"color": "#000000", "marker": "8"},
+                {"color": "#999933", "marker": "d"},
+                {"color": "#882255", "marker": "H"},
+                {"color": "#44AA99", "marker": "P"}]
 SPLIT_MODE = re.compile(r"^dual_line(\d+)$")
-LEGEND_LABEL = {"dual_bypass_charged": "dual_bypass_charged (equal storage)",
-                "dual_bypass": "dual_bypass (tables outside budget)"}
+BLOOM_MODE = re.compile(r"^dual_bypass_bloom(\d+)$")
+BLOOM_CHARGED_MODE = re.compile(r"^dual_bypass_bloom(\d+)_charged$")
+# Placeholders in FAMILIES for the generated modes found in the summary.
+GENERATED_MODES = {"dual_line<p>": SPLIT_MODE, "dual_bypass_bloom<m>": BLOOM_MODE,
+                   "dual_bypass_bloom<m>_charged": BLOOM_CHARGED_MODE}
+# Modes whose bypass or region-buffer tables are outside the budget; a mode ending in _charged
+# has them inside it.
+TABLES_OUTSIDE_BUDGET = ("dual_bypass", "dual_bypass_resync", "dual_bypass_split",
+                         "dual_bypass_resync_split", "region_buffer")
+# The bypass-eligible share figure also shows the equal-storage mode of each probe filter.
+BYPASS_SHARE_MODES = ("region", "dual", "dual_bypass_charged", "dual_bypass_resync_charged",
+                      "dual_bypass_split_charged", "dual_bypass_resync_split_charged",
+                      "dual_bypass_bloom<m>_charged")
 # (figure name, title, baseline modes, the family's own modes, note). A figure is drawn only
-# when the summary has rows for one of the own modes. The bypass family leads with the
-# charged mode (docs/metrics.md, Owner bypass storage). "dual_line<p>" stands for the fixed
-# splits found in the summary.
+# when the summary has rows for one of the own modes. The bypass families lead with the
+# charged mode (docs/metrics.md, Owner bypass storage). A placeholder in GENERATED_MODES
+# stands for the modes of that form found in the summary.
 FAMILIES = [
     ("misses-vs-budget", "Coherence-caused misses vs. directory budget",
      (), ("line", "region", "dual", "software"),
@@ -68,6 +99,26 @@ FAMILIES = [
     ("misses-vs-budget-variants", "Dual variants vs. dual",
      ("dual",), ("dual_merge", "dual_pool", "dual_pool_merge", "dual_line<p>"),
      "dual_line<p>: fixed split with p% of the budget on lines."),
+    ("misses-vs-budget-region-buffer", "Region buffer vs. region",
+     ("region",), ("region_buffer_charged", "region_buffer"),
+     "region_buffer_charged: buffer tables charged to the budget, the equal-storage comparison; "
+     "region_buffer: tables kept outside the budget."),
+    ("misses-vs-budget-region-fill", "Region fill vs. region",
+     ("region",), ("region_fill",), ""),
+    ("misses-vs-budget-probe-filters-charged", "Probe filters vs. dual_bypass, equal storage",
+     ("dual", "dual_bypass_charged"),
+     ("dual_bypass_resync_charged", "dual_bypass_split_charged", "dual_bypass_resync_split_charged",
+      "dual_bypass_bloom<m>_charged"),
+     "Bypass tables and filter bits charged to the budget. resync: held_mask; split: recently-split "
+     "filter; bloom<m>: bypassed-line filter of m bits per agent."),
+    ("misses-vs-budget-probe-filters", "Probe filters vs. dual_bypass, tables outside the budget",
+     ("dual", "dual_bypass"),
+     ("dual_bypass_resync", "dual_bypass_split", "dual_bypass_resync_split", "dual_bypass_bloom<m>"),
+     "Bypass tables kept outside the budget; filter bits are in tracking_bits, so they exceed it. "
+     "resync: held_mask; split: recently-split filter; bloom<m>: bypassed-line filter of m bits per agent."),
+    ("misses-vs-budget-non-inclusive", "Non-inclusive directory vs. line and dual",
+     ("line", "dual"), ("line_hidden", "dual_hidden"),
+     "line_hidden, dual_hidden: the filter's bits are charged to the budget, so their tables are smaller."),
 ]
 # Paul Tol's muted palette, for miss causes (a different set from the modes' colors).
 CAUSE_COLORS = ["#332288", "#88CCEE", "#44AA99", "#117733", "#999933", "#DDCC77",
@@ -182,37 +233,70 @@ def finish(fig, title, directory, name, formats, bottom=0.12):
     plt.close(fig)
 
 
-def mode_legend(fig, modes, extra=(), ncol=None):
+def legend_label(mode):
+    """The mode's name, with whether its bypass or buffer tables are charged to the budget."""
+    if mode.endswith("_charged"):
+        return f"{mode} (equal storage)"
+    if mode in TABLES_OUTSIDE_BUDGET or BLOOM_MODE.match(mode):
+        return f"{mode} (tables outside budget)"
+    return mode
+
+
+def fit_legend(fig, labels, caption, max_columns=4):
+    """(columns, legend height, free bottom fraction) for a legend of `labels` above `caption`:
+    as many columns as the figure's width holds, with the figure made taller when the legend
+    rows and caption need more room than finish() leaves."""
+    width, height = fig.get_size_inches()
+    columns = max(1, min(max_columns, len(labels), int(width / (0.075 * max(map(len, labels)) + 0.6))))
+    caption_inches = 0.16 * (caption.count("\n") + 1) + 0.15
+    needed = caption_inches + 0.3 * -(-len(labels) // columns) + 0.2
+    if needed > 1.0:
+        height += needed - 1.0
+        fig.set_size_inches(width, height)
+    return columns, caption_inches / height, needed / height
+
+
+def mode_legend(fig, modes, extra=(), ncol=None, y=0.035):
     handles = [Line2D([], [], color=MODE_STYLE[m]["color"], marker=MODE_STYLE[m]["marker"],
-                      linestyle=MODE_STYLE[m].get("linestyle", "-"), label=LEGEND_LABEL.get(m, m))
+                      linestyle=MODE_STYLE[m].get("linestyle", "-"), label=legend_label(m))
                for m in modes]
     fig.legend(handles=handles + list(extra), loc="lower center", ncol=ncol or len(modes) + len(extra),
-               frameon=False, bbox_to_anchor=(0.5, 0.035))
+               frameon=False, bbox_to_anchor=(0.5, y))
 
 
-def split_modes(rows):
-    """The fixed-split modes (dual_line<p>) in the summary, smallest p first."""
-    modes = {r["mode"] for r in rows if SPLIT_MODE.match(r["mode"])}
-    return sorted(modes, key=lambda mode: int(SPLIT_MODE.match(mode).group(1)))
+def generated_modes(rows, pattern):
+    """The summary's modes of one generated form (dual_line<p>, ...), smallest value first."""
+    modes = {r["mode"] for r in rows if pattern.match(r["mode"])}
+    return sorted(modes, key=lambda mode: int(pattern.match(mode).group(1)))
 
 
 def check_modes(rows):
     """Fail on a mode no figure knows, rather than leaving it out of every figure."""
-    known = set(MODE_STYLE) | set(split_modes(rows))
-    unknown = sorted({r["mode"] for r in rows} - known)
+    generated = {m for pattern in GENERATED_MODES.values() for m in generated_modes(rows, pattern)}
+    unknown = sorted({r["mode"] for r in rows} - set(MODE_STYLE) - generated)
     if unknown:
         raise ValueError(f"unknown mode(s) in the summary: {', '.join(unknown)}; "
                          "add them to MODE_STYLE and FAMILIES")
-    for mode, style in zip(split_modes(rows), SPLIT_STYLES * 8):  # more splits than styles repeat
+    for mode, style in zip(generated_modes(rows, SPLIT_MODE), SPLIT_STYLES * 8):  # more than styles repeat
         MODE_STYLE[mode] = style
+    sizes = sorted({int(pattern.match(m).group(1)) for pattern in (BLOOM_MODE, BLOOM_CHARGED_MODE)
+                    for m in generated_modes(rows, pattern)})
+    for size, style in zip(sizes, BLOOM_STYLES * 8):
+        MODE_STYLE[f"dual_bypass_bloom{size}_charged"] = style
+        MODE_STYLE[f"dual_bypass_bloom{size}"] = dict(style, linestyle=":")
+
+
+def expand_generated(modes, rows):
+    """`modes` with each GENERATED_MODES placeholder replaced by the summary's modes of that form."""
+    return [m for mode in modes
+            for m in (generated_modes(rows, GENERATED_MODES[mode]) if mode in GENERATED_MODES else [mode])]
 
 
 def family_modes(family, rows):
     """(modes to draw in order, whether the summary has any of the family's own modes)."""
     name, title, baseline, own, note = family
     present = {r["mode"] for r in rows}
-    own = [m for m in own if m != "dual_line<p>"] + (split_modes(rows) if "dual_line<p>" in own else [])
-    own = [m for m in own if m in present]
+    own = [m for m in expand_generated(own, rows) if m in present]
     return [m for m in baseline + tuple(own) if m in present], bool(own)
 
 
@@ -252,11 +336,12 @@ def plot_misses_vs_budget(family, rows, workloads, grant, directory, formats):
         ax.set_ylabel("coherence-caused misses\nper 1,000 records", fontsize=8)
         ax.set_ylim(bottom=0)
         ax.grid(alpha=0.3)
-    mode_legend(fig, modes, ncol=min(4, len(modes)))
     caption = textwrap.fill("Lines: median over seeds (a real trace's one run); bands: bootstrap 95% interval "
                             "of the median (none where every seed gives the same value); " + note, 150)
+    ncol, legend_y, bottom = fit_legend(fig, [legend_label(m) for m in modes], caption)
+    mode_legend(fig, modes, ncol=ncol, y=legend_y)
     fig.text(0.5, 0.012, caption, ha="center", fontsize=7)
-    finish(fig, title, directory, name, formats, bottom=0.2 if len(modes) > 4 or "\n" in caption else 0.12)
+    finish(fig, title, directory, name, formats, bottom=bottom)
     return True
 
 
@@ -348,10 +433,12 @@ def plot_miss_causes(rows, columns, workloads, grant, budget_factor, directory, 
 
 def plot_bypass_share(rows, workloads, grant, directory, formats):
     largest = max(number(r, "budget_factor") for r in rows if r["budget_factor"] != "")
-    fig, ax = plt.subplots(figsize=(max(7, 1.1 * len(workloads) + 2), 5))
-    modes = ("region", "dual")
-    width = 0.38
-    for shift, mode in zip((-width / 2, width / 2), modes):
+    fig, ax = plt.subplots(figsize=(max(9, 1.1 * len(workloads) + 2), 5))
+    present = {r["mode"] for r in rows}
+    modes = [m for m in expand_generated(BYPASS_SHARE_MODES, rows) if m in present]
+    width = 0.8 / len(modes)
+    for position, mode in enumerate(modes):
+        shift = (position - (len(modes) - 1) / 2) * width
         for index, workload in enumerate(workloads):
             row = next((r for r in rows if r["workload"] == workload and r["mode"] == mode
                         and r["read_grant"] == grant and r["budget_factor"] != ""
@@ -367,13 +454,15 @@ def plot_bypass_share(rows, workloads, grant, directory, formats):
     ax.set_ylabel("bypass-eligible share of demand lookups (%)")
     ax.set_ylim(0, 100)
     ax.grid(axis="y", alpha=0.3)
-    fig.legend(handles=[Patch(color=MODE_STYLE[m]["color"], label=m) for m in modes],
-               loc="lower center", ncol=2, frameon=False, bbox_to_anchor=(0.5, 0.035))
-    fig.text(0.5, 0.012, "An upper bound on the lookups a region permission buffer could skip, "
-             "not lookups saved. Bars: median over seeds (a real trace's one run); whiskers: min to max.",
-             ha="center", fontsize=7)
+    caption = textwrap.fill("An upper bound on the lookups a region permission buffer could skip, "
+                            "not lookups saved. Bars: median over seeds (a real trace's one run); "
+                            "whiskers: min to max.", int(15 * fig.get_size_inches()[0]))
+    ncol, legend_y, bottom = fit_legend(fig, [legend_label(m) for m in modes], caption)
+    fig.legend(handles=[Patch(color=MODE_STYLE[m]["color"], label=legend_label(m)) for m in modes],
+               loc="lower center", ncol=ncol, frameon=False, bbox_to_anchor=(0.5, legend_y))
+    fig.text(0.5, 0.012, caption, ha="center", fontsize=7)
     finish(fig, f"Bypass-eligible share at the largest budget ({budget_label(largest)})",
-           directory, "bypass-eligible-share", formats)
+           directory, "bypass-eligible-share", formats, bottom=bottom)
 
 
 def plot_tracking_bits(rows, workloads, grant, directory, formats):
@@ -489,7 +578,7 @@ def plot_storage(rows, workloads, grant, directory, formats):
         "(numerator and denominator) so that a workload whose line mode at x1 has none stays defined, over line "
         f"mode's at budget factor 1. The mean covers {len(averaged)} workloads"
         + (f"; not in it: {'; '.join(left_out)}" if left_out else "") + ". Bits used: the budget, within one "
-        "set, for equal-storage modes; the budget plus all agents' bypass tables for dual_bypass.", 160)
+        "set, for equal-storage modes; the budget plus all agents' bypass tables or region buffers for the modes that keep them outside it.", 160)
     fig.text(0.5, 0.012, caption, ha="center", fontsize=7)
     finish(fig, "Coherence-caused misses vs. storage", directory, "storage-vs-misses", formats, bottom=0.13)
     with open(directory / "storage-vs-misses.csv", "w", newline="") as handle:

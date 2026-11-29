@@ -1,0 +1,46 @@
+# The new directory options against their baselines on the headline presets
+# (configs/workloads/workloads-headline.yml: 4 CPUs with 4096-line caches, 1 accelerator
+# with 16384 lines, 16-line regions; exclusive grant, forward, permission, notify), 5 seeds,
+# at x1, x0.5 and x0.25. Synthetic workloads, model only. Full YAML, read only by
+# scripts/compare_modes.py. One experiment covers four comparisons so each trace is
+# generated once:
+# - probe filters (decision 0012): dual and dual_bypass against the resync (A), the
+#   bypassed-line filter (B) at 0012's three headline sizes, the recently-split filter (C)
+#   at 0012's headline size and period, and A with C, each with its _charged twin;
+# - the region buffer (0011): region, region_sectored and both buffer modes, whose tables
+#   are the owner-bypass tables below (16 entries in 4 ways per agent);
+# - region fill (0014): region against region_fill;
+# - the non-inclusive line directory (0013): line and dual against line_hidden and
+#   dual_hidden, with 4096 4-bit buckets (16,384 bits, 1.6% of the x1 budget and 6% of
+#   x0.25; one bucket per 8 cached lines).
+# timeseries_every saves each run's time series for the per-phase oracle.
+base_config: configs/workloads/workloads-headline.yml
+workloads:
+  - handoff-headline
+  - bulk_shared-headline
+  - gemm-headline
+  - llm_decode-headline
+  - sparse_gather-headline
+  - flag_queue-headline
+  - read_shared-headline
+  - random-headline
+seeds: [1, 2, 3, 4, 5]
+modes: [line, line_hidden, region, region_sectored, region_buffer, region_buffer_charged,
+        region_fill, dual, dual_hidden, dual_bypass, dual_bypass_charged,
+        dual_bypass_resync, dual_bypass_resync_charged, dual_bypass_split,
+        dual_bypass_split_charged, dual_bypass_resync_split, dual_bypass_resync_split_charged]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+owner_bypass_entries: 16
+owner_bypass_ways: 4
+bypass_filter_sizes: [2048, 8192, 32768]
+split_filter_bits: 16384
+split_filter_period: 32768
+hidden_filter_buckets: 4096
+hidden_filter_counter_bits: 4
+timeseries_every: 10000
+sufficient_threshold: 0.05
+full_check_every: 1000

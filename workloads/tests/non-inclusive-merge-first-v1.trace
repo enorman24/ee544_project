@@ -1,0 +1,16 @@
+# Non-inclusive line directory (0013), dual mode: a line-entry victim that can
+# merge into its owner's region entry merges, and is not hidden. The same
+# records as dual-variant-merge-shared at lines 0x000, 0x040 and 0x100.
+# Config: dual-small-l.yml with dual_merge: lazy, accel_cache_lines: 1,
+# cache_ways: 1, hidden_filter_buckets: 4 and hidden_filter_counter_bits: 2.
+# The CPU cache is direct-mapped with 8 sets; the three lines fall in its sets
+# 0, 1 and 4. Region G is 0x000-0x0c0, region H starts at 0x100.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x000 8 0x1111111111111111 -
+1 0 WRITE 0x040 8 0x2222222222222222 -
+2 0 WRITE 0x100 8 0x3333333333333333 -
+3 1 READ 0x040 8 0x2222222222222222 -
+4 1 READ 0x100 8 0x3333333333333333 -
+5 0 READ 0x040 8 0x2222222222222222 -

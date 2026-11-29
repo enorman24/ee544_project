@@ -450,6 +450,50 @@ void region_invariant_rejections() {
     rejects<ModelError>([&] { validate_snapshot(run.config, snapshot); }, "region entry has no registered agents");
 }
 
+// The region buffer's tag table (docs/protocol.md, Region buffer). The
+// invariant rejects a tag with more permission than its agent's registration.
+// Under tree_plru a served miss or an in-place upgrade touches its tag, so the
+// next install evicts the other tag; under round_robin, which has no touches,
+// it evicts the older one.
+void region_buffer_tags() {
+    auto cfg = region_geometry(4, 4);
+    cfg.owner_bypass_entries = cfg.owner_bypass_ways = 2;
+    const auto tag = [](const ModelSnapshot& s, unsigned agent, std::uint64_t region) -> const BypassTag* {
+        for (const auto& slot : s.bypass_tables.at(agent).slots)
+            if (slot.valid && slot.base == region) return &slot;
+        return nullptr;
+    };
+    RegionRun run(cfg);
+    run.apply(read(0, 0, 0x1000));
+    CHECK(tag(run.snapshot(), 0, 0x1000) && !tag(run.snapshot(), 0, 0x1000)->m);
+    auto s = run.snapshot();
+    s.bypass_tables[0].slots[0].m = true;
+    rejects<ModelError>([&] { validate_snapshot(cfg, s); }, "region buffer M tag in a region that is not M");
+    s = run.snapshot();
+    s.bypass_tables[1].slots[0] = {true, 0x1000, false};
+    rejects<ModelError>([&] { validate_snapshot(cfg, s); }, "region buffer tag without its agent in the region's mask");
+    s = run.snapshot();
+    s.bypass_tables[0].slots[1] = {true, 0x1100, false};
+    rejects<ModelError>([&] { validate_snapshot(cfg, s); }, "region buffer tag without its agent in the region's mask");
+
+    // Record 2 uses tag G: a read it serves, or a write whose GrantM upgrades
+    // it in place, which also touches it.
+    for (const bool upgrade : {false, true})
+        for (const auto policy : {Replacement::TreePlru, Replacement::RoundRobin}) {
+            cfg.replacement = policy;
+            RegionRun tags(cfg);
+            tags.apply(read(0, 0, 0x1000)); // Tag G.
+            tags.apply(read(1, 0, 0x1100)); // Tag H.
+            const auto use = tags.apply(upgrade ? write(2, 0, 1, 0x1040) : read(2, 0, 0x1040));
+            CHECK(count(use, EventKind::BypassFill) == (upgrade ? 0u : 1u) && count(use, EventKind::GetM) == upgrade);
+            CHECK(count(use, EventKind::BypassTableEvict) == 0 && tag(tags.snapshot(), 0, 0x1000)->m == upgrade);
+            const auto install = tags.apply(read(3, 0, 0x1200)); // Tag K needs a way.
+            const std::uint64_t evicted = policy == Replacement::TreePlru ? 0x1100 : 0x1000;
+            CHECK(event(install, EventKind::BypassTableEvict).line == evicted);
+            CHECK(!tag(tags.snapshot(), 0, evicted) && tag(tags.snapshot(), 0, 0x1200));
+        }
+}
+
 // The sectored invariants catch what region-level checks cannot: per-line
 // encodings, and a registration on one line while the agent holds another.
 void sectored_invariant_rejections() {
@@ -991,6 +1035,129 @@ void dual_variant_invariant_rejections() {
     rejects<ModelError>([&] { validate_snapshot(pool, s); }, "region entry is in the wrong set");
 }
 
+// docs/protocol.md, Filter invariants, and the recently-split filter's state.
+// Each broken snapshot sits beside one that validates. In each run the CPU's
+// read of G0 is granted, and its read of G1 is a bypass fill (an unseen line).
+void probe_filter_invariant_rejections() {
+    auto bypass = dual_geometry();
+    bypass.owner_bypass_entries = bypass.owner_bypass_ways = 2;
+    const auto granted = [](const Config& cfg) {
+        RegionRun run(cfg);
+        run.apply(read(0, 0, 0x1000));
+        run.apply(read(1, 0, 0x1040));
+        return run.snapshot();
+    };
+    const auto revoke = [](ModelSnapshot s) {
+        for (auto& slot : s.dual_regions) if (slot.valid) slot.bypass = BypassState::Revoked;
+        for (auto& tag : s.bypass_tables[0].slots) tag.valid = false;
+        return s;
+    };
+    // The resync: no entry is ever revoked.
+    auto resync = bypass;
+    resync.bypass_resync = BypassResync::HeldMask;
+    auto s = revoke(granted(resync));
+    validate_snapshot(bypass, s);
+    rejects<ModelError>([&] { validate_snapshot(resync, s); }, "revoked region entry with the resync");
+
+    // The bypassed-line filter: the CPU's filter holds G1's bits. Extra bits in the
+    // filter of an agent that owns a granted or revoked entry are legal; any bit
+    // in the filter of an agent that owns neither is not.
+    auto line_filter = bypass;
+    line_filter.bypass_filter_bits = 8;
+    const auto filled = granted(line_filter);
+    s = filled;
+    s.bypass_filters[0].assign(8, true);
+    validate_snapshot(line_filter, s);
+    s.bypass_filters[1][3] = true;
+    rejects<ModelError>([&] { validate_snapshot(line_filter, s); },
+                        "bypassed-line filter not cleared with no granted or revoked entry");
+    validate_snapshot(line_filter, revoke(filled));
+    s = filled;
+    s.bypass_filters[0].assign(8, false);
+    rejects<ModelError>([&] { validate_snapshot(line_filter, s); },
+                        "unseen line is absent from its owner's bypassed-line filter");
+
+    // The recently-split filter: one demand Commit (the bypass fill has none),
+    // so the count is 1 of period 2.
+    auto split = bypass;
+    split.split_filter_bits = 8;
+    split.split_filter_period = 2;
+    const auto counted = granted(split);
+    CHECK(counted.split_filter.size() == 8 && counted.split_filter_commits == 1);
+    s = counted;
+    s.split_filter.resize(4);
+    rejects<ModelError>([&] { validate_snapshot(split, s); }, "recently-split filter size mismatch");
+    s = counted;
+    s.split_filter_commits = 2;
+    rejects<ModelError>([&] { validate_snapshot(split, s); }, "recently-split filter count reached its period");
+    s.split_filter_commits = 0;
+    validate_snapshot(split, s);
+    rejects<ModelError>([&] { validate_snapshot(bypass, counted); }, "recently-split filter with the filter off");
+    s = granted(bypass);
+    validate_snapshot(bypass, s);
+    s.split_filter_commits = 1;
+    rejects<ModelError>([&] { validate_snapshot(bypass, s); }, "recently-split filter with the filter off");
+}
+
+// docs/protocol.md, Non-inclusive invariants. One line entry and 4 counters of 2
+// bits: C and A read 0x1000 (counter 0), then A's read of 0x1040 (counter 1)
+// hides 0x1000's entry, so both copies are hidden and counter 0 is 2.
+void non_inclusive_invariant_rejections() {
+    auto cfg = geometry(2, 1);
+    cfg.hidden_filter_buckets = 4;
+    cfg.hidden_filter_counter_bits = 2;
+    CoherenceModel model(cfg);
+    model.apply(read(0, 0));
+    model.apply(read(1, 1));
+    const auto shared = model.snapshot();
+    model.apply(read(2, 1, 0x1040));
+    const auto hidden = model.snapshot();
+    CHECK((hidden.hidden_counters == std::vector<std::uint32_t>{2, 0, 0, 0}));
+    const auto slot_of = [](ModelSnapshot& s, unsigned agent, std::uint64_t line) -> CacheLine& {
+        for (auto& slot : s.caches.at(agent).slots) if (slot.state != CacheState::I && slot.line == line) return slot;
+        throw std::runtime_error("missing cache line");
+    };
+    // A hide by hand is legal; dropping the entry without counting its copies is not.
+    auto s = shared;
+    s.directory[0] = DirectoryEntry{};
+    s.hidden_counters[0] = 2;
+    validate_snapshot(cfg, s);
+    s.hidden_counters[0] = 1;
+    rejects<ModelError>([&] { validate_snapshot(cfg, s); }, "hidden counter differs from its hidden copies");
+    s.hidden_counters[0] = 3;
+    rejects<ModelError>([&] { validate_snapshot(cfg, s); }, "hidden counter differs from its hidden copies");
+    s = hidden;
+    s.hidden_counters.push_back(0);
+    rejects<ModelError>([&] { validate_snapshot(cfg, s); }, "hidden counter count mismatch");
+    // A counter equal to its hidden copies must still fit its bits.
+    auto one_bit = cfg;
+    one_bit.hidden_filter_counter_bits = 1;
+    rejects<ModelError>([&] { validate_snapshot(one_bit, hidden); }, "hidden counter above its maximum");
+    // N2: a hidden copy is clean S. A dirty S copy breaks no other check.
+    s = hidden;
+    slot_of(s, 1, 0x1000).dirty = true;
+    rejects<ModelError>([&] { validate_snapshot(cfg, s); }, "hidden copy is not clean S");
+    s = hidden;
+    slot_of(s, 1, 0x1000).state = CacheState::M;
+    rejects<ModelError>([&] { validate_snapshot(cfg, s); }, "hidden copy is not clean S");
+
+    // N4, dual mode with lazy merge: the CPU owns G with G1 present in S (clean,
+    // as a merge leaves it). An accelerator copy of G1 counted as hidden is a
+    // missed holder, and with the owner's copy clean S nothing else fails.
+    auto merge = dual_geometry();
+    merge.dual_merge = DualMerge::Lazy;
+    merge.hidden_filter_buckets = 4;
+    RegionRun merged(merge);
+    merged.apply(write(0, 0, 0x11, 0x1000));
+    merged.apply(read(1, 0, 0x1040));
+    s = merged.snapshot();
+    slot_of(s, 0, 0x1040).state = CacheState::S;
+    validate_snapshot(merge, s);
+    s.caches[1].slots[0] = slot_of(s, 0, 0x1040);
+    ++s.hidden_counters[1];
+    rejects<ModelError>([&] { validate_snapshot(merge, s); }, "hidden copy of a line with a set presence bit");
+}
+
 Config exclusive(Config cfg) {
     cfg.read_grant = ReadGrant::Exclusive;
     return cfg;
@@ -1185,6 +1352,23 @@ void tree_plru_order() {
     CHECK(plru_victim(sets, 0, 4) == 0 && plru_victim(sets, 1, 4) == 2);
 }
 
+// The H3 hash against decision 0012 (H3 constants): its bucket table, a few
+// rows' low 24 bits (bits = 2^24 gives row j at x = 2^j), and linearity.
+void filter_hash() {
+    const std::uint64_t buckets[16][4] = {
+        {0, 0, 0, 0}, {7, 0, 15, 0}, {4, 1, 4, 9}, {3, 1, 11, 9}, {7, 7, 15, 7}, {0, 7, 0, 7},
+        {3, 6, 11, 14}, {4, 6, 4, 14}, {4, 3, 12, 3}, {3, 3, 3, 3}, {0, 2, 8, 10}, {7, 2, 7, 10},
+        {3, 4, 3, 4}, {4, 4, 12, 4}, {7, 5, 7, 13}, {0, 5, 8, 13}};
+    for (std::uint64_t x = 0; x < 16; ++x)
+        CHECK(filter_bucket(x, 0, 8) == buckets[x][0] && filter_bucket(x, 1, 8) == buckets[x][1] &&
+              filter_bucket(x, 0, 16) == buckets[x][2] && filter_bucket(x, 1, 16) == buckets[x][3]);
+    const std::uint64_t bits = std::uint64_t{1} << 24;
+    CHECK(filter_bucket(1, 0, bits) == 0x1dcdaf && filter_bucket(std::uint64_t{1} << 31, 0, bits) == 0xe40225);
+    CHECK(filter_bucket(1, 1, bits) == 0x63bab0 && filter_bucket(std::uint64_t{1} << 31, 1, bits) == 0xbb18fb);
+    CHECK(filter_bucket(std::uint64_t{1} << 32, 0, bits) == 0); // Only bits 0..31 of x count.
+    CHECK(filter_bucket(0x2a5, 1, 1024) == (filter_bucket(0x2a0, 1, 1024) ^ filter_bucket(0x5, 1, 1024)));
+}
+
 // Set placement, set-local victims and per-set state in the model.
 void set_lookup() {
     const auto line = [](std::uint64_t n) { return 0x1000 + 64 * n; }; // Line number 64 + n, set n % 2.
@@ -1270,6 +1454,7 @@ int main(int argc, char** argv) {
         {"region-promotion", region_upgrade_promotion}, {"region-owner", region_owner_miss},
         {"region-releases", region_release_rules}, {"region-replacement", region_inclusive_replacement},
         {"region-invariants", region_invariant_rejections}, {"region-one-line", region_single_line_units},
+        {"region-buffer-tags", region_buffer_tags},
         {"sectored-invariants", sectored_invariant_rejections},
         {"dual-private", dual_private_regions}, {"dual-releases", dual_release_rules},
         {"dual-replacement", dual_region_replacement}, {"dual-line-releases", dual_line_entry_releases},
@@ -1278,9 +1463,12 @@ int main(int argc, char** argv) {
         {"dual-replacement-lines", dual_replacement_keeps_line_entries},
         {"dual-invariants", dual_invariant_rejections},
         {"dual-variant-invariants", dual_variant_invariant_rejections},
+        {"probe-filter-invariants", probe_filter_invariant_rejections},
+        {"non-inclusive-invariants", non_inclusive_invariant_rejections},
         {"exclusive-line", exclusive_line_grants}, {"exclusive-region", exclusive_region_grants},
         {"exclusive-dual", exclusive_dual_grants},
-        {"tree-plru", tree_plru_order}, {"sets", set_lookup}, {"software", software_caches}};
+        {"tree-plru", tree_plru_order}, {"sets", set_lookup}, {"software", software_caches},
+        {"filter-hash", filter_hash}};
     unsigned ran = 0;
     for (const auto& test : tests) {
         if (argc == 2 && test.first != argv[1]) continue;

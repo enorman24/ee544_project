@@ -1,0 +1,16 @@
+# Probe filters, bypassed-line filter (bypass_filter_bits: 8,
+# filter_hashes: 2), decision 0012: clearing when a sweep replaces the agent's
+# last granted or revoked entry. Config: dual-small-e.yml (one region entry)
+# plus owner_bypass_entries: 4, owner_bypass_ways: 4, bypass_filter_bits: 8 and
+# filter_hashes: 2. Regions: 0x0 (lines 0 to 3), 0x100 (lines 4 to 7) and 0x200
+# (lines 8 to 11). The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0xc0 8 0x0 -
+1 0 WRITE 0x40 8 0x2222222222222222 -
+2 1 READ 0xc0 8 0x0 -
+3 1 WRITE 0x0 8 0x1111111111111111 -
+4 1 READ 0x2c0 8 0x0 -
+5 0 READ 0x1c0 8 0x0 -
+6 1 READ 0x1c0 8 0x0 -
+7 1 WRITE 0x100 8 0x5555555555555555 -

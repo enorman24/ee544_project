@@ -22,8 +22,10 @@ import sys
 import tempfile
 
 PROVENANCE_VERSION = 1
-# Causes of the nested invalidated_lines and dirty_writeback_lines objects and of traffic.
+# Causes of the nested invalidated_lines and dirty_writeback_lines objects; traffic also
+# has the region fill's prefetch.
 CAUSES = ["coherence", "cache_replacement", "directory_replacement", "split_replacement", "software"]
+TRAFFIC_CAUSES = CAUSES + ["prefetch"]
 CONFIG_FIELDS = {
     "mode": str, "memory_bytes": int, "line_bytes": int, "region_lines": int,
     "agent_count": int, "cpu_agents": int, "cpu_cache_lines": int, "accel_cache_lines": int,
@@ -31,14 +33,16 @@ CONFIG_FIELDS = {
     "directory_region_entries": int, "directory_region_ways": int, "replacement": str,
     "read_grant": str, "dirty_transfer": str, "upgrade_grant": str, "clean_eviction": str,
     "owner_bypass_entries": int, "owner_bypass_ways": int, "region_entry": str,
-    "dual_merge": str, "dual_pool_entries": int, "dual_pool_ways": int, "seed": int,
+    "dual_merge": str, "dual_pool_entries": int, "dual_pool_ways": int, "region_fill": str,
+    "bypass_resync": str, "bypass_filter_bits": int, "split_filter_bits": int, "split_filter_period": int,
+    "filter_hashes": int, "hidden_filter_buckets": int, "hidden_filter_counter_bits": int, "seed": int,
 }
 # Allowed values of the word fields other than mode.
 CONFIG_WORDS = {
     "replacement": ("round_robin", "tree_plru"), "read_grant": ("shared", "exclusive"),
     "dirty_transfer": ("memory", "forward"), "upgrade_grant": ("data", "permission"),
     "clean_eviction": ("notify", "silent"), "region_entry": ("coarse", "sectored"),
-    "dual_merge": ("none", "lazy"),
+    "dual_merge": ("none", "lazy"), "region_fill": ("none", "region"), "bypass_resync": ("none", "held_mask"),
 }
 COUNTERS = [
     "read_ops", "write_ops", "handoff_ops", "cache_read_hits", "cache_write_hits",
@@ -61,15 +65,25 @@ LINKS = ["cache_to_directory", "directory_to_cache", "cache_to_cache", "director
 TRAFFIC_COUNTS = ["messages", "control_bytes", "payload_bytes", "logical_bytes"]
 # The model_only_counters object, which RTL results do not have.
 MODEL_ONLY_COUNTERS = ["data_miss_causes", "permission_miss_causes", "bypass_eligible_lookups",
-                       "owner_region_lookups", "bypass", "dual_variant"]
+                       "owner_region_lookups", "bypass", "dual_variant", "directory_line_probes",
+                       "directory_region_probes", "unused_prefetched_lines", "hidden_filter"]
+# The classes of each table-search object.
+TABLE_SEARCHES = ["demand", "release", "internal"]
+# The warm-up window's records and operations (the result's warmup object).
+WARMUP = ["records", "read_ops", "write_ops", "handoff_ops"]
 # The lazy merge and shared pool counters of model_only_counters.dual_variant.
 DUAL_VARIANT_COUNTERS = ["line_entry_merges", "unmerged_single_sharer_victims", "merged_line_upgrades",
                          "pool_peak_entries_live", "region_entries_evicted_by_splits",
                          "line_entries_evicted_by_region_allocations"]
 # The owner bypass counters of model_only_counters.bypass; bypass_revocations is an object.
 BYPASS_COUNTERS = ["bypassed_misses", "bypass_grants", "bypass_grants_refused", "bypass_revocations",
-                   "bypass_stale_probes", "bypass_sweep_probes", "bypass_unseen_releases", "bypass_table_evictions"]
+                   "bypass_stale_probes", "bypass_sweep_probes", "bypass_unseen_releases", "bypass_table_evictions",
+                   "bypass_filter_skips", "bypass_grants_filtered", "bypass_filter_clears"]
 BYPASS_REVOCATIONS = ["split", "region_replacement"]
+# The non-inclusive filter counters of model_only_counters.hidden_filter.
+HIDDEN_FILTER_COUNTERS = ["hidden_victims", "hidden_victim_copies", "hidden_overflow_victims", "hidden_releases",
+                          "hidden_searches", "hidden_search_holders", "hidden_requester_copies",
+                          "hidden_empty_searches", "hidden_line_allocations", "peak_hidden_copies"]
 DATA_MISS_CAUSES = ["cold", "cache_replacement", "coherence", "false_invalidation", "directory_replacement",
                     "split_replacement", "software"]
 PERMISSION_MISS_CAUSES = ["shared_grant", "coherence", "collateral_downgrade", "sharer_present", "region_sharer"]
@@ -119,7 +133,7 @@ def check_traffic(counters):
     if not isinstance(by_opcode, dict) or list(by_opcode) != OPCODES:
         raise RunFailure("result", "counters.traffic_by_opcode: unexpected opcodes")
     for opcode, by_cause in by_opcode.items():
-        if not isinstance(by_cause, dict) or list(by_cause) != CAUSES:
+        if not isinstance(by_cause, dict) or list(by_cause) != TRAFFIC_CAUSES:
             raise RunFailure("result", f"counters.traffic_by_opcode.{opcode}: unexpected causes")
         for cause, value in by_cause.items():
             if not traffic_counts(value):
@@ -144,7 +158,7 @@ def check_model_only(model_only, counters):
             raise RunFailure("result", f"model_only_counters.{key}: expected integer counts by cause")
         if sum(value.values()) != counters[total]:
             raise RunFailure("result", f"model_only_counters.{key}: causes do not sum to counters.{total}")
-    for key in ("bypass_eligible_lookups", "owner_region_lookups"):
+    for key in ("bypass_eligible_lookups", "owner_region_lookups", "unused_prefetched_lines"):
         if not count(model_only[key]):
             raise RunFailure("result", f"model_only_counters.{key}: expected a nonnegative integer")
     bypass = model_only["bypass"]
@@ -157,11 +171,18 @@ def check_model_only(model_only, counters):
     variant = model_only["dual_variant"]
     if not isinstance(variant, dict) or list(variant) != DUAL_VARIANT_COUNTERS or not all(map(count, variant.values())):
         raise RunFailure("result", "model_only_counters.dual_variant: expected the dual variant counters")
+    for key in ("directory_line_probes", "directory_region_probes"):
+        searches = model_only[key]
+        if not isinstance(searches, dict) or list(searches) != TABLE_SEARCHES or not all(map(count, searches.values())):
+            raise RunFailure("result", f"model_only_counters.{key}: expected integer searches by class")
+    hidden = model_only["hidden_filter"]
+    if not isinstance(hidden, dict) or list(hidden) != HIDDEN_FILTER_COUNTERS or not all(map(count, hidden.values())):
+        raise RunFailure("result", "model_only_counters.hidden_filter: expected the non-inclusive filter counters")
 
 
-def check_result(result):
+def check_result(result, warmup_records=0):
     """Check that the JSON fields match the C++ result format."""
-    expected_keys = set(RESULT_FIELDS) | {"mode", "completed_records", "configuration", "counters",
+    expected_keys = set(RESULT_FIELDS) | {"mode", "completed_records", "warmup", "configuration", "counters",
                                           "model_only_counters"}
     if not isinstance(result, dict) or set(result) != expected_keys:
         raise RunFailure("result", "unexpected result fields")
@@ -170,6 +191,11 @@ def check_result(result):
             raise RunFailure("result", f"{key}: expected {value!r}")
     if not count(result["completed_records"]):
         raise RunFailure("result", "completed_records: expected a nonnegative integer")
+    warmup = result["warmup"]
+    if not isinstance(warmup, dict) or list(warmup) != WARMUP or not all(map(count, warmup.values())):
+        raise RunFailure("result", "warmup: expected integer records and operations")
+    if warmup["records"] != warmup_records:
+        raise RunFailure("result", f"warmup.records: expected {warmup_records}")
     config = result["configuration"]
     if not isinstance(config, dict) or set(config) != set(CONFIG_FIELDS):
         raise RunFailure("result", "configuration: unexpected fields")
@@ -241,6 +267,13 @@ def execute(run_dir, args, provenance):
         runner.chmod(0o700)
     argv = [str(runner), "--config", str(run_dir / "config.yml"), "--trace", str(run_dir / "input.trace"),
             "--full-check-every", str(args.full_check_every)]
+    # Added only when used, so a run without them keeps its runner command.
+    if args.warmup_records:
+        argv += ["--warmup-records", str(args.warmup_records)]
+    if args.timeseries_every:
+        argv += ["--timeseries-every", str(args.timeseries_every), "--timeseries", str(run_dir / "timeseries.csv")]
+    if args.event_log:
+        argv += ["--event-log", str(run_dir / "events.jsonl")]
     provenance["invocation"]["runner_argv"] = argv
     try:
         process = subprocess.run(argv, capture_output=True, cwd=run_dir)
@@ -255,7 +288,10 @@ def execute(run_dir, args, provenance):
         result = json.loads(process.stdout.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise RunFailure("result", f"runner output is not JSON: {error}") from error
-    check_result(result)
+    check_result(result, args.warmup_records)
+    for wanted, name in ((args.timeseries_every, "timeseries.csv"), (args.event_log, "events.jsonl")):
+        if wanted and not (run_dir / name).is_file():
+            raise RunFailure("result", f"the runner wrote no {name}")
     provenance["config_seed"] = result["configuration"]["seed"]
     if generator is not None:
         # The handoff rules were checked at the generator's line size, so the
@@ -271,7 +307,9 @@ def execute(run_dir, args, provenance):
             if generator["agents"][field] != configuration[field]:
                 raise RunFailure("trace_manifest", f"trace was generated with {field} "
                                  f"{generator['agents'][field]}, run uses {configuration[field]}")
-        counted = {op: result["counters"][f"{op.lower()}_ops"] for op in ("READ", "WRITE", "HANDOFF")}
+        # The counters leave out the warm-up's operations; the warmup object has them.
+        counted = {op: result["counters"][f"{op.lower()}_ops"] + result["warmup"][f"{op.lower()}_ops"]
+                   for op in ("READ", "WRITE", "HANDOFF")}
         if counted != generator["record_counts"]:
             raise RunFailure("trace_manifest", "manifest record_counts differ from the replay",
                              manifest=generator["record_counts"], replay=counted)
@@ -352,9 +390,16 @@ def main(argv=None):
     parser.add_argument("--trace-manifest", help="generator manifest.json for --trace")
     parser.add_argument("--full-check-every", type=int, default=1, metavar="N",
                         help="full scoreboard check every N records (default 1: every record)")
+    parser.add_argument("--warmup-records", type=int, default=0, metavar="N",
+                        help="replay and check the first N records without counting them (default 0)")
+    parser.add_argument("--timeseries-every", type=int, default=0, metavar="N",
+                        help="save timeseries.csv with one row per N records (default 0: none)")
+    parser.add_argument("--event-log", action="store_true", help="save events.jsonl, one line per record")
     args = parser.parse_args(argv)
     if args.full_check_every < 1:
         parser.error("--full-check-every must be at least 1")
+    if args.warmup_records < 0 or args.timeseries_every < 0:
+        parser.error("--warmup-records and --timeseries-every must be nonnegative")
 
     started = utc_now()
     try:
@@ -376,6 +421,9 @@ def main(argv=None):
         "inputs": {},
         # How strongly the replay was checked: 1 is the full check after every record.
         "full_check_every": args.full_check_every,
+        # The optional outputs beside result.json (docs/metrics.md, Time series and event log).
+        "timeseries_every": args.timeseries_every,
+        "event_log": args.event_log,
         # Without --trace-manifest a trace has no recorded generator. The
         # configuration seed alone does not prove how the trace was produced.
         # With it, this becomes the checked generator manifest.

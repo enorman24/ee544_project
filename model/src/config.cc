@@ -12,12 +12,20 @@ namespace {
 
 bool power_of_two(std::uint64_t n) { return n != 0 && (n & (n - 1)) == 0; }
 
-const std::array<std::string, 25> fields{
+const std::array<std::string, 33> fields{
     "mode", "memory_bytes", "line_bytes", "region_lines", "agent_count", "cpu_agents",
     "cpu_cache_lines", "accel_cache_lines", "cache_ways", "directory_line_entries",
     "directory_line_ways", "directory_region_entries", "directory_region_ways", "replacement",
     "read_grant", "dirty_transfer", "upgrade_grant", "clean_eviction", "owner_bypass_entries",
-    "owner_bypass_ways", "region_entry", "dual_merge", "dual_pool_entries", "dual_pool_ways", "seed"};
+    "owner_bypass_ways", "region_entry", "dual_merge", "dual_pool_entries", "dual_pool_ways",
+    "region_fill", "bypass_resync", "bypass_filter_bits", "split_filter_bits", "split_filter_period",
+    "filter_hashes", "hidden_filter_buckets", "hidden_filter_counter_bits", "seed"};
+
+// A probe filter's size: 0 (off) or a power of two up to 2^24.
+void check_filter_bits(const std::string& field, std::uint64_t bits) {
+    if (bits != 0 && (!power_of_two(bits) || bits > (std::uint64_t{1} << 24)))
+        throw InputError(field + ": expected 0 or a power of two at most 2^24");
+}
 
 // Each entry count is a positive multiple of its ways; tree_plru needs power-of-two ways.
 void check_ways(const Config& c, const std::string& ways_field, std::uint64_t ways,
@@ -68,6 +76,40 @@ void validate_config(const Config& c) {
     case DualMerge::None: case DualMerge::Lazy: break;
     default: throw InputError("dual_merge: unsupported value");
     }
+    switch (c.region_fill) {
+    case RegionFill::None: case RegionFill::Region: break;
+    default: throw InputError("region_fill: unsupported value");
+    }
+    // Dual-mode fill needs the GrantM and Commit masks of decision 0014 row 6,
+    // which wait for the authors.
+    if (c.mode == Mode::Dual && c.region_fill == RegionFill::Region)
+        throw InputError("region_fill: region is not specified in dual mode");
+    switch (c.bypass_resync) {
+    case BypassResync::None: case BypassResync::HeldMask: break;
+    default: throw InputError("bypass_resync: unsupported value");
+    }
+    // The probe filters' fields are validated in every mode, active or not.
+    check_filter_bits("bypass_filter_bits", c.bypass_filter_bits);
+    check_filter_bits("split_filter_bits", c.split_filter_bits);
+    if (c.split_filter_period == 0 || c.split_filter_period > std::numeric_limits<std::uint32_t>::max())
+        throw InputError("split_filter_period: expected 1 through 2^32 - 1");
+    if (c.filter_hashes != 1 && c.filter_hashes != 2) throw InputError("filter_hashes: expected 1 or 2");
+    // The non-inclusive filter's fields are validated in every mode, active or not.
+    if (c.hidden_filter_buckets != 0 &&
+        (!power_of_two(c.hidden_filter_buckets) || c.hidden_filter_buckets > (std::uint64_t{1} << 16)))
+        throw InputError("hidden_filter_buckets: expected 0 or a power of two at most 65,536");
+    if (c.hidden_filter_counter_bits < 1 || c.hidden_filter_counter_bits > 8)
+        throw InputError("hidden_filter_counter_bits: expected 1 through 8");
+    // Counters fall only on confirmed removals, so a silent drop would leave one
+    // above 0 for good. With the owner bypass, the owner's release of a clear-bit
+    // line could be an unseen copy's rather than a hidden one's (decision 0013,
+    // Questions the review answered). Dual-mode region_fill: region is rejected above.
+    if (non_inclusive(c) && c.clean_eviction == CleanEviction::Silent)
+        throw InputError("clean_eviction: silent is rejected with the non-inclusive filter "
+                         "(hidden_filter_buckets above 0)");
+    if (non_inclusive(c) && c.mode == Mode::Dual && c.owner_bypass_entries != 0)
+        throw InputError("owner_bypass_entries: the owner bypass is rejected with the non-inclusive filter "
+                         "(hidden_filter_buckets above 0)");
     // At most 2^31, so addresses and HANDOFF byte counts both fit 32 bits.
     if (!power_of_two(c.memory_bytes) || c.memory_bytes > (std::uint64_t{1} << 31))
         throw InputError("memory_bytes: expected power of two at most 2^31");
@@ -101,6 +143,12 @@ void validate_config(const Config& c) {
 
 void validate_rtl_subset(const Config& c) {
     if (c.mode == Mode::Software) throw InputError("mode: the RTL runs only line, region, and dual modes");
+    // Rejected in every mode, so the generated package needs no fill constant.
+    if (c.region_fill == RegionFill::Region) throw InputError("region_fill: the RTL does not run the region fill");
+    // The bypassed-line filter is model only (decision 0012 row 9), rejected in
+    // every mode.
+    if (c.bypass_filter_bits != 0)
+        throw InputError("bypass_filter_bits: the RTL does not run the bypassed-line filter");
 }
 
 Config parse_config(std::istream& input) {
@@ -185,6 +233,12 @@ Config parse_config(std::istream& input) {
     c.owner_bypass_ways = integer("owner_bypass_ways");
     c.dual_pool_entries = integer("dual_pool_entries");
     c.dual_pool_ways = integer("dual_pool_ways");
+    c.bypass_filter_bits = integer("bypass_filter_bits");
+    c.split_filter_bits = integer("split_filter_bits");
+    c.split_filter_period = integer("split_filter_period");
+    c.filter_hashes = integer("filter_hashes");
+    c.hidden_filter_buckets = integer("hidden_filter_buckets");
+    c.hidden_filter_counter_bits = integer("hidden_filter_counter_bits");
     c.seed = static_cast<std::uint32_t>(integer("seed", max32));
     try {
         c.mode = static_cast<Mode>(choice("mode", {"line", "region", "dual", "software"}));
@@ -195,6 +249,8 @@ Config parse_config(std::istream& input) {
         c.clean_eviction = static_cast<CleanEviction>(choice("clean_eviction", {"notify", "silent"}));
         c.region_entry = static_cast<RegionEntryFormat>(choice("region_entry", {"coarse", "sectored"}));
         c.dual_merge = static_cast<DualMerge>(choice("dual_merge", {"none", "lazy"}));
+        c.region_fill = static_cast<RegionFill>(choice("region_fill", {"none", "region"}));
+        c.bypass_resync = static_cast<BypassResync>(choice("bypass_resync", {"none", "held_mask"}));
         validate_config(c);
     } catch (const InputError& e) {
         const std::string message(e.what());

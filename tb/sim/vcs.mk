@@ -138,7 +138,25 @@ $(SIMV): $(SIM_FILELIST) $(SIM_SOURCES) $(SIM_DPI_SRCS) $(SIM_EXTRA_DEPS) \
 # The tests set SIM_LOCKS to files of their own.
 SIM_LOCKS ?= /tmp/dgc-rtl-test-$(shell id -u).lock build/.rtl-test.lock
 SIM_LOCK_HELD := 75
-.PHONY: sim line-rtl-test
+.PHONY: sim line-rtl-test rtl-run
+
+# make rtl-run: SIM_TRACE and SIM_CONFIG through TEST=line_trace at seed SEED,
+# saved by scripts/rtl_run.py as RTL_RUN_ROOT/<name>/result.json with its run
+# details (docs/metrics.md, Saved RTL results). It always builds with
+# SIM_DEBUG=0, sharing the regression's simv, and never touches runs/line_trace/.
+# The name defaults to <UTC time>-<trace>-<config>-seed<SEED>; an existing run
+# directory is replaced only with RTL_RUN_REPLACE=1.
+RTL_RUN_ROOT ?= runs/rtl-run
+RTL_RUN_NAME ?=
+RTL_RUN_REPLACE ?= 0
+RTL_RUN_TRACE_MANIFEST ?=
+# Recorded in the run details.
+RTL_RUN_VARIABLES := SIM_CONFIG SIM_TRACE SEED SIM_SLOT_SVA RTL_RUN_ROOT RTL_RUN_NAME RTL_RUN_REPLACE \
+  RTL_RUN_TRACE_MANIFEST
+# The $(SIMV) rule's prerequisites, hashed into the run details.
+SIM_BUILD_INPUTS = $(SIM_FILELIST) $(SIM_SOURCES) $(SIM_DPI_SRCS) $(SIM_EXTRA_DEPS) \
+  $(wildcard $(SIM_SRC_DIR)/extra-tops) tb/sim/vcs.mk mk/env.mk
+
 ifeq ($(SIM_LOCKED)$(findstring n,$(firstword -$(MAKEFLAGS))),)
 sim line-rtl-test:
 	@mkdir -p build
@@ -146,7 +164,26 @@ sim line-rtl-test:
 	  $(MAKE) --no-print-directory $@ SIM_LOCKED=1 || { status=$$?; \
 	  test $$status -ne $(SIM_LOCK_HELD) || echo "$@: not running: a regression or make sim holds $(SIM_LOCKS)" >&2; \
 	  exit $$status; }
+
+rtl-run:
+	@mkdir -p build
+	@flock -n -E $(SIM_LOCK_HELD) $(word 1,$(SIM_LOCKS)) flock -n -E $(SIM_LOCK_HELD) $(word 2,$(SIM_LOCKS)) \
+	  $(MAKE) --no-print-directory $@ SIM_LOCKED=1 TEST=line_trace SIM_DEBUG=0 || { status=$$?; \
+	  test $$status -ne $(SIM_LOCK_HELD) || echo "$@: not running: a regression or make sim holds $(SIM_LOCKS)" >&2; \
+	  exit $$status; }
 else
+# rtl_run.py builds the simv itself (make sim-build), so a build failure is
+# also saved, and checks the inputs did not change during the build.
+rtl-run:
+	@test "$(TEST)$(SIM_DEBUG)" = line_trace0 || { echo "rtl-run: needs TEST=line_trace SIM_DEBUG=0" >&2; exit 2; }
+	@$(PYTHON) scripts/rtl_run.py --config '$(SIM_CONFIG)' --trace '$(SIM_TRACE)' --seed '$(SEED)' \
+	  --root '$(RTL_RUN_ROOT)' $(if $(RTL_RUN_NAME),--name '$(RTL_RUN_NAME)') \
+	  $(if $(filter 1,$(RTL_RUN_REPLACE)),--replace) \
+	  $(if $(RTL_RUN_TRACE_MANIFEST),--trace-manifest '$(RTL_RUN_TRACE_MANIFEST)') \
+	  --simv '$(SIMV)' --config-package '$(SIM_CFG_PKG)' --vcs '$(VCS)' --vcs-flags '$(VCS_FLAGS)' \
+	  --build-inputs '$(SIM_BUILD_INPUTS)' \
+	  $(foreach v,$(RTL_RUN_VARIABLES),--make-variable '$(v)=$($(v))')
+
 # A run passes only if the testbench prints the PASS token; simv's exit status
 # alone does not distinguish every failure mode.
 # simv.path records which build made the run, for view: model-linked tests
@@ -196,7 +233,7 @@ rtl-test:
 	  $(if $(RTL_TEST_FILTER),--filter '$(RTL_TEST_FILTER)') $(if $(RTL_TEST_OUT),--out '$(RTL_TEST_OUT)')
 
 # RTL latency across modes (scripts/rtl_latency.py): the experiment's presets on
-# the line, region and dual RTL at make compare's equal-storage capacities, in
+# the RTL in every compared mode it runs at make compare's equal-storage capacities, in
 # rtl-test's pool and under its locks; latency.md and latency.csv go to RTL_LATENCY_OUT.
 RTL_LATENCY_EXPERIMENT ?= configs/experiments/rtl-latency-tiny.yml
 RTL_LATENCY_SEEDS ?= 1,2,3

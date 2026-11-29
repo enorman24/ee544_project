@@ -146,13 +146,53 @@ Cases:
   dual-sets-a4-evict.yml and of dual-sets-a4.yml's 8-entry pool with every
   option, silent and merge, and gemm on the 2-line-cache and one-tag twins;
   four model-checked owner-bypass test traces on their twins, seeds 1-3; and
-  pkg_check on dual-default.yml's twin and on dual-small-e.yml's R = 16 twin.
-  1439 cases in all.
+  pkg_check on dual-default.yml's twin and on dual-small-e.yml's R = 16 twin;
+- the region buffer (decision 0011), in cases named buffer/, on buffer twins of
+  region configs (owner_bypass_entries and owner_bypass_ways changed to 4, or 4
+  in 2 ways, or both 1 for the one-tag twins, generated as
+  <config>-<suffix>.yml): the eleven hand-counted region-buffer test traces on
+  twins of region-default.yml,
+  region-exclusive.yml, region-permission.yml, region-evict.yml,
+  region-one-entry.yml, region-silent.yml and region-forward.yml (twelve
+  pairs), with the hand values below, seeds 1-3; s-read on the sectored twin of
+  region-default.yml, where the table is inactive, checked against the model
+  alone, at one seed; random and read_shared on the twins of region-evict.yml
+  (also with every option and with silent) and region-one-entry.yml, checked
+  against the model alone, seeds 1-3, and at one seed random on the twins of
+  region-evict-exclusive.yml, of region-evict.yml with one tag, of
+  region-sets-plru.yml with two sets of two tags, and the 4-agent random preset
+  on region-sets-a4-evict.yml's two-set twin; and pkg_check on
+  region-default.yml's buffer and sectored twins, on default.yml's (line mode,
+  also inactive) and on region-sets-plru.yml's twin;
+- the owner bypass's probe filters A and C (decision 0012), in cases named
+  filter/, on filter twins (FILTER_TWINS below, generated as
+  <config>-<suffix>.yml): the five hand-counted resync test traces on the
+  resync twins of dual-default.yml (also at R = 16), dual-forward.yml,
+  dual-silent.yml, dual-exclusive.yml and the 2-line-cache twins (seven
+  pairs), and the four split-filter test traces on dual-small-e.yml's split
+  twins (seven pairs, one with a 64-bit filter), with the hand values below,
+  seeds 1-3; two pool traces on
+  the resync twin of dual-default.yml's 4-way pool, checked against the model
+  alone, seeds 1-3; random and read_shared on the resync and split twins of the
+  six bypass random twins, and seven more preset runs with the resync and the
+  filter or one hash, checked against the model alone, at one seed; and
+  pkg_check on four twins;
+- the non-inclusive line directory (decision 0013), in cases named hidden/,
+  on hidden twins (HIDDEN_TWINS below, generated as <config>-<suffix>.yml):
+  the eight line-mode and eleven dual-mode test traces on their README configs,
+  with the hand values below, seeds 1-3; random and read_shared on three
+  line-evict.yml twins and four dual-small-l.yml or dual-default.yml twins, and
+  random on two more line twins and four more dual twins, checked against the
+  model alone, at one seed; and pkg_check on a line twin, a dual twin and an
+  inactive twin.
+  1671 cases in all.
 
 Every result is diagnostics_v4. Hand values are checked by counter name: the 28
-diagnostics_v3 counters of each tuple below, and for four directed traces and
-the option traces the hand-counted traffic (workloads/tests/README.md,
-Traffic and Protocol options), with every traffic entry not listed 0.
+diagnostics_v3 counters of each tuple below, and for four directed traces, the
+option traces, the region buffer traces, the probe filter traces and the
+non-inclusive traces the hand-counted traffic (workloads/tests/README.md,
+Traffic, Protocol options, Region buffer, Probe filters and Non-inclusive line
+directory), with every traffic entry not listed 0.
 
 Each case's simv output (make.log), sim.log and result.json go to
 runs/rtl-test/<case>/, and runs/rtl-test/summary.json lists every case with its
@@ -1208,6 +1248,857 @@ BYPASS_MODEL_TRACES = (
     ("owner-bypass-a4-high-agent-fill-v1", "a4-sets"),
     ("owner-bypass-a4-high-agent-fill-v1", "a4-pool-merge"),
 )
+# The region buffer (docs/protocol.md, Region buffer), in cases named buffer/,
+# on buffer twins of region configs (the bypass table fields set, generated as
+# <config>-<suffix>.yml), keyed as BUFFER_TWINS: (base config, edits, suffix).
+# The sectored and line twins set the table where it is inactive.
+BUFFER_TWINS = {
+    "default": ("configs/region/region-default.yml", BYPASS_EDITS, "buffer"),
+    "exclusive": ("configs/region/region-exclusive.yml", BYPASS_EDITS, "buffer"),
+    "permission": ("configs/region/region-permission.yml", BYPASS_EDITS, "buffer"),
+    "evict": ("configs/region/region-evict.yml", BYPASS_EDITS, "buffer"),
+    "one-entry": ("configs/region/region-one-entry.yml", BYPASS_EDITS, "buffer"),
+    "silent": ("configs/region/region-silent.yml", BYPASS_EDITS, "buffer"),
+    "forward": ("configs/region/region-forward.yml", BYPASS_EDITS, "buffer"),
+    "tag1": ("configs/region/region-default.yml", (("owner_bypass_entries: 0", "owner_bypass_entries: 1"),),
+             "buffer-tag1"),
+    "sectored": ("configs/region/region-default.yml", BYPASS_EDITS + SECTORED_EDITS, "sectored-buffer"),
+    "line": ("configs/default.yml", BYPASS_EDITS, "buffer"),
+    # Random stress: 2-line caches and two region entries, with every option
+    # and with silent; exclusive; one tag; and two sets of two tags, of a 2-set
+    # tree_plru region table and of the 4-agent region-sets-a4-evict.yml.
+    "evict-options": ("configs/region/region-evict.yml", OPTION_EDITS + BYPASS_EDITS, "buffer-options"),
+    "evict-silent": ("configs/region/region-evict.yml", SILENT_EDITS + BYPASS_EDITS, "buffer-silent"),
+    "evict-exclusive": ("configs/region/region-evict-exclusive.yml", BYPASS_EDITS, "buffer"),
+    "evict-tag1": ("configs/region/region-evict.yml", (("owner_bypass_entries: 0", "owner_bypass_entries: 1"),),
+                   "buffer-tag1"),
+    "sets-plru": ("configs/region/region-sets-plru.yml", BYPASS_W2_EDITS, "buffer-w2"),
+    "a4-sets": ("configs/region/region-sets-a4-evict.yml", BYPASS_W2_EDITS, "buffer-w2"),
+}
+# The hand-counted buffer traces, copied from the model's replay test
+# (workloads/tests/README.md, Region buffer): the 28 V3 counters by name and
+# each trace's traffic, whose saving is the GetS or GetM, grant, Commit and
+# CommitAck of each bypassed miss. The bypass counters, the miss causes and
+# bypass_eligible_lookups stay model only. Keyed by trace and BUFFER_TWINS key.
+BUFFER_TEST_TRACES = {
+    ("region-buffer-s-read-v1", "default"): (
+        v3({"read_ops": 4, "cache_read_hits": 1, "cache_data_misses": 3, "directory_demand_lookups": 1,
+            "memory_line_reads": 3, "peak_region_entries_live": 1}),
+        {"traffic_by_opcode.GetS.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.GrantS.coherence": (1, 10, 64, 74),
+         "traffic_by_opcode.Commit.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.CommitAck.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.MemRead.coherence": (3, 30, 0, 30),
+         "traffic_by_opcode.MemData.coherence": (3, 30, 192, 222),
+         "traffic_by_link.cache_to_directory": (2, 20, 0, 20),
+         "traffic_by_link.directory_to_cache": (2, 20, 64, 84),
+         "traffic_by_link.directory_to_memory": (3, 30, 0, 30),
+         "traffic_by_link.memory_to_directory": (3, 30, 192, 222)}),
+    ("region-buffer-s-read-v1", "exclusive"): (
+        v3({"read_ops": 4, "cache_read_hits": 1, "cache_data_misses": 3, "directory_demand_lookups": 1,
+            "memory_line_reads": 3, "peak_region_entries_live": 1}),
+        {"traffic_by_opcode.GetS.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.GrantM.coherence": (1, 10, 64, 74),
+         "traffic_by_opcode.Commit.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.CommitAck.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.MemRead.coherence": (3, 30, 0, 30),
+         "traffic_by_opcode.MemData.coherence": (3, 30, 192, 222),
+         "traffic_by_link.cache_to_directory": (2, 20, 0, 20),
+         "traffic_by_link.directory_to_cache": (2, 20, 64, 84),
+         "traffic_by_link.directory_to_memory": (3, 30, 0, 30),
+         "traffic_by_link.memory_to_directory": (3, 30, 192, 222)}),
+    ("region-buffer-write-v1", "default"): (
+        v3({"read_ops": 3, "write_ops": 2, "cache_data_misses": 5, "directory_demand_lookups": 3,
+            "memory_line_reads": 5, "memory_line_writes": 2, "dirty_writeback_lines.coherence": 2,
+            "downgraded_lines": 4, "collateral_downgraded_lines": 3, "peak_region_entries_live": 1}),
+        {"traffic_by_opcode.GetS.coherence": (2, 20, 0, 20),
+         "traffic_by_opcode.GetM.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.GrantS.coherence": (2, 20, 128, 148),
+         "traffic_by_opcode.GrantM.coherence": (1, 10, 64, 74),
+         "traffic_by_opcode.ProbeS.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.ProbeData.coherence": (2, 20, 128, 148),
+         "traffic_by_opcode.ProbeDone.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.Commit.coherence": (3, 30, 0, 30),
+         "traffic_by_opcode.CommitAck.coherence": (3, 30, 0, 30),
+         "traffic_by_opcode.MemRead.coherence": (5, 50, 0, 50),
+         "traffic_by_opcode.MemWrite.coherence": (2, 20, 128, 148),
+         "traffic_by_opcode.MemData.coherence": (5, 50, 320, 370),
+         "traffic_by_opcode.MemAck.coherence": (2, 20, 0, 20),
+         "traffic_by_link.cache_to_directory": (9, 90, 128, 218),
+         "traffic_by_link.directory_to_cache": (7, 70, 192, 262),
+         "traffic_by_link.directory_to_memory": (7, 70, 128, 198),
+         "traffic_by_link.memory_to_directory": (7, 70, 320, 390)}),
+    ("region-buffer-upgrade-v1", "permission"): (
+        v3({"read_ops": 2, "write_ops": 2, "cache_data_misses": 3, "cache_permission_misses": 1,
+            "directory_demand_lookups": 3, "memory_line_reads": 3, "memory_line_writes": 2,
+            "dirty_writeback_lines.coherence": 2, "downgraded_lines": 2, "collateral_downgraded_lines": 1,
+            "peak_region_entries_live": 1}),
+        {"traffic_by_opcode.GetS.coherence": (2, 20, 0, 20),
+         "traffic_by_opcode.Upgrade.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.GrantS.coherence": (2, 20, 128, 148),
+         "traffic_by_opcode.GrantM.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.ProbeS.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.ProbeData.coherence": (2, 20, 128, 148),
+         "traffic_by_opcode.ProbeDone.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.Commit.coherence": (3, 30, 0, 30),
+         "traffic_by_opcode.CommitAck.coherence": (3, 30, 0, 30),
+         "traffic_by_opcode.MemRead.coherence": (3, 30, 0, 30),
+         "traffic_by_opcode.MemWrite.coherence": (2, 20, 128, 148),
+         "traffic_by_opcode.MemData.coherence": (3, 30, 192, 222),
+         "traffic_by_opcode.MemAck.coherence": (2, 20, 0, 20),
+         "traffic_by_link.cache_to_directory": (9, 90, 128, 218),
+         "traffic_by_link.directory_to_cache": (7, 70, 128, 198),
+         "traffic_by_link.directory_to_memory": (5, 50, 128, 178),
+         "traffic_by_link.memory_to_directory": (5, 50, 192, 242),
+         "permission_only_grants": 1}),
+    ("region-buffer-probe-s-v1", "default"): (
+        v3({"read_ops": 5, "write_ops": 2, "cache_data_misses": 6, "cache_permission_misses": 1,
+            "directory_demand_lookups": 4, "memory_line_reads": 7, "memory_line_writes": 2,
+            "dirty_writeback_lines.coherence": 2, "downgraded_lines": 4, "collateral_downgraded_lines": 3,
+            "invalidated_lines.coherence": 2, "false_invalidated_lines": 2, "peak_region_entries_live": 1}),
+        {"traffic_by_opcode.GetS.coherence": (2, 20, 0, 20),
+         "traffic_by_opcode.GetM.coherence": (2, 20, 0, 20),
+         "traffic_by_opcode.GrantS.coherence": (2, 20, 128, 148),
+         "traffic_by_opcode.GrantM.coherence": (2, 20, 128, 148),
+         "traffic_by_opcode.ProbeS.coherence": (2, 20, 0, 20),
+         "traffic_by_opcode.ProbeI.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.ProbeData.coherence": (2, 20, 128, 148),
+         "traffic_by_opcode.ProbeDone.coherence": (3, 30, 0, 30),
+         "traffic_by_opcode.Commit.coherence": (4, 40, 0, 40),
+         "traffic_by_opcode.CommitAck.coherence": (4, 40, 0, 40),
+         "traffic_by_opcode.MemRead.coherence": (7, 70, 0, 70),
+         "traffic_by_opcode.MemWrite.coherence": (2, 20, 128, 148),
+         "traffic_by_opcode.MemData.coherence": (7, 70, 448, 518),
+         "traffic_by_opcode.MemAck.coherence": (2, 20, 0, 20),
+         "traffic_by_link.cache_to_directory": (13, 130, 128, 258),
+         "traffic_by_link.directory_to_cache": (11, 110, 256, 366),
+         "traffic_by_link.directory_to_memory": (9, 90, 128, 218),
+         "traffic_by_link.memory_to_directory": (9, 90, 448, 538)}),
+    ("region-buffer-probe-i-v1", "default"): (
+        v3({"read_ops": 5, "write_ops": 1, "cache_data_misses": 6, "directory_demand_lookups": 3,
+            "memory_line_reads": 6, "memory_line_writes": 1, "dirty_writeback_lines.coherence": 1,
+            "downgraded_lines": 2, "collateral_downgraded_lines": 2, "invalidated_lines.coherence": 1,
+            "false_invalidated_lines": 1, "peak_region_entries_live": 1}),
+        {"traffic_by_opcode.GetS.coherence": (2, 20, 0, 20),
+         "traffic_by_opcode.GetM.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.GrantS.coherence": (2, 20, 128, 148),
+         "traffic_by_opcode.GrantM.coherence": (1, 10, 64, 74),
+         "traffic_by_opcode.ProbeS.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.ProbeI.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.ProbeData.coherence": (1, 10, 64, 74),
+         "traffic_by_opcode.ProbeDone.coherence": (2, 20, 0, 20),
+         "traffic_by_opcode.Commit.coherence": (3, 30, 0, 30),
+         "traffic_by_opcode.CommitAck.coherence": (3, 30, 0, 30),
+         "traffic_by_opcode.MemRead.coherence": (6, 60, 0, 60),
+         "traffic_by_opcode.MemWrite.coherence": (1, 10, 64, 74),
+         "traffic_by_opcode.MemData.coherence": (6, 60, 384, 444),
+         "traffic_by_opcode.MemAck.coherence": (1, 10, 0, 10),
+         "traffic_by_link.cache_to_directory": (9, 90, 64, 154),
+         "traffic_by_link.directory_to_cache": (8, 80, 192, 272),
+         "traffic_by_link.directory_to_memory": (7, 70, 64, 134),
+         "traffic_by_link.memory_to_directory": (7, 70, 384, 454)}),
+    ("region-buffer-last-line-v1", "evict"): (
+        v3({"read_ops": 6, "write_ops": 1, "cache_data_misses": 7, "directory_demand_lookups": 5,
+            "directory_release_lookups": 3, "memory_line_reads": 7, "memory_line_writes": 1, "downgraded_lines": 1,
+            "dirty_writeback_lines.coherence": 1, "invalidated_lines.cache_replacement": 3,
+            "invalidated_lines.coherence": 2, "false_invalidated_lines": 1, "peak_region_entries_live": 2}),
+        {"traffic_by_opcode.GetS.coherence": (4, 40, 0, 40),
+         "traffic_by_opcode.GetM.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.PutS.cache_replacement": (3, 30, 0, 30),
+         "traffic_by_opcode.GrantS.coherence": (4, 40, 256, 296),
+         "traffic_by_opcode.GrantM.coherence": (1, 10, 64, 74),
+         "traffic_by_opcode.ReleaseAck.cache_replacement": (3, 30, 0, 30),
+         "traffic_by_opcode.ProbeS.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.ProbeI.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.ProbeData.coherence": (1, 10, 64, 74),
+         "traffic_by_opcode.ProbeDone.coherence": (2, 20, 0, 20),
+         "traffic_by_opcode.Commit.coherence": (5, 50, 0, 50),
+         "traffic_by_opcode.CommitAck.coherence": (5, 50, 0, 50),
+         "traffic_by_opcode.MemRead.coherence": (7, 70, 0, 70),
+         "traffic_by_opcode.MemWrite.coherence": (1, 10, 64, 74),
+         "traffic_by_opcode.MemData.coherence": (7, 70, 448, 518),
+         "traffic_by_opcode.MemAck.coherence": (1, 10, 0, 10),
+         "traffic_by_link.cache_to_directory": (16, 160, 64, 224),
+         "traffic_by_link.directory_to_cache": (15, 150, 320, 470),
+         "traffic_by_link.directory_to_memory": (8, 80, 64, 144),
+         "traffic_by_link.memory_to_directory": (8, 80, 448, 528)}),
+    ("region-buffer-replacement-v1", "one-entry"): (
+        v3({"read_ops": 4, "write_ops": 1, "cache_data_misses": 5, "directory_demand_lookups": 3,
+            "memory_line_reads": 5, "memory_line_writes": 1, "dirty_writeback_lines.directory_replacement": 1,
+            "invalidated_lines.directory_replacement": 3, "region_directory_evictions": 2,
+            "peak_region_entries_live": 1}),
+        {"traffic_by_opcode.GetS.coherence": (2, 20, 0, 20),
+         "traffic_by_opcode.GetM.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.GrantS.coherence": (2, 20, 128, 148),
+         "traffic_by_opcode.GrantM.coherence": (1, 10, 64, 74),
+         "traffic_by_opcode.ProbeI.directory_replacement": (2, 20, 0, 20),
+         "traffic_by_opcode.ProbeData.directory_replacement": (1, 10, 64, 74),
+         "traffic_by_opcode.ProbeDone.directory_replacement": (2, 20, 0, 20),
+         "traffic_by_opcode.Commit.coherence": (3, 30, 0, 30),
+         "traffic_by_opcode.CommitAck.coherence": (3, 30, 0, 30),
+         "traffic_by_opcode.MemRead.coherence": (5, 50, 0, 50),
+         "traffic_by_opcode.MemWrite.directory_replacement": (1, 10, 64, 74),
+         "traffic_by_opcode.MemData.coherence": (5, 50, 320, 370),
+         "traffic_by_opcode.MemAck.directory_replacement": (1, 10, 0, 10),
+         "traffic_by_link.cache_to_directory": (9, 90, 64, 154),
+         "traffic_by_link.directory_to_cache": (8, 80, 192, 272),
+         "traffic_by_link.directory_to_memory": (6, 60, 64, 124),
+         "traffic_by_link.memory_to_directory": (6, 60, 320, 380)}),
+    ("region-buffer-capacity-v1", "tag1"): (
+        v3({"read_ops": 4, "cache_data_misses": 4, "directory_demand_lookups": 3, "memory_line_reads": 4,
+            "peak_region_entries_live": 2}),
+        {"traffic_by_opcode.GetS.coherence": (3, 30, 0, 30),
+         "traffic_by_opcode.GrantS.coherence": (3, 30, 192, 222),
+         "traffic_by_opcode.Commit.coherence": (3, 30, 0, 30),
+         "traffic_by_opcode.CommitAck.coherence": (3, 30, 0, 30),
+         "traffic_by_opcode.MemRead.coherence": (4, 40, 0, 40),
+         "traffic_by_opcode.MemData.coherence": (4, 40, 256, 296),
+         "traffic_by_link.cache_to_directory": (6, 60, 0, 60),
+         "traffic_by_link.directory_to_cache": (6, 60, 192, 252),
+         "traffic_by_link.directory_to_memory": (4, 40, 0, 40),
+         "traffic_by_link.memory_to_directory": (4, 40, 256, 296)}),
+    ("region-buffer-silent-v1", "silent"): (
+        v3({"read_ops": 6, "write_ops": 2, "cache_data_misses": 8, "directory_demand_lookups": 7,
+            "memory_line_reads": 8, "memory_line_writes": 2, "dirty_writeback_lines.coherence": 2,
+            "downgraded_lines": 2, "invalidated_lines.cache_replacement": 3, "invalidated_lines.coherence": 1,
+            "false_invalidated_lines": 1, "peak_region_entries_live": 3}),
+        {"traffic_by_opcode.GetS.coherence": (5, 50, 0, 50),
+         "traffic_by_opcode.GetM.coherence": (2, 20, 0, 20),
+         "traffic_by_opcode.GrantS.coherence": (5, 50, 320, 370),
+         "traffic_by_opcode.GrantM.coherence": (2, 20, 128, 148),
+         "traffic_by_opcode.ProbeS.coherence": (2, 20, 0, 20),
+         "traffic_by_opcode.ProbeI.coherence": (2, 20, 0, 20),
+         "traffic_by_opcode.ProbeData.coherence": (2, 20, 128, 148),
+         "traffic_by_opcode.ProbeDone.coherence": (4, 40, 0, 40),
+         "traffic_by_opcode.Commit.coherence": (7, 70, 0, 70),
+         "traffic_by_opcode.CommitAck.coherence": (7, 70, 0, 70),
+         "traffic_by_opcode.MemRead.coherence": (8, 80, 0, 80),
+         "traffic_by_opcode.MemWrite.coherence": (2, 20, 128, 148),
+         "traffic_by_opcode.MemData.coherence": (8, 80, 512, 592),
+         "traffic_by_opcode.MemAck.coherence": (2, 20, 0, 20),
+         "traffic_by_link.cache_to_directory": (20, 200, 128, 328),
+         "traffic_by_link.directory_to_cache": (18, 180, 448, 628),
+         "traffic_by_link.directory_to_memory": (10, 100, 128, 228),
+         "traffic_by_link.memory_to_directory": (10, 100, 512, 612),
+         "silent_evictions": 3,
+         "empty_probe_targets": 1}),
+    ("region-buffer-forward-v1", "forward"): (
+        v3({"read_ops": 3, "write_ops": 1, "cache_data_misses": 4, "directory_demand_lookups": 2,
+            "memory_line_reads": 3, "memory_line_writes": 1, "dirty_writeback_lines.coherence": 1,
+            "downgraded_lines": 1, "peak_region_entries_live": 1}),
+        {"traffic_by_opcode.GetS.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.GetM.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.GrantM.coherence": (1, 10, 64, 74),
+         "traffic_by_opcode.ProbeS.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.ProbeData.coherence": (1, 10, 64, 74),
+         "traffic_by_opcode.ProbeDone.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.FwdData.coherence": (1, 10, 64, 74),
+         "traffic_by_opcode.Commit.coherence": (2, 20, 0, 20),
+         "traffic_by_opcode.CommitAck.coherence": (2, 20, 0, 20),
+         "traffic_by_opcode.MemRead.coherence": (3, 30, 0, 30),
+         "traffic_by_opcode.MemWrite.coherence": (1, 10, 64, 74),
+         "traffic_by_opcode.MemData.coherence": (3, 30, 192, 222),
+         "traffic_by_opcode.MemAck.coherence": (1, 10, 0, 10),
+         "traffic_by_link.cache_to_directory": (6, 60, 64, 124),
+         "traffic_by_link.directory_to_cache": (4, 40, 64, 104),
+         "traffic_by_link.cache_to_cache": (1, 10, 64, 74),
+         "traffic_by_link.directory_to_memory": (4, 40, 64, 104),
+         "traffic_by_link.memory_to_directory": (4, 40, 192, 232),
+         "forwarded_lines": 1}),
+    ("region-buffer-sharer-cause-v1", "exclusive"): (
+        v3({"read_ops": 3, "write_ops": 1, "cache_data_misses": 3, "cache_permission_misses": 1,
+            "directory_demand_lookups": 3, "memory_line_reads": 4, "downgraded_lines": 1,
+            "collateral_downgraded_lines": 1, "invalidated_lines.coherence": 1, "false_invalidated_lines": 1,
+            "peak_region_entries_live": 1}),
+        {"traffic_by_opcode.GetS.coherence": (2, 20, 0, 20),
+         "traffic_by_opcode.GetM.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.GrantS.coherence": (1, 10, 64, 74),
+         "traffic_by_opcode.GrantM.coherence": (2, 20, 128, 148),
+         "traffic_by_opcode.ProbeS.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.ProbeI.coherence": (1, 10, 0, 10),
+         "traffic_by_opcode.ProbeDone.coherence": (2, 20, 0, 20),
+         "traffic_by_opcode.Commit.coherence": (3, 30, 0, 30),
+         "traffic_by_opcode.CommitAck.coherence": (3, 30, 0, 30),
+         "traffic_by_opcode.MemRead.coherence": (4, 40, 0, 40),
+         "traffic_by_opcode.MemData.coherence": (4, 40, 256, 296),
+         "traffic_by_link.cache_to_directory": (8, 80, 0, 80),
+         "traffic_by_link.directory_to_cache": (8, 80, 192, 272),
+         "traffic_by_link.directory_to_memory": (4, 40, 0, 40),
+         "traffic_by_link.memory_to_directory": (4, 40, 256, 296)}),
+}
+# Random stress, checked against the model alone: the random and read_shared
+# tiny presets on the buffer twins of region-evict.yml (also with every option
+# and with silent) and region-one-entry.yml, seeds 1-3; then at seed 1 the
+# random preset on the twins of region-evict-exclusive.yml, of region-evict.yml
+# with one tag, of region-sets-plru.yml and, 4-agent, of
+# region-sets-a4-evict.yml. In the model each twin bypasses, S and M fills both
+# occur, and the one-tag and 4-agent twins evict tags. (region-one-slot.yml's
+# twin never bypasses: each miss releases the cache's only line, whose last-line
+# bit drops the tag first.) Entries: (preset, 4-agent, BUFFER_TWINS key).
+BUFFER_RANDOM_TWINS = ("evict", "one-entry", "evict-options", "evict-silent")
+BUFFER_RANDOM_PRESETS = ("random-tiny", "read_shared-tiny")
+BUFFER_EXTRA_RANDOM = (("random-tiny", False, "evict-exclusive"), ("random-tiny", False, "evict-tag1"),
+                       ("random-tiny", False, "sets-plru"), ("random-tiny", True, "a4-sets"))
+# The owner bypass's probe filters A (the resync) and C (the recently-split
+# filter) (docs/protocol.md, Owner bypass probe filters), in cases named
+# filter/, on filter twins (generated as <config>-<suffix>.yml), keyed as
+# FILTER_TWINS: (base config, edits, suffix). A resync twin is a bypass twin
+# (BYPASS_TWINS, or pool4w4: dual-default.yml's one-set 4-way pool) with
+# bypass_resync: held_mask and -resync added to its suffix. A split twin
+# (split<p>) is dual-small-e.yml's bypass twin with a one-slot line table and
+# an 8-bit filter of period p; split4-bits64 has a 64-bit filter, the only
+# filter wider than one DPI report word. The random twins with the filter use
+# period 16, alone, with the resync, or with one hash. The inactive twins set
+# the options where they do nothing: line mode, and dual mode with the bypass
+# off.
+RESYNC_EDITS = (("bypass_resync: none", "bypass_resync: held_mask"),)
+
+
+def split_edits(period: int, bits: int = 8) -> tuple:
+    """A recently-split filter of bits bits and period period."""
+    return (("split_filter_bits: 0", f"split_filter_bits: {bits}"),
+            ("split_filter_period: 1", f"split_filter_period: {period}"))
+
+
+LINE1_EDITS = (("directory_line_entries: 16", "directory_line_entries: 1"),
+               ("directory_line_ways: 16", "directory_line_ways: 1"))
+HASH1_EDITS = (("filter_hashes: 2", "filter_hashes: 1"),)
+
+
+def bypass_twin_with(key: str, edits: tuple, suffix: str) -> tuple:
+    """BYPASS_TWINS[key] (or pool4w4) with edits added and -suffix added to its suffix."""
+    base, bypass_edits, bypass_suffix = (("pool4w4", BYPASS_EDITS, "bypass") if key == "pool4w4" else
+                                         BYPASS_TWINS[key])
+    return base, bypass_edits + edits, f"{bypass_suffix}-{suffix}"
+
+
+FILTER_TWINS = {
+    **{f"{key}-resync": bypass_twin_with(key, RESYNC_EDITS, "resync")
+       for key in ("default", "forward", "silent", "exclusive", "cpu2", "caches2", "small-l", "small-e", "pool4w4",
+                   "a4-sets", "a4-pool-merge")},
+    "default-r16-resync": ("configs/dual/dual-default.yml",
+                           BYPASS_EDITS + (("region_lines: 4", "region_lines: 16"),) + RESYNC_EDITS,
+                           "bypass-r16-resync"),
+    **{f"split{p}": ("configs/dual/dual-small-e.yml", BYPASS_EDITS + LINE1_EDITS + split_edits(p),
+                     f"bypass-line1-split{p}") for p in (3, 4, 5, 6, 7, 100)},
+    "split4-bits64": ("configs/dual/dual-small-e.yml", BYPASS_EDITS + LINE1_EDITS + split_edits(4, 64),
+                      "bypass-line1-split4-bits64"),
+    **{f"{key}-split16": bypass_twin_with(key, split_edits(16), "split16") for key in BYPASS_RANDOM_TWINS},
+    **{f"{key}-resync-split16": bypass_twin_with(key, RESYNC_EDITS + split_edits(16), "resync-split16")
+       for key in ("small-e", "a4-sets", "a4-pool-merge")},
+    "small-e-split16-hash1": bypass_twin_with("small-e", split_edits(16) + HASH1_EDITS, "split16-hash1"),
+    "line-filters": ("configs/default.yml", RESYNC_EDITS + split_edits(16), "filters"),
+    "dual-filters": ("configs/dual/dual-default.yml", RESYNC_EDITS + split_edits(16), "filters"),
+}
+
+
+def filter_traffic(rows: dict, links: dict, **scalars: int) -> dict:
+    """Hand-counted traffic in TRAFFIC_TEST_TRACES form, plus the scalars given.
+
+    rows and links give messages and payload bytes, rows by opcode (cause
+    coherence) or opcode.cause; control bytes are 10 per message, the header
+    at A = 2 and R = 4.
+    """
+    traffic = dict(scalars)
+    for name, (messages, payload) in rows.items():
+        path = f"traffic_by_opcode.{name}" + ("" if "." in name else ".coherence")
+        traffic[path] = (messages, 10 * messages, payload, 10 * messages + payload)
+    for name, (messages, payload) in links.items():
+        traffic[f"traffic_by_link.{name}"] = (messages, 10 * messages, payload, 10 * messages + payload)
+    return traffic
+
+
+# The hand-counted filter traces, copied from the model's replay test
+# (workloads/tests/README.md, Probe filters): the 28 V3 counters by name and each
+# trace's traffic. The replay test gives traffic per opcode over all causes,
+# per cause and per link; each opcode's split by cause is counted from the
+# README's walks (each probe's cause is in its row, a ProbeDone takes its
+# probe's, and the prose names the cache_replacement messages), and a model
+# run of each pair matched it. The bypass and filter counters stay model only.
+# Keyed by trace and FILTER_TWINS key.
+RESYNC_HELD = v3({"read_ops": 4, "write_ops": 4, "cache_read_hits": 1, "cache_data_misses": 7,
+                  "directory_demand_lookups": 5, "memory_line_reads": 7, "memory_line_writes": 2,
+                  "downgraded_lines": 2, "dirty_writeback_lines.coherence": 2, "invalidated_lines.coherence": 1,
+                  "split_line_allocations": 4, "split_owner_transfers": 2, "peak_line_entries_live": 4,
+                  "peak_region_entries_live": 1})
+RESYNC_HELD_TRAFFIC = filter_traffic(
+    {"GetS": (2, 0), "GetM": (3, 0), "GrantS": (2, 128), "GrantM": (3, 192), "ProbeS": (2, 0), "ProbeI": (1, 0),
+     "ProbeData": (2, 128), "ProbeDone": (3, 0), "Commit": (5, 0), "CommitAck": (5, 0), "MemRead": (7, 0),
+     "MemWrite": (2, 128), "MemData": (7, 448), "MemAck": (2, 0)},
+    {"cache_to_directory": (15, 128), "directory_to_cache": (13, 320), "directory_to_memory": (9, 128),
+     "memory_to_directory": (9, 448)})
+FILTER_TEST_TRACES = {
+    ("probe-filter-resync-held-v1", "default-resync"): (RESYNC_HELD, RESYNC_HELD_TRAFFIC),
+    ("probe-filter-resync-held-v1", "forward-resync"): (
+        v3({"read_ops": 4, "write_ops": 4, "cache_read_hits": 1, "cache_data_misses": 7,
+            "directory_demand_lookups": 5, "memory_line_reads": 5, "memory_line_writes": 2, "downgraded_lines": 2,
+            "dirty_writeback_lines.coherence": 2, "invalidated_lines.coherence": 1, "split_line_allocations": 4,
+            "split_owner_transfers": 2, "peak_line_entries_live": 4, "peak_region_entries_live": 1}),
+        filter_traffic({"GetS": (2, 0), "GetM": (3, 0), "GrantM": (3, 192), "ProbeS": (2, 0), "ProbeI": (1, 0),
+                        "ProbeData": (2, 128), "ProbeDone": (3, 0), "FwdData": (2, 128), "Commit": (5, 0),
+                        "CommitAck": (5, 0), "MemRead": (5, 0), "MemWrite": (2, 128), "MemData": (5, 320),
+                        "MemAck": (2, 0)},
+                       {"cache_to_directory": (15, 128), "directory_to_cache": (11, 192), "cache_to_cache": (2, 128),
+                        "directory_to_memory": (7, 128), "memory_to_directory": (7, 320)}, forwarded_lines=2)),
+    # At R = 16 the header of seq 3's ProbeDone, the one with the held mask, is
+    # ceil((70 + 4 + 16) / 8) = 12 bytes.
+    ("probe-filter-resync-held-v1", "default-r16-resync"): (
+        RESYNC_HELD, RESYNC_HELD_TRAFFIC | {"traffic_by_opcode.ProbeDone.coherence": (3, 32, 0, 32),
+                                            "traffic_by_link.cache_to_directory": (15, 152, 128, 280)}),
+    ("probe-filter-resync-only-v1", "cpu2-resync"): (
+        v3({"read_ops": 5, "write_ops": 4, "cache_data_misses": 9, "directory_demand_lookups": 8,
+            "memory_line_reads": 9, "directory_release_lookups": 1, "memory_line_writes": 2, "downgraded_lines": 1,
+            "invalidated_lines.coherence": 1, "invalidated_lines.cache_replacement": 1,
+            "dirty_writeback_lines.coherence": 1, "dirty_writeback_lines.cache_replacement": 1,
+            "split_line_allocations": 3, "split_owner_transfers": 1, "peak_line_entries_live": 3,
+            "peak_region_entries_live": 2}),
+        filter_traffic({"GetS": (5, 0), "GetM": (3, 0), "PutM.cache_replacement": (1, 64), "GrantS": (2, 128),
+                        "GrantM": (6, 384), "ReleaseAck.cache_replacement": (1, 0), "ProbeS": (1, 0),
+                        "ProbeI": (1, 0), "ProbeData": (1, 64), "ProbeDone": (2, 0), "Commit": (8, 0),
+                        "CommitAck": (8, 0), "MemRead": (9, 0), "MemWrite": (1, 64),
+                        "MemWrite.cache_replacement": (1, 64), "MemData": (9, 576), "MemAck": (1, 0),
+                        "MemAck.cache_replacement": (1, 0)},
+                       {"cache_to_directory": (20, 128), "directory_to_cache": (19, 512),
+                        "directory_to_memory": (11, 128), "memory_to_directory": (11, 576)})),
+    ("probe-filter-resync-silent-v1", "silent-resync"): (
+        v3({"read_ops": 6, "write_ops": 2, "cache_data_misses": 7, "cache_permission_misses": 1,
+            "directory_demand_lookups": 6, "memory_line_reads": 8, "memory_line_writes": 1, "downgraded_lines": 1,
+            "dirty_writeback_lines.coherence": 1, "invalidated_lines.cache_replacement": 3,
+            "split_line_allocations": 2, "split_owner_transfers": 1, "peak_line_entries_live": 2,
+            "peak_region_entries_live": 2}),
+        filter_traffic({"GetS": (4, 0), "GetM": (2, 0), "GrantS": (2, 128), "GrantM": (4, 256), "ProbeS": (2, 0),
+                        "ProbeData": (1, 64), "ProbeDone": (2, 0), "Commit": (6, 0), "CommitAck": (6, 0),
+                        "MemRead": (8, 0), "MemWrite": (1, 64), "MemData": (8, 512), "MemAck": (1, 0)},
+                       {"cache_to_directory": (15, 64), "directory_to_cache": (14, 384),
+                        "directory_to_memory": (9, 64), "memory_to_directory": (9, 512)},
+                       silent_evictions=3, empty_probe_targets=1)),
+    ("probe-filter-resync-exclusive-v1", "exclusive-resync"): (
+        v3({"read_ops": 3, "write_ops": 3, "cache_read_hits": 1, "cache_write_hits": 1, "cache_data_misses": 3,
+            "cache_permission_misses": 1, "directory_demand_lookups": 4, "memory_line_reads": 4,
+            "split_line_allocations": 2, "peak_line_entries_live": 2, "peak_region_entries_live": 1}),
+        filter_traffic({"GetS": (2, 0), "GetM": (2, 0), "GrantS": (1, 64), "GrantM": (3, 192), "ProbeS": (1, 0),
+                        "ProbeDone": (1, 0), "Commit": (4, 0), "CommitAck": (4, 0), "MemRead": (4, 0),
+                        "MemData": (4, 256)},
+                       {"cache_to_directory": (9, 0), "directory_to_cache": (9, 256), "directory_to_memory": (4, 0),
+                        "memory_to_directory": (4, 256)}, empty_probe_targets=1)),
+    ("probe-filter-resync-stale-v1", "caches2-resync"): (
+        v3({"read_ops": 9, "cache_data_misses": 9, "directory_demand_lookups": 6, "memory_line_reads": 9,
+            "directory_release_lookups": 5, "invalidated_lines.cache_replacement": 5, "downgraded_lines": 1,
+            "split_line_allocations": 2, "peak_line_entries_live": 1, "peak_region_entries_live": 3}),
+        filter_traffic({"GetS": (6, 0), "PutS.cache_replacement": (5, 0), "GrantS": (2, 128), "GrantM": (4, 256),
+                        "ReleaseAck.cache_replacement": (5, 0), "ProbeS": (2, 0), "ProbeDone": (2, 0),
+                        "Commit": (6, 0), "CommitAck": (6, 0), "MemRead": (9, 0), "MemData": (9, 576)},
+                       {"cache_to_directory": (19, 0), "directory_to_cache": (19, 384),
+                        "directory_to_memory": (9, 0), "memory_to_directory": (9, 576)}, empty_probe_targets=1)),
+}
+# The split-filter trace at period 6; period 5 ends with the same counts.
+SPLIT_FILTER6 = v3({"read_ops": 8, "write_ops": 3, "cache_read_hits": 1, "cache_data_misses": 10,
+                    "directory_demand_lookups": 7, "memory_line_reads": 10, "memory_line_writes": 2,
+                    "downgraded_lines": 2, "dirty_writeback_lines.coherence": 2,
+                    "invalidated_lines.directory_replacement": 4, "invalidated_lines.split_replacement": 2,
+                    "line_directory_evictions": 1, "region_directory_evictions": 4, "split_line_allocations": 2,
+                    "peak_line_entries_live": 1, "peak_region_entries_live": 1})
+SPLIT_FILTER6_TRAFFIC = filter_traffic(
+    {"GetS": (7, 0), "GrantS": (2, 128), "GrantM": (5, 320), "ProbeS": (2, 0),
+     "ProbeI.directory_replacement": (4, 0), "ProbeI.split_replacement": (2, 0), "ProbeData": (2, 128),
+     "ProbeDone": (2, 0), "ProbeDone.directory_replacement": (4, 0), "ProbeDone.split_replacement": (2, 0),
+     "Commit": (7, 0), "CommitAck": (7, 0), "MemRead": (10, 0), "MemWrite": (2, 128), "MemData": (10, 640),
+     "MemAck": (2, 0)},
+    {"cache_to_directory": (24, 128), "directory_to_cache": (22, 448), "directory_to_memory": (12, 128),
+     "memory_to_directory": (12, 640)})
+SPLIT_INSERT_ORDER = (
+    v3({"read_ops": 7, "cache_data_misses": 7, "directory_demand_lookups": 7, "memory_line_reads": 7,
+        "invalidated_lines.directory_replacement": 3, "invalidated_lines.split_replacement": 2,
+        "line_directory_evictions": 2, "region_directory_evictions": 3, "split_line_allocations": 3,
+        "peak_line_entries_live": 1, "peak_region_entries_live": 1}),
+    filter_traffic({"GetS": (7, 0), "GrantS": (3, 192), "GrantM": (4, 256), "ProbeS": (3, 0),
+                    "ProbeI.directory_replacement": (3, 0), "ProbeI.split_replacement": (4, 0),
+                    "ProbeDone": (3, 0), "ProbeDone.directory_replacement": (3, 0),
+                    "ProbeDone.split_replacement": (4, 0), "Commit": (7, 0), "CommitAck": (7, 0),
+                    "MemRead": (7, 0), "MemData": (7, 448)},
+                   {"cache_to_directory": (24, 0), "directory_to_cache": (24, 448),
+                    "directory_to_memory": (7, 0), "memory_to_directory": (7, 448)}, empty_probe_targets=5))
+FILTER_TEST_TRACES |= {
+    ("probe-filter-split-filter-v1", "split6"): (SPLIT_FILTER6, SPLIT_FILTER6_TRAFFIC),
+    ("probe-filter-split-filter-v1", "split7"): (
+        v3({"read_ops": 8, "write_ops": 3, "cache_read_hits": 1, "cache_data_misses": 10,
+            "directory_demand_lookups": 8, "memory_line_reads": 10, "memory_line_writes": 2, "downgraded_lines": 2,
+            "dirty_writeback_lines.coherence": 2, "invalidated_lines.directory_replacement": 4,
+            "invalidated_lines.split_replacement": 2, "line_directory_evictions": 1, "region_directory_evictions": 4,
+            "split_line_allocations": 2, "peak_line_entries_live": 1, "peak_region_entries_live": 1}),
+        filter_traffic({"GetS": (7, 0), "GetM": (1, 0), "GrantS": (2, 128), "GrantM": (6, 384), "ProbeS": (2, 0),
+                        "ProbeI.directory_replacement": (4, 0), "ProbeI.split_replacement": (2, 0),
+                        "ProbeData": (2, 128), "ProbeDone": (2, 0), "ProbeDone.directory_replacement": (4, 0),
+                        "ProbeDone.split_replacement": (2, 0), "Commit": (8, 0), "CommitAck": (8, 0),
+                        "MemRead": (10, 0), "MemWrite": (2, 128), "MemData": (10, 640), "MemAck": (2, 0)},
+                       {"cache_to_directory": (26, 128), "directory_to_cache": (24, 512),
+                        "directory_to_memory": (12, 128), "memory_to_directory": (12, 640)})),
+    ("probe-filter-split-filter-v1", "split5"): (SPLIT_FILTER6, SPLIT_FILTER6_TRAFFIC),
+    ("probe-filter-split-nonrevoking-v1", "split3"): (
+        v3({"read_ops": 6, "cache_data_misses": 6, "directory_demand_lookups": 6, "memory_line_reads": 6,
+            "invalidated_lines.directory_replacement": 2, "invalidated_lines.split_replacement": 2,
+            "line_directory_evictions": 2, "region_directory_evictions": 2, "split_line_allocations": 3,
+            "peak_line_entries_live": 1, "peak_region_entries_live": 1}),
+        filter_traffic({"GetS": (6, 0), "GrantS": (3, 192), "GrantM": (3, 192), "ProbeS": (3, 0),
+                        "ProbeI.directory_replacement": (2, 0), "ProbeI.split_replacement": (4, 0),
+                        "ProbeDone": (3, 0), "ProbeDone.directory_replacement": (2, 0),
+                        "ProbeDone.split_replacement": (4, 0), "Commit": (6, 0), "CommitAck": (6, 0),
+                        "MemRead": (6, 0), "MemData": (6, 384)},
+                       {"cache_to_directory": (21, 0), "directory_to_cache": (21, 384),
+                        "directory_to_memory": (6, 0), "memory_to_directory": (6, 384)}, empty_probe_targets=5)),
+    ("probe-filter-split-insert-order-v1", "split4"): SPLIT_INSERT_ORDER,
+    # At 64 bits region 0 still takes bucket 0 under both hashes and region 2
+    # takes 52 and 41 (each row's low six bits), so every test hits or misses
+    # as at 8 bits, and seq 5's filter spans both report words.
+    ("probe-filter-split-insert-order-v1", "split4-bits64"): SPLIT_INSERT_ORDER,
+    ("probe-filter-split-sweep-v1", "split100"): (
+        v3({"read_ops": 3, "cache_data_misses": 3, "directory_demand_lookups": 3, "memory_line_reads": 3,
+            "invalidated_lines.directory_replacement": 2, "region_directory_evictions": 2,
+            "peak_region_entries_live": 1}),
+        filter_traffic({"GetS": (3, 0), "GrantM": (3, 192), "ProbeI.directory_replacement": (2, 0),
+                        "ProbeDone.directory_replacement": (2, 0), "Commit": (3, 0), "CommitAck": (3, 0),
+                        "MemRead": (3, 0), "MemData": (3, 192)},
+                       {"cache_to_directory": (8, 0), "directory_to_cache": (8, 192), "directory_to_memory": (3, 0),
+                        "memory_to_directory": (3, 192)})),
+}
+# Checked against the model alone, seeds 1-3: the pool traces that revoke, on
+# the pool's resync twin, whose region body stores one bypass state bit. Both
+# revoke, so their bypass hand values do not carry over.
+FILTER_MODEL_TRACES = (("dual-variant-pool-bypass-split-v1", "pool4w4-resync"),
+                       ("dual-variant-pool-bypass-grant-v1", "pool4w4-resync"))
+# Random stress, checked against the model alone, at seed 1: the random and
+# read_shared presets on the resync twins of the owner bypass's six random twins
+# (in the model each revokes with a held line besides the target and frees an
+# entry by the resync), and the 4-agent random preset on the two 4-agent twins;
+# then both presets on the same six twins with an 8-bit filter of period 16 (in
+# the model each filters grants and clears); with the resync and the filter,
+# the 4-agent random preset on the 4-agent twins and both presets on
+# dual-small-e.yml's twin; and random on that twin with one hash.
+# Entries: (preset, 4-agent, FILTER_TWINS key).
+FILTER_RANDOM = (tuple((name, False, f"{key}-resync") for name in BYPASS_RANDOM_PRESETS
+                       for key in BYPASS_RANDOM_TWINS) +
+                 (("random-tiny", True, "a4-sets-resync"), ("random-tiny", True, "a4-pool-merge-resync")) +
+                 tuple((name, False, f"{key}-split16") for name in BYPASS_RANDOM_PRESETS
+                       for key in BYPASS_RANDOM_TWINS) +
+                 (("random-tiny", True, "a4-sets-resync-split16"),
+                  ("random-tiny", True, "a4-pool-merge-resync-split16"),
+                  ("random-tiny", False, "small-e-resync-split16"),
+                  ("read_shared-tiny", False, "small-e-resync-split16"),
+                  ("random-tiny", False, "small-e-split16-hash1")))
+# pkg_check on the R = 16 resync twin (its ProbeDone carries a 16-bit mask), on
+# a split twin, and where the options are inactive.
+FILTER_PKG_CHECKS = ("default-r16-resync", "split6", "line-filters", "dual-filters")
+# The non-inclusive line directory (docs/protocol.md, Non-inclusive line
+# directory), in cases named hidden/, on hidden twins (generated as
+# <config>-<suffix>.yml), keyed as HIDDEN_TWINS: (base config, edits, suffix).
+# The directed twins are the configs of workloads/tests/README.md
+# (Non-inclusive line directory), four 2-bit counters unless named otherwise.
+
+
+def hidden_edits(buckets: int = 4, bits: int = 2) -> tuple:
+    """The non-inclusive filter with buckets counters of bits bits."""
+    return (("hidden_filter_buckets: 0", f"hidden_filter_buckets: {buckets}"),
+            ("hidden_filter_counter_bits: 4", f"hidden_filter_counter_bits: {bits}"))
+
+
+LINE1_OF_2_EDITS = (("directory_line_entries: 2", "directory_line_entries: 1"),
+                    ("directory_line_ways: 2", "directory_line_ways: 1"))
+POOL2W2_EDITS = (("dual_pool_entries: 0", "dual_pool_entries: 2"), ("dual_pool_ways: 1", "dual_pool_ways: 2"))
+HIDDEN_TWINS = {
+    "l1": ("configs/line/line-evict.yml", LINE1_OF_2_EDITS + hidden_edits(), "hidden-l1"),
+    "l1-permission": ("configs/line/line-evict.yml", LINE1_OF_2_EDITS + OPTION_EDITS[2:] + hidden_edits(),
+                      "hidden-l1-permission"),
+    "l1-1bit": ("configs/line/line-evict.yml", LINE1_OF_2_EDITS + hidden_edits(4, 1), "hidden-l1-1bit"),
+    "l4": ("configs/line/line-a4.yml", LINE1_EDITS + hidden_edits(), "hidden-l4"),
+    "exclusive": ("configs/line/line-evict-exclusive.yml", LINE1_OF_2_EDITS + hidden_edits(), "hidden-l1"),
+    # The random twins: line-evict.yml's two-entry table with one 1-bit
+    # counter, L1 with every option and 4-bit counters, and two-set tree_plru
+    # and 4-agent tables.
+    "evict-1x1": ("configs/line/line-evict.yml", hidden_edits(1, 1), "hidden-1x1"),
+    "l1-options": ("configs/line/line-evict.yml", LINE1_OF_2_EDITS + OPTION_EDITS + hidden_edits(4, 4),
+                   "hidden-l1-options"),
+    "sets-plru": ("configs/line/line-sets-plru.yml", hidden_edits(), "hidden"),
+    "a4-evict": ("configs/line/line-evict-a4.yml", hidden_edits(), "hidden"),
+    # Inactive: region mode reads neither field.
+    "region": ("configs/region/region-default.yml", hidden_edits(), "hidden"),
+    # Dual mode: DS is dual-small-l.yml (one line entry), DS-1e has one region
+    # entry, and the release twin two-line caches and one counter. The merge
+    # twins add lazy merge, with two-line or one-line accelerator caches. The
+    # pool twins are dual-default.yml's 2-slot pool, alone, with lazy merge and
+    # under tree_plru.
+    "ds": ("configs/dual/dual-small-l.yml", hidden_edits(), "hidden"),
+    "ds-permission": ("configs/dual/dual-small-l.yml", OPTION_EDITS[2:] + hidden_edits(), "hidden-permission"),
+    "ds-1e": ("configs/dual/dual-small-l.yml",
+              (("directory_region_entries: 4", "directory_region_entries: 1"),
+               ("directory_region_ways: 4", "directory_region_ways: 1")) + hidden_edits(), "hidden-1e"),
+    "ds-release": ("configs/dual/dual-small-l.yml",
+                   (("cpu_cache_lines: 8", "cpu_cache_lines: 2"), ("accel_cache_lines: 8", "accel_cache_lines: 2"),
+                    ("cache_ways: 8", "cache_ways: 2")) + hidden_edits(1, 2), "hidden-release"),
+    "merge-hide": ("configs/dual/dual-small-l.yml",
+                   MERGE_EDITS + (("accel_cache_lines: 8", "accel_cache_lines: 2"), ("cache_ways: 8", "cache_ways: 2")) +
+                   hidden_edits(), "hidden-merge-accel2"),
+    "merge": ("configs/dual/dual-small-l.yml", MERGE_EDITS + hidden_edits(), "hidden-merge"),
+    "merge-accel1": ("configs/dual/dual-small-l.yml", MERGE_EDITS + ONE_LINE_ACCEL_EDITS + hidden_edits(),
+                     "hidden-merge-accel1"),
+    "pool": ("configs/dual/dual-default.yml", POOL2W2_EDITS + hidden_edits(), "hidden-pool2w2"),
+    "pool-merge": ("configs/dual/dual-default.yml", POOL2W2_EDITS + MERGE_EDITS + hidden_edits(),
+                   "hidden-pool2w2-merge"),
+    "pool-plru": ("configs/dual/dual-default.yml", POOL2W2_EDITS + PLRU_EDITS + hidden_edits(),
+                  "hidden-pool2w2-plru"),
+    # The dual random twins: DS with every option, and two-set tree_plru and
+    # 4-agent tables.
+    "ds-options": ("configs/dual/dual-small-l.yml", OPTION_EDITS + hidden_edits(), "hidden-options"),
+    "dual-sets-plru": ("configs/dual/dual-sets-plru.yml", hidden_edits(), "hidden"),
+    "dual-a4-evict": ("configs/dual/dual-sets-a4-evict.yml", hidden_edits(), "hidden"),
+}
+# The hand-counted traces (workloads/tests/README.md, Non-inclusive line
+# directory): the 28 V3 counters by name and each run's traffic, counted from
+# the README's walks, never from a model or RTL run. Each opcode's split by
+# cause follows the walk: a probe's cause is in its row (a victim's probes are
+# directory_replacement in line mode and split_replacement for a dual
+# line-entry allocation, a search's probes coherence), a ProbeDone and any
+# ProbeData, MemWrite and MemAck take their probe's, and a release's PutS and
+# ReleaseAck are cache_replacement. A hidden victim sends nothing. The header
+# is 10 bytes at A = 2 and at A = 4. Keyed by trace and HIDDEN_TWINS key.
+HIDE_SEARCH = v3({"read_ops": 6, "write_ops": 1, "cache_read_hits": 1, "cache_data_misses": 5,
+                  "cache_permission_misses": 1, "directory_demand_lookups": 6, "directory_release_lookups": 1,
+                  "memory_line_reads": 6, "memory_line_writes": 1, "invalidated_lines.coherence": 1,
+                  "invalidated_lines.cache_replacement": 1, "invalidated_lines.directory_replacement": 1,
+                  "dirty_writeback_lines.directory_replacement": 1, "line_directory_evictions": 4,
+                  "peak_line_entries_live": 1})
+HIDE_SEARCH_ROWS = {"GetS": (5, 0), "GetM": (1, 0), "PutS.cache_replacement": (1, 0), "GrantS": (5, 320),
+                    "GrantM": (1, 64), "ReleaseAck.cache_replacement": (1, 0), "ProbeI": (1, 0),
+                    "ProbeI.directory_replacement": (1, 0), "ProbeData.directory_replacement": (1, 64),
+                    "ProbeDone": (1, 0), "ProbeDone.directory_replacement": (1, 0), "Commit": (6, 0),
+                    "CommitAck": (6, 0), "MemRead": (6, 0), "MemWrite.directory_replacement": (1, 64),
+                    "MemData": (6, 384), "MemAck.directory_replacement": (1, 0)}
+WRITE_ALL = {"read_ops": 5, "write_ops": 1, "cache_data_misses": 6, "directory_demand_lookups": 6,
+             "memory_line_reads": 6, "memory_line_writes": 1, "downgraded_lines": 1,
+             "invalidated_lines.coherence": 3, "dirty_writeback_lines.coherence": 1, "line_directory_evictions": 2,
+             "peak_line_entries_live": 1}
+WRITE_ALL_ROWS = {"GetS": (5, 0), "GetM": (1, 0), "GrantS": (5, 320), "GrantM": (1, 64), "ProbeS": (1, 0),
+                  "ProbeI": (3, 0), "ProbeData": (1, 64), "ProbeDone": (4, 0), "Commit": (6, 0),
+                  "CommitAck": (6, 0), "MemRead": (6, 0), "MemWrite": (1, 64), "MemData": (6, 384),
+                  "MemAck": (1, 0)}
+HIDDEN_TEST_TRACES = {
+    ("non-inclusive-hide-search-v1", "l1"): (
+        HIDE_SEARCH,
+        filter_traffic(HIDE_SEARCH_ROWS, {"cache_to_directory": (16, 64), "directory_to_cache": (15, 384),
+                                          "directory_to_memory": (7, 64), "memory_to_directory": (7, 384)})),
+    # Under permission seq 4 is an Upgrade: GrantM without data and no MemRead.
+    ("non-inclusive-hide-search-v1", "l1-permission"): (
+        v3(dict(zip(V3_COUNTERS, HIDE_SEARCH)) | {"memory_line_reads": 5}),
+        filter_traffic({key: value for key, value in HIDE_SEARCH_ROWS.items() if key != "GetM"} |
+                       {"Upgrade": (1, 0), "GrantM": (1, 0), "MemRead": (5, 0), "MemData": (5, 320)},
+                       {"cache_to_directory": (16, 64), "directory_to_cache": (15, 320),
+                        "directory_to_memory": (6, 64), "memory_to_directory": (6, 320)},
+                       permission_only_grants=1)),
+    ("non-inclusive-false-positive-v1", "l1"): (
+        v3({"read_ops": 4, "write_ops": 1, "cache_data_misses": 4, "cache_permission_misses": 1,
+            "directory_demand_lookups": 5, "memory_line_reads": 5, "line_directory_evictions": 3,
+            "peak_line_entries_live": 1}),
+        filter_traffic({"GetS": (4, 0), "GetM": (1, 0), "GrantS": (4, 256), "GrantM": (1, 64), "ProbeS": (1, 0),
+                        "ProbeI": (1, 0), "ProbeDone": (2, 0), "Commit": (5, 0), "CommitAck": (5, 0),
+                        "MemRead": (5, 0), "MemData": (5, 320)},
+                       {"cache_to_directory": (12, 0), "directory_to_cache": (12, 320),
+                        "directory_to_memory": (5, 0), "memory_to_directory": (5, 320)}, empty_probe_targets=2)),
+    ("non-inclusive-overflow-v1", "l1-1bit"): (
+        v3({"read_ops": 5, "cache_data_misses": 5, "directory_demand_lookups": 5, "memory_line_reads": 5,
+            "invalidated_lines.directory_replacement": 2, "line_directory_evictions": 3,
+            "peak_line_entries_live": 1}),
+        filter_traffic({"GetS": (5, 0), "GrantS": (5, 320), "ProbeS": (1, 0), "ProbeI.directory_replacement": (2, 0),
+                        "ProbeDone": (1, 0), "ProbeDone.directory_replacement": (2, 0), "Commit": (5, 0),
+                        "CommitAck": (5, 0), "MemRead": (5, 0), "MemData": (5, 320)},
+                       {"cache_to_directory": (13, 0), "directory_to_cache": (13, 320),
+                        "directory_to_memory": (5, 0), "memory_to_directory": (5, 320)})),
+    ("non-inclusive-write-all-v1", "l4"): (
+        v3(WRITE_ALL),
+        filter_traffic(WRITE_ALL_ROWS, {"cache_to_directory": (17, 64), "directory_to_cache": (16, 384),
+                                        "directory_to_memory": (7, 64), "memory_to_directory": (7, 384)})),
+    ("non-inclusive-write-all-empty-v1", "l4"): (
+        v3({"read_ops": 4, "write_ops": 1, "cache_data_misses": 5, "directory_demand_lookups": 5,
+            "memory_line_reads": 5, "memory_line_writes": 1, "downgraded_lines": 1,
+            "invalidated_lines.coherence": 2, "dirty_writeback_lines.coherence": 1,
+            "line_directory_evictions": 2, "peak_line_entries_live": 1}),
+        filter_traffic({"GetS": (4, 0), "GetM": (1, 0), "GrantS": (4, 256), "GrantM": (1, 64), "ProbeS": (1, 0),
+                        "ProbeI": (3, 0), "ProbeData": (1, 64), "ProbeDone": (4, 0), "Commit": (5, 0),
+                        "CommitAck": (5, 0), "MemRead": (5, 0), "MemWrite": (1, 64), "MemData": (5, 320),
+                        "MemAck": (1, 0)},
+                       {"cache_to_directory": (15, 64), "directory_to_cache": (14, 320),
+                        "directory_to_memory": (6, 64), "memory_to_directory": (6, 320)}, empty_probe_targets=1)),
+    # Seq 4's victim Z overflows the counter it shares with X: one ProbeI and
+    # ProbeDone of cause directory_replacement.
+    ("non-inclusive-write-all-alias-v1", "l4"): (
+        v3(WRITE_ALL | {"invalidated_lines.directory_replacement": 1}),
+        filter_traffic(WRITE_ALL_ROWS | {"ProbeI.directory_replacement": (1, 0),
+                                         "ProbeDone.directory_replacement": (1, 0)},
+                       {"cache_to_directory": (18, 64), "directory_to_cache": (17, 384),
+                        "directory_to_memory": (7, 64), "memory_to_directory": (7, 384)})),
+    ("non-inclusive-exclusive-v1", "exclusive"): (
+        v3({"read_ops": 7, "write_ops": 1, "cache_data_misses": 7, "cache_permission_misses": 1,
+            "directory_demand_lookups": 8, "directory_release_lookups": 2, "memory_line_reads": 8,
+            "downgraded_lines": 2, "invalidated_lines.coherence": 1, "invalidated_lines.cache_replacement": 2,
+            "invalidated_lines.directory_replacement": 2, "line_directory_evictions": 4,
+            "peak_line_entries_live": 1}),
+        filter_traffic({"GetS": (7, 0), "GetM": (1, 0), "PutS.cache_replacement": (2, 0), "GrantS": (3, 192),
+                        "GrantM": (5, 320), "ReleaseAck.cache_replacement": (2, 0), "ProbeS": (4, 0),
+                        "ProbeI": (1, 0), "ProbeI.directory_replacement": (2, 0), "ProbeDone": (5, 0),
+                        "ProbeDone.directory_replacement": (2, 0), "Commit": (8, 0), "CommitAck": (8, 0),
+                        "MemRead": (8, 0), "MemData": (8, 512)},
+                       {"cache_to_directory": (25, 0), "directory_to_cache": (25, 512),
+                        "directory_to_memory": (8, 0), "memory_to_directory": (8, 512)}, empty_probe_targets=1)),
+}
+# Dual mode. dual-owner and dual-split share seq 0 to 3 and their traffic.
+DUAL_HIDDEN_ROWS = {"GetS": (4, 0), "GetM": (2, 0), "GrantS": (4, 256), "GrantM": (2, 128), "ProbeS": (1, 0),
+                    "ProbeI": (1, 0), "ProbeData": (1, 64), "ProbeDone": (2, 0), "Commit": (6, 0),
+                    "CommitAck": (6, 0), "MemRead": (6, 0), "MemWrite": (1, 64), "MemData": (6, 384),
+                    "MemAck": (1, 0)}
+DUAL_HIDDEN_LINKS = {"cache_to_directory": (15, 64), "directory_to_cache": (14, 384),
+                     "directory_to_memory": (7, 64), "memory_to_directory": (7, 384)}
+DUAL_SPLIT_HIDDEN = {"read_ops": 4, "write_ops": 2, "cache_data_misses": 5, "cache_permission_misses": 1,
+                     "directory_demand_lookups": 6, "memory_line_reads": 6, "memory_line_writes": 1,
+                     "downgraded_lines": 1, "invalidated_lines.coherence": 1, "dirty_writeback_lines.coherence": 1,
+                     "line_directory_evictions": 2, "peak_line_entries_live": 1, "peak_region_entries_live": 1,
+                     "split_line_allocations": 3}
+HIDDEN_TEST_TRACES |= {
+    ("non-inclusive-dual-owner-v1", "ds"): (
+        v3({"read_ops": 5, "write_ops": 2, "cache_read_hits": 1, "cache_data_misses": 5,
+            "cache_permission_misses": 1, "directory_demand_lookups": 6, "memory_line_reads": 6,
+            "memory_line_writes": 1, "downgraded_lines": 1, "invalidated_lines.coherence": 1,
+            "dirty_writeback_lines.coherence": 1, "line_directory_evictions": 2, "peak_line_entries_live": 1,
+            "peak_region_entries_live": 1, "split_line_allocations": 2}),
+        filter_traffic(DUAL_HIDDEN_ROWS, DUAL_HIDDEN_LINKS)),
+    ("non-inclusive-dual-split-v1", "ds"): (v3(DUAL_SPLIT_HIDDEN), filter_traffic(DUAL_HIDDEN_ROWS, DUAL_HIDDEN_LINKS)),
+    # Seq 4 is an Upgrade that splits: GrantM without data and no MemRead.
+    ("non-inclusive-dual-split-v1", "ds-permission"): (
+        v3(DUAL_SPLIT_HIDDEN | {"memory_line_reads": 5}),
+        filter_traffic(DUAL_HIDDEN_ROWS | {"GetM": (1, 0), "Upgrade": (1, 0), "GrantM": (2, 64), "MemRead": (5, 0),
+                                           "MemData": (5, 320)},
+                       {"cache_to_directory": (15, 64), "directory_to_cache": (14, 320),
+                        "directory_to_memory": (6, 64), "memory_to_directory": (6, 320)},
+                       permission_only_grants=1)),
+    # Seq 4's "Neither" evicts region entry G: ProbeI of G0, its ProbeData,
+    # MemWrite, MemAck and ProbeDone are directory_replacement.
+    ("non-inclusive-dual-neither-v1", "ds-1e"): (
+        v3({"read_ops": 4, "write_ops": 3, "cache_data_misses": 6, "cache_permission_misses": 1,
+            "directory_demand_lookups": 7, "memory_line_reads": 7, "memory_line_writes": 2, "downgraded_lines": 1,
+            "invalidated_lines.coherence": 1, "invalidated_lines.directory_replacement": 1,
+            "dirty_writeback_lines.coherence": 1, "dirty_writeback_lines.directory_replacement": 1,
+            "line_directory_evictions": 2, "region_directory_evictions": 1, "peak_line_entries_live": 1,
+            "peak_region_entries_live": 1, "split_line_allocations": 2}),
+        filter_traffic({"GetS": (4, 0), "GetM": (3, 0), "GrantS": (4, 256), "GrantM": (3, 192), "ProbeS": (1, 0),
+                        "ProbeI": (1, 0), "ProbeI.directory_replacement": (1, 0), "ProbeData": (1, 64),
+                        "ProbeData.directory_replacement": (1, 64), "ProbeDone": (2, 0),
+                        "ProbeDone.directory_replacement": (1, 0), "Commit": (7, 0), "CommitAck": (7, 0),
+                        "MemRead": (7, 0), "MemWrite": (1, 64), "MemWrite.directory_replacement": (1, 64),
+                        "MemData": (7, 448), "MemAck": (1, 0), "MemAck.directory_replacement": (1, 0)},
+                       {"cache_to_directory": (19, 128), "directory_to_cache": (17, 448),
+                        "directory_to_memory": (9, 128), "memory_to_directory": (9, 448)})),
+    ("non-inclusive-dual-release-v1", "ds-release"): (
+        v3({"read_ops": 6, "cache_data_misses": 6, "directory_demand_lookups": 6, "memory_line_reads": 6,
+            "directory_release_lookups": 2, "invalidated_lines.cache_replacement": 2,
+            "line_directory_evictions": 3, "peak_line_entries_live": 1, "peak_region_entries_live": 1,
+            "split_line_allocations": 2}),
+        filter_traffic({"GetS": (6, 0), "PutS.cache_replacement": (2, 0), "GrantS": (5, 320), "GrantM": (1, 64),
+                        "ReleaseAck.cache_replacement": (2, 0), "ProbeS": (2, 0), "ProbeDone": (2, 0),
+                        "Commit": (6, 0), "CommitAck": (6, 0), "MemRead": (6, 0), "MemData": (6, 384)},
+                       {"cache_to_directory": (16, 0), "directory_to_cache": (16, 384),
+                        "directory_to_memory": (6, 0), "memory_to_directory": (6, 384)}, empty_probe_targets=2)),
+    ("non-inclusive-merge-hide-v1", "merge-hide"): (
+        v3({"read_ops": 4, "write_ops": 2, "cache_read_hits": 2, "cache_data_misses": 4,
+            "directory_demand_lookups": 4, "memory_line_reads": 4, "memory_line_writes": 1, "downgraded_lines": 1,
+            "dirty_writeback_lines.coherence": 1, "line_directory_evictions": 1, "peak_line_entries_live": 1,
+            "peak_region_entries_live": 1, "split_line_allocations": 2, "split_owner_transfers": 1}),
+        filter_traffic({"GetS": (2, 0), "GetM": (2, 0), "GrantS": (2, 128), "GrantM": (2, 128), "ProbeS": (1, 0),
+                        "ProbeData": (1, 64), "ProbeDone": (1, 0), "Commit": (4, 0), "CommitAck": (4, 0),
+                        "MemRead": (4, 0), "MemWrite": (1, 64), "MemData": (4, 256), "MemAck": (1, 0)},
+                       {"cache_to_directory": (10, 64), "directory_to_cache": (9, 256),
+                        "directory_to_memory": (5, 64), "memory_to_directory": (5, 256)})),
+    ("non-inclusive-merge-unmerged-v1", "merge"): (
+        v3({"read_ops": 4, "write_ops": 2, "cache_read_hits": 1, "cache_data_misses": 5,
+            "directory_demand_lookups": 5, "memory_line_reads": 5, "memory_line_writes": 1, "downgraded_lines": 1,
+            "dirty_writeback_lines.coherence": 1, "invalidated_lines.coherence": 1, "line_directory_evictions": 2,
+            "peak_line_entries_live": 1, "peak_region_entries_live": 1, "split_line_allocations": 2}),
+        filter_traffic({"GetS": (3, 0), "GetM": (2, 0), "GrantS": (3, 192), "GrantM": (2, 128), "ProbeS": (1, 0),
+                        "ProbeI": (1, 0), "ProbeData": (1, 64), "ProbeDone": (2, 0), "Commit": (5, 0),
+                        "CommitAck": (5, 0), "MemRead": (5, 0), "MemWrite": (1, 64), "MemData": (5, 320),
+                        "MemAck": (1, 0)},
+                       {"cache_to_directory": (13, 64), "directory_to_cache": (12, 320),
+                        "directory_to_memory": (6, 64), "memory_to_directory": (6, 320)})),
+    # The victim merges before the filter is asked, so every count equals
+    # dual-variant-merge-shared's on the same config with the filter off
+    # (workloads/tests/README.md, Merge before hide).
+    ("non-inclusive-merge-first-v1", "merge-accel1"): (MERGE_TEST_TRACES[("dual-variant-merge-shared-v1", "accel1")],
+                                                       None),
+    # Seq 4's hidden-line allocation evicts C's own region entry (ProbeI of
+    # G1) and seq 7's evicts G0's M line entry (ProbeI, ProbeData, MemWrite,
+    # MemAck, ProbeDone): split_replacement; seq 8's "Neither" evicts region
+    # entry H (ProbeI of H1, ProbeDone): directory_replacement.
+    ("non-inclusive-pool-v1", "pool"): (
+        v3({"read_ops": 8, "write_ops": 1, "cache_read_hits": 1, "cache_data_misses": 7,
+            "cache_permission_misses": 1, "directory_demand_lookups": 8, "memory_line_reads": 8,
+            "memory_line_writes": 1, "invalidated_lines.coherence": 1, "invalidated_lines.directory_replacement": 1,
+            "invalidated_lines.split_replacement": 2, "dirty_writeback_lines.split_replacement": 1,
+            "line_directory_evictions": 3, "region_directory_evictions": 2, "peak_line_entries_live": 2,
+            "peak_region_entries_live": 1, "split_line_allocations": 2}),
+        filter_traffic({"GetS": (7, 0), "GetM": (1, 0), "GrantS": (4, 256), "GrantM": (4, 256), "ProbeS": (1, 0),
+                        "ProbeI": (1, 0), "ProbeI.split_replacement": (2, 0),
+                        "ProbeI.directory_replacement": (1, 0), "ProbeData.split_replacement": (1, 64),
+                        "ProbeDone": (2, 0), "ProbeDone.split_replacement": (2, 0),
+                        "ProbeDone.directory_replacement": (1, 0), "Commit": (8, 0), "CommitAck": (8, 0),
+                        "MemRead": (8, 0), "MemWrite.split_replacement": (1, 64), "MemData": (8, 512),
+                        "MemAck.split_replacement": (1, 0)},
+                       {"cache_to_directory": (22, 64), "directory_to_cache": (21, 512),
+                        "directory_to_memory": (9, 64), "memory_to_directory": (9, 512)})),
+    # Seq 3's region allocation hides its line victim G0 (nothing sent); seq
+    # 4's hidden-line allocation evicts region entry H (ProbeI of H0,
+    # ProbeDone): split_replacement.
+    ("non-inclusive-pool-merge-v1", "pool-merge"): (
+        v3({"read_ops": 5, "write_ops": 1, "cache_data_misses": 5, "cache_permission_misses": 1,
+            "directory_demand_lookups": 6, "memory_line_reads": 6, "memory_line_writes": 1, "downgraded_lines": 2,
+            "invalidated_lines.coherence": 1, "invalidated_lines.split_replacement": 1,
+            "dirty_writeback_lines.coherence": 1, "line_directory_evictions": 1, "region_directory_evictions": 1,
+            "peak_line_entries_live": 1, "peak_region_entries_live": 2, "split_line_allocations": 1,
+            "split_owner_transfers": 1}),
+        filter_traffic({"GetS": (5, 0), "GetM": (1, 0), "GrantS": (2, 128), "GrantM": (4, 256), "ProbeS": (2, 0),
+                        "ProbeI": (1, 0), "ProbeI.split_replacement": (1, 0), "ProbeData": (1, 64),
+                        "ProbeDone": (3, 0), "ProbeDone.split_replacement": (1, 0), "Commit": (6, 0),
+                        "CommitAck": (6, 0), "MemRead": (6, 0), "MemWrite": (1, 64), "MemData": (6, 384),
+                        "MemAck": (1, 0)},
+                       {"cache_to_directory": (17, 64), "directory_to_cache": (16, 384),
+                        "directory_to_memory": (7, 64), "memory_to_directory": (7, 384)})),
+    # Both victims are hidden, so nothing has a replacement cause.
+    ("non-inclusive-pool-plru-v1", "pool-plru"): (
+        v3({"read_ops": 5, "write_ops": 1, "cache_data_misses": 5, "cache_permission_misses": 1,
+            "directory_demand_lookups": 6, "memory_line_reads": 6, "memory_line_writes": 1, "downgraded_lines": 2,
+            "invalidated_lines.coherence": 1, "dirty_writeback_lines.coherence": 1, "line_directory_evictions": 2,
+            "peak_line_entries_live": 1, "peak_region_entries_live": 1, "split_line_allocations": 2,
+            "split_owner_transfers": 1}),
+        filter_traffic({"GetS": (5, 0), "GetM": (1, 0), "GrantS": (3, 192), "GrantM": (3, 192), "ProbeS": (2, 0),
+                        "ProbeI": (1, 0), "ProbeData": (1, 64), "ProbeDone": (3, 0), "Commit": (6, 0),
+                        "CommitAck": (6, 0), "MemRead": (6, 0), "MemWrite": (1, 64), "MemData": (6, 384),
+                        "MemAck": (1, 0)},
+                       {"cache_to_directory": (16, 64), "directory_to_cache": (15, 384),
+                        "directory_to_memory": (7, 64), "memory_to_directory": (7, 384)})),
+}
+# Random stress, checked against the model alone, at seed 1: the random and
+# read_shared presets on L1, on line-evict.yml with one 1-bit counter, and on
+# L1 with every option and 4-bit counters; the random preset on the two-set
+# tree_plru and 4-agent twins; then the same for dual mode: both presets on DS,
+# on DS with lazy merge, on the pool trace's 2-slot pool and on DS with every
+# option, and random on the two-set tree_plru and 4-agent dual twins and on the
+# pool's lazy-merge and tree_plru twins.
+# Entries: (preset, 4-agent, HIDDEN_TWINS key).
+HIDDEN_RANDOM = (tuple((name, False, key) for name in ("random-tiny", "read_shared-tiny")
+                       for key in ("l1", "evict-1x1", "l1-options")) +
+                 (("random-tiny", False, "sets-plru"), ("random-tiny", True, "a4-evict")) +
+                 tuple((name, False, key) for name in ("random-tiny", "read_shared-tiny")
+                       for key in ("ds", "merge", "pool", "ds-options")) +
+                 (("random-tiny", False, "dual-sets-plru"), ("random-tiny", True, "dual-a4-evict"),
+                  ("random-tiny", False, "pool-merge"), ("random-tiny", False, "pool-plru")))
+# pkg_check on L1 and DS, and on region-default.yml with the fields set, where
+# they are inactive.
+HIDDEN_PKG_CHECKS = ("l1", "ds", "region")
 DUAL_PRESET_CONFIGS = ("configs/dual/dual-default.yml", "configs/dual/dual-small-l.yml", "configs/dual/dual-small-e.yml")
 PRESET_RUNS = {
     "handoff-tiny": PRESET_CONFIGS + DUAL_PRESET_CONFIGS,
@@ -1227,7 +2118,7 @@ PRESET_RUNS = {
     "embed_zipf-tiny": SPARSE_CONFIGS,
 }
 
-# Tiers. full is every case above. core (about 160 cases) is for checking a change
+# Tiers. full is every case above. core (about 195 cases) is for checking a change
 # quickly; passing it is not passing full, whose other seeds and synthetic
 # presets find timing and capacity bugs that core can miss. core keeps:
 # - every flow and package check (smoke, dpi_check, pkg_check on each config
@@ -1506,6 +2397,20 @@ def pool_twin(config: str, entries: int, ways: int, plru: bool = False) -> str:
     return options_twin(config, edits, f"pool{entries}w{ways}" + ("-plru" if plru else ""))
 
 
+def filter_twin(key: str) -> str:
+    """The FILTER_TWINS[key] config, generated under TWIN_ROOT."""
+    base, edits, suffix = FILTER_TWINS[key]
+    if base == "pool4w4":
+        base = pool_twin("configs/dual/dual-default.yml", 4, 4)
+    return options_twin(base, edits, suffix)
+
+
+def hidden_twin(key: str) -> str:
+    """The HIDDEN_TWINS[key] config, generated under TWIN_ROOT."""
+    base, edits, suffix = HIDDEN_TWINS[key]
+    return options_twin(base, edits, suffix)
+
+
 def pool_cases(preset_dirs: dict[str, Path], a4_dirs: dict[str, Path],
                wide_dirs: dict[int, Path]) -> list[Case]:
     """The shared pool cases, after the sectored ones."""
@@ -1693,6 +2598,92 @@ def bypass_cases(preset_dirs: dict[str, Path], a4_dirs: dict[str, Path]) -> list
     for key in ("default", "small-e-r16"):
         config = twin_of(key)
         result.append(Case(f"bypass/pkg_check/{Path(config).stem}", "pkg_check", "flow", config=config))
+    return result
+
+
+def buffer_cases(preset_dirs: dict[str, Path], a4_dirs: dict[str, Path]) -> list[Case]:
+    """The region buffer cases, after the owner bypass ones."""
+    result = []
+
+    def random(name, four_agents, key, seed):
+        directory = (a4_dirs if four_agents else preset_dirs)[name]
+        config = options_twin(*BUFFER_TWINS[key])
+        result.append(Case(f"buffer/preset/{name}/{Path(config).stem}/seed{seed}", "line_trace",
+                           "synthetic", seed, config, str(directory / "trace"),
+                           str(directory / "manifest.json")))
+
+    def directed(trace, key, seed, expected=None, traffic=None):
+        config = options_twin(*BUFFER_TWINS[key])
+        result.append(Case(f"buffer/directed/{trace}/{Path(config).stem}/seed{seed}", "line_trace",
+                           "directed", seed, config, f"workloads/tests/{trace}.trace",
+                           expected=expected, traffic=traffic))
+
+    for (trace, key), (expected, traffic) in BUFFER_TEST_TRACES.items():
+        for seed in SEEDS:
+            directed(trace, key, seed, expected, traffic)
+    # With sectored entries the table is inactive, so the hand values (coarse)
+    # do not apply: checked against the model alone.
+    directed("region-buffer-s-read-v1", "sectored", 1)
+    for name in BUFFER_RANDOM_PRESETS:
+        for key in BUFFER_RANDOM_TWINS:
+            for seed in SEEDS:
+                random(name, False, key, seed)
+    for name, four_agents, key in BUFFER_EXTRA_RANDOM:
+        for seed in TWIN_SEEDS:
+            random(name, four_agents, key, seed)
+    # Also the 2-set tree_plru twin, whose tag tables have two sets.
+    for key in ("default", "sectored", "line", "sets-plru"):
+        config = options_twin(*BUFFER_TWINS[key])
+        result.append(Case(f"buffer/pkg_check/{Path(config).stem}", "pkg_check", "flow", config=config))
+    return result
+
+
+def filter_cases(preset_dirs: dict[str, Path], a4_dirs: dict[str, Path]) -> list[Case]:
+    """The probe filter cases, after the region buffer ones."""
+    result = []
+    for (trace, key), (expected, traffic) in FILTER_TEST_TRACES.items():
+        config = filter_twin(key)
+        for seed in SEEDS:
+            result.append(Case(f"filter/directed/{trace}/{Path(config).stem}/seed{seed}", "line_trace",
+                               "directed", seed, config, f"workloads/tests/{trace}.trace",
+                               expected=expected, traffic=traffic))
+    for trace, key in FILTER_MODEL_TRACES:
+        config = filter_twin(key)
+        for seed in SEEDS:
+            result.append(Case(f"filter/directed/{trace}/{Path(config).stem}/seed{seed}", "line_trace",
+                               "directed", seed, config, f"workloads/tests/{trace}.trace"))
+    for name, four_agents, key in FILTER_RANDOM:
+        directory = (a4_dirs if four_agents else preset_dirs)[name]
+        config = filter_twin(key)
+        for seed in TWIN_SEEDS:
+            result.append(Case(f"filter/preset/{name}/{Path(config).stem}/seed{seed}", "line_trace",
+                               "synthetic", seed, config, str(directory / "trace"),
+                               str(directory / "manifest.json")))
+    for key in FILTER_PKG_CHECKS:
+        config = filter_twin(key)
+        result.append(Case(f"filter/pkg_check/{Path(config).stem}", "pkg_check", "flow", config=config))
+    return result
+
+
+def hidden_cases(preset_dirs: dict[str, Path], a4_dirs: dict[str, Path]) -> list[Case]:
+    """The non-inclusive line directory cases, after the probe filter ones."""
+    result = []
+    for (trace, key), (expected, traffic) in HIDDEN_TEST_TRACES.items():
+        config = hidden_twin(key)
+        for seed in SEEDS:
+            result.append(Case(f"hidden/directed/{trace}/{Path(config).stem}/seed{seed}", "line_trace",
+                               "directed", seed, config, f"workloads/tests/{trace}.trace",
+                               expected=expected, traffic=traffic))
+    for name, four_agents, key in HIDDEN_RANDOM:
+        directory = (a4_dirs if four_agents else preset_dirs)[name]
+        config = hidden_twin(key)
+        for seed in TWIN_SEEDS:
+            result.append(Case(f"hidden/preset/{name}/{Path(config).stem}/seed{seed}", "line_trace",
+                               "synthetic", seed, config, str(directory / "trace"),
+                               str(directory / "manifest.json")))
+    for key in HIDDEN_PKG_CHECKS:
+        config = hidden_twin(key)
+        result.append(Case(f"hidden/pkg_check/{Path(config).stem}", "pkg_check", "flow", config=config))
     return result
 
 
@@ -2315,7 +3306,9 @@ def all_cases(preset_dirs: dict[str, Path], a4_dirs: dict[str, Path],
     return (cases(preset_dirs) + agent_cases(a4_dirs) + sets_cases(preset_dirs, a4_dirs) +
             option_cases(preset_dirs, a4_dirs, wide_dirs) + sectored_cases(preset_dirs, a4_dirs) +
             pool_cases(preset_dirs, a4_dirs, wide_dirs) + silent_cases(preset_dirs, a4_dirs) +
-            merge_cases(preset_dirs, a4_dirs) + bypass_cases(preset_dirs, a4_dirs))
+            merge_cases(preset_dirs, a4_dirs) + bypass_cases(preset_dirs, a4_dirs) +
+            buffer_cases(preset_dirs, a4_dirs) + filter_cases(preset_dirs, a4_dirs) +
+            hidden_cases(preset_dirs, a4_dirs))
 
 
 def config_mode(case: Case) -> str | None:

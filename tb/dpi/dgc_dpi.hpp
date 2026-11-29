@@ -7,8 +7,11 @@
 // Lifecycle:
 //   dgc_open -> per record i: report RTL state (dgc_cache_slot, dgc_cache_replacement,
 //   dgc_dir_entry, dgc_dir_replacement, in dual mode dgc_region_entry,
-//   dgc_region_presence and dgc_region_replacement, with the owner bypass
-//   dgc_bypass_tag and dgc_bypass_replacement, dgc_counter for every reported counter,
+//   dgc_region_presence and dgc_region_replacement, with the owner bypass or
+//   region buffer dgc_bypass_tag and dgc_bypass_replacement, with the
+//   recently-split filter dgc_split_filter and dgc_split_filter_count, with the
+//   non-inclusive filter dgc_hidden_counter for each counter, dgc_counter for
+//   every reported counter,
 //   optionally dgc_cycles, plus
 //   dgc_mem_write for each accepted MemWrite, dgc_probe for each accepted
 //   probe and dgc_fwd_data for each accepted FwdData of that record), then
@@ -43,11 +46,16 @@
 //   bypass state and the R-bit presence vector only when valid. With the
 //   shared pool both tables are the pool's P slots, as the model's snapshot
 //   holds them: slot s is a line entry, a region entry or neither;
-// - with the owner bypass (dual mode, owner_bypass_entries > 0), every slot of
-//   every agent's bypass table: valid always, the region base only when valid;
+// - with the owner bypass (dual mode, owner_bypass_entries > 0) or the region
+//   buffer (coarse region mode, owner_bypass_entries > 0), every slot of every
+//   agent's bypass table: valid always, the region base and M bit only when
+//   valid;
+// - with the recently-split filter, its bits and its count;
+// - with the non-inclusive filter, every counter;
 // - the replacement state of every set of every cache, of the directory table,
 //   in dual mode without the pool of the region table, and with the owner
-//   bypass of every agent's bypass table: the round_robin pointer or the
+//   bypass or region buffer of every agent's bypass table: the round_robin
+//   pointer or the
 //   tree_plru node bits, whichever the configuration uses. The pool's one
 //   state per set is reported as the directory table's;
 // - memory: the lines written must be exactly the model's MemWrite lines for
@@ -65,7 +73,10 @@
 //   sweep's header also carries its R-bit mask: each ProbeI cause's control
 //   bytes are (messages - sweeps) plain headers plus sweeps sweep headers,
 //   with the sweeps per cause taken from the model's sweep events (the RTL
-//   counts none), and fewer messages than sweeps is an error;
+//   counts none), and fewer messages than sweeps is an error. Likewise the
+//   resync's held mask: each ProbeDone cause's control bytes count the
+//   model's held-mask ProbeDones (answers to revoke probes) at the masked
+//   header;
 // - probe scope: a dual mode sweep (a model ProbeI with sweep set) is REGION.
 // Every slot, entry, replacement word and counter must be reported exactly once per
 // record. Not compared here, so the testbench must cover them: transaction
@@ -144,12 +155,26 @@ int dgc_region_presence(unsigned int slot, unsigned int word, unsigned int bits)
 // As dgc_cache_replacement, for the region table (directory_region_ways).
 // Fails with the shared pool, which has no state of its own for region entries.
 int dgc_region_replacement(unsigned int set, unsigned int word, unsigned int bits);
-// Owner bypass only: required exactly when it is on, and refused otherwise.
-// One slot of agent's bypass table (owner_bypass_entries slots in
-// owner_bypass_ways ways); base is the region base, compared only when valid.
-int dgc_bypass_tag(unsigned int agent, unsigned int slot, unsigned int valid, unsigned long long base);
+// Owner bypass or region buffer only: required exactly when one is on, and
+// refused otherwise. One slot of agent's bypass table (owner_bypass_entries
+// slots in owner_bypass_ways ways); base is the region base and m the region
+// buffer's M permission bit (always 0 under the owner bypass), both compared
+// only when valid.
+int dgc_bypass_tag(unsigned int agent, unsigned int slot, unsigned int valid, unsigned long long base,
+                   unsigned int m);
 // As dgc_cache_replacement, for agent's bypass table (owner_bypass_ways).
 int dgc_bypass_replacement(unsigned int agent, unsigned int set, unsigned int word, unsigned int bits);
+// The recently-split filter only: required exactly when it is on (dual mode,
+// the owner bypass and split_filter_bits > 0) and refused otherwise. Its
+// split_filter_bits bits in ceil(bits / 32) words, bit i of word w being filter
+// bit 32w + i, bits at or above split_filter_bits 0; and its count of demand
+// Commits since the last clear.
+int dgc_split_filter(unsigned int word, unsigned int bits);
+int dgc_split_filter_count(unsigned int count);
+// The non-inclusive filter only: required exactly when it is on (line or dual
+// mode and hidden_filter_buckets > 0) and refused otherwise. Counter bucket
+// (below hidden_filter_buckets) and its value.
+int dgc_hidden_counter(unsigned int bucket, unsigned int value);
 
 // rdata: byte i is bits 8i+7..8i.
 int dgc_complete(unsigned int seq, unsigned long long rdata);

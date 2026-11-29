@@ -1,0 +1,34 @@
+# The new directory options on the final workloads' real traces (final-workloads.yml's
+# traces and base configuration, configs/workloads/workloads-headline.yml) at x0.5 and
+# x0.25: the region buffer, the owner bypass with and without the resync (filter A), the
+# non-inclusive line directory and region fill, beside the baselines they change. Real
+# traces (Valgrind Lackey), model only. Full YAML, read only by scripts/compare_modes.py.
+# Tables and filters are filters-headline.yml's.
+base_config: configs/workloads/workloads-headline.yml
+real_traces:
+  - hash_index-ycsbc-64k-s1
+  - hash_index-ycsbc-64k-s2
+  - hash_index-ycsbc-64k-s3
+  - hash_index-ycsbb-64k-s1
+  - hash_index-ycsbb-64k-s2
+  - hash_index-ycsbb-64k-s3
+  - hash_index-put1-64k-s1
+  - hash_index-ycsbc-128k-s1
+  - hash_index-ycsbb-128k-s1
+  - stencil_tiles-w32
+  - stencil_tiles-w32-unpadded
+  - stencil_tiles-w8
+modes: [line, line_hidden, region, region_buffer, region_buffer_charged, region_fill, dual,
+        dual_hidden, dual_bypass, dual_bypass_charged, dual_bypass_resync,
+        dual_bypass_resync_charged]
+read_grants: [exclusive]
+budgets:
+  x0.5: 0.5
+  x0.25: 0.25
+owner_bypass_entries: 16
+owner_bypass_ways: 4
+hidden_filter_buckets: 4096
+hidden_filter_counter_bits: 4
+timeseries_every: 10000
+sufficient_threshold: 0.05
+full_check_every: 1000

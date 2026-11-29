@@ -1,0 +1,17 @@
+# Region buffer under clean_eviction: silent. A silent drop keeps the tag and the
+# stale registration; a later ProbeI drops the tag even when the probed agent
+# holds nothing. Config: region-silent.yml (2 cache slots) plus
+# owner_bypass_entries: 4 and owner_bypass_ways: 4.
+# Region G 0x1000 uses lines 0x1000, 0x1040 and 0x1080; region H 0x1100 uses
+# 0x1100 and 0x1140; region K 0x1200.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1100 8 0x0 -
+2 0 READ 0x1200 8 0x0 -
+3 0 READ 0x1040 8 0x0 -
+4 1 WRITE 0x1080 8 0x3333333333333333 -
+5 1 WRITE 0x1140 8 0x6666666666666666 -
+6 0 READ 0x1080 8 0x3333333333333333 -
+7 0 READ 0x1140 8 0x6666666666666666 -

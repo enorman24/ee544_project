@@ -30,4 +30,12 @@ region_entry: coarse
 dual_merge: none
 dual_pool_entries: 0
 dual_pool_ways: 1
+region_fill: none
+bypass_resync: none
+bypass_filter_bits: 0
+split_filter_bits: 0
+split_filter_period: 1
+filter_hashes: 2
+hidden_filter_buckets: 0
+hidden_filter_counter_bits: 4
 seed: 0

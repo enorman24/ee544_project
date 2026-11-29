@@ -1,8 +1,9 @@
 # The default experiment of make rtl-latency: every tiny preset the RTL regression
 # replays on default.yml (all but random-tiny, which it replays only on its eviction
-# configs), on the default.yml geometry, one seed. mode-compare-tiny.yml's modes, grants
-# and budgets. Full YAML, read only by scripts/compare_modes.py and
-# scripts/rtl_latency.py.
+# configs), on the default.yml geometry, one seed, in every compared mode the RTL runs.
+# mode-compare-tiny.yml's grants and budgets. The owner bypass and region buffer tables
+# are 2 entries in one 2-way set: 4 entries leave dual_bypass_charged no table at the
+# half budget. Full YAML, read only by scripts/compare_modes.py and scripts/rtl_latency.py.
 base_config: configs/default.yml
 workloads:
   - handoff-tiny
@@ -18,7 +19,18 @@ workloads:
   - taskq_steal-tiny
   - embed_zipf-tiny
 seeds: [1]
-modes: [line, region, dual]
+modes: [line, region, region_sectored, region_buffer, region_buffer_charged, dual, dual_merge,
+        dual_pool, dual_pool_merge, dual_bypass, dual_bypass_charged, dual_bypass_resync,
+        dual_bypass_resync_charged, dual_bypass_split, dual_bypass_split_charged,
+        dual_bypass_resync_split, dual_bypass_resync_split_charged, line_hidden, dual_hidden]
+owner_bypass_entries: 2
+owner_bypass_ways: 2
+# The split modes' recently-split filter: 16 bits, cleared every 64 demand Commits.
+split_filter_bits: 16
+split_filter_period: 64
+# The hidden modes' non-inclusive filter: 16 counters of 4 bits, 64 tracking bits.
+hidden_filter_buckets: 16
+hidden_filter_counter_bits: 4
 read_grants: [exclusive, shared]
 budgets:
   full: 1

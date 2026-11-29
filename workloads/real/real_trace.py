@@ -58,7 +58,9 @@ def gemm_pipeline_gemm(args):
 # Per program: its descriptions without and with --scalesim; for a program that
 # prints no GEMM markers, the GEMM every accelerator phase runs, from its
 # arguments; the downloaded files it is built from (README.md, Pinned inputs),
-# by SHA-256; and the libraries it links.
+# by SHA-256; the libraries it links; the headers it includes from this directory
+# (hashed into the manifest's source identity); and `"handoffs": "acquire_buffer"`
+# for a program with three or more agents (README.md, HANDOFFs).
 PROGRAMS = {
     "gemm_pipeline": {
         "description": "CPU writes A and B, the kernel (run on the CPU, labeled accelerator) "
@@ -83,6 +85,23 @@ PROGRAMS = {
             "tok512.bin": "037cb335abb25d1fa9e8ecae30ed2a3a8ace9302862ebcdc05d51a6bbb10c312",
         },
         "libs": ("-lm",),
+    },
+    "hash_index": {
+        "description": "A hash index shared by four CPU threads and a lookup accelerator under a "
+                       "YCSB-style GET/PUT mix with Zipf-distributed keys; the accelerator's GETs "
+                       "run on the CPU too, labeled accelerator; threads take turns holding the "
+                       "baton",
+        "libs": ("-pthread", "-lm"),
+        "headers": ("baton.h",),
+        "handoffs": "acquire_buffer",
+    },
+    "stencil_tiles": {
+        "description": "A 2D block Jacobi stencil: four CPU tiles side by side in the upper half "
+                       "of the grid, the accelerator's tile the lower half (run on the CPU, "
+                       "labeled accelerator); threads take turns holding the baton",
+        "libs": ("-pthread",),
+        "headers": ("baton.h",),
+        "handoffs": "acquire_buffer",
     },
 }
 
@@ -113,12 +132,19 @@ class Converter:
     is SCALE-Sim's records for its GEMMs instead of the accesses Lackey logs in
     it. The GEMMs are the phase's GEMM markers, or `phase_gemm` at the start of
     every accelerator phase for a program that prints none.
+
+    With `acquire_buffers`, a PHASE change hands nothing over. Instead, at an
+    agent's first access to a shared buffer in each phase, every other agent
+    that wrote lines of it this agent has not seen hands over the whole buffer
+    (README.md, HANDOFFs), so any number of agents may read what others wrote.
     """
 
-    def __init__(self, builder, accelerator=None, phase_gemm=None):
+    def __init__(self, builder, accelerator=None, phase_gemm=None, acquire_buffers=False):
         self.b = builder
         self.accelerator = accelerator
         self.phase_gemm = phase_gemm
+        self.acquire_buffers = acquire_buffers
+        self.acquired = set()    # shared buffers the running phase has acquired
         self.buffers = []        # in table order
         self.named = {}          # name -> buffer
         self.base_of = {}        # name -> model address, set by place()
@@ -249,6 +275,11 @@ class Converter:
                 self.kernel_written.update(lines)
         if replaced:
             return
+        if self.acquire_buffers and buf.owner is None and buf.name not in self.acquired:
+            self.acquired.add(buf.name)
+            start = buf.base - buf.base % self.b.line_bytes
+            self.b.acquire_range(self.agent, start,
+                                 self.b.round_to_lines(buf.base + buf.size - start))
         self.stats["accesses_in_buffers"] += 1
         parts = list(pieces(buf.base + addr - buf.start, size))
         if len(parts) > 1:
@@ -350,7 +381,7 @@ class Converter:
             self.place()
         else:
             handed = []
-            if agent != self.agent:
+            if agent != self.agent and not self.acquire_buffers:
                 for buf in self.buffers:
                     if buf.name in self.written:
                         start = buf.base - buf.base % self.b.line_bytes
@@ -361,6 +392,7 @@ class Converter:
             self.phases[-1]["handed_over"] = handed
             self.close_phase()
         self.agent = agent
+        self.acquired = set()
         self.phases.append({"agent": agent, "first_seq": self.b.next_seq})
         if self.phase_gemm is not None and agent in self.b.accels:
             self.gemm(self.phase_gemm)
@@ -403,17 +435,17 @@ class Converter:
 
 
 def convert(log, line_bytes, memory_bytes, agent_count, cpu_agents, seed, out=None,
-            accelerator=None, phase_gemm=None):
+            accelerator=None, phase_gemm=None, acquire_buffers=False):
     """Convert Lackey log lines; return (TraceBuilder, details for the manifest).
 
-    `out` goes to TraceBuilder, `accelerator` and `phase_gemm` to Converter:
-    without `out` the builder keeps the records for render().
+    `out` goes to TraceBuilder; `accelerator`, `phase_gemm` and `acquire_buffers`
+    to Converter: without `out` the builder keeps the records for render().
     """
     if line_bytes > PAGE_BYTES:
         raise GenerationError(f"line_bytes above {PAGE_BYTES} is not supported")
     builder = TraceBuilder(line_bytes, memory_bytes, MAX_RECORDS, rng_stream(seed, 0),
                            agent_count, cpu_agents, out)
-    converter = Converter(builder, accelerator, phase_gemm)
+    converter = Converter(builder, accelerator, phase_gemm, acquire_buffers)
     number = 0
     try:
         for number, text in enumerate(log, 1):
@@ -435,8 +467,9 @@ def command_version(argv):
     return process.stdout.splitlines()[0].strip()
 
 
-def source_identity(program_source):
-    files = [program_source, HERE / "real_trace.py", HERE / "scalesim_kernel.py",
+def source_identity(program_source, headers=()):
+    files = [program_source, *(HERE / header for header in headers),
+             HERE / "real_trace.py", HERE / "scalesim_kernel.py",
              GENERATORS / "dgtrace.py", GENERATORS / "generate.py"]
     per_file = {str(p.relative_to(ROOT)): sha256(p.read_bytes()) for p in files}
     aggregate = sha256("".join(f"{n} {h}\n" for n, h in per_file.items()).encode())
@@ -549,6 +582,9 @@ def main(argv=None):
         agents = generate.agents_of(config)
         region_lines = generate.region_lines_of(config)
         spec = PROGRAMS[args.program]
+        if args.scalesim and "scalesim_description" not in spec:
+            raise GenerationError(f"--scalesim does not apply to {args.program}: "
+                                  "it has no GEMM accelerator phase")
         inputs = check_inputs(args.program, spec.get("inputs", {}), args.inputs)
         include = [] if args.inputs is None else ["-I", str(Path(args.inputs).resolve())]
         out.mkdir(parents=True, exist_ok=True)
@@ -583,7 +619,8 @@ def main(argv=None):
             tracer_argv, (builder, details) = trace_program(
                 binary, args.program_args, args.valgrind, output,
                 lambda log: convert(log, geometry["line_bytes"], geometry["memory_bytes"],
-                                    *agents, args.seed, trace_file, accelerator, phase_gemm))
+                                    *agents, args.seed, trace_file, accelerator, phase_gemm,
+                                    spec.get("handoffs") == "acquire_buffer"))
         now = datetime.datetime.now(datetime.timezone.utc)
         manifest = {
             "schema_version": 1,
@@ -618,7 +655,7 @@ def main(argv=None):
                             + " addresses, not data",
             "trace": {"name": "trace", "sha256": file_sha256(trace), "bytes": trace.stat().st_size},
             "config": {"path": args.config, "sha256": sha256(config_bytes)},
-            "generator_source": source_identity(source),
+            "generator_source": source_identity(source, spec.get("headers", ())),
             "python": platform.python_version(),
             "argv": [sys.argv[0], *(argv if argv is not None else sys.argv[1:])],
             "utc_time": now.isoformat(timespec="seconds"),

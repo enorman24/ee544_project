@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """RTL latency across modes: replay an experiment's synthetic presets through
-the line, region and dual RTL at equal storage, and tabulate the measured
-latency_cycles (docs/metrics.md) per workload, mode and operation type.
+the RTL in every compared mode it runs, at equal storage, and tabulate the
+measured latency_cycles (docs/metrics.md) per workload, mode and operation type.
 
 The experiment file is the one make compare reads (default
 configs/experiments/rtl-latency-tiny.yml). Its configurations come from
 compare_modes.expand, so each mode gets the same capacities as in the model
 comparison: the largest whole-set tables within line mode's tracking bits.
-Software mode, the one mode outside the RTL subset, is skipped and named. Each (workload, experiment seed) trace is
-generated once with make workload-gen into <out>/traces/.
+Modes outside RTL_MODES (software, and any option the RTL rejects) are
+skipped and named. Each (workload, experiment seed) trace is generated once
+with make workload-gen into <out>/traces/. --dry-run lists the modes and
+cases and runs nothing.
 
 Cases run in rtl_test.py's pool, under its locks and CPU pinning: every simv
 built first (build/vcs-nodebug/, shared with make rtl-test), then at most
@@ -43,7 +45,12 @@ import compare_modes
 import rtl_test
 
 ROOT = rtl_test.ROOT
-RTL_MODES = compare_modes.MODES  # line, region, dual: the modes the RTL runs
+# The compared modes the RTL runs (model/src/config.cc validate_rtl_subset and
+# dgc_cfg_sv reject the rest), in table order. A mode whose RTL lands is one more name.
+RTL_MODES = ("line", "region", "region_sectored", "region_buffer", "region_buffer_charged", "dual",
+             "dual_merge", "dual_pool", "dual_pool_merge", "dual_bypass", "dual_bypass_charged",
+             "dual_bypass_resync", "dual_bypass_resync_charged", "dual_bypass_split", "dual_bypass_split_charged",
+             "dual_bypass_resync_split", "dual_bypass_resync_split_charged", "line_hidden", "dual_hidden")
 OPERATIONS = ("read", "write", "handoff")
 ALL_WORKLOADS = "all"
 # A record's key without the mode: the runs of one group replay the same records.
@@ -144,6 +151,29 @@ def write_csv(rows: list[dict], path: Path) -> None:
                                  cell["count"], cell["sum"], f"{cell['mean']:.3f}", cell["max"]])
 
 
+def case_name(run: dict, sim_seed: int) -> str:
+    return f"{run['workload']}/s{run['seed']}/{run['budget']}-{run['read_grant']}/{run['mode']}/seed{sim_seed}"
+
+
+def dry_run_text(runs: list[dict], skipped: list[str], modes: list[str], sim_seeds) -> str:
+    """What a run would do: its modes, each mode's capacities, and every case."""
+    lines = [f"modes: {', '.join(modes)}", f"skipped modes: {', '.join(skipped) or 'none'}"]
+    shown = set()
+    for run in runs:
+        key = (run["budget"], run["mode"])
+        if key not in shown:
+            shown.add(key)
+            config = run["config"]
+            lines.append(f"  {run['budget']} {run['mode']}: {config_name(run)}, {config['mode']} mode, "
+                         f"line {config['directory_line_entries']}/{config['directory_line_ways']}, "
+                         f"region {config['directory_region_entries']}/{config['directory_region_ways']}, "
+                         f"region_entry {config['region_entry']}, dual_merge {config['dual_merge']}, "
+                         f"pool {config['dual_pool_entries']}/{config['dual_pool_ways']}, "
+                         f"owner bypass {config['owner_bypass_entries']}/{config['owner_bypass_ways']}")
+    names = [case_name(run, seed) for run in runs for seed in sorted(sim_seeds)]
+    return "\n".join(lines + [f"cases ({len(names)}):"] + names) + "\n"
+
+
 def plan(runs: list[dict], experiment_path: str, base_config: str, sim_seeds, out: Path):
     """Write the configs and traces; return (record without its outcome, Case) pairs."""
     (out / "configs").mkdir()
@@ -161,14 +191,13 @@ def plan(runs: list[dict], experiment_path: str, base_config: str, sim_seeds, ou
             record = {"workload": run["workload"], "experiment_seed": run["seed"], "budget": run["budget"],
                       "budget_bits": run["budget_bits"], "read_grant": run["read_grant"], "mode": run["mode"],
                       "simulation_seed": sim_seed, "config": str(config), "trace": str(trace_dir / "trace")}
-            name = (f"{run['workload']}/s{run['seed']}/{run['budget']}-{run['read_grant']}/{run['mode']}"
-                    f"/seed{sim_seed}")
-            planned.append((record, rtl_test.Case(name, "line_trace", "synthetic", sim_seed, str(config),
-                                                  str(trace_dir / "trace"), str(trace_dir / "manifest.json"))))
+            planned.append((record, rtl_test.Case(case_name(run, sim_seed), "line_trace", "synthetic", sim_seed,
+                                                  str(config), str(trace_dir / "trace"),
+                                                  str(trace_dir / "manifest.json"))))
     return planned
 
 
-def main() -> int:
+def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--experiment", default="configs/experiments/rtl-latency-tiny.yml",
                         help="experiment file, as for make compare")
@@ -177,10 +206,13 @@ def main() -> int:
     parser.add_argument("--case-jobs", type=rtl_test.parse_case_jobs, default=rtl_test.CASE_JOBS,
                         help=f"most simulations at once, 1 to {rtl_test.MAX_JOBS} (default {rtl_test.CASE_JOBS})")
     parser.add_argument("--out", type=Path, default=ROOT / "runs" / "rtl-latency", help="output directory")
-    args = parser.parse_args()
+    parser.add_argument("--dry-run", action="store_true",
+                        help="list the modes and cases, then stop: no VCS, no traces, no output directory")
+    args = parser.parse_args(argv)
     out = args.out.resolve()
     try:
-        rtl_test.check_replaceable(out)
+        if not args.dry_run:
+            rtl_test.check_replaceable(out)
         experiment = yaml.safe_load((ROOT / args.experiment).read_text(encoding="utf-8"))
         base = compare_modes.read_flat_config(ROOT / experiment["base_config"])
         runs, skipped = rtl_runs(experiment, base)
@@ -189,8 +221,12 @@ def main() -> int:
         return 2
     modes = [mode for mode in RTL_MODES if any(run["mode"] == mode for run in runs)]
     if not runs:
-        print("rtl-latency: the experiment has no line, region or dual runs", file=sys.stderr)
+        print(f"rtl-latency: the experiment has no runs in an RTL mode ({', '.join(RTL_MODES)})",
+              file=sys.stderr)
         return 2
+    if args.dry_run:
+        print(dry_run_text(runs, skipped, modes, args.seeds), end="")
+        return 0
     for name in ("VCS_HOME", "SNPSLMD_LICENSE_FILE"):
         if not os.environ.get(name):
             print(f"rtl-latency: {name} is not set; run through make rtl-latency", file=sys.stderr)

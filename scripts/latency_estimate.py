@@ -17,6 +17,13 @@ RTL cycles, and are kept out of the result files.
 A software-mode result also gets the software maintenance cost C of
 docs/metrics.md as its own component; its flushes' memory traffic is already
 in the message and memory components.
+
+A miss that skips the directory (owner bypass, region buffer) is priced by the
+same components: it has no lookup and no cache-directory messages, only its
+memory messages. The report gives bypassed_misses and the price of one such
+miss beside the totals. A region fill's `prefetch` traffic is in the additive
+total; the report also gives the total with the fill fully overlapped, which
+still charges the read of each filled line never used.
 """
 
 import argparse
@@ -100,6 +107,47 @@ def estimate(result, values):
     return total, (total / ops if ops else None)
 
 
+def memory_fetch_cycles(result, values):
+    """Price of one line read from memory without the directory: a miss that skips it,
+    or one filled line. Its MemRead and MemData crossings, the memory read and one
+    line of payload."""
+    return (values["directory_to_memory_message_cycles"] + values["memory_read_cycles"]
+            + values["memory_to_directory_message_cycles"]
+            + result["configuration"]["line_bytes"] * values["payload_cycles_per_byte"])
+
+
+def bypassed_misses(result):
+    """None for an RTL result, which has no model_only_counters."""
+    model_only = result.get("model_only_counters")
+    return None if model_only is None else model_only["bypass"]["bypassed_misses"]
+
+
+def overlapped_fill_total(result, values):
+    """Total modeled cycles as if the region fill overlapped other work entirely.
+
+    Removes the `prefetch` messages, payload and memory reads (one per prefetch
+    MemRead), then adds back the read of each filled line never used. None for a
+    result whose traffic has no `prefetch` cause.
+    """
+    opcodes = result["counters"]["traffic_by_opcode"]
+    if "prefetch" not in opcodes["MemRead"]:
+        return None
+    total = estimate(result, values)[0]
+    stray = [op for op, causes in opcodes.items()
+             if op not in ("MemRead", "MemData") and causes["prefetch"]["messages"]]
+    if stray:
+        raise ValueError(f"prefetch messages outside MemRead and MemData: {stray}")
+    reads = opcodes["MemRead"]["prefetch"]["messages"]
+    if not reads and not opcodes["MemData"]["prefetch"]["messages"]:
+        return total
+    fill = (values["directory_to_memory_message_cycles"] * reads
+            + values["memory_to_directory_message_cycles"] * opcodes["MemData"]["prefetch"]["messages"]
+            + values["payload_cycles_per_byte"] * sum(c["prefetch"]["payload_bytes"] for c in opcodes.values())
+            + values["memory_read_cycles"] * reads)
+    unused = result["model_only_counters"]["unused_prefetched_lines"]
+    return total - fill + unused * memory_fetch_cycles(result, values)
+
+
 def number(value):
     return "" if value is None else f"{value:.4g}"
 
@@ -128,6 +176,20 @@ def report(coefficients, results):
     totals = [estimate(r, base) for _, r in results]
     text.append("| **total modeled cycles** | " + " | ".join(number(t[0]) for t in totals) + " |")
     text.append("| **modeled cycles per READ/WRITE** | " + " | ".join(number(t[1]) for t in totals) + " |")
+    text.append("| total with the region fill overlapped | "
+                + " | ".join(number(overlapped_fill_total(r, base)) for _, r in results) + " |")
+    misses = [bypassed_misses(r) for _, r in results]
+    text.append("| bypassed misses (skip the directory) | "
+                + " | ".join("" if n is None else str(n) for n in misses) + " |")
+    text.append("| modeled cycles of one bypassed miss | "
+                + " | ".join(number(memory_fetch_cycles(r, base)) for _, r in results) + " |")
+    text += ["", "A bypassed miss makes no directory lookup and sends no cache-directory message; "
+             "its MemRead and MemData are in the memory link rows, so one costs "
+             "directory_to_memory + memory_read + memory_to_directory + line_bytes * payload cycles. "
+             "The overlapped-fill total removes the region fill's `prefetch` messages and memory "
+             "reads, as if the fill ran off the demand's critical path, but keeps the read of each "
+             "filled line never used; it is blank for results without the `prefetch` cause, and "
+             "the bypassed-miss count is blank for RTL results."]
     text += ["", "## Sweep: modeled cycles per READ/WRITE, one coefficient varied at a time", "",
              "Other coefficients stay at their base values.", "",
              "| coefficient | value | " + " | ".join(names) + " |",
@@ -148,10 +210,10 @@ def main(argv=None):
     try:
         coefficients = load_coefficients(args.coefficients)
         results = [(label(p, r), r) for p, r in ((p, load_result(p)) for p in args.results)]
+        text = report(coefficients, results)
     except (OSError, ValueError, KeyError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
-    text = report(coefficients, results)
     if args.out:
         Path(args.out).write_text(text, encoding="utf-8")
     else:

@@ -37,6 +37,10 @@ MODEL_CONFIG ?= configs/default.yml
 MODEL_TRACE ?= workloads/tests/producer-consumer-v1.trace
 MODEL_RUN_ROOT ?= runs/model
 MODEL_TRACE_MANIFEST ?=
+# Off by default: warm-up records, time-series window, and the event log (any nonempty value).
+MODEL_WARMUP_RECORDS ?= 0
+MODEL_TIMESERIES_EVERY ?= 0
+MODEL_EVENT_LOG ?=
 
 # Build identity: every object depends on a stamp hashing these inputs plus the
 # compiler and flags. The stamp is checked on every invocation but rewritten
@@ -77,7 +81,9 @@ MODEL_DPI_TEST_RUN = rm -rf $(MODEL_DPI_TEST_DIR) && mkdir -p $(MODEL_DPI_TEST_D
     traces="$$traces $$d/trace"; done && \
   DGC_DPI_TEST_TRACES="$$traces" DGC_DPI_TEST_DIR=$(MODEL_DPI_TEST_DIR) $(MODEL_DPI_TEST) $(MODEL_DPI_TEST_FILTER)
 
-# The replay test's bypass-properties, sectored-properties and dual-variant-properties groups also replay random-tiny traces
+# The replay test's bypass-properties, sectored-properties, region-buffer-properties, region-buffer-equivalence,
+# region-fill-properties, dual-variant-properties, resync-properties, split-filter-properties, bloom-properties
+# and non-inclusive-properties groups also replay random-tiny traces
 # (seeds 1-3 on two agents, 1-2 on four), generated fresh the same way.
 MODEL_REPLAY_TEST_DIR := $(MODEL_BUILD_DIR)/replay-test
 MODEL_REPLAY_TEST_RUN = rm -rf $(MODEL_REPLAY_TEST_DIR) && mkdir -p $(MODEL_REPLAY_TEST_DIR) && \
@@ -97,6 +103,7 @@ model-test: model-build
 	$(PYTHON) scripts/test_model_runner.py
 	$(PYTHON) scripts/test_compare_modes.py
 	$(PYTHON) scripts/test_plot_results.py
+	$(PYTHON) scripts/viz/test_viz.py
 	$(PYTHON) scripts/test_rtl_test.py
 	$(PYTHON) scripts/test_latency_estimate.py
 	$(PYTHON) scripts/test_cacti_estimate.py
@@ -119,7 +126,9 @@ model-runner-test: model-build
 model-run: $(MODEL_RUNNER_INFO)
 	$(PYTHON) scripts/run_model.py --binary "$$DGC_MODEL_RUNNER" --build-info "$$DGC_MODEL_BUILD_INFO" \
 	  --config "$$DGC_RUN_CONFIG" --trace "$$DGC_RUN_TRACE" --output-root "$$DGC_RUN_ROOT" \
-	  $${DGC_RUN_TRACE_MANIFEST:+--trace-manifest "$$DGC_RUN_TRACE_MANIFEST"}
+	  $${DGC_RUN_TRACE_MANIFEST:+--trace-manifest "$$DGC_RUN_TRACE_MANIFEST"} \
+	  --warmup-records $(MODEL_WARMUP_RECORDS) --timeseries-every $(MODEL_TIMESERIES_EVERY) \
+	  $(if $(MODEL_EVENT_LOG),--event-log)
 
 model-build-inputs-check: ;
 

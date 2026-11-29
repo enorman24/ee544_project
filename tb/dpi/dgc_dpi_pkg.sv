@@ -82,12 +82,21 @@ package dgc_dpi_pkg;
     input int unsigned     agent,
     input int unsigned     slot,
     input int unsigned     valid,
-    input longint unsigned base);
+    input longint unsigned base,
+    input int unsigned     m);
   import "DPI-C" dgc_bypass_replacement = function int c_dpi_dgc_bypass_replacement(
     input int unsigned agent,
     input int unsigned set,
     input int unsigned word,
     input int unsigned bits);
+  import "DPI-C" dgc_split_filter = function int c_dpi_dgc_split_filter(
+    input int unsigned word,
+    input int unsigned bits);
+  import "DPI-C" dgc_split_filter_count = function int c_dpi_dgc_split_filter_count(
+    input int unsigned count);
+  import "DPI-C" dgc_hidden_counter = function int c_dpi_dgc_hidden_counter(
+    input int unsigned bucket,
+    input int unsigned value);
   import "DPI-C" dgc_complete = function int c_dpi_dgc_complete(
     input int unsigned     seq,
     input longint unsigned rdata);

@@ -31,6 +31,26 @@ LLAMA_SAMPLER_SEED ?= 7
 LLAMA_SCALESIM ?= 1
 LLAMA_TRACE_DIR ?= runs/real/llama_decode$(if $(filter 1,$(LLAMA_SCALESIM)),-scalesim)
 
+# make final-traces: the 12 traces of configs/experiments/final-workloads.yml, one
+# directory each under FINAL_TRACE_ROOT, on the headline configuration. A trace's
+# program is the part of its name before the first "-"; its arguments are
+# FINAL_ARGS_<name> (workloads/real/README.md, hash_index and stencil_tiles).
+# make -j4 final-traces builds four at a time.
+FINAL_TRACE_ROOT ?= runs/real
+FINAL_ARGS_hash_index-ycsbc-64k-s1 = 65536 64 2400 0 0.99 256 1
+FINAL_ARGS_hash_index-ycsbc-64k-s2 = 65536 64 2400 0 0.99 256 2
+FINAL_ARGS_hash_index-ycsbc-64k-s3 = 65536 64 2400 0 0.99 256 3
+FINAL_ARGS_hash_index-ycsbb-64k-s1 = 65536 64 2400 5 0.99 256 1
+FINAL_ARGS_hash_index-ycsbb-64k-s2 = 65536 64 2400 5 0.99 256 2
+FINAL_ARGS_hash_index-ycsbb-64k-s3 = 65536 64 2400 5 0.99 256 3
+FINAL_ARGS_hash_index-put1-64k-s1 = 65536 64 2400 1 0.99 256 1
+FINAL_ARGS_hash_index-ycsbc-128k-s1 = 131072 64 2400 0 0.99 256 1
+FINAL_ARGS_hash_index-ycsbb-128k-s1 = 131072 64 2400 5 0.99 256 1
+FINAL_ARGS_stencil_tiles-w32 = 86 1026 32 12 4
+FINAL_ARGS_stencil_tiles-w32-unpadded = 86 1026 0 12 4
+FINAL_ARGS_stencil_tiles-w8 = 344 258 0 12 4
+FINAL_TRACES := $(patsubst FINAL_ARGS_%,%,$(filter FINAL_ARGS_%,$(.VARIABLES)))
+
 # User values reach recipes as exported variables quoted "$$VAR" (see model.mk).
 workload-gen workload-run: export DGC_WL_PRESET = workloads/generators/presets/$(WORKLOAD_PRESET).yml
 workload-gen workload-run: export DGC_WL_CONFIG = $(WORKLOAD_CONFIG)
@@ -58,7 +78,8 @@ llama-trace: export DGC_LLAMA_TRACE_DIR = $(LLAMA_TRACE_DIR)
 WORKLOAD_GENERATE = $(PYTHON) workloads/generators/generate.py --preset "$$DGC_WL_PRESET" \
   --config "$$DGC_WL_CONFIG" --seed "$$DGC_WL_SEED" --out-root "$$DGC_WL_ROOT"
 
-.PHONY: workload-fetch workload-gen workload-run workload-test real-trace llama-trace
+.PHONY: workload-fetch workload-gen workload-run workload-test real-trace llama-trace \
+  final-traces $(addprefix final-trace/,$(FINAL_TRACES))
 # Download the pinned input data for the spmv and bfs presets into workloads/data/.
 workload-fetch: | $(VENV)/.installed
 	$(PYTHON) workloads/generators/realdata.py
@@ -88,6 +109,13 @@ real-trace: | $(VENV)/.installed
 	  --config "$$DGC_REAL_CONFIG" --seed "$$DGC_REAL_SEED" --out-dir "$$DGC_REAL_TRACE_DIR" \
 	  $(if $(filter 1,$(REAL_SCALESIM)),--scalesim) \
 	  --cc "$$DGC_CC" --valgrind "$$DGC_VALGRIND" -- $$DGC_REAL_ARGS
+
+final-traces: $(addprefix final-trace/,$(FINAL_TRACES))
+
+$(addprefix final-trace/,$(FINAL_TRACES)): final-trace/%:
+	$(MAKE) real-trace REAL_PROGRAM=$(firstword $(subst -, ,$*)) REAL_ARGS="$(FINAL_ARGS_$*)" \
+	  REAL_CONFIG=configs/workloads/workloads-headline.yml REAL_SEED=1 \
+	  REAL_TRACE_DIR="$(FINAL_TRACE_ROOT)/$*"
 
 # Decode LLAMA_STEPS tokens (sampler seed LLAMA_SAMPLER_SEED) under Lackey into
 # LLAMA_TRACE_DIR, with the accelerator's GEMMs from SCALE-Sim. The downloads are

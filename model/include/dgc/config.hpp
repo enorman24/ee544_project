@@ -37,6 +37,14 @@ enum class RegionEntryFormat { Coarse, Sectored };
 // back into the region entry (lazy) or is always probed (none).
 enum class DualMerge { None, Lazy };
 
+// Whether a coarse region grant also brings the region's other lines the
+// requester lacks into its cache (region) or not (none).
+enum class RegionFill { None, Region };
+
+// Whether the owner's answer to a dual split's revoke probe carries a held mask
+// that makes the region entry's presence exact (held_mask) or not (none).
+enum class BypassResync { None, HeldMask };
+
 // No implicit configuration defaults: parsed files must supply every field.
 // Fields are in docs/configuration.md order.
 struct Config {
@@ -58,7 +66,8 @@ struct Config {
     DirtyTransfer dirty_transfer{DirtyTransfer::Memory};
     UpgradeGrant upgrade_grant{UpgradeGrant::Data};
     CleanEviction clean_eviction{CleanEviction::Notify};
-    // Each agent's owner-bypass table; 0 entries is off. Active only in dual mode.
+    // Each agent's table of the dual-mode owner bypass or the coarse region
+    // mode's region buffer; 0 entries is off. Inactive in other modes.
     std::uint64_t owner_bypass_entries{};
     std::uint64_t owner_bypass_ways{1};
     RegionEntryFormat region_entry{RegionEntryFormat::Coarse}; // Active only in region mode.
@@ -67,12 +76,63 @@ struct Config {
     DualMerge dual_merge{DualMerge::None};
     std::uint64_t dual_pool_entries{};
     std::uint64_t dual_pool_ways{1};
+    // Active only in coarse region mode; dual mode rejects region until its
+    // fill is specified (decision 0014 row 6).
+    RegionFill region_fill{RegionFill::None};
+    // The owner-bypass probe filters; active only in dual mode with the owner
+    // bypass. The defaults are the off values of the configuration files.
+    BypassResync bypass_resync{BypassResync::None};
+    std::uint64_t bypass_filter_bits{};
+    std::uint64_t split_filter_bits{};
+    std::uint64_t split_filter_period{1};
+    std::uint64_t filter_hashes{2};
+    // The non-inclusive line directory's filter: buckets counters of
+    // counter_bits bits; 0 buckets is off. Active only in line and dual mode.
+    std::uint64_t hidden_filter_buckets{};
+    std::uint64_t hidden_filter_counter_bits{4};
     std::uint32_t seed{};
 };
 
 // Whether the dual-mode owner bypass runs (docs/protocol.md, Owner bypass).
 inline bool owner_bypass(const Config& config) {
     return config.mode == Mode::Dual && config.owner_bypass_entries != 0;
+}
+
+// Whether the owner bypass resyncs presence at a revocation (docs/protocol.md,
+// Resync at revocation).
+inline bool bypass_resync(const Config& config) {
+    return owner_bypass(config) && config.bypass_resync == BypassResync::HeldMask;
+}
+
+// Whether the bypassed-line filter can skip split probes (docs/protocol.md,
+// Bypassed-line filter).
+inline bool bypass_filter(const Config& config) {
+    return owner_bypass(config) && config.bypass_filter_bits != 0;
+}
+
+// Whether the recently-split filter refuses grants (docs/protocol.md,
+// Recently-split filter).
+inline bool split_filter(const Config& config) {
+    return owner_bypass(config) && config.split_filter_bits != 0;
+}
+
+// Whether coarse region mode's region buffer runs (docs/protocol.md, Region
+// buffer). It shares the owner bypass's table fields but none of its directory state.
+inline bool region_buffer(const Config& config) {
+    return config.mode == Mode::Region && config.region_entry == RegionEntryFormat::Coarse &&
+           config.owner_bypass_entries != 0;
+}
+
+// Whether coarse region mode's region fill runs (docs/protocol.md, Region fill).
+inline bool region_fill(const Config& config) {
+    return config.mode == Mode::Region && config.region_entry == RegionEntryFormat::Coarse &&
+           config.region_fill == RegionFill::Region;
+}
+
+// Whether line entries may be replaced without probing their S copies
+// (docs/protocol.md, Non-inclusive line directory).
+inline bool non_inclusive(const Config& config) {
+    return (config.mode == Mode::Line || config.mode == Mode::Dual) && config.hidden_filter_buckets != 0;
 }
 
 // Whether region entries are sectored (docs/protocol.md, Sectored region entries).

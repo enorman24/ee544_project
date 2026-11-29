@@ -1,0 +1,30 @@
+# The non-inclusive line directory (decision 0013) and region fill (0014) on workloads-v2.yml's
+# workloads, seeds, grant and budgets (configs/workloads/workloads-small-plru.yml, notify):
+# line and dual against line_hidden and dual_hidden, region against region_fill.
+# Synthetic workloads, model only. Full YAML, read only by scripts/compare_modes.py.
+# The hidden-copy filter has 16 buckets of 4 bits (64 bits; one bucket per 8 cached lines,
+# as in filters-headline.yml).
+base_config: configs/workloads/workloads-small-plru.yml
+workloads:
+  - partitioned_reuse-small
+  - partitioned_reuse-small-mixed
+  - llm_serve_paged-small
+  - agentic_colocate-small
+  - taskq_steal-small
+  - embed_zipf-small
+  - flag_queue-small
+  - read_shared-small
+  - handoff-small
+seeds: [1, 2, 3]
+modes: [line, line_hidden, region, region_fill, dual, dual_hidden]
+read_grants: [exclusive]
+budgets:
+  x2: 2
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+  x0.125: 0.125
+hidden_filter_buckets: 16
+hidden_filter_counter_bits: 4
+sufficient_threshold: 0.05
+full_check_every: 1000
