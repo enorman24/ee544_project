@@ -1,0 +1,18 @@
+# Non-inclusive line directory (0013), dual mode, one counter for every line:
+# the owner's release of a set-bit line is not a hidden release even though
+# the counter is above 0; a "Neither" miss with the counter above 0 allocates
+# a line entry and finds nobody (aliasing); a hidden copy's release lowers the
+# counter. Config: dual-small-l.yml with cpu_cache_lines: 2,
+# accel_cache_lines: 2, cache_ways: 2, hidden_filter_buckets: 1 and
+# hidden_filter_counter_bits: 2.
+# Region G is 0x000-0x0c0 (G0-G3); H0 is 0x100 and W0 is 0x300.
+# Agent 0 is the CPU C, agent 1 the accelerator A.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x000 8 0x0 -
+1 1 READ 0x040 8 0x0 -
+2 0 READ 0x040 8 0x0 -
+3 1 READ 0x080 8 0x0 -
+4 0 READ 0x100 8 0x0 -
+5 1 READ 0x300 8 0x0 -

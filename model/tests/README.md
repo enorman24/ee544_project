@@ -15,10 +15,16 @@ replacement. `make model-core-test MODEL_CORE_TEST_FILTER=sharing` runs one
 group; groups are `cold`, `private`, `sharing`, `writers`, `releases`,
 `directory`, `invariants`, `region-registration`, `region-sharing`,
 `region-probes`, `region-promotion`, `region-owner`, `region-releases`,
-`region-replacement`, `region-invariants`, `region-one-line`, and the dual groups
+`region-replacement`, `region-invariants`, `region-one-line`,
+`sectored-invariants` (each per-line encoding and coverage rule of
+[sectored entries](../../docs/protocol.md#sectored-invariants) rejects a
+corrupted snapshot), and the dual groups
 `dual-private`, `dual-releases`, `dual-replacement`, `dual-line-releases`,
 `dual-present-splits`, `dual-absent-splits`, `dual-split-free`,
-`dual-split-victim`, `dual-replacement-lines`, and `dual-invariants`, then
+`dual-split-victim`, `dual-replacement-lines`, `dual-invariants`, and
+`dual-variant-invariants` (each lazy-merge and pool invariant of the
+[variant](../../docs/protocol.md#variant-invariants) rejects a corrupted
+snapshot beside one that validates), then
 `exclusive-line`, `exclusive-region`, and `exclusive-dual`. `tree-plru` checks
 the tree bit layout, victim and touch order on the bits alone; `sets` checks set
 placement, set-local victims, both policies' victims in one set, a region probe
@@ -32,11 +38,14 @@ Scoreboard corruption tests edit copies of a real step's result/snapshot (no
 model hooks) and target state the stable invariants cannot see, such as dirty
 bytes or memory-only lines. `make model-replay-test MODEL_REPLAY_TEST_FILTER=handoff`
 runs one group; groups are `scoreboard-history`, `scoreboard-memory`,
-`scoreboard-reads`, `scoreboard-metadata`, `scoreboard-reset`, `metrics`,
+`scoreboard-reads`, `scoreboard-metadata`, `scoreboard-reset`,
+`scoreboard-touched-lines`, `full-check-interval`, `metrics`,
 `handoff`, `replacements`, `boundaries`, `rejections`, `json`, `region-json`,
 `dual-metrics`, `shared-metrics`, `region-traces`, `dual-traces`,
 `exclusive-traces`, `sets-traces`, `traffic-traces`, `option-traces`,
-`software-traces`, and the
+`software-traces`, `miss-cause-traces`, `miss-cause-sums`, `bypass-traces`,
+`bypass-properties`, `sectored-traces`, `sectored-properties`, `dual-variant-traces`,
+`dual-variant-properties`, and the
 directed groups `widths`, `transitions`, `evictions`, `directory`, `pointers`,
 and `eof`. The directed groups run every record through `check_order`, which
 checks the logical event order in `docs/protocol.md` (each probe and writeback
@@ -45,7 +54,7 @@ the set the transition table requires given the state before the record. These c
 protocol requires of RTL; they do not check RTL timing. They also check that only GetS/GetM/PutS/PutM consume requester IDs,
 consecutively.
 
-`region-traces` replays all eight region test traces and all three existing line
+`region-traces` replays all twelve region test traces and all three existing line
 traces on their region configs. Every shared counter is compared with the
 independent hand values in [the trace walkthrough](../../workloads/tests/README.md#region-counters),
 and the byte scoreboard checks every record.
@@ -94,6 +103,87 @@ replays every region test trace in dual mode on `dual-default.yml` and on its
 own region geometry, checking only that the byte scoreboard passes and that
 false invalidations and collateral downgrades are 0.
 
+`miss-cause-traces` replays the traces under
+[Miss causes and bypass-eligible lookups](../../workloads/tests/README.md#miss-causes-and-bypass-eligible-lookups),
+comparing every model-only counter and the listed shared counters with the hand
+values. `miss-cause-sums` replays every test trace on every config in
+`configs/` and its mode directories and checks that the causes sum to the
+misses (and to the demand lookups in hardware modes), that no cause exceeds its
+invalidation or downgrade counter, that bypass-eligible lookups are 0 in
+line and software mode and in dual mode with `clean_eviction: notify`, and
+that `sharer_present` and `region_sharer` are 0 with `read_grant: shared` and
+`region_sharer` outside region mode, and that owner-region lookups are 0
+outside dual mode and at least the dual bypass-eligible lookups. Pairs the model rejects are skipped
+unless the metrics layer raised the error.
+
+`bypass-traces` replays the fourteen owner bypass traces under
+[Owner bypass](../../workloads/tests/README.md#owner-bypass) on their configs
+(an existing dual config with its bypass table set in the test), comparing
+every counter (0 unless the hand table lists it), each opcode's messages, the
+cause totals given, and every link's message and byte counts, and reports all
+mismatches together. `bypass-properties` replays every test trace and five
+generated `random-tiny` traces (seeds 1-3 on `default.yml`, 1-2 on `dual-a4.yml`;
+the make target generates them and passes them in `DGC_REPLAY_TEST_TRACES`) on
+every config in `configs/dual/` with bypass tables of 1, 2 and 4 entries. Each
+record runs with the bypass off and on: read bytes must agree, and the bypass
+run passes the invariants and full scoreboard after every record; lookups plus
+bypassed misses must equal the misses; under `notify` every empty non-sweep
+probe must count in `bypass_stale_probes`. Over the suite every bypass counter must
+be nonzero, and some GetS must come from an agent already in its line entry's
+mask (a split's owner that holds nothing reading the line again).
+
+`sectored-traces` replays the ten sectored traces and test 10 under
+[Sectored region](../../workloads/tests/README.md#sectored-region) with
+`region_entry: sectored` set in the test, comparing every counter, and the
+messages and links where the hand tables give them, in the same way as
+`bypass-traces`; each line column runs the same config with `mode: line`, and
+each coarse column checks only the counters it lists. It also checks the probe
+orders and victims the text names. `sectored-properties` replays every test
+trace and the generated `random-tiny` traces on every config in
+`configs/region/`, and on `region-silent.yml` with `read_grant: exclusive`, with
+sectored entries: the invariants and full scoreboard
+after every record, no demand probe, invalidation or downgrade beyond its
+target line, no S-to-M change but a record's own grant, and the counters 0010
+makes 0 at 0, with replacements, empty probes, forwarding, Upgrades,
+`sharer_present` misses and an owner's miss on its own M line all exercised
+over the suite. The two
+[line equivalences](../../docs/protocol.md#sectored-invariants) are checked after
+every record (read bytes, probe order, caches with their replacement state, and
+every counter including traffic): each run again with fully associative tables
+holding every unit the trace touches against line mode, and every config in
+`configs/line/` against a sectored region config with `region_lines: 1` and the
+line table's entries and ways. Every test trace on `configs/default.yml` and
+every config in `configs/line/`, `configs/dual/` and `configs/software/` runs
+with `region_entry: sectored` and must equal its coarse run in the same way,
+since the field is inactive outside region mode.
+
+`dual-variant-traces` replays the 21 traces under
+[Dual variant](../../workloads/tests/README.md#dual-variant) with the merge and
+pool fields set in the test, comparing every counter, message and link as
+`bypass-traces` does, plus the counters each merge-off note names, and the
+three pool traces that replace nothing against their two-table runs after every
+record. It also checks the stale-owner mark through a merge on three short traces
+written in the test (no README hand count): the mark continues through the
+merge, and ends when the region entry holding the merged bit is freed or
+replaced (each ending run gives one stale probe more without that rule). Two
+more inline traces with merge, the bypass and (one of them) the pool keep that
+mark's other rules as regression values from the model, not hand counts: a
+split of the merged line moves the mark back into a line entry, and freeing
+another region's entry leaves it. A hand-derived
+pool trace under `tree_plru` checks the demand's touch order, region entry
+first, through the victim of the next allocation. The result JSON's
+`dual_variant` object is checked on the merge-shared trace.
+`dual-variant-properties` replays every test trace and the generated
+`random-tiny` traces on every config in `configs/dual/`, bypass off and on,
+with lazy merge, a 4-slot 2-way pool, and both with an 8-slot 4-way pool: the
+invariants and full scoreboard after every record, read bytes equal to the
+off run, and lookups plus bypassed misses equal to the misses. A merge run that
+replaces no line entry must equal the merge-off run after every record, and
+each config with fully associative tables holding every unit the trace touches
+must give equal pool and two-table runs (but for the pool's peak) with no
+replacement. Over the generated traces every `dual_variant` counter must be
+nonzero.
+
 `poison_test.cc` is a separate binary because it replaces global
 `operator new` to fail exactly one chosen allocation, then disarms itself so
 error reporting can allocate. The `poison` group sweeps that failure across
@@ -112,7 +202,8 @@ fails deterministically rather than flaking.
 function in-process: the exact package text for `configs/default.yml`,
 agent counts, sets and ways, every mode, the `read_grant`, `dirty_transfer`
 and `upgrade_grant` bits, exact 64-bit literals, the RTL-subset rejections
-(software mode and `clean_eviction: silent`), usage errors (exit 2), input
+(software mode, `clean_eviction: silent`, a nonzero `owner_bypass_entries`, `region_entry: sectored`,
+`dual_merge: lazy` and a nonzero `dual_pool_entries`), usage errors (exit 2), input
 errors (exit 1, with the path) and a failed write, with no output on any failure.
 `make model-cfg-sv-test MODEL_CFG_SV_TEST_FILTER=expected-output` runs one group;
 groups are `expected-output`, `agents`, `sets`, `modes`, `read-grant`,

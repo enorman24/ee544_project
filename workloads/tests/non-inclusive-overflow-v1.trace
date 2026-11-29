@@ -1,0 +1,14 @@
+# Non-inclusive line directory (0013): a victim whose copies do not fit in its
+# 1-bit counter is probed as today; the next single-sharer victim is hidden,
+# and a GetS search leaves the holder in S. Config: line-evict.yml with
+# directory_line_entries: 1, directory_line_ways: 1, hidden_filter_buckets: 4
+# and hidden_filter_counter_bits: 1.
+# Lines: X 0x000 (counter 0), Y 0x040 (1), W 0x080 (2).
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x000 8 0x0 -
+1 1 READ 0x000 8 0x0 -
+2 1 READ 0x040 8 0x0 -
+3 0 READ 0x080 8 0x0 -
+4 0 READ 0x040 8 0x0 -

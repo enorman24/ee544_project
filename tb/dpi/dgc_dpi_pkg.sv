@@ -68,7 +68,8 @@ package dgc_dpi_pkg;
     input int unsigned     slot,
     input int unsigned     valid,
     input longint unsigned base,
-    input int unsigned     owner);
+    input int unsigned     owner,
+    input int unsigned     bypass);
   import "DPI-C" dgc_region_presence = function int c_dpi_dgc_region_presence(
     input int unsigned slot,
     input int unsigned word,
@@ -77,12 +78,34 @@ package dgc_dpi_pkg;
     input int unsigned set,
     input int unsigned word,
     input int unsigned bits);
+  import "DPI-C" dgc_bypass_tag = function int c_dpi_dgc_bypass_tag(
+    input int unsigned     agent,
+    input int unsigned     slot,
+    input int unsigned     valid,
+    input longint unsigned base,
+    input int unsigned     m);
+  import "DPI-C" dgc_bypass_replacement = function int c_dpi_dgc_bypass_replacement(
+    input int unsigned agent,
+    input int unsigned set,
+    input int unsigned word,
+    input int unsigned bits);
+  import "DPI-C" dgc_split_filter = function int c_dpi_dgc_split_filter(
+    input int unsigned word,
+    input int unsigned bits);
+  import "DPI-C" dgc_split_filter_count = function int c_dpi_dgc_split_filter_count(
+    input int unsigned count);
+  import "DPI-C" dgc_hidden_counter = function int c_dpi_dgc_hidden_counter(
+    input int unsigned bucket,
+    input int unsigned value);
   import "DPI-C" dgc_complete = function int c_dpi_dgc_complete(
     input int unsigned     seq,
     input longint unsigned rdata);
   import "DPI-C" dgc_counter = function int c_dpi_dgc_counter(
     input string           name,
     input longint unsigned value);
+  import "DPI-C" dgc_cycles = function int c_dpi_dgc_cycles(
+    input longint unsigned issue,
+    input longint unsigned completion);
   import "DPI-C" dgc_finish = function int c_dpi_dgc_finish(
     input longint unsigned fairness_bound_cycles,
     input longint unsigned watchdog_cycles,

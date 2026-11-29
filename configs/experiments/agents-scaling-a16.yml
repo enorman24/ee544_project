@@ -1,0 +1,32 @@
+# Agent-count scaling, 16 agents: the fifteen main -small presets on
+# workloads-small-a16.yml (15 CPUs and 1 accelerator, every cache 64 lines), six modes,
+# the exclusive grant, x1, x0.5 and x0.25 of this config's cached lines, seeds 1-10.
+# Every preset generates at 16 agents. agents-scaling-a2.yml, -a4 and -a8 are the same
+# on 2, 4 and 8 agents. random-small has no software run. Full YAML, read only by
+# scripts/compare_modes.py.
+base_config: configs/workloads/workloads-small-a16.yml
+workloads:
+  - agentic_colocate-small
+  - bfs-small
+  - bulk_shared-small
+  - embed_zipf-small
+  - flag_queue-small
+  - gemm-small
+  - handoff-small
+  - llm_decode-small
+  - llm_serve_paged-small
+  - partitioned_reuse-small
+  - random-small
+  - read_shared-small
+  - sparse_gather-small
+  - spmv-small
+  - taskq_steal-small
+seeds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+modes: [line, region, region_sectored, dual, dual_pool, software]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+sufficient_threshold: 0.05
+full_check_every: 1000

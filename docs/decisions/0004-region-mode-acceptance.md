@@ -1,8 +1,11 @@
 # 0004 — Region-only mode acceptance
 
 Date: 2026-11-08. Status: accepted for region-only mode (Elliot) and implemented
-in the model and RTL. Dual-grain splits, SPLIT markers, the software
-baseline, latency, and traffic byte counts remain proposed.
+in the model and RTL. Dual-grain splits were accepted by
+[0005](0005-dual-mode-acceptance.md) (SPLIT markers superseded); the software
+baseline, modeled latency, and traffic byte counts by
+[0007](0007-realism-pass.md) rows 15, 12, and 9. Only latency measured in RTL
+cycles is still a draft ([metrics](../metrics.md#latency-and-software-maintenance)).
 
 ## Decision
 

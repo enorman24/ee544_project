@@ -92,9 +92,10 @@ package dgc_pkg;
   } dir_state_e;
 
   // Configuration arithmetic stays 64-bit until a checked controller width is used.
-  // REGION_MODE means the one directory table and the probe/grant scope are
-  // regions. Dual mode leaves it 0: its line table, the unit, and every probe and
-  // grant are per line, and a separate region table sits beside the line table.
+  // REGION_MODE means the one directory table is by region, and with coarse
+  // entries the probe/grant scope is the region too. Dual mode leaves it 0: its
+  // line table, the unit, and every probe and grant are per line, and a
+  // separate region table sits beside the line table.
   parameter bit REGION_MODE = dgc_cfg_pkg::CFG_MODE == dgc_cfg_pkg::CFG_MODE_REGION;
   parameter bit DUAL_MODE = dgc_cfg_pkg::CFG_MODE == dgc_cfg_pkg::CFG_MODE_DUAL;
   // A GetS that finds its entry U or absent gets GrantM (clean M, MESI's E state).
@@ -105,20 +106,121 @@ package dgc_pkg;
   // A write to an S line sends Upgrade and gets GrantM without data (protocol
   // "Upgrades without data").
   parameter bit UPGRADE_PERMISSION = dgc_cfg_pkg::CFG_UPGRADE_GRANT_PERMISSION;
+  // Region mode with sectored entries (protocol "Sectored region entries"): the
+  // table is still by region, but each line keeps its own sharer mask and M bit.
+  parameter bit SECTORED = REGION_MODE && dgc_cfg_pkg::CFG_REGION_ENTRY_SECTORED;
+  // Dual mode's shared pool (protocol "Shared pool"): one table of P slots in W
+  // ways holds both entry types, so the line table and the region table below
+  // are its two entry types, P slots each in the same P / W sets, and a slot
+  // holds at most one of them. dual_pool_entries is inactive outside dual mode.
+  parameter bit DUAL_POOL = DUAL_MODE && dgc_cfg_pkg::CFG_DUAL_POOL_ENTRIES != 64'd0;
+  // Dual mode's lazy merge (protocol "Lazy merge"): a replaced line entry whose
+  // one holder owns its region's entry becomes a presence bit there instead of
+  // being probed. dual_merge is inactive outside dual mode.
+  parameter bit DUAL_MERGE = DUAL_MODE && dgc_cfg_pkg::CFG_DUAL_MERGE_LAZY;
   parameter longint unsigned UNIT_LINES = REGION_MODE ? dgc_cfg_pkg::CFG_REGION_LINES : 64'd1;
   parameter longint unsigned UNIT_BYTES = dgc_cfg_pkg::CFG_LINE_BYTES * UNIT_LINES;
-  parameter longint unsigned DIRECTORY_ENTRIES = REGION_MODE ?
-      dgc_cfg_pkg::CFG_DIRECTORY_REGION_ENTRIES : dgc_cfg_pkg::CFG_DIRECTORY_LINE_ENTRIES;
-  parameter scope_e TRACKING_SCOPE = REGION_MODE ? SCOPE_REGION : SCOPE_LINE;
+  parameter longint unsigned DIRECTORY_ENTRIES =
+      REGION_MODE ? dgc_cfg_pkg::CFG_DIRECTORY_REGION_ENTRIES :
+      DUAL_POOL ? dgc_cfg_pkg::CFG_DUAL_POOL_ENTRIES : dgc_cfg_pkg::CFG_DIRECTORY_LINE_ENTRIES;
+  // The scope of grants and demand probes. A sectored entry grants and probes
+  // per line, so the cache promotes nothing; only its replacement probe covers
+  // the region (REPLACEMENT_SCOPE, the victim's unit).
+  parameter scope_e TRACKING_SCOPE = (REGION_MODE && !SECTORED) ? SCOPE_REGION : SCOPE_LINE;
+  parameter scope_e REPLACEMENT_SCOPE = REGION_MODE ? SCOPE_REGION : SCOPE_LINE;
+  // A sectored entry's lines, in address order: line i has sharer mask i and M
+  // bit i. U is an empty mask with M clear, S a nonempty mask with M clear, M one
+  // mask bit with M set. Outside sectored mode the types keep one unused line.
+  parameter int SECTOR_LINES = SECTORED ? int'(dgc_cfg_pkg::CFG_REGION_LINES) : 1;
+  typedef logic [SECTOR_LINES-1:0][AGENTS-1:0] sector_masks_t;
+  typedef logic [SECTOR_LINES-1:0] sector_m_t;
 
-  // Dual mode's region table (E entries, R presence bits each). Outside dual
-  // there is no region table; PRESENCE_W stays 1 so the type is never empty.
+  // Dual mode's region table (E entries, or the pool's P, R presence bits each).
+  // Outside dual there is no region table; PRESENCE_W stays 1 so the type is
+  // never empty.
   parameter longint unsigned REGION_TABLE_ENTRIES =
-      DUAL_MODE ? dgc_cfg_pkg::CFG_DIRECTORY_REGION_ENTRIES : 64'd0;
+      !DUAL_MODE ? 64'd0 :
+      DUAL_POOL ? dgc_cfg_pkg::CFG_DUAL_POOL_ENTRIES : dgc_cfg_pkg::CFG_DIRECTORY_REGION_ENTRIES;
   parameter int PRESENCE_W = DUAL_MODE ? int'(dgc_cfg_pkg::CFG_REGION_LINES) : 1;
-  // Bit i: the owner holds line i of the region (address order) in M, tracked
-  // by no line entry.
+  // Bit i: only the owner may hold line i of the region (address order),
+  // tracked by no line entry: in M, or with lazy merge in S or M.
   typedef logic [PRESENCE_W-1:0] region_presence_t;
+  parameter longint unsigned REGION_BYTES =
+      dgc_cfg_pkg::CFG_LINE_BYTES * dgc_cfg_pkg::CFG_REGION_LINES;
+
+  // Dual mode's owner bypass (protocol "Owner bypass"): each cache keeps a
+  // table of BYPASS_ENTRIES region tags in BYPASS_WAYS ways and reads memory
+  // itself on a data miss in a tagged region. With neither feature on, each
+  // table is one placeholder slot that never becomes valid.
+  parameter bit OWNER_BYPASS = DUAL_MODE && dgc_cfg_pkg::CFG_OWNER_BYPASS_ENTRIES != 64'd0;
+  // Coarse region mode's region buffer (protocol "Region buffer"): the same
+  // per-cache table, each tag with a permission bit, and no directory change,
+  // so OWNER_BYPASS stays dual only. BYPASS_TABLE: each cache has the table
+  // and its memory port.
+  parameter bit REGION_BUFFER = REGION_MODE && !SECTORED &&
+      dgc_cfg_pkg::CFG_OWNER_BYPASS_ENTRIES != 64'd0;
+  parameter bit BYPASS_TABLE = OWNER_BYPASS || REGION_BUFFER;
+  parameter longint unsigned BYPASS_ENTRIES =
+      BYPASS_TABLE ? dgc_cfg_pkg::CFG_OWNER_BYPASS_ENTRIES : 64'd1;
+  parameter int BYPASS_WAYS = BYPASS_TABLE ? int'(dgc_cfg_pkg::CFG_OWNER_BYPASS_WAYS) : 1;
+  // A dual region entry's bypass state, with dgc::BypassState's values. None:
+  // every dual rule holds. Granted: the owner may hold the tag and lines whose
+  // presence bits are clear. Revoked: no tag, but such lines may remain.
+  typedef enum logic [1:0] {
+    BYPASS_NONE = 2'd0,
+    BYPASS_GRANTED = 2'd1,
+    BYPASS_REVOKED = 2'd2
+  } bypass_e;
+
+  // The owner bypass's probe filters (protocol "Owner bypass probe filters"),
+  // active only with the bypass on, as the model's bypass_resync and
+  // split_filter. The resync: the owner's ProbeDone to a revoke probe carries
+  // the region lines it holds, its region entry's presence becomes exact and
+  // the entry none, so no entry is ever revoked and the pool stores
+  // BYPASS_STATE_W bits of bypass state.
+  parameter bit BYPASS_RESYNC = OWNER_BYPASS && dgc_cfg_pkg::CFG_BYPASS_RESYNC_HELD_MASK;
+  parameter int BYPASS_STATE_W = BYPASS_RESYNC ? 1 : 2;
+  // The recently-split filter: SPLIT_FILTER_BITS bits over region numbers, set
+  // when a split revokes the region's grant and all cleared every
+  // SPLIT_FILTER_PERIOD demand Commits; a hit refuses a new entry's grant.
+  // When off it is one placeholder bit that never sets.
+  parameter bit SPLIT_FILTER = OWNER_BYPASS && dgc_cfg_pkg::CFG_SPLIT_FILTER_BITS != 64'd0;
+  parameter int SPLIT_FILTER_BITS = SPLIT_FILTER ? int'(dgc_cfg_pkg::CFG_SPLIT_FILTER_BITS) : 1;
+  parameter int unsigned SPLIT_FILTER_PERIOD = 32'(dgc_cfg_pkg::CFG_SPLIT_FILTER_PERIOD);
+  parameter int FILTER_HASHES = int'(dgc_cfg_pkg::CFG_FILTER_HASHES);
+
+  // The non-inclusive line directory (protocol "Non-inclusive line
+  // directory"), the model's non_inclusive: an S line entry whose copies fit in
+  // its counter is dropped without probes, its copies counted as hidden; a
+  // demand that finds no entry but a nonzero counter probes every other agent.
+  // HIDDEN_BUCKETS counters of HIDDEN_BITS bits; when off, one placeholder
+  // counter that stays 0.
+  parameter bit NON_INCLUSIVE = !REGION_MODE && dgc_cfg_pkg::CFG_HIDDEN_FILTER_BUCKETS != 64'd0;
+  parameter int HIDDEN_BUCKETS = NON_INCLUSIVE ? int'(dgc_cfg_pkg::CFG_HIDDEN_FILTER_BUCKETS) : 1;
+  parameter int HIDDEN_BITS = NON_INCLUSIVE ? int'(dgc_cfg_pkg::CFG_HIDDEN_FILTER_COUNTER_BITS) : 1;
+  parameter int HIDDEN_MAX = (1 << HIDDEN_BITS) - 1;
+  typedef logic [HIDDEN_BITS-1:0] hidden_count_t;
+
+  // A line's counter, the model's hidden_bucket: the line number mod
+  // HIDDEN_BUCKETS, a power of two, so its low bits.
+  function automatic int unsigned bucket_of(logic [31:0] line);
+    return (line >> OFFSET_W) & (HIDDEN_BUCKETS - 1);
+  endfunction
+
+  // Bucket of H3 hash `hash` (0 or 1) of the number x in a filter of `bits`
+  // bits, a power of two (the model's filter_bucket, protocol "Filter hash"):
+  // the XOR of row j over the set bits j of x, cut to its low log2(bits) bits.
+  // The rows are constants, so each index bit is a fixed XOR of bits of x.
+  function automatic int unsigned filter_bucket(logic [31:0] x, int hash, int unsigned bits);
+    logic [31:0] value;
+    value = '0;
+    for (int j = 0; j < 32; j++) begin
+      if (x[j]) begin
+        value ^= dgc_cfg_pkg::CFG_H3_ROWS[hash][j];
+      end
+    end
+    return value & (bits - 1);
+  endfunction
 
   // Lines in an agent's cache: agents below cpu_agents are CPUs, the rest
   // accelerators (dgc::cache_lines in the model). 64-bit, like the config;
@@ -148,10 +250,14 @@ package dgc_pkg;
   parameter bit TREE_PLRU = dgc_cfg_pkg::CFG_REPLACEMENT_TREE_PLRU;
   parameter int CACHE_WAYS = int'(dgc_cfg_pkg::CFG_CACHE_WAYS);
   // The one directory table: the line table, or the region table in region mode.
+  // With the pool, both tables have the pool's ways.
   parameter int DIRECTORY_WAYS = int'(REGION_MODE ? dgc_cfg_pkg::CFG_DIRECTORY_REGION_WAYS :
-                                                    dgc_cfg_pkg::CFG_DIRECTORY_LINE_WAYS);
+                                      DUAL_POOL ? dgc_cfg_pkg::CFG_DUAL_POOL_WAYS :
+                                                  dgc_cfg_pkg::CFG_DIRECTORY_LINE_WAYS);
   // Dual mode's region table; 1 outside dual, where the table is a placeholder.
-  parameter int REGION_TABLE_WAYS = DUAL_MODE ? int'(dgc_cfg_pkg::CFG_DIRECTORY_REGION_WAYS) : 1;
+  parameter int REGION_TABLE_WAYS = !DUAL_MODE ? 1 :
+                                    int'(DUAL_POOL ? dgc_cfg_pkg::CFG_DUAL_POOL_WAYS :
+                                                     dgc_cfg_pkg::CFG_DIRECTORY_REGION_WAYS);
 
   // tree_plru: W - 1 node bits per set of W ways (W a power of two), as a binary
   // heap: node 0 is the root, node n's children are 2n + 1 (the lower-numbered
@@ -162,6 +268,7 @@ package dgc_pkg;
     int ways = CACHE_WAYS;
     if (DIRECTORY_WAYS > ways) ways = DIRECTORY_WAYS;
     if (REGION_TABLE_WAYS > ways) ways = REGION_TABLE_WAYS;
+    if (BYPASS_WAYS > ways) ways = BYPASS_WAYS;
     return ways;
   endfunction
   parameter int PLRU_NODES = (max_ways() > 1) ? max_ways() - 1 : 1;
@@ -196,21 +303,31 @@ package dgc_pkg;
     return address & ~addr_t'(UNIT_BYTES - 64'd1);
   endfunction
 
+  // The base of address's region, the owner bypass's and dual mode's region.
+  function automatic addr_t region_of(addr_t address);
+    return address & ~addr_t'(REGION_BYTES - 64'd1);
+  endfunction
+
+  // REGION scope is always the region: the unit in region mode, and in dual
+  // mode the owner bypass's sweep, which covers R lines.
   function automatic logic in_scope(addr_t line, addr_t base, scope_e scope);
-    return (scope == SCOPE_REGION) ? unit_of(line) == base : line == base;
+    return (scope == SCOPE_REGION) ? region_of(line) == base : line == base;
   endfunction
 
   // The base of a probe's scope, from its address: a demand probe carries its
   // target line, a replacement probe the victim's base.
   function automatic addr_t probe_base(addr_t addr, scope_e scope);
-    return (scope == SCOPE_REGION) ? unit_of(addr) : addr;
+    return (scope == SCOPE_REGION) ? region_of(addr) : addr;
   endfunction
 
   // ---- Protocol channels ----
   // Commit and CommitAck each have one message type, so their structs carry
   // no opcode.
 
-  // cache -> dir: GetS, GetM, PutS, PutM, Upgrade. data only for PutM.
+  // cache -> dir: GetS, GetM, PutS, PutM, Upgrade. data only for PutM. held,
+  // only with NON_INCLUSIVE on a GetM: the requester holds the target in S (a
+  // write to an S copy under upgrade_grant: data; an Upgrade says so by its
+  // opcode).
   typedef struct packed {
     req_op_e op;
     agent_t requester;
@@ -218,12 +335,15 @@ package dgc_pkg;
     addr_t line;
     line_data_t data;
     logic last_line;  // releases: no other valid line of this unit remains
+    logic held;
   } req_t;
 
   // dir -> cache: GrantS, GrantM, ReleaseAck. scope is configured LINE/REGION;
   // line always names the individual target line. has_data is 1 on GrantS and
   // on a GrantM that carries data, and 0 on ReleaseAck and on the GrantM that
-  // answers an Upgrade; data is zero when has_data is 0.
+  // answers an Upgrade; data is zero when has_data is 0. bypass_grant, only on
+  // a region-routed GrantM: the requester installs its bypass tag for the
+  // line's region.
   typedef struct packed {
     grant_op_e op;
     agent_t requester;
@@ -232,6 +352,7 @@ package dgc_pkg;
     addr_t line;
     line_data_t data;
     logic has_data;
+    logic bypass_grant;
   } grant_t;
 
   // dir -> cache: ProbeS, ProbeI. The target cache is the channel's array index.
@@ -239,7 +360,13 @@ package dgc_pkg;
   // replacement probe; probe_base gives the scope's base either way. forward
   // asks the holder to send a dirty target line to requester in FwdData; it is
   // set on every demand probe under DIRTY_TRANSFER_FORWARD, never on a
-  // replacement probe, whose scope cannot cover the target.
+  // replacement probe, whose scope cannot cover the target. Owner bypass:
+  // revoke, only on a split's demand probe to the owner of a granted region,
+  // drops the owner's tag; sweep_mask, only on a sweep (a dual REGION ProbeI
+  // to the owner of a granted or revoked victim), has bit i set where a line
+  // entry tracks line i of the region, so the owner keeps that line.
+  // search, only on a non-inclusive search's probes: its ProbeDone carries
+  // held.
   typedef struct packed {
     probe_op_e op;
     agent_t requester;
@@ -247,11 +374,19 @@ package dgc_pkg;
     scope_e scope;
     addr_t addr;
     logic forward;
+    logic revoke;
+    logic search;
+    region_presence_t sweep_mask;
   } probe_t;
 
   // cache -> dir: ProbeData, ProbeDone. addr is the dirty line for ProbeData
   // and the probe base for ProbeDone; data only for ProbeData. forwarded, on
   // ProbeDone only: this probe's target line went to the requester in FwdData.
+  // held_mask, only on the ProbeDone that answers a revoke probe under the
+  // resync: bit i set when the responder held line i of the probe's region, S
+  // or M, when it accepted the probe. held, only on the ProbeDone that answers
+  // a probe with search: the responder had the target when it accepted the
+  // probe.
   typedef struct packed {
     presp_op_e op;
     agent_t requester;
@@ -261,6 +396,8 @@ package dgc_pkg;
     addr_t addr;
     line_data_t data;
     logic forwarded;
+    logic held;
+    region_presence_t held_mask;
   } presp_t;
 
   // cache -> cache: FwdData, one message type, so no opcode. The holder
@@ -290,7 +427,8 @@ package dgc_pkg;
     addr_t line;
   } commit_ack_t;
 
-  // dir -> memory: MemRead, MemWrite. data only for MemWrite.
+  // dir or cache -> memory: MemRead, MemWrite. data only for MemWrite. A cache
+  // sends only MemRead, for an owner bypass fill.
   typedef struct packed {
     mem_op_e op;
     agent_t requester;
@@ -299,7 +437,7 @@ package dgc_pkg;
     line_data_t data;
   } mem_req_t;
 
-  // memory -> dir: MemData, MemAck. data only for MemData.
+  // memory -> dir or cache: MemData, MemAck. data only for MemData.
   typedef struct packed {
     mem_resp_op_e op;
     agent_t requester;
@@ -333,9 +471,10 @@ package dgc_pkg;
   // cause from dir_ev_t.cause in the same cycle.
 
   // The cause of the active transaction's messages (docs/metrics.md, Traffic),
-  // with the C++ model's dgc::Cause values. Split replacement is a line-table
-  // victim evicted to make room for a split (dual mode only). The model's fifth
-  // cause, software, has no hardware messages.
+  // with the C++ model's dgc::Cause values. Split replacement is a victim
+  // evicted to make room for a split (dual mode only): a line-table entry, or
+  // in the shared pool an entry of either type. The model's fifth cause,
+  // software, has no hardware messages.
   typedef enum logic [1:0] {
     CAUSE_COHERENCE = 2'd0,
     CAUSE_CACHE_REPLACEMENT = 2'd1,
@@ -382,14 +521,15 @@ package dgc_pkg;
   typedef struct packed {
     logic demand_lookup;   // GetS, GetM or Upgrade accepted
     logic release_lookup;  // PutS or PutM accepted
-    logic mem_read;        // MemRead accepted
     logic mem_write;       // MemWrite accepted
     logic wb_probe;        // ProbeData accepted; cause from cause
     logic wb_put;          // PutM accepted (cause cache_replacement)
-    // Per table; line and region mode drive the pulses of their one table.
+    // Per table; line and region mode drive the pulses of their one table. In
+    // dual mode's shared pool each pulse follows its entry's type, so a reused
+    // victim pairs one type's eviction with the other type's allocation.
     logic line_allocated;  // invalid slot allocated, or a victim slot reused
     logic line_freed;      // final registered holder released
-    logic line_evicted;    // valid victim reused; paired with line_allocated
+    logic line_evicted;    // valid victim reused; paired with an allocation
     logic region_allocated;
     logic region_freed;
     logic region_evicted;

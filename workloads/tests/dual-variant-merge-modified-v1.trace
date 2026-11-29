@@ -1,0 +1,14 @@
+# Dual variant: lazy merge of an M, {owner} victim whose owner holds it dirty.
+# Config: dual-small-l.yml plus dual_merge: lazy; run again with
+# dirty_transfer: forward. 8-line caches.
+# Regions: G 0x1000 (lines 0x1000, 0x1040), H 0x1100.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 0 WRITE 0x1040 8 0x2222222222222222 -
+2 0 WRITE 0x1100 8 0x3333333333333333 -
+3 1 READ 0x1040 8 0x2222222222222222 -
+4 0 WRITE 0x1040 8 0x5555555555555555 -
+5 1 READ 0x1100 8 0x3333333333333333 -
+6 1 READ 0x1040 8 0x5555555555555555 -

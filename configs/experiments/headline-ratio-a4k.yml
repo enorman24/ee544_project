@@ -1,0 +1,25 @@
+# Cache ratio, smaller accelerator: headline.yml's eight presets on
+# workloads-headline-a4k.yml (the accelerator cache 4096 lines, equal to each CPU's,
+# instead of 16384), six modes, the exclusive grant, x1, x0.5 and x0.25 of this
+# config's cached lines, seeds 1-5. headline-ratio-a64k.yml is the larger accelerator;
+# headline.yml's results are the 16384-line point. random-headline has no software run.
+# Full YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline-a4k.yml
+workloads:
+  - handoff-headline
+  - bulk_shared-headline
+  - gemm-headline
+  - llm_decode-headline
+  - sparse_gather-headline
+  - flag_queue-headline
+  - read_shared-headline
+  - random-headline
+seeds: [1, 2, 3, 4, 5]
+modes: [line, region, region_sectored, dual, dual_pool, software]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+sufficient_threshold: 0.05
+full_check_every: 1000

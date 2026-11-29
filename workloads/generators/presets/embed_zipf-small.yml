@@ -1,0 +1,15 @@
+# Needs configs/workloads/workloads-small.yml (1 MiB, 64 cache lines, 4-line regions).
+# A 128-line table (2x one cache) with Zipf 1.3 popularity over scattered rows.
+# Each step the CPU updates 8 popular rows and the accelerator gathers 32 and
+# writes a 2-line output. The whole table is handed over after each update batch.
+pattern: embed_zipf
+max_records: 1000000
+buffer_align: 4096
+table_lines: 128
+zipf_exponent_percent: 130
+gathers_per_step: 32
+updates_per_step: 8
+steps: 100
+out_bytes: 128
+structure_handoffs: 1
+access_bytes: 8

@@ -1,0 +1,18 @@
+# Needs configs/workloads/workloads-headline.yml. A 32768-line table (2x the accelerator
+# cache), Zipf 0.9 over scattered rows: the accelerator gathers 2048 rows a step and comes
+# back to about 0.7 of its cache; the CPUs update 512 popular rows a step (the small
+# preset's one update per four gathers), each coming back to about 0.2 of its cache.
+# Row handoffs (structure_handoffs 0), unlike the small preset: with whole-table handoffs
+# and 4 CPUs updating in turn, the table changes hands at nearly every update, too slow to
+# generate. Only the software run differs; the READ and WRITE records are the same.
+pattern: embed_zipf
+max_records: 4000000
+buffer_align: 4096
+table_lines: 32768
+zipf_exponent_percent: 90
+gathers_per_step: 2048
+updates_per_step: 512
+steps: 50
+out_bytes: 8192
+structure_handoffs: 0
+access_bytes: 8

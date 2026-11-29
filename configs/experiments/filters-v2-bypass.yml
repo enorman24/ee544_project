@@ -1,0 +1,35 @@
+# The probe filters (decision 0012) and the region buffer (0011) on workloads-v2-bypass.yml's
+# workloads, seeds, grant and budgets (configs/workloads/workloads-small-plru.yml, notify).
+# Synthetic workloads, model only. Full YAML, read only by scripts/compare_modes.py.
+# Each agent's bypass table (and region buffer) has 16 entries in 4 ways. Filter sizes
+# are 0012's for this preset: B at 8, 32 and 128 bits per agent, C at 128 bits with a
+# 128-lookup period. The charged twins leave no set at x0.25, so only x2 to x0.5 run.
+# filters-v2-bypass-silent.yml is the same with silent clean evictions.
+base_config: configs/workloads/workloads-small-plru.yml
+workloads:
+  - partitioned_reuse-small
+  - partitioned_reuse-small-mixed
+  - llm_serve_paged-small
+  - agentic_colocate-small
+  - taskq_steal-small
+  - embed_zipf-small
+  - flag_queue-small
+  - read_shared-small
+  - handoff-small
+seeds: [1, 2, 3]
+modes: [region, region_sectored, region_buffer, region_buffer_charged, dual, dual_bypass,
+        dual_bypass_charged, dual_bypass_resync, dual_bypass_resync_charged,
+        dual_bypass_split, dual_bypass_split_charged, dual_bypass_resync_split,
+        dual_bypass_resync_split_charged]
+read_grants: [exclusive]
+budgets:
+  x2: 2
+  x1: 1
+  x0.5: 0.5
+owner_bypass_entries: 16
+owner_bypass_ways: 4
+bypass_filter_sizes: [8, 32, 128]
+split_filter_bits: 128
+split_filter_period: 128
+sufficient_threshold: 0.05
+full_check_every: 1000

@@ -2,15 +2,17 @@
 
 Python scripts generate synthetic memory accesses in [trace v1 format](../../docs/trace-format.md).
 A seed makes each trace repeatable. These patterns approximate how applications
-access memory; they do not execute the applications.
+access memory; they do not execute the applications. Traces of programs that do
+run are in [`workloads/real/`](../real/README.md).
 
 | File | Role |
 | --- | --- |
 | `dgtrace.py` | Places buffers in memory, chooses repeatable random values, and checks each operation before adding it to the trace |
 | `generate.py` | Reads a preset, run configuration, and seed; writes `trace` and `manifest.json` (generation details and [trace statistics](#trace-statistics)) in a new `runs/` directory |
 | `handoff.py`, `bulk_shared.py`, `gemm.py`, `llm_decode.py`, `sparse_gather.py`, `flag_queue.py`, `read_shared.py`, `random_stress.py` | Eight synthetic patterns (`random_stress.py` is pattern `random`; a file named `random.py` would shadow Python's library). Each module docstring states its simplifications. `random` is a verification stress test, not a workload for comparing modes |
+| `partitioned_reuse.py`, `llm_serve_paged.py`, `agentic_colocate.py`, `taskq_steal.py`, `embed_zipf.py` | Five synthetic patterns sized so that directory reach and coherence, not the agents' own cache capacity, cause most misses (see [Reach and coherence patterns](#reach-and-coherence-patterns)) |
 | `spmv.py`, `bfs.py`, `realdata.py` | The two real-data patterns `spmv` and `bfs` (see [Real-data patterns](#real-data-patterns)); `realdata.py` fetches, verifies, and strictly parses their inputs |
-| `presets/<pattern>-<size>.yml` | Workload settings, such as buffer sizes and loop counts; every parameter is required. Sizes are `tiny`, `small` and `headline` (see [Headline presets](#headline-presets)) |
+| `presets/<pattern>-<size>.yml` | Workload settings, such as buffer sizes and loop counts; every parameter is required. Sizes are `tiny`, `small` and `headline` (see [Headline presets](#headline-presets)); the five reach and coherence patterns have only `tiny` and `small` |
 | `test_generators.py` | Tests, run by `make workload-test` and `make model-test` |
 
 ```sh
@@ -50,6 +52,11 @@ when `cpu_agents` equals `agent_count`.
 | `read_shared` | CPUs write the data in slices and hand each to every other agent. Every agent, CPU or accelerator, reads the whole buffer in every pass, in agent order. CPU j mod C writes the j-th updated line of a pass and hands it to every other agent. Works with no accelerator |
 | `random` | Every agent is alike: each operation picks one of the `agent_count` agents at random. Works with no accelerator |
 | `spmv` | CPUs write the CSR arrays and x in contiguous blocks of elements and hand them to every accelerator. Accelerators take contiguous blocks of rows and write their part of y. Every CPU reads all of y (each computes the same scale) and writes its block of the next x. A line shared by two blocks is handed from one writer to the other before the second writes it |
+| `partitioned_reuse` | Every agent is alike: each has its own shard and updates the shared lines; the reduction reader rotates over all agents. Works with no accelerator |
+| `llm_serve_paged` | A sequence is served by a CPU (`cpu_percent`) or an accelerator, round-robin within the role; CPU (step mod C) schedules each step; every accelerator streams the weights; each agent writes its own output array |
+| `agentic_colocate` | Request r is served by accelerator r mod X; tool call n runs on CPU n mod C over that CPU's own index; CPU (step mod C) writes each step's mask |
+| `taskq_steal` | CPU (round mod C) produces each round; any agent claims, the role seeded by `accel_claim_percent` and round-robin within the role |
+| `embed_zipf` | As `sparse_gather`: CPUs write the table in slices and split the updates, accelerators split the gathers and the output |
 | `bfs` | CPUs write the CSR arrays in blocks; CPU 0 seeds the search. Accelerators take contiguous blocks of each frontier in turn, each with its own `discovered` queue; a level-array line is handed from one accelerator to another whenever the second touches a line the first wrote last. CPU (level mod C) reads all queues, sorts them into the next frontier and hands it to every accelerator; CPU 0 reads the final levels |
 
 Where C = 1 and X = 1 these are the two-agent descriptions in each module's
@@ -86,6 +93,67 @@ and a 48x48 block in `tiny`. `bfs` runs on an undirected, deduplicated subgraph 
 prefix of the original, not the whole collaboration network) and uses no seed: its
 trace is fixed by the graph. A `spmv` seed picks the starting vector. Real-data writes
 (indices, sums) may equal the bytes they replace, unlike random writes.
+
+## Reach and coherence patterns
+
+The older patterns' misses are mostly an agent's own cache replacing lines it
+reuses later, which every directory mode pays alike, and their traces use
+exact-line handoffs, so software mode never pays for maintenance it could not
+target. These five size each agent's reused lines below its cache, repeat the
+reuse and the sharing over many steps, and let the seed move addresses and
+order. Sizes are for [workloads-small.yml](../../configs/workloads/workloads-small.yml)
+(64-line `round_robin` caches, 4-line regions) under `make compare`, where the
+1x budget (one entry per line the two caches hold) has 128 line entries and
+0.5x has 64; `workloads-v2.yml` runs them on
+[workloads-small-plru.yml](../../configs/workloads/workloads-small-plru.yml)
+(the same sizes with `tree_plru` and 4-way tables) from 2x to 0.125x. A `round_robin`
+cache evicts a reused line whenever its pointer passes it, so any stream
+through an agent's cache costs reused lines too; the presets keep streams
+small.
+
+| Small preset | Reused lines per agent (cache 64) | What causes most misses | Comparison case it sets up |
+| --- | --- | --- | --- |
+| `partitioned_reuse-small` | 44-line shard + 8 shared lines | coherence on the shared lines; at the half budget, directory replacement (96 cached lines, 64 entries) | line mode loses reach; region and dual fit (24-27 regions touched) |
+| `partitioned_reuse-small-mixed` | the same, shared lines inside the shard allocations | the same | region mode can also false-invalidate private lines next to shared ones (few: 4 shared lines per shard) |
+| `llm_serve_paged-small` | 4 sequences of 4 to 12 one-line tokens in 4-line blocks (16 blocks), 1 weight line streamed per step | the per-step control and output lines (about 90% of coherence invalidations); KV blocks changing owner through reuse and migration add the rest | block-sized sharing next to fine-grained control lines |
+| `agentic_colocate-small` | accelerator: 4 requests x 10 lines + mask and outputs (46 lines); CPU: a 256-line index scanned 4 lines per step | per-step mask handoff; at the half budget, the CPU scan's line entries evicting the accelerator's | co-location: the scan costs line entries, few region entries, nothing in software |
+| `taskq_steal-small` | 2 control lines, 8 descriptors, 8 payload areas of 4 lines (42 lines) | the head line, descriptors and payloads moving with each claim | fine-grained, data-dependent sharing; control lines share regions with payloads |
+| `embed_zipf-small` | a 128-line table (2x the cache), Zipf 1.3; 32 gathers and 8 hot-row updates per step | updates of rows the accelerator caches, plus some capacity misses | scattered hot rows: region tracking false-invalidates |
+
+Buffers are not aligned to `buffer_align` (4096 B), as real allocations are not.
+The first buffer starts a seeded 0 to `buffer_align` / `line_bytes` - 1 lines past
+an aligned boundary, and each later one on the next aligned block at the offset
+where the previous one ended (`Layout.packed_shift`). The buffers then cover a
+directory's sets as evenly as one packed allocation, for any power-of-two set
+count up to `buffer_align` / `line_bytes`, yet no two buffers share a region.
+Exceptions keep what a pattern needs: the `llm_serve_paged` pool's offset is a
+whole number of blocks, so each block stays aligned to its size, and with
+`shared_with_shards` 1 `partitioned_reuse` starts the shared lines at an odd
+line, so the region holding the first one also holds shard lines (for any
+`region_lines` of 2 or more). Aligning every buffer instead puts the start of
+each in set 0, so with 4-way tables a few sets overflow at budgets that hold
+every cached line.
+
+The small presets run in the comparison's geometry (one CPU, one accelerator,
+equal caches); more agents work through the roles above. For unequal caches,
+`partitioned_reuse` takes separate CPU and accelerator shard sizes; in the
+others the per-role buffer sizes (`kv_lines` and `index_lines`, the block
+pool, the table) are already parameters.
+
+`structure_handoffs` (0 or 1) sets the HANDOFF scope. 0 hands over exactly the
+lines another agent wrote, as an ideal software would that tracks every dirty
+line. 1 hands over whole structures (the shared buffer, the queue, the table,
+a KV block) the way real software flushes and invalidates them, so software
+mode also invalidates lines that did not change; every small and tiny preset
+of these five patterns uses 1. Hardware modes ignore HANDOFF, so the two scopes give the same
+hardware results (a test checks that their READ and WRITE records match).
+Whole-structure handoffs keep rule 2 below because `TraceBuilder.acquire_range`
+takes a structure from every agent with unseen writes before any agent
+touches it, so an agent's writes are always published before anything is
+handed back to it. `taskq_steal` needs a fetch-add, which a non-coherent cache
+cannot do; its structure handoffs stand in for the lock that software would
+take around the queue (or for an uncached atomic counter, which the model
+does not have). The module docstrings give each pattern's simplifications.
 
 ## Headline presets
 
@@ -141,9 +209,10 @@ back). HANDOFF records are not counted.
 
 The manifest also records `agents` (`agent_count` and `cpu_agents`).
 
-Two comparison variants are presets: `bulk_shared-small-interleave0` (private
-arrays contiguous, so no region holds both agents' private lines) and
-`flag_queue-small-separate` (`separate_control` 1).
+Three comparison variants are presets: `bulk_shared-small-interleave0` (private
+arrays contiguous, so no region holds both agents' private lines),
+`flag_queue-small-separate` (`separate_control` 1) and
+`partitioned_reuse-small-mixed` (`shared_with_shards` 1).
 
 Simplifications:
 
@@ -181,7 +250,16 @@ trace was made for.
 The seed picks write values in every synthetic pattern (`spmv` and `bfs` compute theirs). In `bulk_shared` it also picks
 which shared line each shared access targets; in `sparse_gather` the lookup and
 update addresses; in `read_shared` the updated lines; in `random` every choice.
-These use a separate random sequence from the values. `flag_queue` addresses
+These use a separate random sequence from the values. In the five reach and
+coherence patterns the seed also picks placement and order: in each, the first
+buffer's offset, which the others follow (see
+[Reach and coherence patterns](#reach-and-coherence-patterns));
+`partitioned_reuse` each pass's order and the shared lines updated; `llm_serve_paged` sequence lengths,
+servers, migrations and the free list's order (so block addresses);
+`agentic_colocate` when tool calls happen, which request calls, the scan's
+starting line and the order of the reused lines; `taskq_steal` payload sizes, which role
+claims each task and the payload areas' order; `embed_zipf` which rows are hot
+and every gather and update. `flag_queue` addresses
 do not depend on the seed. Each write value differs from the bytes it replaces, so a copy
 stale by one write never matches. An older value can recur, with probability
 1/2^(8·size) per write. READs carry their expected values, which the model's

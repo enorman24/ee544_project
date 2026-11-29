@@ -1,0 +1,15 @@
+# Dual variant pool: the split's skip of the region entry it splits. Config:
+# dual-default.yml plus dual_pool_entries: 4 and dual_pool_ways: 4 (one set);
+# run with replacement: round_robin and again with replacement: tree_plru.
+# Regions: G 0x1000 (lines 0x1000, 0x1040, 0x1080), H 0x1100, K 0x1200.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1040 8 0x0 -
+2 1 READ 0x1080 8 0x0 -
+3 0 READ 0x1080 8 0x0 -
+4 0 READ 0x1100 8 0x0 -
+5 0 READ 0x1200 8 0x0 -
+6 1 READ 0x1040 8 0x0 -
+7 1 READ 0x1140 8 0x0 -

@@ -1,0 +1,13 @@
+# Region fill in a 2-slot cache: lines whose victim is in the region are
+# skipped, an unused filled line is evicted and counted, and a used one is not.
+# Config: region-evict.yml (2 cache slots, 2 region entries) with
+# region_fill: region.
+# Region G 0x1000 uses lines 0x1000, 0x1040, 0x1080 and 0x10c0; region H 0x1100
+# uses 0x1100, 0x1140, 0x1180 and 0x11c0.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1100 8 0x0 -
+2 0 READ 0x1140 8 0x0 -
+3 0 READ 0x1000 8 0x0 -

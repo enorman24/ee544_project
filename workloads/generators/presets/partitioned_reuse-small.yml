@@ -1,0 +1,16 @@
+# Needs configs/workloads/workloads-small.yml (1 MiB, 64 cache lines, 4-line regions).
+# A 44-line shard per agent (0.69 of its cache) plus 8 shared lines: 52 lines
+# cached per agent, 96 across both. That fits the 1x budget's 128 line entries
+# but not the 0.5x budget's 64; the 24-27 regions touched fit every region table.
+pattern: partitioned_reuse
+max_records: 1000000
+buffer_align: 4096
+cpu_shard_bytes: 2816
+accel_shard_bytes: 2816
+passes: 40
+chunk_lines: 4
+shared_lines: 8
+shared_updates: 4
+shared_with_shards: 0
+structure_handoffs: 1
+access_bytes: 8

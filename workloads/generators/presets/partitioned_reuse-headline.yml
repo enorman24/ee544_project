@@ -1,0 +1,15 @@
+# Needs configs/workloads/workloads-headline.yml. Shards at 0.69 of each agent's cache, as
+# the small preset: 2816 lines per CPU, 11264 for the accelerator, plus 64 shared lines.
+# 22592 lines cached fit x1's 32768 line entries but not x0.5's 16384.
+pattern: partitioned_reuse
+max_records: 4000000
+buffer_align: 4096
+cpu_shard_bytes: 180224
+accel_shard_bytes: 720896
+passes: 20
+chunk_lines: 64
+shared_lines: 64
+shared_updates: 16
+shared_with_shards: 0
+structure_handoffs: 1
+access_bytes: 8

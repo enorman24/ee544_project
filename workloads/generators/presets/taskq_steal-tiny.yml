@@ -1,0 +1,14 @@
+# Fits configs/default.yml (64 KiB, 8 cache lines per agent, 4-line regions).
+# 4 slots with payload areas of 2 lines: the queue is 14 lines, so the
+# producer's cache also replaces lines. 6 rounds, half the claims by the
+# accelerator.
+pattern: taskq_steal
+max_records: 10000
+buffer_align: 4096
+slots: 4
+max_payload_lines: 2
+rounds: 6
+accel_claim_percent: 50
+separate_control: 0
+structure_handoffs: 1
+access_bytes: 8

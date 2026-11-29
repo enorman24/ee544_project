@@ -1,0 +1,16 @@
+# Split whose target bit is clear (no transfer) and whose line victim merges
+# into the region being split. Config: dual-small-l.yml (1 line entry) plus
+# dual_merge: lazy. Region G 0x1000: G0 0x1000, G1 0x1040, G2 0x1080.
+# 4: b reads G2 (bit clear, U start); victim G1 M,{a}, a owns G -> merge; G {G0,G1}.
+# 6: b reads G1, a split of the merged line; victim G2 S,{b} is probed (b owns no
+#    region); G1 starts M,{a}, ProbeS a -> ProbeData; S,{a,b}.
+# Expected values come from the model, not a hand count (workloads/tests/README.md).
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 0 WRITE 0x1040 8 0x2222222222222222 -
+2 1 READ 0x1040 8 0x2222222222222222 -
+3 0 WRITE 0x1040 8 0x5555555555555555 -
+4 1 READ 0x1080 8 0x0 -
+5 0 READ 0x1040 8 0x5555555555555555 -
+6 1 READ 0x1040 8 0x5555555555555555 -

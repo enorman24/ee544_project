@@ -1,0 +1,37 @@
+# workloads-small-plru.yml with clean_eviction: silent (configuration format v1):
+# replacing a clean line sends nothing, so directory registration covers the holders
+# rather than matching them exactly. The base of the silent probe-filter and region
+# buffer comparisons on the workloads-v2-bypass workloads. Every other field is the same.
+mode: line
+memory_bytes: 1048576
+line_bytes: 64
+region_lines: 4
+agent_count: 2
+cpu_agents: 1
+cpu_cache_lines: 64
+accel_cache_lines: 64
+cache_ways: 64
+directory_line_entries: 128
+directory_line_ways: 4
+directory_region_entries: 32
+directory_region_ways: 4
+replacement: tree_plru
+read_grant: shared
+dirty_transfer: memory
+upgrade_grant: data
+clean_eviction: silent
+owner_bypass_entries: 0
+owner_bypass_ways: 1
+region_entry: coarse
+dual_merge: none
+dual_pool_entries: 0
+dual_pool_ways: 1
+region_fill: none
+bypass_resync: none
+bypass_filter_bits: 0
+split_filter_bits: 0
+split_filter_period: 1
+filter_hashes: 2
+hidden_filter_buckets: 0
+hidden_filter_counter_bits: 4
+seed: 0

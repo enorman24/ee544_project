@@ -29,7 +29,10 @@ const std::string config_text =
     "directory_line_entries: 16\ndirectory_line_ways: 16\n"
     "directory_region_entries: 4\ndirectory_region_ways: 4\nreplacement: round_robin\n"
     "read_grant: shared\ndirty_transfer: memory\nupgrade_grant: data\nclean_eviction: notify\n"
-    "seed: 0\n";
+    "owner_bypass_entries: 0\nowner_bypass_ways: 1\nregion_entry: coarse\n"
+    "dual_merge: none\ndual_pool_entries: 0\ndual_pool_ways: 1\nregion_fill: none\n"
+    "bypass_resync: none\nbypass_filter_bits: 0\nsplit_filter_bits: 0\nsplit_filter_period: 1\n"
+    "filter_hashes: 2\nhidden_filter_buckets: 0\nhidden_filter_counter_bits: 4\nseed: 0\n";
 
 std::string changed(std::string text, const std::string& key, const std::string& value) {
     const auto begin = text.find(key + ": ");
@@ -59,6 +62,29 @@ Run run(const std::vector<std::string>& args) {
     const int status = dgc::run_cfg_sv(args, out, err);
     return {status, out.str(), err.str()};
 }
+
+// The H3 rows as decision 0012 lists them (H3 constants), typed from that
+// table rather than produced by the model.
+const std::string expected_h3_rows =
+    "  // H3 rows Q[h][j] of the probe filters' hash (docs/protocol.md, Filter hash).\n"
+    "  localparam int unsigned CFG_H3_ROWS[2][32] = '{\n"
+    "    '{32'h7b1dcdaf, 32'ha1b965f4, 32'h8009454f, 32'h724c81ec, 32'h51a8749b, 32'h747ea2ea, 32'h1f4532e1, "
+    "32'hc916ab3c,\n"
+    "      32'h41c98ac3, 32'h368cb0a6, 32'h3cb13d09, 32'h055bdef6, 32'he0bbdb7b, 32'h983aa92f, 32'h00cc4d19, "
+    "32'h971d80ab,\n"
+    "      32'h75521255, 32'h2b7f7f86, 32'h83914f64, 32'h5a4485ac, 32'h100b9ed7, 32'h1825f10d, 32'h0dca2f6a, "
+    "32'h7bd2634c,\n"
+    "      32'hf5407269, 32'hdb4c4f7b, 32'h92233300, 32'h7de1d510, 32'hb45c6316, 32'h0f4d3872, 32'h72f3454f, "
+    "32'ha8e40225},\n"
+    "    '{32'h4963bab0, 32'h111ac529, 32'h599dc6f7, 32'h93d108c3, 32'h81daa383, 32'hb43343a1, 32'hcbe531df, "
+    "32'h24851729,\n"
+    "      32'ha792922a, 32'h918175ce, 32'h302278a8, 32'h7019e937, 32'h52ebf438, 32'h0a691e37, 32'h763e79ad, "
+    "32'h743aae49,\n"
+    "      32'hb1a1f2e1, 32'h4f4f52da, 32'ha71a5eb1, 32'hb6513356, 32'hd4367d77, 32'h23ce3c71, 32'h0043c714, "
+    "32'h844f1705,\n"
+    "      32'hdd9e0ec1, 32'h82bb9698, 32'hcbc87656, 32'ha17b3c8f, 32'h1d5c5d7b, 32'h1cbbf170, 32'h29a88f1d, "
+    "32'hb8bb18fb}\n"
+    "  };\n";
 
 // Golden output for configs/default.yml. Checked by hand against the
 // file: every numeric field in schema order, mode line.
@@ -93,7 +119,20 @@ const std::string expected_output =
     "  localparam bit CFG_DIRTY_TRANSFER_FORWARD = 1'b0;\n"
     "  localparam bit CFG_UPGRADE_GRANT_PERMISSION = 1'b0;\n"
     "  localparam bit CFG_CLEAN_EVICTION_SILENT = 1'b0;\n"
-    "  localparam int unsigned CFG_SEED = 32'd0;\n"
+    "  localparam longint unsigned CFG_OWNER_BYPASS_ENTRIES = 64'd0;\n"
+    "  localparam longint unsigned CFG_OWNER_BYPASS_WAYS = 64'd1;\n"
+    "  localparam bit CFG_REGION_ENTRY_SECTORED = 1'b0;\n"
+    "  localparam bit CFG_DUAL_MERGE_LAZY = 1'b0;\n"
+    "  localparam longint unsigned CFG_DUAL_POOL_ENTRIES = 64'd0;\n"
+    "  localparam longint unsigned CFG_DUAL_POOL_WAYS = 64'd1;\n"
+    "  localparam bit CFG_BYPASS_RESYNC_HELD_MASK = 1'b0;\n"
+    "  localparam longint unsigned CFG_SPLIT_FILTER_BITS = 64'd0;\n"
+    "  localparam longint unsigned CFG_SPLIT_FILTER_PERIOD = 64'd1;\n"
+    "  localparam longint unsigned CFG_FILTER_HASHES = 64'd2;\n"
+    "  localparam longint unsigned CFG_HIDDEN_FILTER_BUCKETS = 64'd0;\n"
+    "  localparam longint unsigned CFG_HIDDEN_FILTER_COUNTER_BITS = 64'd4;\n"
+    "  localparam int unsigned CFG_SEED = 32'd0;\n" +
+    expected_h3_rows +
     "endpackage\n";
 
 void default_output() {
@@ -154,8 +193,10 @@ void sets() {
     CHECK(r.err.empty());
     CHECK(r.out == expected);
     // Each value the RTL used to reject: two sets in the accelerator caches only,
-    // sets in every cache, sets in each table, and tree_plru with one set.
+    // sets in every cache, sets in each table, tree_plru with one set, and
+    // silent clean evictions.
     const std::vector<std::tuple<std::string, std::string, std::string>> cases{
+        {"clean_eviction", "silent", "CFG_CLEAN_EVICTION_SILENT = 1'b1;\n"},
         {"accel_cache_lines", "16", "CFG_ACCEL_CACHE_LINES = 64'd16;\n"},
         {"cache_ways", "4", "CFG_CACHE_WAYS = 64'd4;\n"},
         {"directory_line_ways", "8", "CFG_DIRECTORY_LINE_WAYS = 64'd8;\n"},
@@ -184,6 +225,87 @@ void upgrade_grant() {
     CHECK(contains(package(config_text), "localparam bit CFG_UPGRADE_GRANT_PERMISSION = 1'b0;\n"));
     CHECK(contains(package(changed(config_text, "upgrade_grant", "permission")),
                    "localparam bit CFG_UPGRADE_GRANT_PERMISSION = 1'b1;\n"));
+}
+
+// Sectored region entries run in the RTL: the package carries the bit, also
+// outside region mode, where the field is inactive but still validated.
+void region_entry() {
+    CHECK(contains(package(config_text), "localparam bit CFG_REGION_ENTRY_SECTORED = 1'b0;\n"));
+    for (const auto* mode : {"region", "line"})
+        CHECK(contains(package(changed(changed(config_text, "mode", mode), "region_entry", "sectored")),
+                       "localparam bit CFG_REGION_ENTRY_SECTORED = 1'b1;\n"));
+}
+
+// The shared pool runs in the RTL: the package carries its two fields, also
+// outside dual mode, where they are inactive but still validated.
+void dual_pool() {
+    const auto text = package(changed(changed(changed(config_text, "mode", "dual"), "dual_pool_entries", "8"),
+                                      "dual_pool_ways", "2"));
+    CHECK(contains(text, "localparam longint unsigned CFG_DUAL_POOL_ENTRIES = 64'd8;\n"));
+    CHECK(contains(text, "localparam longint unsigned CFG_DUAL_POOL_WAYS = 64'd2;\n"));
+    const auto line = package(changed(changed(config_text, "dual_pool_entries", "2"), "dual_pool_ways", "2"));
+    CHECK(contains(line, "localparam longint unsigned CFG_DUAL_POOL_ENTRIES = 64'd2;\n"));
+}
+
+// Lazy merge runs in the RTL, with two tables and with the pool: the package
+// carries its bit, also outside dual mode, where the field is inactive.
+void dual_merge() {
+    const auto dual = changed(changed(config_text, "mode", "dual"), "dual_merge", "lazy");
+    CHECK(contains(package(dual), "localparam bit CFG_DUAL_MERGE_LAZY = 1'b1;\n"));
+    CHECK(contains(package(changed(changed(dual, "dual_pool_entries", "4"), "dual_pool_ways", "4")),
+                   "localparam bit CFG_DUAL_MERGE_LAZY = 1'b1;\n"));
+    CHECK(contains(package(changed(config_text, "dual_merge", "lazy")), "localparam bit CFG_DUAL_MERGE_LAZY = 1'b1;\n"));
+}
+
+// The owner bypass and coarse region mode's region buffer run in the RTL: the
+// package carries both fields, also in line mode and with sectored region
+// entries, where they are inactive but still validated.
+void owner_bypass() {
+    const auto table = changed(changed(config_text, "owner_bypass_entries", "4"), "owner_bypass_ways", "4");
+    const auto sectored = changed(changed(table, "mode", "region"), "region_entry", "sectored");
+    for (const auto& text : {changed(table, "mode", "dual"), changed(table, "mode", "region"), sectored}) {
+        CHECK(contains(package(text), "localparam longint unsigned CFG_OWNER_BYPASS_ENTRIES = 64'd4;\n"));
+        CHECK(contains(package(text), "localparam longint unsigned CFG_OWNER_BYPASS_WAYS = 64'd4;\n"));
+    }
+    CHECK(contains(package(changed(config_text, "owner_bypass_entries", "1")),
+                   "localparam longint unsigned CFG_OWNER_BYPASS_ENTRIES = 64'd1;\n"));
+}
+
+// The resync and the recently-split filter run in the RTL: the package carries
+// their fields, also where they are inactive (line mode, and dual mode with
+// the bypass off), and every package carries the H3 rows.
+void probe_filters() {
+    const auto table = changed(changed(config_text, "owner_bypass_entries", "4"), "owner_bypass_ways", "4");
+    for (const auto& text : {changed(table, "mode", "dual"), changed(config_text, "mode", "dual"), config_text}) {
+        const auto out = package(changed(changed(text, "bypass_resync", "held_mask"), "split_filter_bits", "8"));
+        CHECK(contains(out, "localparam bit CFG_BYPASS_RESYNC_HELD_MASK = 1'b1;\n"));
+        CHECK(contains(out, "localparam longint unsigned CFG_SPLIT_FILTER_BITS = 64'd8;\n"));
+        CHECK(contains(out, expected_h3_rows));
+    }
+    CHECK(contains(package(changed(changed(table, "mode", "dual"), "split_filter_bits", "16777216")),
+                   "localparam longint unsigned CFG_SPLIT_FILTER_BITS = 64'd16777216;\n"));
+    const auto out = package(changed(changed(config_text, "split_filter_period", "4294967295"), "filter_hashes", "1"));
+    CHECK(contains(out, "localparam longint unsigned CFG_SPLIT_FILTER_PERIOD = 64'd4294967295;\n"));
+    CHECK(contains(out, "localparam longint unsigned CFG_FILTER_HASHES = 64'd1;\n"));
+}
+
+// The non-inclusive filter runs in the RTL in line and dual mode, also with the
+// pool and lazy merge: the package carries both fields, also in region mode,
+// where they are inactive but still validated, and at their widest values.
+void non_inclusive() {
+    const auto filter = changed(changed(config_text, "hidden_filter_buckets", "4"), "hidden_filter_counter_bits", "2");
+    const auto sectored = changed(changed(filter, "mode", "region"), "region_entry", "sectored");
+    auto pool = changed(changed(filter, "mode", "dual"), "dual_merge", "lazy");
+    pool = changed(changed(pool, "dual_pool_entries", "4"), "dual_pool_ways", "2");
+    for (const auto& text : {filter, changed(filter, "mode", "dual"), pool, changed(filter, "mode", "region"),
+                             sectored}) {
+        CHECK(contains(package(text), "localparam longint unsigned CFG_HIDDEN_FILTER_BUCKETS = 64'd4;\n"));
+        CHECK(contains(package(text), "localparam longint unsigned CFG_HIDDEN_FILTER_COUNTER_BITS = 64'd2;\n"));
+    }
+    const auto widest = package(changed(changed(config_text, "hidden_filter_buckets", "65536"),
+                                        "hidden_filter_counter_bits", "8"));
+    CHECK(contains(widest, "localparam longint unsigned CFG_HIDDEN_FILTER_BUCKETS = 64'd65536;\n"));
+    CHECK(contains(widest, "localparam longint unsigned CFG_HIDDEN_FILTER_COUNTER_BITS = 64'd8;\n"));
 }
 
 void wide_values() {
@@ -220,18 +342,41 @@ void wide_values() {
 void rtl_subset() {
     const std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> cases{
         {"mode", {{"mode", "software"}}},
-        {"clean_eviction", {{"clean_eviction", "silent"}}}};
+        // The region fill, model only, in every mode that accepts it: active in
+        // coarse region mode, inactive in line mode and with sectored entries.
+        {"region_fill", {{"mode", "region"}, {"region_fill", "region"}}},
+        {"region_fill", {{"region_fill", "region"}}},
+        {"region_fill", {{"mode", "region"}, {"region_entry", "sectored"}, {"region_fill", "region"}}},
+        // The bypassed-line filter, model only, in every mode: active in dual
+        // mode with the owner bypass.
+        {"bypass_filter_bits", {{"mode", "dual"}, {"owner_bypass_entries", "4"}, {"owner_bypass_ways", "4"},
+                                {"bypass_filter_bits", "8"}}},
+        {"bypass_filter_bits", {{"bypass_filter_bits", "8"}}},
+        {"bypass_filter_bits", {{"mode", "region"}, {"bypass_filter_bits", "8"}}},
+        {"bypass_filter_bits", {{"mode", "dual"}, {"bypass_filter_bits", "16777216"}}}};
+    const auto rejected = [](const std::string& field, const dgc::Config& cfg) {
+        std::ostringstream out;
+        std::string message;
+        try { dgc::write_cfg_package(out, cfg, sha); } catch (const dgc::InputError& e) { message = e.what(); }
+        check(message.rfind(field + ": the RTL", 0) == 0, field + " accepted or misnamed: " + message);
+        CHECK(out.str().empty());
+    };
     for (const auto& c : cases) {
         auto text = config_text;
         for (const auto& field : c.second) text = changed(text, field.first, field.second);
         std::istringstream input(text);
-        const auto cfg = dgc::parse_config(input); // Valid, so only the RTL check rejects it.
-        std::ostringstream out;
-        std::string message;
-        try { dgc::write_cfg_package(out, cfg, sha); } catch (const dgc::InputError& e) { message = e.what(); }
-        check(message.rfind(c.first + ": the RTL", 0) == 0, c.first + " accepted or misnamed: " + message);
-        CHECK(out.str().empty());
+        rejected(c.first, dgc::parse_config(input)); // Valid, so only the RTL check rejects it.
     }
+    // Any valid period and hash count is accepted.
+    std::istringstream input(changed(changed(config_text, "owner_bypass_entries", "4"), "owner_bypass_ways", "4"));
+    auto cfg = dgc::parse_config(input);
+    cfg.mode = dgc::Mode::Dual;
+    cfg.split_filter_period = 4294967295U;
+    cfg.filter_hashes = 1;
+    cfg.hidden_filter_counter_bits = 8; // Any valid width, with the filter off.
+    std::ostringstream out;
+    dgc::write_cfg_package(out, cfg, sha);
+    CHECK(contains(out.str(), "CFG_MODE"));
 }
 
 void usage_errors() {
@@ -290,7 +435,10 @@ int main(int argc, char** argv) {
     const std::vector<std::pair<std::string, std::function<void()>>> tests{
         {"expected-output", default_output}, {"agents", agents}, {"sets", sets}, {"modes", modes},
         {"read-grant", read_grant}, {"dirty-transfer", dirty_transfer}, {"upgrade-grant", upgrade_grant},
-        {"wide", wide_values}, {"rtl-subset", rtl_subset},
+        {"region-entry", region_entry}, {"dual-pool", dual_pool}, {"dual-merge", dual_merge},
+        {"owner-bypass", owner_bypass}, {"probe-filters", probe_filters}, {"non-inclusive", non_inclusive},
+        {"wide", wide_values},
+        {"rtl-subset", rtl_subset},
         {"usage", usage_errors}, {"input", input_errors}, {"output", output_errors}};
     unsigned ran = 0;
     for (const auto& test : tests) {

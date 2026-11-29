@@ -1,0 +1,24 @@
+# The llama2.c decode trace with caches sized to each agent's footprint
+# (configs/workloads/workloads-llama-footprint.yml: 256 CPU lines, 16,384 accelerator
+# lines), so that coherence rather than cache capacity drives the misses. Full YAML,
+# read only by scripts/compare_modes.py. Build the trace first with
+#   make llama-trace LLAMA_DIR=<downloads> LLAMA_CONFIG=configs/workloads/workloads-small-plru-2m.yml
+# Each budget is the tracking_bits of line mode with L = factor * 16,640 cached lines,
+# so x1 is about one line entry per line the trace touches (16,493). The owner bypass
+# modes are left out: their tables are sized for 64-line caches in the other
+# experiments. The trace runs once per configuration, so seeds is unused here.
+base_config: configs/workloads/workloads-llama-footprint.yml
+real_traces:
+  - llama_decode-scalesim
+seeds: [1, 2, 3]
+modes: [line, region, region_sectored, dual, dual_merge, dual_pool, dual_pool_merge, software]
+dual_line_shares: [25, 75]
+read_grants: [exclusive]
+budgets:
+  x2: 2
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+  x0.125: 0.125
+sufficient_threshold: 0.05
+full_check_every: 1000

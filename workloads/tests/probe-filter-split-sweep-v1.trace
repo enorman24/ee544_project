@@ -1,0 +1,13 @@
+# Probe filters, recently-split filter (split_filter_bits: 8,
+# split_filter_period: 100, filter_hashes: 2), decision 0012: a sweep revokes
+# its granted victim but is not a split, so it inserts nothing. Config:
+# dual-small-e.yml (one region entry) with directory_line_entries: 1 and
+# directory_line_ways: 1, plus owner_bypass_entries: 4, owner_bypass_ways: 4,
+# split_filter_bits: 8, split_filter_period: 100 and filter_hashes: 2. Regions:
+# 0x0 (region number 0) and 0x200 (region number 2). The walkthrough is in
+# workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x0 8 0x0 -
+1 0 READ 0x200 8 0x0 -
+2 0 READ 0x0 8 0x0 -

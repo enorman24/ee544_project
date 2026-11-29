@@ -1,0 +1,19 @@
+# Probe filters, resync (bypass_resync: held_mask), decision 0012: a revoke
+# whose owner holds only the target, as a GetS (region 0x0) and as a GetM
+# (region 0x100); the entry is freed and the next miss in the region
+# allocates a new one. Config: dual-default.yml with cpu_cache_lines: 2,
+# accel_cache_lines: 8, cache_ways: 2, owner_bypass_entries: 4,
+# owner_bypass_ways: 4 and bypass_resync: held_mask. Region 0x0 uses lines 0x0,
+# 0x40, 0x80 and 0xc0; region 0x100 uses 0x100, 0x140 and 0x180. The
+# walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x0 8 0x1111111111111111 -
+1 0 WRITE 0x40 8 0x2222222222222222 -
+2 0 READ 0x100 8 0x0 -
+3 1 READ 0x40 8 0x2222222222222222 -
+4 1 READ 0x80 8 0x0 -
+5 1 WRITE 0xc0 8 0x4444444444444444 -
+6 1 WRITE 0x100 8 0x5555555555555555 -
+7 1 READ 0x180 8 0x0 -
+8 0 READ 0x0 8 0x1111111111111111 -

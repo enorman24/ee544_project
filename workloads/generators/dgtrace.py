@@ -62,10 +62,12 @@ class Layout:
         self.next = 0
         self.buffers = {}
 
-    def alloc(self, name, size):
+    def alloc(self, name, size, shift=0):
+        """Place `size` bytes `shift` bytes past the next aligned boundary. A seeded
+        shift of whole lines moves a buffer relative to region boundaries."""
         if name in self.buffers:
             raise GenerationError(f"duplicate buffer {name}")
-        base = -(-self.next // self.align) * self.align
+        base = -(-self.next // self.align) * self.align + shift
         if size <= 0 or base + size > self.memory_bytes:
             raise GenerationError(
                 f"buffer {name} ({size} B at 0x{base:x}) does not fit memory_bytes "
@@ -73,6 +75,13 @@ class Layout:
         self.buffers[name] = {"base": base, "bytes": size}
         self.next = base + size
         return base
+
+    def packed_shift(self, first_shift):
+        """Shift that starts the next buffer, past the next aligned boundary, at the
+        offset where the last buffer ended (`first_shift` for the first buffer). Such
+        buffers cover the directory sets as evenly as one packed allocation would, yet
+        no two share an aligned block, so none share a region."""
+        return self.next % self.align if self.buffers else first_shift
 
 
 class TraceBuilder:
@@ -82,10 +91,16 @@ class TraceBuilder:
     never handle data. Shadow memory starts at zero, matching
     `initial_memory: zero`. Agents 0..cpu_agents-1 are CPUs and the rest
     accelerators, as in the run configuration; patterns choose what each does.
+
+    Without `out`, the builder keeps the records in `records` for render().
+    With `out`, a binary file that already holds header(comments), it writes
+    each record there as it is built and keeps none, so memory grows with the
+    footprint (shadow memory and the handoff checker's per-line state), not the
+    trace length. Both give the same bytes.
     """
 
     def __init__(self, line_bytes, memory_bytes, max_records, value_rng,
-                 agent_count=2, cpu_agents=1):
+                 agent_count=2, cpu_agents=1, out=None):
         self.agent_count = agent_count
         self.cpus = tuple(range(cpu_agents))
         self.accels = tuple(range(cpu_agents, agent_count))
@@ -93,7 +108,9 @@ class TraceBuilder:
         self.memory_bytes = memory_bytes
         self.max_records = max_records
         self.rng = value_rng
-        self.records = []
+        self.out = out
+        self.records = [] if out is None else None
+        self.next_seq = 0            # records built so far
         self.counts = {"READ": 0, "WRITE": 0, "HANDOFF": 0}
         self.memory = {}             # byte address -> byte value (absent = 0)
         self.last_writer = {}        # line address -> agent
@@ -121,10 +138,15 @@ class TraceBuilder:
             raise GenerationError(f"access at 0x{addr:x} size {size} outside memory")
 
     def _emit(self, op, text):
-        if len(self.records) >= self.max_records:
+        if self.next_seq >= self.max_records:
             raise GenerationError(f"trace exceeds max_records {self.max_records}")
         self.counts[op] += 1
-        self.records.append(f"{len(self.records)} {text}")
+        record = f"{self.next_seq} {text}"
+        self.next_seq += 1
+        if self.out is None:
+            self.records.append(record)
+        else:
+            self.out.write(record.encode("ascii") + b"\n")
 
     # -- handoff-validity checker, rule 1 --------------------------------
     def _check_synced(self, agent, addr, op):
@@ -133,7 +155,7 @@ class TraceBuilder:
         if writer is not None and writer != agent and \
                 self.synced.get((agent, line)) != self.write_gen[line]:
             raise GenerationError(
-                f"seq {len(self.records)}: agent {agent} {op} line 0x{line:x} last written by "
+                f"seq {self.next_seq}: agent {agent} {op} line 0x{line:x} last written by "
                 f"agent {writer} without a covering HANDOFF {writer}->{agent} since that write")
 
     def round_to_lines(self, nbytes):
@@ -164,6 +186,25 @@ class TraceBuilder:
         if writer is not None and writer != agent and \
                 self.synced.get((agent, line)) != self.write_gen[line]:
             self.handoff(writer, agent, line, self.line_bytes)
+
+    def acquire_range(self, agent, addr, nbytes):
+        """Structure-scope `acquire`: before `agent` uses a structure (a buffer or a
+        queue) at [addr, addr + nbytes), every other agent that wrote a line of it
+        that `agent` has not seen hands over the whole range, as software that
+        flushes and invalidates a whole structure at each lock handoff would.
+
+        Rule 2 holds if every touch of the structure follows an acquire_range of it:
+        an agent's writes there are then published to the next agent that acquires
+        it, before that agent can hand anything back.
+        """
+        writers = set()
+        for line in range(addr, addr + nbytes, self.line_bytes):
+            writer = self.last_writer.get(line)
+            if writer is not None and writer != agent and \
+                    self.synced.get((agent, line)) != self.write_gen[line]:
+                writers.add(writer)
+        for writer in sorted(writers):
+            self.handoff(writer, agent, addr, nbytes)
 
     # -- shadow memory ---------------------------------------------------
     def peek(self, addr, size):
@@ -226,7 +267,7 @@ class TraceBuilder:
         for line in lines:  # rule 2: consumer must not hold unpublished writes
             if (consumer, line) in self.unpublished:
                 raise GenerationError(
-                    f"seq {len(self.records)}: HANDOFF {producer}->{consumer} covers line "
+                    f"seq {self.next_seq}: HANDOFF {producer}->{consumer} covers line "
                     f"0x{line:x} that agent {consumer} wrote and has not published")
         for line in lines:
             self.unpublished.discard((producer, line))
@@ -303,6 +344,12 @@ class TraceBuilder:
             "regions_touched_by_more_than_one_agent": sum(regions_by_count[1:]),
         }
 
+    @staticmethod
+    def header(comments):
+        """The bytes before the first record: comment lines, then `DGTRACE 1`."""
+        return ("".join(f"# {c}\n" for c in comments) + "DGTRACE 1\n").encode("ascii")
+
     def render(self, comments):
-        head = "".join(f"# {c}\n" for c in comments)
-        return (head + "DGTRACE 1\n" + "".join(r + "\n" for r in self.records)).encode("ascii")
+        if self.out is not None:
+            raise GenerationError("render() needs a builder without `out`; its records are in the file")
+        return self.header(comments) + "".join(r + "\n" for r in self.records).encode("ascii")

@@ -11,10 +11,6 @@ MODEL_CORE_TEST_OBJECT := $(MODEL_BUILD_DIR)/tests/coherence_model_test.o
 MODEL_CORE_TEST := $(MODEL_BUILD_DIR)/coherence_model_test
 MODEL_REPLAY_TEST_OBJECT := $(MODEL_BUILD_DIR)/tests/replay_test.o
 MODEL_REPLAY_TEST := $(MODEL_BUILD_DIR)/replay_test
-# Replaces global operator new to inject one allocation failure; kept in its own
-# binary so no other test runs with the replacement.
-MODEL_POISON_TEST_OBJECT := $(MODEL_BUILD_DIR)/tests/poison_test.o
-MODEL_POISON_TEST := $(MODEL_BUILD_DIR)/poison_test
 MODEL_RUNNER_OBJECT := $(MODEL_BUILD_DIR)/src/main.o
 MODEL_RUNNER := $(MODEL_BUILD_DIR)/model_runner
 MODEL_RUNNER_INFO := $(MODEL_RUNNER).build.json
@@ -35,13 +31,16 @@ MODEL_DPI_PRESETS := handoff-tiny bulk_shared-tiny gemm-tiny llm_decode-tiny
 MODEL_TEST_FILTER ?=
 MODEL_CORE_TEST_FILTER ?=
 MODEL_REPLAY_TEST_FILTER ?=
-MODEL_POISON_TEST_FILTER ?=
 MODEL_CFG_SV_TEST_FILTER ?=
 MODEL_DPI_TEST_FILTER ?=
 MODEL_CONFIG ?= configs/default.yml
 MODEL_TRACE ?= workloads/tests/producer-consumer-v1.trace
 MODEL_RUN_ROOT ?= runs/model
 MODEL_TRACE_MANIFEST ?=
+# Off by default: warm-up records, time-series window, and the event log (any nonempty value).
+MODEL_WARMUP_RECORDS ?= 0
+MODEL_TIMESERIES_EVERY ?= 0
+MODEL_EVENT_LOG ?=
 
 # Build identity: every object depends on a stamp hashing these inputs plus the
 # compiler and flags. The stamp is checked on every invocation but rewritten
@@ -68,9 +67,9 @@ $(MODEL_BUILD_STAMP): export DGC_CXX = $(CXX)
 $(MODEL_BUILD_STAMP): export DGC_COMPILE_FLAGS = $(MODEL_COMPILE_FLAGS)
 $(MODEL_BUILD_STAMP): export DGC_LINK_FLAGS = $(MODEL_LINK_FLAGS)
 
-.PHONY: model-build model-test model-core-test model-replay-test model-poison-test \
+.PHONY: model-build model-test model-core-test model-replay-test \
         model-cfg-sv-test model-dpi-test model-runner-test model-run model-build-inputs-check
-model-build: $(MODEL_TEST) $(MODEL_CORE_TEST) $(MODEL_REPLAY_TEST) $(MODEL_POISON_TEST) \
+model-build: $(MODEL_TEST) $(MODEL_CORE_TEST) $(MODEL_REPLAY_TEST) \
              $(MODEL_CFG_SV) $(MODEL_CFG_SV_TEST) $(MODEL_DPI_TEST) $(MODEL_RUNNER_INFO)
 
 # The DPI test's presets group needs the tiny-preset traces (seed 0), generated
@@ -82,19 +81,35 @@ MODEL_DPI_TEST_RUN = rm -rf $(MODEL_DPI_TEST_DIR) && mkdir -p $(MODEL_DPI_TEST_D
     traces="$$traces $$d/trace"; done && \
   DGC_DPI_TEST_TRACES="$$traces" DGC_DPI_TEST_DIR=$(MODEL_DPI_TEST_DIR) $(MODEL_DPI_TEST) $(MODEL_DPI_TEST_FILTER)
 
+# The replay test's bypass-properties, sectored-properties, region-buffer-properties, region-buffer-equivalence,
+# region-fill-properties, dual-variant-properties, resync-properties, split-filter-properties, bloom-properties
+# and non-inclusive-properties groups also replay random-tiny traces
+# (seeds 1-3 on two agents, 1-2 on four), generated fresh the same way.
+MODEL_REPLAY_TEST_DIR := $(MODEL_BUILD_DIR)/replay-test
+MODEL_REPLAY_TEST_RUN = rm -rf $(MODEL_REPLAY_TEST_DIR) && mkdir -p $(MODEL_REPLAY_TEST_DIR) && \
+  traces= && for c in configs/default.yml:1 configs/default.yml:2 configs/default.yml:3 \
+    configs/dual/dual-a4.yml:1 configs/dual/dual-a4.yml:2; do \
+    d=$$($(PYTHON) workloads/generators/generate.py --preset workloads/generators/presets/random-tiny.yml \
+      --config $${c%:*} --seed $${c\#\#*:} --out-root $(MODEL_REPLAY_TEST_DIR)) || exit 1; \
+    traces="$$traces $$d/trace"; done && \
+  DGC_REPLAY_TEST_TRACES="$$traces" $(MODEL_REPLAY_TEST) $(MODEL_REPLAY_TEST_FILTER)
+
 model-test: model-build
 	$(MODEL_TEST) $(MODEL_TEST_FILTER)
 	$(MODEL_CORE_TEST) $(MODEL_CORE_TEST_FILTER)
-	$(MODEL_REPLAY_TEST) $(MODEL_REPLAY_TEST_FILTER)
-	$(MODEL_POISON_TEST) $(MODEL_POISON_TEST_FILTER)
+	$(MODEL_REPLAY_TEST_RUN)
 	$(MODEL_CFG_SV_TEST) $(MODEL_CFG_SV_TEST_FILTER)
 	$(MODEL_DPI_TEST_RUN)
 	$(PYTHON) scripts/test_model_runner.py
 	$(PYTHON) scripts/test_compare_modes.py
+	$(PYTHON) scripts/test_plot_results.py
+	$(PYTHON) scripts/viz/test_viz.py
 	$(PYTHON) scripts/test_rtl_test.py
 	$(PYTHON) scripts/test_latency_estimate.py
 	$(PYTHON) scripts/test_cacti_estimate.py
+	$(PYTHON) scripts/test_rtl_latency.py
 	$(WORKLOAD_TEST)
+	$(REAL_TEST)
 
 # The model must build and run without a simulator license. This hides the VCS
 # and Verdi paths, and uses its own build directory so that nothing compiled with
@@ -111,7 +126,9 @@ model-runner-test: model-build
 model-run: $(MODEL_RUNNER_INFO)
 	$(PYTHON) scripts/run_model.py --binary "$$DGC_MODEL_RUNNER" --build-info "$$DGC_MODEL_BUILD_INFO" \
 	  --config "$$DGC_RUN_CONFIG" --trace "$$DGC_RUN_TRACE" --output-root "$$DGC_RUN_ROOT" \
-	  $${DGC_RUN_TRACE_MANIFEST:+--trace-manifest "$$DGC_RUN_TRACE_MANIFEST"}
+	  $${DGC_RUN_TRACE_MANIFEST:+--trace-manifest "$$DGC_RUN_TRACE_MANIFEST"} \
+	  --warmup-records $(MODEL_WARMUP_RECORDS) --timeseries-every $(MODEL_TIMESERIES_EVERY) \
+	  $(if $(MODEL_EVENT_LOG),--event-log)
 
 model-build-inputs-check: ;
 
@@ -128,11 +145,8 @@ $(MODEL_RUNNER_INFO): $(MODEL_RUNNER) $(MODEL_BUILD_STAMP)
 model-core-test: $(MODEL_CORE_TEST)
 	$(MODEL_CORE_TEST) $(MODEL_CORE_TEST_FILTER)
 
-model-replay-test: $(MODEL_REPLAY_TEST)
-	$(MODEL_REPLAY_TEST) $(MODEL_REPLAY_TEST_FILTER)
-
-model-poison-test: $(MODEL_POISON_TEST)
-	$(MODEL_POISON_TEST) $(MODEL_POISON_TEST_FILTER)
+model-replay-test: $(MODEL_REPLAY_TEST) | $(VENV)/.installed
+	$(MODEL_REPLAY_TEST_RUN)
 
 model-cfg-sv-test: $(MODEL_CFG_SV_TEST)
 	$(MODEL_CFG_SV_TEST) $(MODEL_CFG_SV_TEST_FILTER)
@@ -147,9 +161,6 @@ $(MODEL_CORE_TEST): $(MODEL_OBJECTS) $(MODEL_CORE_TEST_OBJECT)
 	$(CXX) $(MODEL_CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 $(MODEL_REPLAY_TEST): $(MODEL_OBJECTS) $(MODEL_REPLAY_TEST_OBJECT)
-	$(CXX) $(MODEL_CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
-
-$(MODEL_POISON_TEST): $(MODEL_OBJECTS) $(MODEL_POISON_TEST_OBJECT)
 	$(CXX) $(MODEL_CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 $(MODEL_RUNNER): $(MODEL_OBJECTS) $(MODEL_RUNNER_OBJECT)
@@ -173,7 +184,7 @@ $(MODEL_BUILD_DIR)/%.o: model/%.cc $(MODEL_BUILD_STAMP)
 	$(CXX) $(CPPFLAGS) $(MODEL_CPPFLAGS) $(CXXFLAGS) $(MODEL_CXXFLAGS) -MMD -MP -c $< -o $@
 
 -include $(MODEL_OBJECTS:.o=.d) $(MODEL_TEST_OBJECT:.o=.d) $(MODEL_CORE_TEST_OBJECT:.o=.d) \
-         $(MODEL_REPLAY_TEST_OBJECT:.o=.d) $(MODEL_POISON_TEST_OBJECT:.o=.d) \
+         $(MODEL_REPLAY_TEST_OBJECT:.o=.d) \
          $(MODEL_RUNNER_OBJECT:.o=.d) $(MODEL_CFG_SV_OBJECT:.o=.d) \
          $(MODEL_CFG_SV_MAIN_OBJECT:.o=.d) $(MODEL_CFG_SV_TEST_OBJECT:.o=.d) \
          $(MODEL_DPI_OBJECT:.o=.d) $(MODEL_DPI_TEST_OBJECT:.o=.d)

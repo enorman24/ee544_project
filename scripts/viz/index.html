@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Run Viewer</title>
+<link rel="stylesheet" href="viewer.css">
+</head>
+<body>
+<header>
+  <h1 id="title">Run viewer</h1>
+  <p id="summary" class="muted">Loading data.json...</p>
+</header>
+
+<section id="controls" hidden>
+  <div class="row">
+    <button id="play" type="button">Play</button>
+    <label>Speed
+      <select id="speed">
+        <option value="1000">1 per second</option>
+        <option value="250" selected>4 per second</option>
+        <option value="50">20 per second</option>
+        <option value="10">100 per second</option>
+      </select>
+    </label>
+    <button id="prev-record" type="button" title="Left arrow">&lt; Record</button>
+    <button id="next-record" type="button" title="Right arrow">Record &gt;</button>
+    <button id="prev-message" type="button" title="[">&lt; Message</button>
+    <button id="next-message" type="button" title="]">Message &gt;</button>
+  </div>
+  <input id="slider" type="range" min="0" max="0" value="0" aria-label="Position">
+  <p id="position" class="mono"></p>
+</section>
+
+<section>
+  <h2>Time series</h2>
+  <p id="charts-note" class="notice" hidden></p>
+  <div id="charts"></div>
+</section>
+
+<section>
+  <h2>Transaction</h2>
+  <p id="transaction-note" class="notice" hidden></p>
+  <div id="transaction" hidden>
+    <p id="record" class="mono"></p>
+    <div id="diagram"></div>
+    <ol id="messages" class="mono" start="0"></ol>
+  </div>
+</section>
+
+<section>
+  <h2>Directory entries</h2>
+  <p id="tables-note" class="notice" hidden></p>
+  <div id="tables"></div>
+</section>
+
+<script src="viewer.js"></script>
+</body>
+</html>

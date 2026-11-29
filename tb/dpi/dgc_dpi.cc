@@ -35,6 +35,7 @@ std::string hex(std::uint64_t value) {
 
 const char* cache_state(unsigned s) { return s == 0 ? "I" : s == 1 ? "S" : "M"; }
 const char* dir_state(unsigned s) { return s == 0 ? "U" : s == 1 ? "S" : "M"; }
+const char* bypass_state(unsigned s) { return s == 0 ? "none" : s == 1 ? "granted" : "revoked"; }
 
 template<class Parse> auto parse_file(const std::string& path, Parse parse) {
     std::ifstream input(path, std::ios::binary); // The parsers handle LF/CRLF themselves.
@@ -64,7 +65,14 @@ struct RegionReport {
     unsigned valid{};
     std::uint64_t base{};
     unsigned owner{};
+    unsigned bypass{};
     std::vector<std::optional<std::uint32_t>> presence; // 32 lines per word.
+};
+
+struct TagReport {
+    unsigned valid{};
+    std::uint64_t base{};
+    unsigned m{};
 };
 
 struct ProbeReport {
@@ -91,9 +99,17 @@ struct ForwardReport {
 // One set's replacement words, as dgc_cache_replacement documents them.
 using SetReport = std::vector<std::optional<std::uint32_t>>;
 
+// Whether a traffic_by_opcode path has the region fill's cause, which the RTL
+// never sends (the RTL subset rejects the fill), so it is 0 without a report.
+bool prefetch_traffic(const std::string& path) {
+    return path.find(std::string(".") + traffic_cause_names[static_cast<std::size_t>(Cause::Prefetch)] + ".") !=
+           std::string::npos;
+}
+
 // The counters the RTL reports, by result-JSON name: the diagnostics_v3 set, the
-// diagnostics_v4 scalars, and each traffic_by_opcode entry's message count. The
-// byte counts and traffic_by_link follow from those (with_traffic_bytes).
+// diagnostics_v4 scalars, and each traffic_by_opcode entry's message count but
+// the prefetch cause's. The byte counts and traffic_by_link follow from those
+// (with_traffic_bytes).
 const std::set<std::string>& reported_counters() {
     static const auto names = [] {
         std::set<std::string> found;
@@ -103,7 +119,8 @@ const std::set<std::string>& reported_counters() {
             const auto& name = c.first;
             const bool message_count = name.compare(0, opcode.size(), opcode) == 0 &&
                 name.size() > messages.size() &&
-                name.compare(name.size() - messages.size(), messages.size(), messages) == 0;
+                name.compare(name.size() - messages.size(), messages.size(), messages) == 0 &&
+                !prefetch_traffic(name);
             if (message_count || name.compare(0, 8, "traffic_") != 0) found.insert(name);
         }
         return found;
@@ -144,20 +161,30 @@ constexpr std::array<OpcodeTraffic, opcode_count> opcode_traffic{{
 
 // The reference header of docs/metrics.md: 5-bit opcode, 32-bit ID, source and
 // destination of ceil(log2(A + 2)) bits each, 32-bit address and 1-bit scope,
-// rounded up to whole bytes.
-std::uint64_t header_bytes(const Config& config) {
+// plus extra_bits, rounded up to whole bytes.
+std::uint64_t header_bytes(const Config& config, std::uint64_t extra_bits = 0) {
     std::uint64_t endpoint_bits = 0;
     while ((std::uint64_t{1} << endpoint_bits) < config.agent_count + std::uint64_t{2}) ++endpoint_bits;
-    return (5 + 32 + 2 * endpoint_bits + 32 + 1 + 7) / 8;
+    return (5 + 32 + 2 * endpoint_bits + 32 + 1 + extra_bits + 7) / 8;
 }
+
+// Messages per cause, cumulative, in the result's cause order: the owner
+// bypass's sweeps, or the resync's held-mask ProbeDones.
+using CauseCounts = std::array<std::uint64_t, traffic_cause_count>;
 
 // The reported counters plus the byte counts and link totals derived from the
 // message counts. Every Upgrade is coherence, so each permission-only grant is
-// a GrantM.coherence message without a line. at prefixes an error.
+// a GrantM.coherence message without a line. A sweep's header also carries its
+// R-bit mask, and so does the header of the ProbeDone that answers a revoke
+// probe under the resync (its held mask); the RTL counts neither, so they come
+// from the model's matched events, and the rest of that cause's ProbeIs or
+// ProbeDones have the plain header. at prefixes an error.
 std::map<std::string, std::uint64_t> with_traffic_bytes(const Config& config,
                                                         std::map<std::string, std::uint64_t> counts,
+                                                        const CauseCounts& sweeps, const CauseCounts& held_masks,
                                                         const std::string& at) {
     const auto header = header_bytes(config);
+    const auto mask_header = header_bytes(config, config.region_lines);
     const auto permission_only = counts.at("permission_only_grants");
     const auto grant_m = std::string("traffic_by_opcode.GrantM.coherence");
     const auto grant_m_messages = counts.at(grant_m + ".messages");
@@ -168,17 +195,26 @@ std::map<std::string, std::uint64_t> with_traffic_bytes(const Config& config,
     for (std::size_t op = 0; op < opcode_count; ++op)
         for (std::size_t cause = 0; cause < traffic_cause_count; ++cause) {
             const auto path = std::string("traffic_by_opcode.") + opcode_names[op] + "." + traffic_cause_names[cause];
+            if (static_cast<Cause>(cause) == Cause::Prefetch) counts[path + ".messages"] = 0;
             const auto messages = counts.at(path + ".messages");
             const auto with_line = path == grant_m ? messages - permission_only : messages;
             const auto payload = opcode_traffic[op].data ? with_line * config.line_bytes : 0;
-            counts[path + ".control_bytes"] = messages * header;
+            const bool probe_i = static_cast<Opcode>(op) == Opcode::ProbeI;
+            const auto masked = probe_i ? sweeps[cause]
+                              : static_cast<Opcode>(op) == Opcode::ProbeDone ? held_masks[cause] : 0;
+            if (masked > messages)
+                throw Failure(at + "counter " + path + ".messages " + std::to_string(messages) +
+                              " is below the model's " + std::to_string(masked) +
+                              (probe_i ? " sweeps" : " held masks"));
+            const auto control = (messages - masked) * header + masked * mask_header;
+            counts[path + ".control_bytes"] = control;
             counts[path + ".payload_bytes"] = payload;
-            counts[path + ".logical_bytes"] = messages * header + payload;
+            counts[path + ".logical_bytes"] = control + payload;
             auto& link = links[static_cast<std::size_t>(opcode_traffic[op].link)];
             link.messages += messages;
-            link.control_bytes += messages * header;
+            link.control_bytes += control;
             link.payload_bytes += payload;
-            link.logical_bytes += messages * header + payload;
+            link.logical_bytes += control + payload;
         }
     for (std::size_t l = 0; l < link_count; ++l) {
         const auto path = std::string("traffic_by_link.") + link_names[l];
@@ -212,6 +248,9 @@ struct Run {
     Metrics metrics;
     std::size_t next{}; // Index of the record dgc_complete expects.
     bool finished{};
+    // The model's sweeps and held-mask ProbeDones through record `next`, for the byte rule.
+    CauseCounts sweeps{};
+    CauseCounts held_masks{};
 
     // Reports for record `next`, cleared when it completes.
     std::vector<std::vector<std::optional<SlotReport>>> slots;
@@ -220,17 +259,41 @@ struct Run {
     std::vector<SetReport> dir_sets;
     std::vector<std::optional<RegionReport>> regions; // Dual mode only; empty otherwise.
     std::vector<SetReport> region_sets; // Dual mode only; empty otherwise.
+    // Per agent, with the owner bypass or the region buffer only; empty otherwise.
+    std::vector<std::vector<std::optional<TagReport>>> tags;
+    std::vector<std::vector<SetReport>> tag_sets;
+    // With the recently-split filter only; empty otherwise.
+    std::vector<std::optional<std::uint32_t>> split_filter_words;
+    std::optional<std::uint64_t> split_filter_count;
+    // With the non-inclusive filter only, one per counter; empty otherwise.
+    std::vector<std::optional<std::uint32_t>> hidden_counters;
     std::vector<std::pair<std::uint64_t, Bytes>> mem_writes;
     std::vector<ProbeReport> probes; // In acceptance order.
     std::vector<ForwardReport> forwards; // In acceptance order.
     std::map<std::string, std::uint64_t> counters; // Cumulative through record `next`.
+    std::optional<std::pair<std::uint64_t, std::uint64_t>> edges; // Record `next`'s issue, completion.
+
+    // Issue and completion edges of every completed record, or none for a run
+    // that never reports them.
+    std::vector<RecordCycles> record_cycles;
 
     Run(const Config& c, std::vector<TraceRecord> r)
         : config(c), records(std::move(r)), model(config), board(config), metrics(config) { clear_reports(); }
 
-    // Dual mode's directory table is its line table; its region table is separate.
+    // Dual mode's directory table is its line table; its region table is
+    // separate. With the shared pool both are the pool's P slots, and the pool's
+    // one replacement state per set is reported as the directory table's.
     std::uint64_t directory_ways() const {
-        return config.mode == Mode::Region ? config.directory_region_ways : config.directory_line_ways;
+        return config.mode == Mode::Region ? config.directory_region_ways
+             : dual_pool(config) ? config.dual_pool_ways : config.directory_line_ways;
+    }
+    std::uint64_t directory_entries() const {
+        return config.mode == Mode::Region ? config.directory_region_entries
+             : dual_pool(config) ? config.dual_pool_entries : config.directory_line_entries;
+    }
+    std::uint64_t region_entries() const {
+        return config.mode != Mode::Dual ? 0 : dual_pool(config) ? config.dual_pool_entries
+                                                                  : config.directory_region_entries;
     }
 
     // Empty reports for each set of a table of `slots` slots and `ways` ways.
@@ -246,15 +309,25 @@ struct Run {
             slots.emplace_back(cache_lines(config, a));
             cache_sets.push_back(set_reports(cache_lines(config, a), config.cache_ways));
         }
-        entries.assign(config.mode == Mode::Region ? config.directory_region_entries :
-                       config.directory_line_entries, std::nullopt);
+        entries.assign(directory_entries(), std::nullopt);
         dir_sets = set_reports(entries.size(), directory_ways());
-        regions.assign(config.mode == Mode::Dual ? config.directory_region_entries : 0, std::nullopt);
-        region_sets = set_reports(regions.size(), config.directory_region_ways);
+        regions.assign(region_entries(), std::nullopt);
+        region_sets = set_reports(dual_pool(config) ? 0 : regions.size(), config.directory_region_ways);
+        tags.clear();
+        tag_sets.clear();
+        if (owner_bypass(config) || region_buffer(config))
+            for (std::uint32_t a = 0; a < config.agent_count; ++a) {
+                tags.emplace_back(config.owner_bypass_entries);
+                tag_sets.push_back(set_reports(config.owner_bypass_entries, config.owner_bypass_ways));
+            }
+        split_filter_words.assign(split_filter(config) ? (config.split_filter_bits + 31) / 32 : 0, std::nullopt);
+        split_filter_count.reset();
+        hidden_counters.assign(non_inclusive(config) ? config.hidden_filter_buckets : 0, std::nullopt);
         mem_writes.clear();
         probes.clear();
         forwards.clear();
         counters.clear();
+        edges.reset();
     }
 
     Bytes line_bytes(const dgc_word_t* data, unsigned nbytes) const {
@@ -367,11 +440,18 @@ void compare(Run& r, const TraceRecord& record, const StepResult& step, const Mo
     // (a replaced entry's holders, then the demand's targets, each in agent-ID
     // order). A probe to a cache without the line changes no state, so only
     // this check sees it.
+    // The model's probe event has no scope. Region mode probes regions, except
+    // that a sectored entry's demand probes (cause coherence) cover the target
+    // line alone; only its replacement probes cover the region. A dual mode
+    // sweep covers its region. The event has no mask: SweepMask_A checks it,
+    // and a wrong bit for a line the owner holds is also a state difference.
     std::vector<ProbeReport> model_probes;
     for (const auto& e : step.events)
-        if (e.kind == EventKind::ProbeS || e.kind == EventKind::ProbeI)
-            model_probes.push_back({e.agent, e.line, e.kind == EventKind::ProbeI,
-                                    c.mode == Mode::Region ? 1u : 0u});
+        if (e.kind == EventKind::ProbeS || e.kind == EventKind::ProbeI) {
+            const bool region_scope =
+                (c.mode == Mode::Region && !(sectored_region(c) && e.cause == Cause::Coherence)) || e.sweep;
+            model_probes.push_back({e.agent, e.line, e.kind == EventKind::ProbeI, region_scope ? 1u : 0u});
+        }
     for (std::size_t k = 0; k < std::max(r.probes.size(), model_probes.size()); ++k) {
         if (k >= r.probes.size() || k >= model_probes.size() || !(r.probes[k] == model_probes[k]))
             throw Failure(at + "probe " + std::to_string(k) + ": rtl " + describe(r.probes, k) + " model " +
@@ -444,6 +524,9 @@ void compare(Run& r, const TraceRecord& record, const StepResult& step, const Mo
             if (x.owner != m.owner)
                 throw Failure(where + "owner: rtl " + std::to_string(x.owner) + " model " +
                               std::to_string(m.owner));
+            const auto bypass = static_cast<unsigned>(m.bypass);
+            if (x.bypass != bypass)
+                throw Failure(where + "bypass: rtl " + bypass_state(x.bypass) + " model " + bypass_state(bypass));
             for (std::size_t i = 0; i < m.presence.size(); ++i) {
                 const bool rtl = (*x.presence[i / 32] >> (i % 32)) & 1u;
                 if (rtl != m.presence[i])
@@ -454,6 +537,39 @@ void compare(Run& r, const TraceRecord& record, const StepResult& step, const Mo
         compare_replacement(r, r.region_sets, snap.dual_region_replacement, c.directory_region_ways,
                             at + "region ");
     }
+
+    for (std::size_t a = 0; a < r.tags.size(); ++a) {
+        const auto& table = snap.bypass_tables[a];
+        const auto table_at = at + "bypass table " + std::to_string(a) + " ";
+        for (std::size_t s = 0; s < table.slots.size(); ++s) {
+            const auto& m = table.slots[s];
+            const auto& x = *r.tags[a][s];
+            const auto where = table_at + "slot " + std::to_string(s) + " ";
+            if (x.valid != unsigned{m.valid})
+                throw Failure(where + "valid: rtl " + std::to_string(x.valid) + " model " + std::to_string(m.valid));
+            if (m.valid && x.base != m.base)
+                throw Failure(where + "base: rtl " + hex(x.base) + " model " + hex(m.base));
+            if (m.valid && x.m != unsigned{m.m})
+                throw Failure(where + "m: rtl " + std::to_string(x.m) + " model " + std::to_string(m.m));
+        }
+        compare_replacement(r, r.tag_sets[a], table.replacement, c.owner_bypass_ways, table_at);
+    }
+
+    for (std::size_t w = 0; w < r.split_filter_words.size(); ++w) {
+        std::uint32_t model = 0;
+        for (std::size_t i = 0; i < 32 && 32 * w + i < snap.split_filter.size(); ++i)
+            model |= std::uint32_t{snap.split_filter[32 * w + i]} << i;
+        if (*r.split_filter_words[w] != model)
+            throw Failure(at + "split filter word " + std::to_string(w) + ": rtl " + hex(*r.split_filter_words[w]) +
+                          " model " + hex(model));
+    }
+    if (split_filter(c) && *r.split_filter_count != snap.split_filter_commits)
+        throw Failure(at + "split filter count: rtl " + std::to_string(*r.split_filter_count) + " model " +
+                      std::to_string(snap.split_filter_commits));
+    for (std::size_t b = 0; b < r.hidden_counters.size(); ++b)
+        if (*r.hidden_counters[b] != snap.hidden_counters.at(b))
+            throw Failure(at + "hidden counter " + std::to_string(b) + ": rtl " +
+                          std::to_string(*r.hidden_counters[b]) + " model " + std::to_string(snap.hidden_counters[b]));
 
     // MemWrite order is observable: each probe's dirty lines are streamed in
     // address order, after any cache replacement and before the demand grant.
@@ -477,7 +593,11 @@ void compare(Run& r, const TraceRecord& record, const StepResult& step, const Mo
 
     // Cumulative counters through this record: every diagnostics_v4 counter,
     // the byte counts and link totals derived from the RTL's message counts.
-    const auto rtl_counts = with_traffic_bytes(c, r.counters, at);
+    for (const auto& e : step.events) {
+        if (e.kind == EventKind::ProbeI && e.sweep) ++r.sweeps[static_cast<std::size_t>(e.cause)];
+        if (e.kind == EventKind::ProbeDone && e.held_mask) ++r.held_masks[static_cast<std::size_t>(e.cause)];
+    }
+    const auto rtl_counts = with_traffic_bytes(c, r.counters, r.sweeps, r.held_masks, at);
     auto model_counts = counter_values(r.metrics.counters());
     const auto v4 = v4_counter_values(r.metrics.v4_counters());
     model_counts.insert(model_counts.end(), v4.begin(), v4.end());
@@ -530,7 +650,15 @@ int dgc_config_field(const char* name, unsigned long long* value) {
             {"read_grant", static_cast<std::uint64_t>(c.read_grant)},
             {"dirty_transfer", static_cast<std::uint64_t>(c.dirty_transfer)},
             {"upgrade_grant", static_cast<std::uint64_t>(c.upgrade_grant)},
-            {"clean_eviction", static_cast<std::uint64_t>(c.clean_eviction)}, {"seed", c.seed}};
+            {"clean_eviction", static_cast<std::uint64_t>(c.clean_eviction)},
+            {"owner_bypass_entries", c.owner_bypass_entries}, {"owner_bypass_ways", c.owner_bypass_ways},
+            {"region_entry", static_cast<std::uint64_t>(c.region_entry)},
+            {"dual_merge", static_cast<std::uint64_t>(c.dual_merge)},
+            {"dual_pool_entries", c.dual_pool_entries}, {"dual_pool_ways", c.dual_pool_ways},
+            {"bypass_resync", static_cast<std::uint64_t>(c.bypass_resync)},
+            {"split_filter_bits", c.split_filter_bits}, {"split_filter_period", c.split_filter_period},
+            {"filter_hashes", c.filter_hashes}, {"hidden_filter_buckets", c.hidden_filter_buckets},
+            {"hidden_filter_counter_bits", c.hidden_filter_counter_bits}, {"seed", c.seed}};
         const auto found = fields.find(name);
         if (found == fields.end()) throw Failure(std::string("unknown config field ") + name);
         *value = found->second;
@@ -648,18 +776,20 @@ int dgc_dir_replacement(unsigned int set, unsigned int word, unsigned int bits) 
     });
 }
 
-int dgc_region_entry(unsigned int slot, unsigned int valid, unsigned long long base, unsigned int owner) {
+int dgc_region_entry(unsigned int slot, unsigned int valid, unsigned long long base, unsigned int owner,
+                     unsigned int bypass) {
     return guarded("dgc_region_entry", [&] {
         auto& r = current();
         r.require_pending();
         const auto where = "region slot " + std::to_string(slot);
         if (slot >= r.regions.size()) throw Failure(where + " out of range");
-        if (valid > 1 || owner >= r.config.agent_count)
-            throw Failure(where + ": invalid valid " + std::to_string(valid) + " or owner " +
-                          std::to_string(owner));
+        if (valid > 1 || owner >= r.config.agent_count || bypass > static_cast<unsigned>(BypassState::Revoked))
+            throw Failure(where + ": invalid valid " + std::to_string(valid) + ", owner " +
+                          std::to_string(owner) + " or bypass " + std::to_string(bypass));
         if (r.regions[slot]) throw Failure(where + " reported twice for seq " + std::to_string(r.next));
         const auto words = (r.config.region_lines + 31) / 32;
-        r.regions[slot] = RegionReport{valid, base, owner, std::vector<std::optional<std::uint32_t>>(words)};
+        r.regions[slot] =
+            RegionReport{valid, base, owner, bypass, std::vector<std::optional<std::uint32_t>>(words)};
     });
 }
 
@@ -685,7 +815,73 @@ int dgc_region_replacement(unsigned int set, unsigned int word, unsigned int bit
     return guarded("dgc_region_replacement", [&] {
         auto& r = current();
         if (r.regions.empty()) throw Failure("region replacement reported outside dual mode");
+        if (dual_pool(r.config))
+            throw Failure("region replacement reported with the shared pool, whose state is the directory table's");
         report_replacement(r, r.region_sets, r.config.directory_region_ways, "region", set, word, bits);
+    });
+}
+
+int dgc_bypass_tag(unsigned int agent, unsigned int slot, unsigned int valid, unsigned long long base,
+                   unsigned int m) {
+    return guarded("dgc_bypass_tag", [&] {
+        auto& r = current();
+        r.require_pending();
+        if (r.tags.empty()) throw Failure("bypass tag reported with the owner bypass and region buffer off");
+        const auto where = "bypass table " + std::to_string(agent) + " slot " + std::to_string(slot);
+        if (agent >= r.tags.size() || slot >= r.tags[agent].size()) throw Failure(where + " out of range");
+        if (valid > 1 || m > 1)
+            throw Failure(where + ": invalid valid " + std::to_string(valid) + " or m " + std::to_string(m));
+        auto& report = r.tags[agent][slot];
+        if (report) throw Failure(where + " reported twice for seq " + std::to_string(r.next));
+        report = TagReport{valid, base, m};
+    });
+}
+
+int dgc_bypass_replacement(unsigned int agent, unsigned int set, unsigned int word, unsigned int bits) {
+    return guarded("dgc_bypass_replacement", [&] {
+        auto& r = current();
+        if (r.tags.empty()) throw Failure("bypass replacement reported with the owner bypass and region buffer off");
+        if (agent >= r.tag_sets.size()) throw Failure("agent " + std::to_string(agent) + " out of range");
+        report_replacement(r, r.tag_sets[agent], r.config.owner_bypass_ways, "bypass table " + std::to_string(agent),
+                           set, word, bits);
+    });
+}
+
+int dgc_split_filter(unsigned int word, unsigned int bits) {
+    return guarded("dgc_split_filter", [&] {
+        auto& r = current();
+        r.require_pending();
+        if (!split_filter(r.config)) throw Failure("split filter reported with the recently-split filter off");
+        const auto where = "split filter word " + std::to_string(word);
+        if (word >= r.split_filter_words.size()) throw Failure(where + " out of range");
+        const auto m = r.config.split_filter_bits;
+        if (word == r.split_filter_words.size() - 1 && m % 32 != 0 && (bits >> (m % 32)) != 0)
+            throw Failure(where + ": bits " + hex(bits) + " set at or above bit " + std::to_string(m));
+        if (r.split_filter_words[word]) throw Failure(where + " reported twice for seq " + std::to_string(r.next));
+        r.split_filter_words[word] = bits;
+    });
+}
+
+int dgc_split_filter_count(unsigned int count) {
+    return guarded("dgc_split_filter_count", [&] {
+        auto& r = current();
+        r.require_pending();
+        if (!split_filter(r.config)) throw Failure("split filter count reported with the recently-split filter off");
+        if (r.split_filter_count)
+            throw Failure("split filter count reported twice for seq " + std::to_string(r.next));
+        r.split_filter_count = count;
+    });
+}
+
+int dgc_hidden_counter(unsigned int bucket, unsigned int value) {
+    return guarded("dgc_hidden_counter", [&] {
+        auto& r = current();
+        r.require_pending();
+        if (!non_inclusive(r.config)) throw Failure("hidden counter reported with the non-inclusive filter off");
+        const auto where = "hidden counter " + std::to_string(bucket);
+        if (bucket >= r.hidden_counters.size()) throw Failure(where + " out of range");
+        if (r.hidden_counters[bucket]) throw Failure(where + " reported twice for seq " + std::to_string(r.next));
+        r.hidden_counters[bucket] = value;
     });
 }
 
@@ -714,8 +910,23 @@ int dgc_complete(unsigned int seq, unsigned long long rdata) {
                                   std::to_string(w) + " not reported");
         }
         require_reported(r.region_sets, "region", at);
+        for (std::size_t a = 0; a < r.tags.size(); ++a) {
+            const auto table = "bypass table " + std::to_string(a);
+            for (std::size_t s = 0; s < r.tags[a].size(); ++s)
+                if (!r.tags[a][s]) throw Failure(at + table + " slot " + std::to_string(s) + " not reported");
+            require_reported(r.tag_sets[a], table, at);
+        }
+        for (std::size_t w = 0; w < r.split_filter_words.size(); ++w)
+            if (!r.split_filter_words[w])
+                throw Failure(at + "split filter word " + std::to_string(w) + " not reported");
+        if (split_filter(r.config) && !r.split_filter_count) throw Failure(at + "split filter count not reported");
+        for (std::size_t b = 0; b < r.hidden_counters.size(); ++b)
+            if (!r.hidden_counters[b]) throw Failure(at + "hidden counter " + std::to_string(b) + " not reported");
         for (const auto& name : reported_counters())
             if (!r.counters.count(name)) throw Failure(at + "counter " + name + " not reported");
+        if (r.next > 0 && r.edges.has_value() != !r.record_cycles.empty())
+            throw Failure(at + (r.edges ? "cycles reported, but not for earlier records" :
+                                          "cycles not reported, but reported for earlier records"));
 
         const auto& record = r.records[r.next];
         StepResult step;
@@ -737,6 +948,7 @@ int dgc_complete(unsigned int seq, unsigned long long rdata) {
                               " model " + hex(model));
         }
         compare(r, record, step, snap);
+        if (r.edges) r.record_cycles.push_back({record.op, r.edges->first, r.edges->second});
         ++r.next;
         r.clear_reports();
     });
@@ -753,6 +965,24 @@ int dgc_counter(const char* name, unsigned long long value) {
     });
 }
 
+int dgc_cycles(unsigned long long issue, unsigned long long completion) {
+    return guarded("dgc_cycles", [&] {
+        auto& r = current();
+        r.require_pending();
+        if (r.edges) throw Failure("cycles reported twice for seq " + std::to_string(r.next));
+        // The driver is serial: each record issues after the previous one
+        // completed and completes at a later edge than it issued.
+        if (completion <= issue)
+            throw Failure("seq " + std::to_string(r.next) + " completion edge " + std::to_string(completion) +
+                          " is not after issue edge " + std::to_string(issue));
+        if (!r.record_cycles.empty() && issue <= r.record_cycles.back().completion)
+            throw Failure("seq " + std::to_string(r.next) + " issue edge " + std::to_string(issue) +
+                          " is not after the previous completion edge " +
+                          std::to_string(r.record_cycles.back().completion));
+        r.edges.emplace(issue, completion);
+    });
+}
+
 int dgc_finish(unsigned long long fairness_bound_cycles, unsigned long long watchdog_cycles,
                unsigned long long simulation_seed, const char* out_path) {
     return guarded("dgc_finish", [&] {
@@ -765,7 +995,7 @@ int dgc_finish(unsigned long long fairness_bound_cycles, unsigned long long watc
         // require_pending refuses reports once every record is complete.
         const ReplayResult result{r.metrics.counters(), r.metrics.v4_counters(), r.records.size(),
                                   r.model.snapshot()};
-        const RtlRun rtl{fairness_bound_cycles, watchdog_cycles, simulation_seed};
+        const RtlRun rtl{fairness_bound_cycles, watchdog_cycles, simulation_seed, r.record_cycles};
         std::ostringstream json;
         write_result_json(json, r.config, result, &rtl);
         const std::string path(out_path), temp = path + ".tmp";

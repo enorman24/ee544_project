@@ -1,0 +1,14 @@
+# Fits configs/default.yml (64 KiB, 8 cache lines per agent, 16 line entries, 4 region
+# entries of 4 lines). One 4-line region per agent plus the one line it reads of the
+# other's: 5 lines cached per agent.
+pattern: phase_reclaim
+max_records: 10000
+buffer_align: 4096
+region_lines: 4
+cpu_regions: 1
+accel_regions: 1
+phases: 4
+passes: 2
+split_lines: 1
+structure_handoffs: 1
+access_bytes: 8

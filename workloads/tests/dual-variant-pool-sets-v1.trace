@@ -1,0 +1,19 @@
+# Dual variant pool: set indexing and type bits. Config: dual-default.yml plus
+# dual_pool_entries: 8 and dual_pool_ways: 2 (four sets), round_robin.
+# Region G 0x1000 has lines 0x1000 to 0x10c0 in sets 0 to 3; region 0x4000 and
+# line 0x1000 share set 0 with equal stored tags (16).
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 0 WRITE 0x1040 8 0x2222222222222222 -
+2 0 WRITE 0x1080 8 0x3333333333333333 -
+3 0 WRITE 0x10c0 8 0x4444444444444444 -
+4 1 READ 0x1000 8 0x1111111111111111 -
+5 1 READ 0x1040 8 0x2222222222222222 -
+6 1 READ 0x1080 8 0x3333333333333333 -
+7 1 READ 0x10c0 8 0x4444444444444444 -
+8 0 READ 0x4000 8 0x0 -
+9 0 READ 0x4040 8 0x0 -
+10 1 WRITE 0x1000 8 0x7777777777777777 -
+11 0 READ 0x1000 8 0x7777777777777777 -

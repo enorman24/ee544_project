@@ -1,0 +1,15 @@
+# Probe filters, resync (bypass_resync: held_mask), decision 0012, with an
+# exclusive read grant: b's read of a line the owner does not hold gets S and is
+# published S, {b}, so b's write probes nobody; a later read in the region is a
+# plain dual split that gets an exclusive grant. Config: dual-exclusive.yml plus
+# owner_bypass_entries: 4, owner_bypass_ways: 4 and bypass_resync: held_mask.
+# Region 0x0 uses lines 0x0, 0x80 and 0xc0. The walkthrough is in
+# workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x0 8 0x1111111111111111 -
+1 1 READ 0x80 8 0x0 -
+2 1 WRITE 0x80 8 0x2222222222222222 -
+3 1 READ 0xc0 8 0x0 -
+4 1 WRITE 0xc0 8 0x3333333333333333 -
+5 0 READ 0x0 8 0x1111111111111111 -

@@ -1,0 +1,17 @@
+# Non-inclusive line directory (0013), dual mode with the shared pool and lazy
+# merge: a region allocation whose line-entry victim does not merge and is
+# hidden, the victim in the pool slot the region entry takes.
+# Config: dual-default.yml with dual_pool_entries: 2 and dual_pool_ways: 2 (one
+# set, round_robin), dual_merge: lazy, hidden_filter_buckets: 4 and
+# hidden_filter_counter_bits: 2.
+# G0 is 0x000, H0 0x100 and I0 0x200, all in counter 0. Agent 0 is the CPU C,
+# agent 1 the accelerator A.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x000 8 0x0 -
+1 1 READ 0x000 8 0x0 -
+2 0 READ 0x100 8 0x0 -
+3 1 READ 0x200 8 0x0 -
+4 0 WRITE 0x000 8 0x5555555555555555 -
+5 1 READ 0x000 8 0x5555555555555555 -

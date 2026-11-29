@@ -1,0 +1,14 @@
+# Adversarial (target 1, split storm). Needs configs/workloads/workloads-small-plru.yml
+# (64 cache lines, 4-line regions). 12 regions (48 lines) per agent plus the 12 lines it
+# reads of the other's: 60 lines cached per agent. After 4 passes all 96 owned lines have
+# been split, above dual's 56 line entries at x1 and within line mode's 128.
+pattern: adversarial
+max_records: 1000000
+buffer_align: 4096
+target: 1
+region_lines: 4
+cpu_regions: 12
+accel_regions: 12
+passes: 40
+structure_handoffs: 1
+access_bytes: 8

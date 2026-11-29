@@ -1,0 +1,16 @@
+# Needs configs/workloads/workloads-small-plru.yml (1 MiB, 64 cache lines, 4-line regions).
+# 12 regions (48 lines) per agent plus the 12 lines it reads of the other's: 60 lines
+# cached per agent at most, 120 of x1's 128 line entries. 3 lines per region can be
+# split (72 in all), above dual's 56 line entries at x1, so from the third phase on
+# reclaimed line entries are replaced (merged under dual_merge).
+pattern: phase_reclaim
+max_records: 1000000
+buffer_align: 4096
+region_lines: 4
+cpu_regions: 12
+accel_regions: 12
+phases: 12
+passes: 4
+split_lines: 1
+structure_handoffs: 1
+access_bytes: 8

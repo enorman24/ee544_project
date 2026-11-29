@@ -1,0 +1,13 @@
+# Permission-miss cause when the first reader writes after the other agent's
+# read. Use configs/line/line-exclusive.yml, region/region-exclusive.yml and
+# dual/dual-exclusive.yml, and again default.yml, region/region-default.yml and
+# dual/dual-default.yml: the cause is coherence with the exclusive grant and
+# shared_grant with the shared grant in line and region modes; dual mode is
+# coherence on both. Line A is 0x1000.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 1 READ 0x1000 8 0x0 -
+2 0 WRITE 0x1000 8 0x4444444444444444 -
+3 1 READ 0x1000 8 0x4444444444444444 -

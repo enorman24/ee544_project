@@ -1,0 +1,16 @@
+# Non-inclusive line directory (0013), dual mode: the owner's write to a line
+# whose hidden copy it holds is a hidden-line allocation, not the region row.
+# Config: dual-small-l.yml (one line entry, four region entries, 8-line
+# caches) with hidden_filter_buckets: 4 and hidden_filter_counter_bits: 2.
+# Region G is 0x000-0x0c0 (G0-G3), counters 0-3. Agent 0 is the CPU C, agent 1
+# the accelerator A.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x000 8 0x1111111111111111 -
+1 1 READ 0x040 8 0x0 -
+2 0 READ 0x040 8 0x0 -
+3 1 READ 0x080 8 0x0 -
+4 0 WRITE 0x040 8 0x2222222222222222 -
+5 1 READ 0x080 8 0x0 -
+6 1 READ 0x040 8 0x2222222222222222 -

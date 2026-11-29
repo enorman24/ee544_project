@@ -26,38 +26,11 @@ inline bool ignored(const std::string& line) {
     return first == std::string::npos || line[first] == '#';
 }
 
-inline void validate_utf8_line(const std::string& line) {
-    for (std::size_t i = 0; i < line.size();) {
-        const auto lead = static_cast<unsigned char>(line[i++]);
-        if (lead < 0x80) {
-            if ((lead < 0x20 && lead != '\t') || lead == 0x7f)
-                throw InputError("invalid control character");
-            continue;
-        }
-        unsigned tail;
-        std::uint32_t codepoint, minimum;
-        if (lead >= 0xc2 && lead <= 0xdf) {
-            tail = 1; codepoint = lead & 0x1f; minimum = 0x80;
-        } else if (lead >= 0xe0 && lead <= 0xef) {
-            tail = 2; codepoint = lead & 0x0f; minimum = 0x800;
-        } else if (lead >= 0xf0 && lead <= 0xf4) {
-            tail = 3; codepoint = lead & 0x07; minimum = 0x10000;
-        } else throw InputError("invalid UTF-8");
-        if (tail > line.size() - i) throw InputError("truncated UTF-8");
-        while (tail-- != 0) {
-            const auto next = static_cast<unsigned char>(line[i++]);
-            if ((next & 0xc0) != 0x80) throw InputError("invalid UTF-8 continuation");
-            codepoint = (codepoint << 6) | (next & 0x3f);
-        }
-        if (codepoint < minimum || codepoint > 0x10ffff ||
-            (codepoint >= 0xd800 && codepoint <= 0xdfff))
-            throw InputError("invalid UTF-8 code point");
-        // Keep comments valid for YAML readers, with LF/CRLF as the only
-        // physical line endings. NEL/LS/PS could otherwise conceal another key.
-        if (codepoint <= 0x9f || codepoint == 0x2028 || codepoint == 0x2029 ||
-            codepoint == 0xfffe || codepoint == 0xffff)
-            throw InputError("unsupported YAML control character or line separator");
-    }
+// Printable ASCII and tabs only. Every other byte is rejected, so no line can
+// hold a separator that another reader (YAML's NEL, LS, PS) treats as a line break.
+inline void require_ascii_line(const std::string& line) {
+    for (const unsigned char c : line)
+        if ((c < 0x20 && c != '\t') || c > 0x7e) throw InputError("expected ASCII text with spaces/tabs");
 }
 
 // Avoid locale-sensitive conversions, accepted signs/suffixes, and overflow.

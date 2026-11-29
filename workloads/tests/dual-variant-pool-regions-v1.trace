@@ -1,0 +1,17 @@
+# Dual variant pool: one entry type only, region entries. Config:
+# dual-default.yml plus dual_pool_entries: 8 and dual_pool_ways: 8 (one set).
+# The CPU reads one line in each of eight regions 0x100 apart, then hits the
+# first. For the two-table side of the equality use dual-default.yml with
+# directory_region_entries: 8 and directory_region_ways: 8.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1100 8 0x0 -
+2 0 READ 0x1200 8 0x0 -
+3 0 READ 0x1300 8 0x0 -
+4 0 READ 0x1400 8 0x0 -
+5 0 READ 0x1500 8 0x0 -
+6 0 READ 0x1600 8 0x0 -
+7 0 READ 0x1700 8 0x0 -
+8 0 READ 0x1000 8 0x0 -

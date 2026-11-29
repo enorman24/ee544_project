@@ -1,0 +1,13 @@
+# Region buffer: a write under an S tag goes to the directory and upgrades the
+# tag to M; later misses in the region are served by the M tag, and the
+# accelerator's read finds the bypassed lines. Config: region-default.yml plus
+# owner_bypass_entries: 4 and owner_bypass_ways: 4.
+# Region 0x1000 uses lines 0x1000, 0x1040, 0x1080 and 0x10c0.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 WRITE 0x1040 8 0x2222222222222222 -
+2 0 WRITE 0x1080 8 0x3333333333333333 -
+3 0 READ 0x10c0 8 0x0 -
+4 1 READ 0x1080 8 0x3333333333333333 -

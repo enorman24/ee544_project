@@ -1,0 +1,16 @@
+# Dual variant pool with lazy merge: a "Neither" allocation for G whose victim
+# is a line entry of G. G's new region entry is not published, so no merge.
+# Config: dual-default.yml plus dual_pool_entries: 4, dual_pool_ways: 4 (one set)
+# and dual_merge: lazy. Regions: G 0x1000 (lines 0x1000, 0x1040), H 0x1100,
+# K 0x1200, M 0x1300.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 1 READ 0x1000 8 0x1111111111111111 -
+2 0 WRITE 0x1000 8 0x2222222222222222 -
+3 0 WRITE 0x1100 8 0x3333333333333333 -
+4 0 WRITE 0x1200 8 0x4444444444444444 -
+5 0 READ 0x1300 8 0x0 -
+6 0 READ 0x1040 8 0x0 -
+7 0 READ 0x1000 8 0x2222222222222222 -

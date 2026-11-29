@@ -1,0 +1,11 @@
+# Sectored region entries: replacing an entry. Use configs/region/region-one-entry.yml
+# (1 region entry, 8 cache slots) with region_entry: sectored. Region G is 0x1000
+# (G0 0x1000, G1 0x1040), H is 0x1100. Seq 2 replaces G's entry, which names the
+# CPU (G0) and the accel (G1); seq 3 replaces H's.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x0123456789abcdef -
+1 1 READ 0x1040 8 0x0 -
+2 0 READ 0x1100 8 0x0 -
+3 0 READ 0x1000 8 0x0123456789abcdef -

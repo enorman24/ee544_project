@@ -16,6 +16,7 @@
 #include <functional>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -95,6 +96,7 @@ struct Fake {
     Counters counters;        // cumulative through rec
     V4Counters v4;            // cumulative through rec
     std::string skip_counter; // not reported, for completeness tests
+    std::size_t skip_hidden_counter = std::numeric_limits<std::size_t>::max(); // likewise
 };
 
 std::uint64_t counter(const Fake& f, const std::string& name);
@@ -121,7 +123,8 @@ int report_sets(const ReplacementState& state, const Config& c, std::size_t sets
 }
 
 std::uint64_t directory_ways(const Config& c) {
-    return c.mode == Mode::Region ? c.directory_region_ways : c.directory_line_ways;
+    return c.mode == Mode::Region ? c.directory_region_ways
+         : dual_pool(c) ? c.dual_pool_ways : c.directory_line_ways;
 }
 
 int report(const Fake& f, const Config& c) {
@@ -153,7 +156,9 @@ int report(const Fake& f, const Config& c) {
         return rc;
     for (std::size_t s = 0; s < f.snap.dual_regions.size(); ++s) {
         const auto& e = f.snap.dual_regions[s];
-        if (const int rc = dgc_region_entry(static_cast<unsigned>(s), e.valid, e.base, e.owner)) return rc;
+        if (const int rc = dgc_region_entry(static_cast<unsigned>(s), e.valid, e.base, e.owner,
+                                            static_cast<unsigned>(e.bypass)))
+            return rc;
         for (std::size_t word = 0; word * 32 < e.presence.size(); ++word) {
             unsigned bits = 0;
             for (std::size_t i = 0; i < 32 && word * 32 + i < e.presence.size(); ++i)
@@ -162,10 +167,36 @@ int report(const Fake& f, const Config& c) {
                 return rc;
         }
     }
-    if (const int rc = report_sets(f.snap.dual_region_replacement, c,
-                                   f.snap.dual_regions.size() / c.directory_region_ways, c.directory_region_ways,
-                                   dgc_region_replacement))
-        return rc;
+    // The pool's one state per set went out above as the directory table's.
+    if (!dual_pool(c))
+        if (const int rc = report_sets(f.snap.dual_region_replacement, c,
+                                       f.snap.dual_regions.size() / c.directory_region_ways,
+                                       c.directory_region_ways, dgc_region_replacement))
+            return rc;
+    for (std::uint32_t a = 0; a < f.snap.bypass_tables.size(); ++a) {
+        const auto& table = f.snap.bypass_tables[a];
+        for (std::size_t s = 0; s < table.slots.size(); ++s)
+            if (const int rc = dgc_bypass_tag(a, static_cast<unsigned>(s), table.slots[s].valid, table.slots[s].base,
+                                              table.slots[s].m))
+                return rc;
+        if (const int rc = report_sets(table.replacement, c, table.slots.size() / c.owner_bypass_ways,
+                                       c.owner_bypass_ways, [a](unsigned set, unsigned word, unsigned bits) {
+                                           return dgc_bypass_replacement(a, set, word, bits);
+                                       }))
+            return rc;
+    }
+    if (split_filter(c)) {
+        for (std::size_t word = 0; word * 32 < f.snap.split_filter.size(); ++word) {
+            unsigned bits = 0;
+            for (std::size_t i = 0; i < 32 && word * 32 + i < f.snap.split_filter.size(); ++i)
+                bits |= unsigned{f.snap.split_filter[word * 32 + i]} << i;
+            if (const int rc = dgc_split_filter(static_cast<unsigned>(word), bits)) return rc;
+        }
+        if (const int rc = dgc_split_filter_count(static_cast<unsigned>(f.snap.split_filter_commits))) return rc;
+    }
+    for (std::size_t b = 0; b < f.snap.hidden_counters.size(); ++b)
+        if (b != f.skip_hidden_counter)
+            if (const int rc = dgc_hidden_counter(static_cast<unsigned>(b), f.snap.hidden_counters[b])) return rc;
     for (const auto& name : counter_names)
         if (name != f.skip_counter)
             if (const int rc = dgc_counter(name.c_str(), counter(f, name))) return rc;
@@ -182,11 +213,12 @@ int report(const Fake& f, const Config& c) {
 }
 
 // What the testbench reports: every diagnostics_v3 counter, the v4 scalars
-// and each traffic_by_opcode message count, not the derived byte and link counts.
+// and each traffic_by_opcode message count but the prefetch cause's, which the
+// RTL never sends; not the derived byte and link counts.
 bool reported(const std::string& name) {
     const std::string messages = ".messages";
     return name.compare(0, 8, "traffic_") != 0 ||
-           (name.compare(0, 18, "traffic_by_opcode.") == 0 &&
+           (name.compare(0, 18, "traffic_by_opcode.") == 0 && name.find(".prefetch.") == std::string::npos &&
             name.compare(name.size() - messages.size(), messages.size(), messages) == 0);
 }
 
@@ -234,9 +266,14 @@ struct Session {
             f.rdata |= static_cast<unsigned long long>(f.step.read_bytes[b]) << (8 * b);
         for (const auto& e : f.step.events) {
             if (e.kind == EventKind::MemWrite) f.writes.emplace_back(e.line, f.snap.memory.at(e.line));
+            // A sectored entry's demand probes have LINE scope; probe_scope pins this.
             if (e.kind == EventKind::ProbeS || e.kind == EventKind::ProbeI)
                 f.probes.emplace_back(e.agent, e.line, e.kind == EventKind::ProbeI ? 1u : 0u,
-                                      cfg.mode == Mode::Region ? 1u : 0u);
+                                      (cfg.mode == Mode::Region &&
+                                       !(sectored_region(cfg) && e.cause == Cause::Coherence)) ||
+                                              e.sweep
+                                          ? 1u
+                                          : 0u);
             // The RTL's dirty flag comes from the probe: ProbeI, sent for a WRITE's GetM.
             if (e.kind == EventKind::FwdData)
                 f.forwards.emplace_back(e.agent, e.transaction->requester, e.line,
@@ -304,7 +341,11 @@ void handoff() {
         {"read_grant", static_cast<std::uint64_t>(c.read_grant)},
         {"dirty_transfer", static_cast<std::uint64_t>(c.dirty_transfer)},
         {"upgrade_grant", static_cast<std::uint64_t>(c.upgrade_grant)},
-        {"clean_eviction", static_cast<std::uint64_t>(c.clean_eviction)}, {"seed", c.seed}};
+        {"clean_eviction", static_cast<std::uint64_t>(c.clean_eviction)},
+        {"owner_bypass_entries", c.owner_bypass_entries}, {"owner_bypass_ways", c.owner_bypass_ways},
+        {"region_entry", static_cast<std::uint64_t>(c.region_entry)},
+        {"dual_merge", static_cast<std::uint64_t>(c.dual_merge)},
+        {"dual_pool_entries", c.dual_pool_entries}, {"dual_pool_ways", c.dual_pool_ways}, {"seed", c.seed}};
     for (const auto& f : fields) {
         unsigned long long field = ~0ULL;
         check(dgc_config_field(f.first.c_str(), &field) == 0 && field == f.second, "config field " + f.first);
@@ -497,20 +538,24 @@ void dual() {
                     "directory slot 15 not reported", dual_config, private_trace);
     {
         Session s(dual_config, private_trace);
-        expect_fail(dgc_region_entry(4, 0, 0, 0), "region slot 4 out of range");
+        expect_fail(dgc_region_entry(4, 0, 0, 0, 0), "region slot 4 out of range");
     }
     {
         Session s(dual_config, private_trace);
-        expect_fail(dgc_region_entry(0, 1, 0x1000, 2), "invalid valid 1 or owner 2");
+        expect_fail(dgc_region_entry(0, 1, 0x1000, 2, 0), "invalid valid 1, owner 2 or bypass 0");
     }
     {
         Session s(dual_config, private_trace);
-        CHECK(dgc_region_entry(1, 0, 0, 0) == 0);
-        expect_fail(dgc_region_entry(1, 0, 0, 0), "region slot 1 reported twice");
+        expect_fail(dgc_region_entry(0, 1, 0x1000, 0, 3), "invalid valid 1, owner 0 or bypass 3");
     }
     {
         Session s(dual_config, private_trace);
-        CHECK(dgc_region_entry(1, 0, 0, 0) == 0);
+        CHECK(dgc_region_entry(1, 0, 0, 0, 0) == 0);
+        expect_fail(dgc_region_entry(1, 0, 0, 0, 0), "region slot 1 reported twice");
+    }
+    {
+        Session s(dual_config, private_trace);
+        CHECK(dgc_region_entry(1, 0, 0, 0, 0) == 0);
         CHECK(dgc_region_presence(1, 0, 0) == 0);
         expect_fail(dgc_region_presence(1, 0, 0), "region slot 1 presence word 0 reported twice");
     }
@@ -520,12 +565,12 @@ void dual() {
     }
     {
         Session s(dual_config, private_trace);
-        CHECK(dgc_region_entry(1, 0, 0, 0) == 0);
+        CHECK(dgc_region_entry(1, 0, 0, 0, 0) == 0);
         expect_fail(dgc_region_presence(1, 1, 0), "presence word 1 out of range");
     }
     {
         Session s(dual_config, private_trace);
-        CHECK(dgc_region_entry(1, 0, 0, 0) == 0);
+        CHECK(dgc_region_entry(1, 0, 0, 0, 0) == 0);
         expect_fail(dgc_region_presence(1, 0, 0x10), "set at or above line 4");
     }
     {
@@ -540,7 +585,7 @@ void dual() {
         f.snap.dual_regions.clear();
         CHECK(report(f, s.cfg) == 0);
         for (unsigned slot = 0; slot < 4; ++slot) {
-            CHECK(dgc_region_entry(slot, 0, 0, 0) == 0);
+            CHECK(dgc_region_entry(slot, 0, 0, 0, 0) == 0);
             if (slot != 2) CHECK(dgc_region_presence(slot, 0, 0) == 0);
         }
         CHECK(dgc_region_replacement(0, 0, 1) == 0);
@@ -549,7 +594,7 @@ void dual() {
     // Outside dual mode there is no region table.
     {
         Session s(handoff_config, handoff_trace);
-        expect_fail(dgc_region_entry(0, 0, 0, 0), "region slot 0 out of range");
+        expect_fail(dgc_region_entry(0, 0, 0, 0, 0), "region slot 0 out of range");
     }
     {
         Session s(handoff_config, handoff_trace);
@@ -557,7 +602,7 @@ void dual() {
     }
     {
         Session s("configs/region/region-default.yml", handoff_trace);
-        expect_fail(dgc_region_entry(0, 0, 0, 0), "region slot 0 out of range");
+        expect_fail(dgc_region_entry(0, 0, 0, 0, 0), "region slot 0 out of range");
     }
 
     // R = 64 needs two presence words. The trace owns lines 1 and 33 of region
@@ -592,9 +637,394 @@ void dual() {
                     "region slot 0 presence line 1: rtl 0 model 1", wide_config, wide_trace);
     {
         Session s(wide_config, wide_trace);
-        CHECK(dgc_region_entry(0, 0, 0, 0) == 0);
+        CHECK(dgc_region_entry(0, 0, 0, 0, 0) == 0);
         CHECK(dgc_region_presence(0, 1, 0xffffffff) == 0);
         expect_fail(dgc_region_presence(0, 2, 0), "presence word 2 out of range");
+    }
+}
+
+// The owner bypass (0008): each agent's bypass table and its replacement state
+// are reported exactly when the bypass is on, and the region entry's bypass
+// state is compared. The traces are two hand-counted bypass traces on their
+// replay_test configs (workloads/tests/README.md, Owner bypass): one
+// round_robin table of four ways, and tree_plru tables of two sets.
+void bypass() {
+    const auto config = [](const std::string& name, const std::vector<std::pair<std::string, std::string>>& fields) {
+        auto text = read_file("configs/dual/dual-default.yml");
+        for (const auto& field : fields) {
+            const auto begin = text.find("\n" + field.first + ": ") + 1;
+            text.replace(begin, text.find('\n', begin) - begin, field.first + ": " + field.second);
+        }
+        return write_file(name, text);
+    };
+    const auto grant_config = config("bypass4w4.yml", {{"owner_bypass_entries", "4"}, {"owner_bypass_ways", "4"}});
+    const auto plru_config = config("bypass2w2-plru.yml",
+        {{"owner_bypass_entries", "2"}, {"owner_bypass_ways", "2"}, {"directory_region_entries", "8"},
+         {"directory_region_ways", "8"}, {"cpu_cache_lines", "16"}, {"accel_cache_lines", "4"},
+         {"cache_ways", "4"}, {"replacement", "tree_plru"}});
+    const std::string grant = "workloads/tests/owner-bypass-grant-v1.trace";
+    for (const auto& item : std::vector<std::pair<std::string, std::string>>{
+             {grant_config, grant}, {plru_config, "workloads/tests/owner-bypass-tag-replacement-v1.trace"}}) {
+        Session s(item.first, item.second);
+        CHECK(s.model.snapshot().bypass_tables.size() == 2);
+        s.run_all();
+        const auto path = env("DGC_DPI_TEST_DIR") + "/bypass-result.json";
+        check(dgc_finish(1, 1, 0, path.c_str()) == 0, item.second + ": " + err());
+    }
+    // Sweeps: REGION-scope ProbeIs whose header carries the R-bit mask. At
+    // R = 16 that header is 12 bytes against 10, so the derived bytes depend on
+    // the sweeps the adapter takes from the model.
+    const auto sweep_trace = std::string("workloads/tests/owner-bypass-sweep-v1.trace");
+    const auto small_e = [](const std::string& name, const std::string& lines) {
+        auto text = read_file("configs/dual/dual-small-e.yml");
+        for (const auto& field : std::vector<std::pair<std::string, std::string>>{
+                 {"owner_bypass_entries", "4"}, {"owner_bypass_ways", "4"}, {"region_lines", lines}}) {
+            const auto begin = text.find("\n" + field.first + ": ") + 1;
+            text.replace(begin, text.find('\n', begin) - begin, field.first + ": " + field.second);
+        }
+        return write_file(name, text);
+    };
+    for (const auto& sweep_config : {small_e("sweep-r4.yml", "4"), small_e("sweep-r16.yml", "16")}) {
+        {
+            Session s(sweep_config, sweep_trace);
+            s.run_all();
+            const auto path = env("DGC_DPI_TEST_DIR") + "/sweep-result.json";
+            check(dgc_finish(1, 1, 0, path.c_str()) == 0, sweep_config + ": " + err());
+        }
+        // The first record with a sweep: its scope reported as line fails, and so
+        // do fewer ProbeI messages of the sweep's cause than the model's sweeps.
+        // mutate returns the expected error after "seq <seq> ".
+        const auto first_sweep = [&](const std::function<std::string(Fake&, std::size_t)>& mutate) {
+            Session s(sweep_config, sweep_trace);
+            while (s.i < s.recs.size()) {
+                auto f = s.next();
+                for (std::size_t k = 0, probe = 0; k < f.step.events.size(); ++k) {
+                    const auto& e = f.step.events[k];
+                    if (e.kind != EventKind::ProbeS && e.kind != EventKind::ProbeI) continue;
+                    if (e.sweep) {
+                        const auto what = mutate(f, probe);
+                        expect_fail(s.submit(f), "seq " + std::to_string(f.rec.seq) + " " + what);
+                        return;
+                    }
+                    ++probe;
+                }
+                CHECK(s.submit(f) == 0);
+            }
+            check(false, "no sweep in " + sweep_trace);
+        };
+        first_sweep([](Fake& f, std::size_t probe) {
+            std::get<3>(f.probes.at(probe)) = 0;
+            return "probe " + std::to_string(probe) + " scope: rtl line model region";
+        });
+        first_sweep([](Fake& f, std::size_t) {
+            f.v4.traffic_by_opcode[static_cast<std::size_t>(Opcode::ProbeI)]
+                                  [static_cast<std::size_t>(Cause::DirectoryReplacement)].messages = 0;
+            return std::string("counter traffic_by_opcode.ProbeI.directory_replacement.messages 0 is below the "
+                               "model's");
+        });
+    }
+    // After seq 0 the CPU holds tag 0x1000 in slot 0, its set's pointer is at
+    // way 1, and region slot 0 is granted.
+    expect_mismatch(0, [](Fake& f) { f.snap.dual_regions.at(0).bypass = BypassState::None; },
+                    "region slot 0 bypass: rtl none model granted", grant_config, grant);
+    expect_mismatch(0, [](Fake& f) { f.snap.bypass_tables.at(0).slots.at(0).valid = false; },
+                    "bypass table 0 slot 0 valid: rtl 0 model 1", grant_config, grant);
+    expect_mismatch(0, [](Fake& f) { f.snap.bypass_tables.at(0).slots.at(0).base = 0x2000; },
+                    "bypass table 0 slot 0 base: rtl 0x2000 model 0x1000", grant_config, grant);
+    expect_mismatch(0, [](Fake& f) { f.snap.bypass_tables.at(1).slots.at(2).valid = true; },
+                    "bypass table 1 slot 2 valid: rtl 1 model 0", grant_config, grant);
+    expect_mismatch(0, [](Fake& f) { f.snap.bypass_tables.at(0).replacement.next_way[0] = 0; },
+                    "bypass table 0 set 0 pointer: rtl 0 model 1", grant_config, grant);
+    expect_mismatch(0, [](Fake& f) { f.snap.bypass_tables.at(1).slots.pop_back(); },
+                    "bypass table 1 slot 3 not reported", grant_config, grant);
+    // Stale bases of invalid slots are allowed.
+    {
+        Session s(grant_config, grant);
+        auto f = s.next();
+        f.snap.bypass_tables.at(1).slots.at(0).base = 0x4000;
+        check(s.submit(f) == 0, err());
+    }
+    {
+        Session s(grant_config, grant);
+        expect_fail(dgc_bypass_tag(2, 0, 0, 0, 0), "bypass table 2 slot 0 out of range");
+    }
+    {
+        Session s(grant_config, grant);
+        expect_fail(dgc_bypass_tag(0, 4, 0, 0, 0), "bypass table 0 slot 4 out of range");
+    }
+    {
+        Session s(grant_config, grant);
+        expect_fail(dgc_bypass_tag(0, 0, 2, 0, 0), "bypass table 0 slot 0: invalid valid 2 or m 0");
+    }
+    {
+        Session s(grant_config, grant);
+        expect_fail(dgc_bypass_tag(0, 0, 1, 0x1000, 2), "bypass table 0 slot 0: invalid valid 1 or m 2");
+    }
+    {
+        Session s(grant_config, grant);
+        CHECK(dgc_bypass_tag(0, 1, 0, 0, 0) == 0);
+        expect_fail(dgc_bypass_tag(0, 1, 0, 0, 0), "bypass table 0 slot 1 reported twice");
+    }
+    {
+        Session s(grant_config, grant);
+        CHECK(dgc_bypass_replacement(1, 0, 0, 0) == 0);
+        expect_fail(dgc_bypass_replacement(1, 0, 0, 0), "bypass table 1 set 0 replacement word 0 reported twice");
+    }
+    {
+        Session s(plru_config, "workloads/tests/owner-bypass-tag-replacement-v1.trace");
+        expect_fail(dgc_bypass_replacement(0, 0, 0, 2), "set at or above tree node 1");
+    }
+    // An owner bypass tag's M bit is always 0, so a reported 1 is a mismatch.
+    expect_mismatch(0, [](Fake& f) { f.snap.bypass_tables.at(0).slots.at(0).m = true; },
+                    "bypass table 0 slot 0 m: rtl 1 model 0", grant_config, grant);
+    // Without the bypass there is no table to report, also in dual mode.
+    const std::string off = "with the owner bypass and region buffer off";
+    {
+        Session s("configs/dual/dual-default.yml", "workloads/tests/dual-private-v1.trace");
+        expect_fail(dgc_bypass_tag(0, 0, 0, 0, 0), "bypass tag reported " + off);
+    }
+    {
+        Session s(handoff_config, handoff_trace);
+        expect_fail(dgc_bypass_replacement(0, 0, 0, 0), "bypass replacement reported " + off);
+    }
+    // Inactive in line mode: a line config with a nonzero table has none.
+    {
+        auto text = read_file(handoff_config);
+        text.replace(text.find("owner_bypass_entries: 0"), 23, "owner_bypass_entries: 4");
+        Session s(write_file("line-bypass.yml", text), handoff_trace);
+        CHECK(s.model.snapshot().bypass_tables.empty());
+        expect_fail(dgc_bypass_tag(0, 0, 0, 0, 0), "bypass tag reported " + off);
+    }
+}
+
+// Coarse region mode's region buffer (0011): the same tables as the owner
+// bypass, each tag with its M permission bit, compared when valid. The traces
+// are two hand-counted buffer traces on their replay_test configs
+// (workloads/tests/README.md, Region buffer): M tags (region-exclusive) and a
+// ProbeS downgrade (region-default).
+void buffer_tables() {
+    const auto config = [](const std::string& base, const std::string& name,
+                           const std::vector<std::pair<std::string, std::string>>& fields) {
+        auto text = read_file(base);
+        for (const auto& field : fields) {
+            const auto begin = text.find("\n" + field.first + ": ") + 1;
+            text.replace(begin, text.find('\n', begin) - begin, field.first + ": " + field.second);
+        }
+        return write_file(name, text);
+    };
+    const std::vector<std::pair<std::string, std::string>> table{{"owner_bypass_entries", "4"},
+                                                                 {"owner_bypass_ways", "4"}};
+    const auto exclusive = config("configs/region/region-exclusive.yml", "buffer-exclusive.yml", table);
+    const auto plain = config("configs/region/region-default.yml", "buffer-default.yml", table);
+    const std::string s_read = "workloads/tests/region-buffer-s-read-v1.trace";
+    const std::string probe_s = "workloads/tests/region-buffer-probe-s-v1.trace";
+    for (const auto& item : std::vector<std::pair<std::string, std::string>>{{exclusive, s_read}, {plain, probe_s}}) {
+        Session s(item.first, item.second);
+        CHECK(s.model.snapshot().bypass_tables.size() == 2);
+        s.run_all();
+        const auto path = env("DGC_DPI_TEST_DIR") + "/buffer-result.json";
+        check(dgc_finish(1, 1, 0, path.c_str()) == 0, item.second + ": " + err());
+    }
+    // After seq 0 on region-exclusive the CPU holds M tag 0x1000 in slot 0: a
+    // flipped M bit fails naming the slot.
+    expect_mismatch(0, [](Fake& f) {
+        auto& slot = f.snap.bypass_tables.at(0).slots.at(0);
+        CHECK(slot.valid && slot.m);
+        slot.m = false;
+    }, "bypass table 0 slot 0 m: rtl 0 model 1", exclusive, s_read);
+    // An invalid slot's M bit is not compared.
+    {
+        Session s(exclusive, s_read);
+        auto f = s.next();
+        CHECK(!f.snap.bypass_tables.at(1).slots.at(0).valid);
+        f.snap.bypass_tables.at(1).slots.at(0).m = true;
+        check(s.submit(f) == 0, err());
+    }
+    // Inactive with sectored entries: a table configured there has nothing to report.
+    {
+        const auto sectored = config("configs/region/region-default.yml", "buffer-sectored.yml",
+                                     {{"owner_bypass_entries", "4"}, {"owner_bypass_ways", "4"},
+                                      {"region_entry", "sectored"}});
+        Session s(sectored, s_read);
+        CHECK(s.model.snapshot().bypass_tables.empty());
+        expect_fail(dgc_bypass_tag(0, 0, 0, 0, 0), "bypass tag reported with the owner bypass and region buffer off");
+    }
+}
+
+// The owner bypass's probe filters A and C (0012), on the replay_test configs
+// of their hand-counted traces (workloads/tests/README.md, Probe filters). The
+// resync adds no stable state, but the ProbeDone that answers a revoke probe
+// carries an R-bit held mask in its header: at R = 16, 12 bytes against 10, so
+// the derived bytes depend on the held masks the adapter takes from the model.
+void filters() {
+    const auto config = [](const std::string& base, const std::string& name,
+                           const std::vector<std::pair<std::string, std::string>>& fields) {
+        auto text = read_file(base);
+        for (const auto& field : fields) {
+            const auto begin = text.find("\n" + field.first + ": ") + 1;
+            text.replace(begin, text.find('\n', begin) - begin, field.first + ": " + field.second);
+        }
+        return write_file(name, text);
+    };
+    const auto held16 = config("configs/dual/dual-default.yml", "resync-r16.yml",
+                               {{"owner_bypass_entries", "4"}, {"owner_bypass_ways", "4"}, {"region_lines", "16"},
+                                {"bypass_resync", "held_mask"}});
+    const std::string held = "workloads/tests/probe-filter-resync-held-v1.trace";
+    {
+        Session s(held16, held);
+        s.run_all();
+        const auto path = env("DGC_DPI_TEST_DIR") + "/filter-result.json";
+        check(dgc_finish(1, 1, 0, path.c_str()) == 0, held + ": " + err());
+    }
+    // Seq 3's ProbeDone carries the held mask: fewer ProbeDone messages of its
+    // cause than the model's held masks fails.
+    expect_mismatch(3, [](Fake& f) {
+        f.v4.traffic_by_opcode[static_cast<std::size_t>(Opcode::ProbeDone)]
+                              [static_cast<std::size_t>(Cause::Coherence)].messages = 0;
+    }, "counter traffic_by_opcode.ProbeDone.coherence.messages 0 is below the model's 1 held masks", held16, held);
+
+    // The recently-split filter is stable state: its bits and count are
+    // compared every record, so a wrong insert, clear or hash fails at its own
+    // record. split-filter at period 6: seq 2's Commit inserts region 1
+    // (buckets 0 and 7), and seq 7's Commit, the sixth, clears.
+    const auto split6 = config("configs/dual/dual-small-e.yml", "split6.yml",
+                               {{"owner_bypass_entries", "4"}, {"owner_bypass_ways", "4"},
+                                {"directory_line_entries", "1"}, {"directory_line_ways", "1"},
+                                {"split_filter_bits", "8"}, {"split_filter_period", "6"}});
+    const std::string split = "workloads/tests/probe-filter-split-filter-v1.trace";
+    {
+        Session s(split6, split);
+        s.run_all();
+        const auto path = env("DGC_DPI_TEST_DIR") + "/filter-result.json";
+        check(dgc_finish(1, 1, 0, path.c_str()) == 0, split + ": " + err());
+    }
+    expect_mismatch(2, [](Fake& f) {
+        CHECK(f.snap.split_filter.at(7));
+        f.snap.split_filter.at(7) = false;
+    }, "split filter word 0: rtl 0x1 model 0x81", split6, split);
+    expect_mismatch(7, [](Fake& f) {
+        CHECK(f.snap.split_filter_commits == 0);
+        f.snap.split_filter_commits = 6;
+    }, "split filter count: rtl 6 model 0", split6, split);
+    {
+        Session s(split6, split);
+        CHECK(dgc_split_filter(0, 0) == 0);
+        expect_fail(dgc_split_filter(0, 0), "split filter word 0 reported twice");
+    }
+    {
+        Session s(split6, split);
+        expect_fail(dgc_split_filter(1, 0), "split filter word 1 out of range");
+    }
+    {
+        Session s(split6, split);
+        expect_fail(dgc_split_filter(0, 0x100), "split filter word 0: bits 0x100 set at or above bit 8");
+    }
+    // With the filter off, here the resync alone, there is nothing to report.
+    {
+        Session s(held16, held);
+        expect_fail(dgc_split_filter(0, 0), "split filter reported with the recently-split filter off");
+    }
+    {
+        Session s(held16, held);
+        expect_fail(dgc_split_filter_count(0), "split filter count reported with the recently-split filter off");
+    }
+}
+
+// The non-inclusive filter's counters are stable state, compared every record:
+// hide-search on L1 (line-evict.yml with one line entry, four 2-bit counters),
+// whose seq 2 hides X's two copies into counter 0.
+void non_inclusive_counters() {
+    auto text = read_file("configs/line/line-evict.yml");
+    for (const auto& field : std::vector<std::pair<std::string, std::string>>{
+             {"directory_line_entries", "1"}, {"directory_line_ways", "1"},
+             {"hidden_filter_buckets", "4"}, {"hidden_filter_counter_bits", "2"}}) {
+        const auto begin = text.find("\n" + field.first + ": ") + 1;
+        text.replace(begin, text.find('\n', begin) - begin, field.first + ": " + field.second);
+    }
+    const auto l1 = write_file("hidden-l1.yml", text);
+    const std::string trace = "workloads/tests/non-inclusive-hide-search-v1.trace";
+    {
+        Session s(l1, trace);
+        s.run_all();
+        const auto path = env("DGC_DPI_TEST_DIR") + "/hidden-result.json";
+        check(dgc_finish(1, 1, 0, path.c_str()) == 0, trace + ": " + err());
+    }
+    expect_mismatch(2, [](Fake& f) {
+        CHECK(f.snap.hidden_counters.at(0) == 2);
+        f.snap.hidden_counters.at(0) = 3;
+    }, "hidden counter 0: rtl 3 model 2", l1, trace);
+    {
+        Session s(l1, trace);
+        auto f = s.next();
+        f.skip_hidden_counter = 1;
+        expect_fail(s.submit(f), "seq 0 hidden counter 1 not reported");
+    }
+    {
+        Session s(l1, trace);
+        CHECK(dgc_hidden_counter(0, 0) == 0);
+        expect_fail(dgc_hidden_counter(0, 0), "hidden counter 0 reported twice");
+    }
+    {
+        Session s(l1, trace);
+        expect_fail(dgc_hidden_counter(4, 0), "hidden counter 4 out of range");
+    }
+    {
+        Session s(handoff_config, handoff_trace);
+        expect_fail(dgc_hidden_counter(0, 0), "hidden counter reported with the non-inclusive filter off");
+    }
+}
+
+// The shared pool (0009): both entry types have the pool's P slots, and its one
+// replacement state per set is reported as the directory table's. The traces
+// are the in-scope hand-counted pool traces, on their replay_test configs.
+void pool() {
+    const auto config = [](std::uint64_t entries, std::uint64_t ways, bool plru) {
+        auto text = read_file("configs/dual/dual-default.yml");
+        const auto set = [&text](const std::string& key, const std::string& value) {
+            const auto begin = text.find("\n" + key + ": ") + 1;
+            text.replace(begin, text.find('\n', begin) - begin, key + ": " + value);
+        };
+        set("dual_pool_entries", std::to_string(entries));
+        set("dual_pool_ways", std::to_string(ways));
+        if (plru) set("replacement", "tree_plru");
+        return write_file("pool" + std::to_string(entries) + "w" + std::to_string(ways) + (plru ? "-plru" : "") +
+                              ".yml",
+                          text);
+    };
+    const auto pool8 = config(8, 8, false);
+    const auto trace = [](const std::string& name) {
+        return "workloads/tests/dual-variant-pool-" + name + "-v1.trace";
+    };
+    const std::vector<std::pair<std::string, std::string>> cases{
+        {pool8, trace("regions")}, {pool8, trace("lines")}, {config(4, 4, false), trace("skip")},
+        {config(4, 4, true), trace("skip")}, {config(4, 4, false), trace("cross-type")},
+        {config(8, 2, false), trace("sets")}, {config(8, 2, true), trace("sets-plru")}};
+    for (const auto& item : cases) {
+        Session s(item.first, item.second);
+        CHECK(s.model.snapshot().directory.size() == s.cfg.dual_pool_entries);
+        CHECK(s.model.snapshot().dual_regions.size() == s.cfg.dual_pool_entries);
+        s.run_all();
+        const auto path = env("DGC_DPI_TEST_DIR") + "/pool-result.json";
+        check(dgc_finish(1, 1, 0, path.c_str()) == 0, item.second + ": " + err());
+    }
+    // After seq 0 the CPU's region entry holds pool slot 0 and the pointer of
+    // the pool's one set is at way 1.
+    const auto regions = trace("regions");
+    expect_mismatch(0, [](Fake& f) { f.snap.directory.at(0).valid = true; },
+                    "directory slot 0 valid: rtl 1 model 0", pool8, regions);
+    expect_mismatch(0, [](Fake& f) { f.snap.directory_replacement.next_way[0] = 0; },
+                    "directory set 0 pointer: rtl 0 model 1", pool8, regions);
+    expect_mismatch(0, [](Fake& f) { f.snap.directory.pop_back(); }, "directory slot 7 not reported", pool8,
+                    regions);
+    expect_mismatch(0, [](Fake& f) { f.snap.dual_regions.pop_back(); }, "region slot 7 not reported", pool8,
+                    regions);
+    {
+        Session s(pool8, regions);
+        expect_fail(dgc_region_replacement(0, 0, 0), "region replacement reported with the shared pool");
+    }
+    {
+        Session s(pool8, regions);
+        expect_fail(dgc_dir_entry(8, 0, 0, 0, 0), "directory slot 8 out of range");
     }
 }
 
@@ -812,8 +1242,8 @@ void agents() {
     }
     {
         Session s("configs/dual/dual-a4.yml", sharers);
-        CHECK(dgc_region_entry(0, 1, 0x1000, 3) == 0);
-        expect_fail(dgc_region_entry(1, 1, 0x1000, 4), "or owner 4");
+        CHECK(dgc_region_entry(0, 1, 0x1000, 3, 0) == 0);
+        expect_fail(dgc_region_entry(1, 1, 0x1000, 4, 0), ", owner 4 or");
     }
     // Slots follow the role: with every agent a CPU, the inactive
     // accel_cache_lines (16) sizes no cache, so cache 3 has 8 slots.
@@ -978,6 +1408,42 @@ void probe_scope() {
     expect_mismatch(2, [](Fake& f) { std::get<3>(f.probes.at(0)) = 0; },
                     "probe 0 scope: rtl line model region", "configs/region/region-default.yml",
                     "workloads/tests/region-collateral-downgrade-v1.trace");
+    // Sectored entries: a demand probe covers its target line, and only a
+    // replacement probe the region (sectored-read-dirty-neighbor-v1 seq 2 sends
+    // ProbeS(LINE 0x1000); sectored-entry-replacement-v1 seq 2 sends
+    // ProbeI(REGION 0x1000) to caches 0 and 1).
+    const auto sectored = [](const std::string& config) {
+        auto text = read_file(config);
+        const std::string coarse = "region_entry: coarse";
+        text.replace(text.find(coarse), coarse.size(), "region_entry: sectored");
+        return write_file("sectored-" + config.substr(config.rfind('/') + 1), text);
+    };
+    const auto sectored_default = sectored("configs/region/region-default.yml");
+    const auto sectored_one_entry = sectored("configs/region/region-one-entry.yml");
+    const std::string neighbor = "workloads/tests/sectored-read-dirty-neighbor-v1.trace";
+    const std::string replacement = "workloads/tests/sectored-entry-replacement-v1.trace";
+    {
+        Session s(sectored_default, neighbor);
+        while (s.i < 2) CHECK(s.submit(s.next()) == 0);
+        const auto f = s.next();
+        CHECK(f.probes.size() == 1 && f.probes[0] == std::make_tuple(0u, std::uint64_t{0x1000}, 0u, 0u));
+        CHECK(s.submit(f) == 0);
+        s.run_all();
+    }
+    {
+        Session s(sectored_one_entry, replacement);
+        while (s.i < 2) CHECK(s.submit(s.next()) == 0);
+        const auto f = s.next();
+        CHECK(f.probes.size() == 2);
+        CHECK(f.probes[0] == std::make_tuple(0u, std::uint64_t{0x1000}, 1u, 1u));
+        CHECK(f.probes[1] == std::make_tuple(1u, std::uint64_t{0x1000}, 1u, 1u));
+        CHECK(s.submit(f) == 0);
+        s.run_all();
+    }
+    expect_mismatch(2, [](Fake& f) { std::get<3>(f.probes.at(0)) = 1; },
+                    "probe 0 scope: rtl region model line", sectored_default, neighbor);
+    expect_mismatch(2, [](Fake& f) { std::get<3>(f.probes.at(1)) = 0; },
+                    "probe 1 scope: rtl line model region", sectored_one_entry, replacement);
     {
         Session s(handoff_config, handoff_trace);
         expect_fail(dgc_probe(0, 0x1000, 0, 2), "probe scope 2 is not 0 or 1");
@@ -1209,11 +1675,76 @@ void errors() {
         expect_fail(dgc_open(path.c_str(), handoff_trace.c_str(), &n), "mode: the RTL runs only");
     }
     {
-        auto unsupported = text;
+        // The region fill is model only, rejected in every mode it is valid in.
+        for (const char* mode : {"mode: line", "mode: region"}) {
+            auto fill = text;
+            fill.replace(fill.find("region_fill: none"), 17, "region_fill: region");
+            fill.replace(fill.find("mode: line"), 10, mode);
+            const auto path = write_file("fill.yml", fill);
+            expect_fail(dgc_open(path.c_str(), handoff_trace.c_str(), &n), "region_fill: the RTL does not run");
+        }
+    }
+    {
+        // The bypassed-line filter, model only, is rejected naming the field,
+        // here in dual mode with the owner bypass, where it is active.
+        auto dual = text;
+        dual.replace(dual.find("mode: line"), 10, "mode: dual");
+        dual.replace(dual.find("owner_bypass_entries: 0"), 23, "owner_bypass_entries: 4");
+        dual.replace(dual.find("owner_bypass_ways: 1"), 20, "owner_bypass_ways: 4");
+        auto bloom = dual;
+        bloom.replace(bloom.find("bypass_filter_bits: 0"), 21, "bypass_filter_bits: 8");
+        const auto bloom_path = write_file("filter.yml", bloom);
+        expect_fail(dgc_open(bloom_path.c_str(), handoff_trace.c_str(), &n), "bypass_filter_bits:");
+        // The RTL runs the resync and the recently-split filter.
+        auto resync = dual;
+        resync.replace(resync.find("bypass_resync: none"), 19, "bypass_resync: held_mask");
+        const auto path = write_file("resync.yml", resync);
+        check(dgc_open(path.c_str(), handoff_trace.c_str(), &n) == 0, "resync: " + err());
+        auto split = dual;
+        split.replace(split.find("split_filter_bits: 0"), 20, "split_filter_bits: 8");
+        const auto split_path = write_file("split.yml", split);
+        check(dgc_open(split_path.c_str(), handoff_trace.c_str(), &n) == 0, "split: " + err());
+    }
+    {
+        // The RTL runs the non-inclusive filter in line and dual mode, and
+        // accepts it in region mode, where it is inactive.
+        for (const char* mode : {"mode: line", "mode: dual", "mode: region"}) {
+            auto hidden = text;
+            hidden.replace(hidden.find("hidden_filter_buckets: 0"), 24, "hidden_filter_buckets: 4");
+            hidden.replace(hidden.find("mode: line"), 10, mode);
+            const auto path = write_file("hidden.yml", hidden);
+            check(dgc_open(path.c_str(), handoff_trace.c_str(), &n) == 0, std::string(mode) + ": " + err());
+        }
+    }
+    {
+        // The RTL runs silent clean evictions.
+        auto silent = text;
         const std::string notify = "clean_eviction: notify";
-        unsupported.replace(unsupported.find(notify), notify.size(), "clean_eviction: silent");
-        const auto path = write_file("option.yml", unsupported);
-        expect_fail(dgc_open(path.c_str(), handoff_trace.c_str(), &n), "clean_eviction: the RTL runs only");
+        silent.replace(silent.find(notify), notify.size(), "clean_eviction: silent");
+        const auto path = write_file("silent.yml", silent);
+        check(dgc_open(path.c_str(), handoff_trace.c_str(), &n) == 0, "silent: " + err());
+    }
+    {
+        // The RTL runs the owner bypass.
+        auto bypass = text;
+        const std::string off = "owner_bypass_entries: 0";
+        bypass.replace(bypass.find(off), off.size(), "owner_bypass_entries: 4");
+        bypass.replace(bypass.find("owner_bypass_ways: 1"), 20, "owner_bypass_ways: 4");
+        bypass.replace(bypass.find("mode: line"), 10, "mode: dual");
+        const auto path = write_file("bypass.yml", bypass);
+        check(dgc_open(path.c_str(), handoff_trace.c_str(), &n) == 0, "bypass: " + err());
+        // And the region buffer: coarse region mode with the same table.
+        bypass.replace(bypass.find("mode: dual"), 10, "mode: region");
+        const auto buffer = write_file("buffer.yml", bypass);
+        check(dgc_open(buffer.c_str(), handoff_trace.c_str(), &n) == 0, "buffer: " + err());
+    }
+    {
+        // The RTL runs lazy merge.
+        auto merge = text;
+        merge.replace(merge.find("dual_merge: none"), 16, "dual_merge: lazy");
+        merge.replace(merge.find("mode: line"), 10, "mode: dual");
+        const auto path = write_file("merge.yml", merge);
+        check(dgc_open(path.c_str(), handoff_trace.c_str(), &n) == 0, "merge: " + err());
     }
     expect_fail(dgc_open(nullptr, handoff_trace.c_str(), &n), "null argument");
     // A failed open leaves no run, and later calls repeat its error.
@@ -1297,10 +1828,12 @@ void errors() {
         Session s(handoff_config, handoff_trace);
         expect_fail(dgc_counter("read_hits", 0), "unknown counter read_hits");
     }
-    // Byte counts and link totals are derived from the message counts, never reported.
+    // Byte counts and link totals are derived from the message counts, never
+    // reported, and the RTL sends no prefetch-cause message.
     for (const char* derived : {"traffic_by_opcode.GetS.coherence.control_bytes",
                                 "traffic_by_opcode.MemData.coherence.payload_bytes",
-                                "traffic_by_link.cache_to_directory.messages"}) {
+                                "traffic_by_link.cache_to_directory.messages",
+                                "traffic_by_opcode.MemRead.prefetch.messages"}) {
         Session s(handoff_config, handoff_trace);
         expect_fail(dgc_counter(derived, 0), std::string("unknown counter ") + derived);
     }
@@ -1355,12 +1888,95 @@ void errors() {
 
 } // namespace
 
+// Measured cycles: the rtl object gains the latency fields only when every
+// record reports its edges, and the edges must follow the serial driver.
+void cycles() {
+    const auto dir = env("DGC_DPI_TEST_DIR");
+    {
+        Session s(handoff_config, handoff_trace);
+        s.run_all();
+        check(dgc_finish(7, 900, 42, (dir + "/no-cycles.json").c_str()) == 0, err());
+    }
+    // Record i issues at edge 10i+1; WRITE READ HANDOFF READ WRITE HANDOFF READ.
+    const std::uint64_t latency[] = {3, 5, 7, 2, 4, 6, 9};
+    {
+        Session s(handoff_config, handoff_trace);
+        while (s.i < s.recs.size()) {
+            const auto issue = 10 * s.i + 1;
+            const auto f = s.next();
+            CHECK(report(f, s.cfg) == 0);
+            check(dgc_cycles(issue, issue + latency[f.rec.seq]) == 0, err());
+            check(dgc_complete(f.rec.seq, f.rdata) == 0, err());
+        }
+        check(dgc_finish(7, 900, 42, (dir + "/cycles.json").c_str()) == 0, err());
+    }
+    // Gaps are 10 - latency of the record before; 36 latency + 33 gap = 69.
+    auto expected = read_file(dir + "/no-cycles.json");
+    expected.insert(expected.size() - std::string("\n  }\n}\n").size(),
+                    ",\n    \"latency_cycles\": {\n"
+                    "      \"read\": {\"count\": 3, \"sum\": 16, \"max\": 9},\n"
+                    "      \"write\": {\"count\": 2, \"sum\": 7, \"max\": 4},\n"
+                    "      \"handoff\": {\"count\": 2, \"sum\": 13, \"max\": 7}\n"
+                    "    },\n"
+                    "    \"trace_cycles\": 69,\n"
+                    "    \"driver_gap_cycles\": {\"count\": 6, \"sum\": 33, \"max\": 8}");
+    CHECK(read_file(dir + "/cycles.json") == expected);
+
+    // One record: no gaps, so no driver_gap_cycles, and no types it lacks.
+    {
+        const auto trace = write_file("one-write.trace", "DGTRACE 1\n0 0 WRITE 0x1000 8 0x1 -\n");
+        Session s(handoff_config, trace);
+        const auto f = s.next();
+        CHECK(report(f, s.cfg) == 0);
+        check(dgc_cycles(4, 9) == 0, err());
+        check(dgc_complete(0, f.rdata) == 0, err());
+        check(dgc_finish(1, 1, 0, (dir + "/one-write.json").c_str()) == 0, err());
+        const auto text = read_file(dir + "/one-write.json");
+        CHECK(text.find(",\n    \"latency_cycles\": {\n      \"write\": {\"count\": 1, \"sum\": 5, \"max\": 5}\n"
+                        "    },\n    \"trace_cycles\": 5\n  }\n}\n") != std::string::npos);
+        CHECK(text.find("driver_gap_cycles") == std::string::npos);
+    }
+
+    const auto submit_with = [](Session& s, std::uint64_t issue, std::uint64_t completion) {
+        const auto f = s.next();
+        CHECK(report(f, s.cfg) == 0);
+        const int rc = dgc_cycles(issue, completion);
+        return rc ? rc : dgc_complete(f.rec.seq, f.rdata);
+    };
+    {
+        Session s(handoff_config, handoff_trace);
+        expect_fail(dgc_cycles(5, 5), "seq 0 completion edge 5 is not after issue edge 5");
+    }
+    {
+        Session s(handoff_config, handoff_trace);
+        CHECK(submit_with(s, 1, 6) == 0);
+        expect_fail(dgc_cycles(6, 9), "seq 1 issue edge 6 is not after the previous completion edge 6");
+    }
+    {
+        Session s(handoff_config, handoff_trace);
+        CHECK(dgc_cycles(1, 2) == 0);
+        expect_fail(dgc_cycles(1, 2), "cycles reported twice for seq 0");
+    }
+    {
+        Session s(handoff_config, handoff_trace);
+        CHECK(submit_with(s, 1, 6) == 0);
+        expect_fail(s.submit(s.next()), "seq 1 cycles not reported, but reported for earlier records");
+    }
+    {
+        Session s(handoff_config, handoff_trace);
+        CHECK(s.submit(s.next()) == 0);
+        expect_fail(submit_with(s, 10, 16), "seq 1 cycles reported, but not for earlier records");
+    }
+}
+
 int main(int argc, char** argv) {
     const std::vector<std::pair<std::string, std::function<void()>>> tests{
-        {"handoff", handoff}, {"presets", presets}, {"region", region}, {"dual", dual}, {"exclusive", exclusive},
+        {"handoff", handoff}, {"presets", presets}, {"region", region}, {"dual", dual}, {"pool", pool},
+        {"bypass", bypass}, {"region-buffer", buffer_tables}, {"filters", filters},
+        {"non-inclusive", non_inclusive_counters}, {"exclusive", exclusive},
         {"forward", forward}, {"upgrade", upgrade}, {"agents", agents}, {"sets", sets}, {"probe-scope", probe_scope},
         {"mutations", mutations}, {"dont-care", dont_care}, {"shared-counters", shared_counter_mismatches},
-        {"completeness", completeness}, {"errors", errors}};
+        {"completeness", completeness}, {"errors", errors}, {"cycles", cycles}};
     unsigned ran = 0;
     for (const auto& test : tests) {
         if (argc == 2 && test.first != argv[1]) continue;

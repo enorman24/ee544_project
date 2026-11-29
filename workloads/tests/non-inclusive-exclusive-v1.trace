@@ -1,0 +1,18 @@
+# Non-inclusive line directory (0013), line mode with read_grant: exclusive:
+# an M victim is probed, a GetS search with no holder gets M, and one with a
+# holder gets S (cause sharer_present). Config: line-evict-exclusive.yml with
+# directory_line_entries: 1, directory_line_ways: 1, hidden_filter_buckets: 4
+# and hidden_filter_counter_bits: 2.
+# Lines (counter = line number mod 4): X 0x000 and Z 0x100 (0), Y 0x040 (1),
+# W 0x080 (2).
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x000 8 0x0 -
+1 1 READ 0x000 8 0x0 -
+2 1 READ 0x040 8 0x0 -
+3 0 READ 0x100 8 0x0 -
+4 1 READ 0x100 8 0x0 -
+5 0 READ 0x080 8 0x0 -
+6 0 READ 0x000 8 0x0 -
+7 0 WRITE 0x000 8 0x5555555555555555 -

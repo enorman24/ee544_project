@@ -1,0 +1,17 @@
+# Non-inclusive line directory (0013): a victim is hidden, a later write
+# searches for its copies, and a hidden copy's release lowers its counter.
+# Config: line-evict.yml (2 cache slots, fully associative) with
+# directory_line_entries: 1, directory_line_ways: 1, hidden_filter_buckets: 4
+# and hidden_filter_counter_bits: 2. Run again with upgrade_grant: permission.
+# Lines (counter = line number mod 4): X 0x000 (0), Y 0x040 (1), W 0x080 (2),
+# V 0x0c0 (3). Agent 0 is the CPU C, agent 1 the accelerator A.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x000 8 0x0 -
+1 1 READ 0x000 8 0x0 -
+2 1 READ 0x040 8 0x0 -
+3 0 READ 0x000 8 0x0 -
+4 0 WRITE 0x000 8 0x1111111111111111 -
+5 1 READ 0x080 8 0x0 -
+6 1 READ 0x0c0 8 0x0 -

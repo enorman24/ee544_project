@@ -1,0 +1,29 @@
+# filters-headline.yml's presets, seeds and tables with a warm-up of 131,072 records
+# (docs/metrics.md, Warm-up): 4 times all agents' cached lines (32,768), 10-19% of each
+# headline trace. Compare with filters-headline.yml's runs of the same modes and budgets,
+# which count from record 0. Synthetic workloads, model only. Full YAML, read only by
+# scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline.yml
+workloads:
+  - handoff-headline
+  - bulk_shared-headline
+  - gemm-headline
+  - llm_decode-headline
+  - sparse_gather-headline
+  - flag_queue-headline
+  - read_shared-headline
+  - random-headline
+seeds: [1, 2, 3, 4, 5]
+modes: [line, line_hidden, region, region_buffer_charged, region_fill, dual, dual_hidden,
+        dual_bypass_charged, dual_bypass_resync_charged]
+read_grants: [exclusive]
+budgets:
+  x0.5: 0.5
+  x0.25: 0.25
+owner_bypass_entries: 16
+owner_bypass_ways: 4
+hidden_filter_buckets: 4096
+hidden_filter_counter_bits: 4
+warmup_records: 131072
+sufficient_threshold: 0.05
+full_check_every: 1000

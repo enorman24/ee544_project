@@ -1,0 +1,28 @@
+# Owner bypass: which tag a full bypass table drops, and which line a full cache
+# drops. Config: dual-default.yml plus owner_bypass_entries: 2,
+# owner_bypass_ways: 2 (one set of two tags per agent), directory_region_entries: 8,
+# directory_region_ways: 8, cpu_cache_lines: 16, accel_cache_lines: 4 and
+# cache_ways: 4. Run it under replacement: round_robin and again under tree_plru.
+# The CPU (seq 0-8, 15, 16) uses regions A 0x1000, B 0x1100, C 0x1200 and D 0x1300;
+# the accel (seq 9-14) uses E 0x1400 and F 0x1500. Lines are named by region and
+# offset: A1 is 0x1040.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1100 8 0x0 -
+2 0 WRITE 0x1040 8 0x2222222222222222 -
+3 0 READ 0x1200 8 0x0 -
+4 0 READ 0x1080 8 0x0 -
+5 0 WRITE 0x1140 8 0x3333333333333333 -
+6 0 READ 0x1240 8 0x0 -
+7 0 READ 0x1300 8 0x0 -
+8 0 READ 0x1280 8 0x0 -
+9 1 READ 0x1400 8 0x0 -
+10 1 WRITE 0x1440 8 0x5555555555555555 -
+11 1 READ 0x1480 8 0x0 -
+12 1 READ 0x14c0 8 0x0 -
+13 1 READ 0x1500 8 0x0 -
+14 1 READ 0x1440 8 0x5555555555555555 -
+15 0 READ 0x1040 8 0x2222222222222222 -
+16 0 READ 0x1140 8 0x3333333333333333 -

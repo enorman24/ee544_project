@@ -1,7 +1,10 @@
 #include "cfg_sv.hpp"
 
+#include "dgc/coherence_model.hpp"
+
 #include <algorithm>
 #include <fstream>
+#include <iomanip>
 #include <map>
 #include <sstream>
 
@@ -49,6 +52,24 @@ template<class E> void flag(std::ostream& out, const char* name, E value) {
     out << "  localparam bit " << name << " = 1'b" << static_cast<int>(value) << ";\n";
 }
 
+// The probe filters' H3 rows, eight per line. The hash of a one-bit number is
+// its row, and 2^32 buckets keep all 32 bits, so the model's filter_bucket
+// gives each row and the model stays the one definition.
+void h3_rows(std::ostream& out) {
+    out << "  // H3 rows Q[h][j] of the probe filters' hash (docs/protocol.md, Filter hash).\n"
+           "  localparam int unsigned CFG_H3_ROWS[2][32] = '{\n";
+    for (std::size_t h = 0; h < 2; ++h) {
+        out << "    '{";
+        for (std::uint64_t j = 0; j < 32; ++j) {
+            if (j != 0) out << (j % 8 == 0 ? ",\n      " : ", ");
+            out << "32'h" << std::hex << std::setw(8) << std::setfill('0')
+                << filter_bucket(std::uint64_t{1} << j, h, std::uint64_t{1} << 32) << std::dec;
+        }
+        out << (h == 0 ? "},\n" : "}\n");
+    }
+    out << "  };\n";
+}
+
 } // namespace
 
 void write_cfg_package(std::ostream& out, const Config& c, const std::string& sha256) {
@@ -83,7 +104,20 @@ void write_cfg_package(std::ostream& out, const Config& c, const std::string& sh
     flag(out, "CFG_DIRTY_TRANSFER_FORWARD", c.dirty_transfer);
     flag(out, "CFG_UPGRADE_GRANT_PERMISSION", c.upgrade_grant);
     flag(out, "CFG_CLEAN_EVICTION_SILENT", c.clean_eviction);
+    u64(out, "CFG_OWNER_BYPASS_ENTRIES", c.owner_bypass_entries);
+    u64(out, "CFG_OWNER_BYPASS_WAYS", c.owner_bypass_ways);
+    flag(out, "CFG_REGION_ENTRY_SECTORED", c.region_entry);
+    flag(out, "CFG_DUAL_MERGE_LAZY", c.dual_merge);
+    u64(out, "CFG_DUAL_POOL_ENTRIES", c.dual_pool_entries);
+    u64(out, "CFG_DUAL_POOL_WAYS", c.dual_pool_ways);
+    flag(out, "CFG_BYPASS_RESYNC_HELD_MASK", c.bypass_resync);
+    u64(out, "CFG_SPLIT_FILTER_BITS", c.split_filter_bits);
+    u64(out, "CFG_SPLIT_FILTER_PERIOD", c.split_filter_period);
+    u64(out, "CFG_FILTER_HASHES", c.filter_hashes);
+    u64(out, "CFG_HIDDEN_FILTER_BUCKETS", c.hidden_filter_buckets);
+    u64(out, "CFG_HIDDEN_FILTER_COUNTER_BITS", c.hidden_filter_counter_bits);
     u32(out, "CFG_SEED", c.seed);
+    h3_rows(out);
     out << "endpackage\n";
 }
 

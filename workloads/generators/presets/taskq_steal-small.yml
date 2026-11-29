@@ -1,0 +1,14 @@
+# Needs configs/workloads/workloads-small.yml (1 MiB, 64 cache lines, 4-line regions).
+# 8 slots with payload areas of 4 lines: head, tail, 8 descriptors and 32
+# payload lines (42 lines) fit each cache, so misses come from claims moving
+# lines between the agents. Half the claims go to the accelerator.
+pattern: taskq_steal
+max_records: 1000000
+buffer_align: 4096
+slots: 8
+max_payload_lines: 4
+rounds: 100
+accel_claim_percent: 50
+separate_control: 0
+structure_handoffs: 1
+access_bytes: 8

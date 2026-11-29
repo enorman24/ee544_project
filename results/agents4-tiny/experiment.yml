@@ -1,0 +1,22 @@
+# The budget rule with four agents and unequal caches: two CPUs with 8-line caches
+# and two accelerators with 16-line caches (configs/line/line-sets-a4.yml: 4-way
+# caches and tables, tree_plru), so L = factor * 48 cached lines in whole 4-way sets.
+# The five new tiny presets, which the generators size for any agent count. At
+# factor 0.125 (L = 4) dual mode's half budget is below one 4-way line set, so the
+# sweep stops at 0.25. Full YAML, read only by scripts/compare_modes.py.
+base_config: configs/line/line-sets-a4.yml
+workloads:
+  - partitioned_reuse-tiny
+  - llm_serve_paged-tiny
+  - agentic_colocate-tiny
+  - taskq_steal-tiny
+  - embed_zipf-tiny
+seeds: [1, 2, 3]
+modes: [line, region, dual, software]
+read_grants: [exclusive]
+budgets:
+  x2: 2
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+full_check_every: 1000

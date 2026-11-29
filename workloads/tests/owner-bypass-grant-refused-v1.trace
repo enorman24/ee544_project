@@ -1,0 +1,13 @@
+# Owner bypass: a grant refused over a surviving line entry. Config:
+# dual-small-e.yml (1 region entry) plus owner_bypass_entries: 4 and
+# owner_bypass_ways: 4. Region 0x1000 uses lines 0x1000, 0x1040 and 0x1080;
+# region 0x1100 forces the replacement.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 1 WRITE 0x1040 8 0x2222222222222222 -
+2 1 READ 0x1100 8 0x0 -
+3 0 READ 0x1000 8 0x1111111111111111 -
+4 0 READ 0x1040 8 0x2222222222222222 -
+5 0 READ 0x1080 8 0x0 -

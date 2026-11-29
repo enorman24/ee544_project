@@ -1,0 +1,19 @@
+# Needs configs/workloads/workloads-headline.yml. 16 requests of 640 reused lines (10240,
+# with masks and outputs 0.64 of the accelerator cache) and a 16384-line index per CPU
+# (4x its cache) scanned 512 lines per tool step. As in the small preset, the CPUs
+# stream their index (0.8 to 1.5 of a cache touched) and reuse little of it.
+pattern: agentic_colocate
+max_records: 4000000
+buffer_align: 4096
+requests: 16
+kv_lines: 640
+steps: 100
+mask_lines: 32
+tool_every: 10
+tool_steps: 6
+index_lines: 16384
+scan_lines_per_step: 512
+result_lines: 32
+prompt_lines: 64
+structure_handoffs: 1
+access_bytes: 8

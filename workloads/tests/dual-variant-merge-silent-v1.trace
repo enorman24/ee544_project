@@ -1,0 +1,15 @@
+# Dual variant: merge under clean_eviction: silent, which needs an ownership
+# change. Config: dual-silent.yml (2-line caches, one set) plus dual_merge: lazy,
+# directory_line_entries: 1 and directory_line_ways: 1.
+# Regions: G 0x1000 (lines 0x1000, 0x1040, 0x1080), H 0x1100, K 0x1200, M 0x1300.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 0 READ 0x1100 8 0x0 -
+2 1 READ 0x1040 8 0x0 -
+3 0 READ 0x1200 8 0x0 -
+4 1 READ 0x1080 8 0x0 -
+5 1 READ 0x1300 8 0x0 -
+6 0 READ 0x1080 8 0x0 -
+7 0 READ 0x1040 8 0x0 -

@@ -5,7 +5,8 @@ Date: 2026-10-18. Status: line-mode details accepted on 2026-10-25 by
 [0004](0004-region-mode-acceptance.md). Its split choices (full reservation,
 inherited permissions, SPLIT markers, L < R fallback) are superseded by
 [0005](0005-dual-mode-acceptance.md); only the split-on-access trigger remains.
-Software details remain proposed. The user selected MSI, two
+Software details were accepted by
+[0007](0007-realism-pass.md) row 15 (model only). The user selected MSI, two
 agents, globally serialized operations, and splitting on another agent's access
 as the starting point. The remaining details below require review of the draft.
 

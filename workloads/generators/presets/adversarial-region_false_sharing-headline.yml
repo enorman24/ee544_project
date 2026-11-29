@@ -1,0 +1,15 @@
+# Adversarial (target 0, region false sharing). Needs configs/workloads/workloads-headline.yml
+# (4 CPUs with 4096-line caches, 1 accelerator with 16384 lines, 16-line regions). 48
+# regions per CPU and 768 for the accelerator, each shared half and half with a partner:
+# 2208 lines cached per CPU (0.54, so seeded halves rarely overflow an 8-way set), 6528
+# for the accelerator (0.40), 15360 in all, within x1's 32768 line entries.
+pattern: adversarial
+max_records: 4000000
+buffer_align: 4096
+target: 0
+region_lines: 16
+cpu_regions: 48
+accel_regions: 768
+passes: 32
+structure_handoffs: 1
+access_bytes: 8

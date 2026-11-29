@@ -7,7 +7,15 @@ in the model only ([0007](decisions/0007-realism-pass.md) row 15). The fields
 from 0007 are accepted and parsed. The model runs every valid configuration:
 any agent count, cache sizes, ways and replacement, and every setting of
 `read_grant` and the three protocol options in every hardware mode (in software
-mode they are inactive). The RTL accepts the subset in [RTL subset](#rtl-subset). The model and RTL use the same configuration
+mode they are inactive). The RTL accepts the subset in [RTL subset](#rtl-subset). The
+two owner bypass fields are accepted in [0008](decisions/0008-owner-bypass.md)
+and parsed; the RTL rejects a nonzero `owner_bypass_entries`.
+`region_entry` is accepted in [0010](decisions/0010-sectored-region.md) and
+parsed; the model runs both values and the RTL rejects `sectored`.
+`dual_merge`, `dual_pool_entries` and `dual_pool_ways` are accepted in
+[0009](decisions/0009-mgd-dual-variant.md) and parsed; the model runs every
+value and the RTL rejects `lazy` and a nonzero `dual_pool_entries`.
+The model and RTL use the same configuration
 format. The [example configuration](../configs/default.yml) accompanies the
 [protocol](protocol.md) and [trace format](trace-format.md).
 
@@ -61,6 +69,12 @@ in this subset, which is what the model and RTL consume.
 | dirty_transfer | `memory`: dirty data reaches another cache through memory (probe writeback, then a memory read). `forward`: a holder whose target line is dirty sends it straight to the requester in FwdData, which replaces the grant; for a GetS the holder also writes the line to memory. See [direct forwarding](protocol.md#direct-forwarding). Inactive in software mode |
 | upgrade_grant | `data`: a write to an S line sends GetM and gets GrantM with a full line read from memory. `permission`: it sends Upgrade and gets GrantM without data, keeping its own bytes. See [upgrades without data](protocol.md#upgrades-without-data). Inactive in software mode |
 | clean_eviction | `notify`: every replacement sends PutS or PutM, so registration is exact. `silent`: a clean victim is dropped without a message (dirty victims still send PutM), so registration is covering and probes may find nothing. See [silent clean evictions](protocol.md#silent-clean-evictions). Inactive in software mode |
+| owner_bypass_entries | 0 (off), or a positive multiple of `owner_bypass_ways`: entries in each agent's table of the [owner bypass](protocol.md#owner-bypass). Inactive outside dual mode |
+| owner_bypass_ways | Positive ways of each bypass table; a power of two under `tree_plru`, like every ways field |
+| region_entry | `coarse` (off: one state and one mask for the region) or `sectored` (an M bit and a sharer mask for each line; see [sectored region entries](protocol.md#sectored-region-entries)). Inactive outside region mode |
+| dual_merge | `none` (off) or `lazy`: a replaced line entry whose only sharer owns the region folds back into the region entry without a probe; see [lazy merge](protocol.md#lazy-merge). Inactive outside dual mode |
+| dual_pool_entries | 0 (off: a line table and a region table), or a positive multiple of `dual_pool_ways`: the P slots of the [shared pool](protocol.md#shared-pool) that holds both entry types. With the pool on, `directory_line_*` and `directory_region_*` are inactive in dual mode. Inactive outside dual mode |
+| dual_pool_ways | Positive ways of the pool; at least 2 when `dual_pool_entries` is not 0; a power of two under `tree_plru`, like every ways field |
 | seed | Integer 0 through 2^32 - 1 for reproducible randomized stimuli |
 
 The 2^31 cap keeps addresses and HANDOFF byte counts in 32 bits. A table or
@@ -72,7 +86,10 @@ validated.
 Values that reproduce the two-agent, fully associative behavior:
 `agent_count: 2`, `cpu_agents: 1`, equal `cpu_cache_lines` and
 `accel_cache_lines`, each ways field equal to its entries (so one set),
-`round_robin`, `memory`, `data`, and `notify`. Every file in
+`round_robin`, `memory`, `data`, `notify`, the owner bypass off
+(`owner_bypass_entries: 0`, `owner_bypass_ways: 1`), `region_entry: coarse`, and
+the dual variant off (`dual_merge: none`, `dual_pool_entries: 0`,
+`dual_pool_ways: 1`). Every file in
 [configs/](../configs/README.md) uses them except the ones listed there for
 more agents, sets, `tree_plru`, differing cache sizes, and each protocol option.
 
@@ -80,11 +97,15 @@ more agents, sets, `tree_plru`, differing cache sizes, and each protocol option.
 
 The RTL configuration package generator (`dgc_cfg_sv`) and the DPI adapter
 (`dgc_open`) reject, naming the field, any configuration outside line, region
-and dual mode and `clean_eviction: notify`. Every `agent_count`, cache size, ways field, `replacement`
+and dual mode, `clean_eviction: notify`, and `owner_bypass_entries: 0`. Every `agent_count`, cache size, ways field, `replacement`
 value, `read_grant`, `dirty_transfer` and `upgrade_grant` setting runs, with
 each cache at its role's size. RTL tests use
 power-of-two set counts ([protocol](protocol.md#capacity-and-replacement)).
-`silent` and software mode stay model only.
+`silent`, software mode and the owner bypass stay model only. So does
+`region_entry: sectored` ([0010](decisions/0010-sectored-region.md)): both
+tools reject it, naming the field, and accept `coarse`. They likewise reject
+`dual_merge: lazy` and a nonzero `dual_pool_entries`
+([0009](decisions/0009-mgd-dual-variant.md)).
 
 ## Fixed values
 
@@ -95,7 +116,8 @@ concurrent scheduling would, adds it back as a field in the same change.
 
 Inactive capacity fields remain in the configuration but contribute zero storage
 in that mode. Do not instantiate inactive tables in area comparisons. A dual
-split needs one line slot, so any positive L is legal. Every address and
+split needs one line slot, so any positive L is legal; in a pool it also
+keeps the region entry it splits, hence the two ways. Every address and
 access endpoint must fit memory_bytes. Save the complete effective
 configuration with each run; never silently substitute for an invalid one.
 

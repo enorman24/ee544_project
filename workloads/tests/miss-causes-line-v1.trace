@@ -1,0 +1,18 @@
+# Miss causes in line mode. Use configs/line/line-evict.yml (2 cache slots per
+# agent, 2 directory entries). Lines A 0x1000, B 0x1040, C 0x1080. Each miss
+# takes its cause from the line's latest change in the requester's cache: cold,
+# a read-only grant, a downgrade, a coherence invalidation, a directory
+# replacement or the agent's own replacement.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 WRITE 0x1000 8 0x1111111111111111 -
+2 1 READ 0x1000 8 0x1111111111111111 -
+3 0 WRITE 0x1000 8 0x2222222222222222 -
+4 1 READ 0x1000 8 0x2222222222222222 -
+5 0 READ 0x1040 8 0x0 -
+6 0 READ 0x1080 8 0x0 -
+7 1 READ 0x1000 8 0x2222222222222222 -
+8 0 READ 0x1040 8 0x0 -
+9 0 READ 0x1000 8 0x2222222222222222 -

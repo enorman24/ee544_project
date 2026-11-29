@@ -1,0 +1,14 @@
+# Owner bypass: the owner's release of a line that a line entry tracks follows
+# the line rule and never frees the region entry, even as the owner's last line
+# of the region. Config: dual-default.yml plus owner_bypass_entries: 4,
+# owner_bypass_ways: 4, cpu_cache_lines: 2, accel_cache_lines: 8 and
+# cache_ways: 2. Lines G0 0x1000, G1 0x1040, G2 0x1080; H0 0x1100, H1 0x1140.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 0 WRITE 0x1040 8 0x2222222222222222 -
+2 1 READ 0x1040 8 0x2222222222222222 -
+3 0 READ 0x1100 8 0x0 -
+4 0 READ 0x1140 8 0x0 -
+5 1 READ 0x1080 8 0x0 -

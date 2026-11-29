@@ -1,0 +1,15 @@
+# Dual variant with the owner bypass: a merge into a revoked region entry.
+# Config: dual-small-l.yml plus dual_merge: lazy, owner_bypass_entries: 4,
+# owner_bypass_ways: 4, directory_region_entries: 1, directory_region_ways: 1.
+# 8-line caches. Regions: G 0x1000 (lines 0x1000, 0x1040, 0x1080), K 0x1200.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 WRITE 0x1040 8 0x2222222222222222 -
+2 1 READ 0x1040 8 0x2222222222222222 -
+3 0 WRITE 0x1040 8 0x5555555555555555 -
+4 1 READ 0x1000 8 0x0 -
+5 0 READ 0x1080 8 0x0 -
+6 1 READ 0x1200 8 0x0 -
+7 0 READ 0x1040 8 0x5555555555555555 -

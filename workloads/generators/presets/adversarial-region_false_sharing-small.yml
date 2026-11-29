@@ -1,0 +1,14 @@
+# Adversarial (target 0, region false sharing). Needs
+# configs/workloads/workloads-small-plru.yml (64 cache lines, 4-line regions). 12 regions
+# per agent, each shared half and half with the other agent: 48 lines cached per agent,
+# 96 in all, within x1's 128 line entries, so line mode only misses cold.
+pattern: adversarial
+max_records: 1000000
+buffer_align: 4096
+target: 0
+region_lines: 4
+cpu_regions: 12
+accel_regions: 12
+passes: 40
+structure_handoffs: 1
+access_bytes: 8

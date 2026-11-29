@@ -1,0 +1,23 @@
+# Sectored region entries: releases. Use configs/region/region-evict.yml (2 cache
+# slots per agent, 2 region entries) with region_entry: sectored. Regions G 0x1000
+# (G0 0x1000, G1 0x1040, G2 0x1080, G3 0x10c0), H 0x1100, J 0x1200 and K 0x1300.
+# Seq 2 releases with the last-line bit clear and seq 3 then finds that line
+# unregistered; seq 4 releases with the bit set while the accel still holds a line
+# of G; seq 5 empties H's last mask, so seq 6's third region (J) takes the freed
+# slot with no eviction; seq 8 empties J's, so seq 9's third region (K) does the
+# same; seq 10 releases a dirty line, and seq 11 reads it with no probe.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1040 8 0x0 -
+2 0 READ 0x1100 8 0x0 -
+3 1 WRITE 0x1000 8 0x3333333333333333 -
+4 0 READ 0x1080 8 0x0 -
+5 0 READ 0x1000 8 0x3333333333333333 -
+6 1 READ 0x1200 8 0x0 -
+7 1 WRITE 0x10c0 8 0x7777777777777777 -
+8 1 READ 0x1040 8 0x0 -
+9 0 READ 0x1300 8 0x0 -
+10 1 READ 0x1340 8 0x0 -
+11 0 READ 0x10c0 8 0x7777777777777777 -

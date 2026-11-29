@@ -1,0 +1,13 @@
+# Sectored region entries with silent clean evictions. Use
+# configs/region/region-silent.yml (2 cache slots) with region_entry: sectored.
+# Region G is 0x1000 (G0 0x1000, G1 0x1040, G2 0x1080). Seq 2 drops clean G0
+# silently, so seq 3's ProbeI(LINE G0) finds nothing; the CPU keeps G1 and G2.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1040 8 0x0 -
+2 0 READ 0x1080 8 0x0 -
+3 1 WRITE 0x1000 8 0x1111111111111111 -
+4 0 READ 0x1040 8 0x0 -
+5 0 READ 0x1080 8 0x0 -

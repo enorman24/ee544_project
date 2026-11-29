@@ -1,0 +1,233 @@
+{
+  "backend": "model",
+  "command": "python scripts/compare_modes.py --experiment configs/experiments/agents4-tiny.yml --binary build/model/model_runner --build-info build/model/model_runner.build.json --jobs 8 --work-root runs/compare --results-root results",
+  "completed": 195,
+  "experiment": {
+    "name": "agents4-tiny",
+    "path": "configs/experiments/agents4-tiny.yml",
+    "sha256": "3e26fcd603924a9cc58e5c721b9a2d7f33a13c53423cc34285123a4b8b3d76ac"
+  },
+  "failures": [],
+  "full_check_every": 1000,
+  "git": {
+    "commit": "7bbec16975c7f426631eb312d9a361c1bfa257d2",
+    "modified": true
+  },
+  "jobs": 8,
+  "model_binary": "build/model/model_runner",
+  "model_build_info": {
+    "binary": {
+      "path": "build/model/model_runner",
+      "sha256": "25509a2039fec358c37c3074773577211d602f42f3c52800c6b89b0148b704a0"
+    },
+    "build_inputs": {
+      "aggregate_sha256": "9030a972c193057878d31d5f01799c728f5ebb61e8f3a4d89f28cd471c7a8a40",
+      "compiler": {
+        "command": [
+          "g++"
+        ],
+        "path": "/usr/bin/g++",
+        "version": "g++ (GCC) 8.5.0 20210514 (Red Hat 8.5.0-29)"
+      },
+      "files": [
+        {
+          "path": "Makefile",
+          "sha256": "70785271c14df7337ababf713706de2e3e11899af2d3251e5b1b7eb00e7fd5a7"
+        },
+        {
+          "path": "docs/configuration.md",
+          "sha256": "5d6120b8372701f1f41aaba2646ffc9dfa3376a3c565122de129d6f4cc9fc831"
+        },
+        {
+          "path": "docs/decisions/0002-line-mode-acceptance.md",
+          "sha256": "1e3d4e7e97c01237cfb6a63d123cd33ab58cd9f862c5283c4efd41ac9db55d08"
+        },
+        {
+          "path": "docs/metrics.md",
+          "sha256": "b914b07543db2cf1082f3a228d54f6185f2ddd6cd3a175c2df76fd18eef3f7af"
+        },
+        {
+          "path": "docs/protocol.md",
+          "sha256": "40647470346f243e0668d54141864daf6fac039809fbd4636e524df6c8b8340f"
+        },
+        {
+          "path": "docs/trace-format.md",
+          "sha256": "be83f1b13b4d4d441a1cbb7d0cc6aa0259d8b607dc4b00084ecb0644d8120bae"
+        },
+        {
+          "path": "mk/env.mk",
+          "sha256": "7d95b281a18e1ff17b64621434dcac1dd2b70a49d478b2f821181b75654a660c"
+        },
+        {
+          "path": "model/include/dgc/coherence_model.hpp",
+          "sha256": "e8a48d3e0e4e6d2d73bc31becb781792fe472c84aafc1052ffb7772811920737"
+        },
+        {
+          "path": "model/include/dgc/config.hpp",
+          "sha256": "b3a013835212d5c40146ef8f9b646de50edcafb5b9079413038c4d990327623c"
+        },
+        {
+          "path": "model/include/dgc/metrics.hpp",
+          "sha256": "53dc7c37cb0134eb971c5fa0c88bb760a266be423b13ff25f29a5775a0e6d2f1"
+        },
+        {
+          "path": "model/include/dgc/replay.hpp",
+          "sha256": "482000d60e567a42aa87ba1c4f147f828b6d95f50ccb5d85e029b394bb1ab219"
+        },
+        {
+          "path": "model/include/dgc/result.hpp",
+          "sha256": "f65f222e34871ed1ca81432481eab4544e756a064208f64d444ace23c2e639d3"
+        },
+        {
+          "path": "model/include/dgc/run_log.hpp",
+          "sha256": "29ab59f1073109936d572047fe3faf3914785ed5f31a585844b545d36d880546"
+        },
+        {
+          "path": "model/include/dgc/scoreboard.hpp",
+          "sha256": "e62f3fdeeb41ddd721c9b9d3a97ce31ef2777b7cc2b88fe21c55cb3d87da3699"
+        },
+        {
+          "path": "model/include/dgc/trace.hpp",
+          "sha256": "8ad8ddd3e9d9bfeb73b9df6d5c17d084cc90f5d5656eeb46151dbf27039e1bff"
+        },
+        {
+          "path": "model/model.mk",
+          "sha256": "ab4b52c11215d07bae14da0664fc8d1b5650cb374249ce8f9381e3163ec7b3af"
+        },
+        {
+          "path": "model/src/coherence_model.cc",
+          "sha256": "b4dd329fc876e124b3f0d89f288f8f47d52df7b0007abb7bbd65a9ac1ed8b7ad"
+        },
+        {
+          "path": "model/src/config.cc",
+          "sha256": "e91495b2b8f0a7a016684b31fa381006e95f32f602d1536946c56b48f0ab1379"
+        },
+        {
+          "path": "model/src/input.hpp",
+          "sha256": "18cfba1c15f21cc7062ccd43aa16708e0345564b632cdfee443bd43bcd7ffd34"
+        },
+        {
+          "path": "model/src/invariants.cc",
+          "sha256": "98c69688b36ae8db2b294888f29da0c4bee4b065369743678a0d3ce78c55af9b"
+        },
+        {
+          "path": "model/src/main.cc",
+          "sha256": "95131a9c4bd7bd76feebc37445baa541d0cda2cef406643b2fa32450fe8f0b70"
+        },
+        {
+          "path": "model/src/metrics.cc",
+          "sha256": "1e5624a49ac359c76fa9521be1aa8f394955920ad0ff8d41f28d9e1330ad15c2"
+        },
+        {
+          "path": "model/src/replay.cc",
+          "sha256": "10668254f136913dd14ead3899318920c5b8bc3ecb189db8f218835428fbb044"
+        },
+        {
+          "path": "model/src/result.cc",
+          "sha256": "8e43b02511e9d699f976102da6f4a9ec74779eebd744e3c09464fd2bd3392b6c"
+        },
+        {
+          "path": "model/src/run_log.cc",
+          "sha256": "a971e78b036acfec24355b67480ac7cffaf1b86b30e41e78b1cfb4ff4d593915"
+        },
+        {
+          "path": "model/src/scoreboard.cc",
+          "sha256": "42daf0bab281d3e936392724820ec32be8b41b974a44128008c011a0aa6f02cd"
+        },
+        {
+          "path": "model/src/trace.cc",
+          "sha256": "17d90e05effe553e1d00bf79d3ddd423ee94c16ddb107199181ef62ecb69fbda"
+        },
+        {
+          "path": "model/tests/cfg_sv_test.cc",
+          "sha256": "3d144d405b16ebe01e2b0587da95c24ffa50d3095ceb1d4485379d25b49695fb"
+        },
+        {
+          "path": "model/tests/coherence_model_test.cc",
+          "sha256": "33329455ccd5991ce6c73e2e10197262e9417cc6d183b6ace1ba3bb9a2c6074a"
+        },
+        {
+          "path": "model/tests/parser_test.cc",
+          "sha256": "a3039e630c834fedfb69b3c6fe5a9d7e6979ae6fec40ec9fbd5287beaa98205f"
+        },
+        {
+          "path": "model/tests/replay_test.cc",
+          "sha256": "d994f3989afa4386c7fdf25f3cc4f357e47f54f98929f81821e9225fb77c0ce0"
+        },
+        {
+          "path": "model/tools/cfg_sv.cc",
+          "sha256": "7a5430b34abd9437798c2602d849145a54b5a5d08ecbf5a0a2f566343407db7e"
+        },
+        {
+          "path": "model/tools/cfg_sv.hpp",
+          "sha256": "70b8ec7fc7e1210f47ffc2b7b04abe19e84c836a47bd120a2bc8b80ade3e997a"
+        },
+        {
+          "path": "model/tools/cfg_sv_main.cc",
+          "sha256": "a604c09f2370b05c261d14eaaa1cb19131073e284b8beb31982e41d99386c440"
+        },
+        {
+          "path": "scripts/model_build_info.py",
+          "sha256": "1b5dc99260163803bdc3a8177cb9ff495bf50df23bc2e0085cd1cfdbc40d5b6e"
+        },
+        {
+          "path": "scripts/run_model.py",
+          "sha256": "60c35bc86908b3ef2166fa0368dea7eaf84f4dbd2b6f838851341a4086c9542a"
+        },
+        {
+          "path": "tb/dpi/dgc_dpi.cc",
+          "sha256": "c8c818e53a75aff117662f13fe796d18516fe9d18b9d6d7b436da01475f70e39"
+        },
+        {
+          "path": "tb/dpi/dgc_dpi.hpp",
+          "sha256": "bd1d62d42a41610e23f5be9e9f4406a2186b8c9a96a0d8f8e91a6028c66b7fb8"
+        },
+        {
+          "path": "tb/dpi/dgc_dpi_test.cc",
+          "sha256": "be57fd26c53b25ae0d356dcf9cb7a13b1c8e7c485d1c2489bd9afb842671fef4"
+        }
+      ],
+      "flags": {
+        "compile": [
+          "-Imodel/include",
+          "-std=c++17",
+          "-O2",
+          "-g",
+          "-Wall",
+          "-Wextra",
+          "-Wpedantic"
+        ],
+        "link": [
+          "-std=c++17",
+          "-O2",
+          "-g",
+          "-Wall",
+          "-Wextra",
+          "-Wpedantic"
+        ]
+      },
+      "schema_version": 1
+    },
+    "linked_utc": "2026-11-25T11:37:59+00:00",
+    "schema_version": 1,
+    "source_revision": {
+      "commit": "7bbec16975c7f426631eb312d9a361c1bfa257d2",
+      "worktree_modified": true
+    }
+  },
+  "model_build_info_sha256": "1fceec2eed7edd669a52718f20025f04ec35ffc572c83853c2b0dc9218ad96b2",
+  "per_run_details": "each result.json (raw.csv result_path) has the run's provenance",
+  "python": "3.12.15",
+  "runs": 195,
+  "started_utc": "2026-11-25T18:02:58+00:00",
+  "synthetic": {
+    "agentic_colocate-tiny": true,
+    "embed_zipf-tiny": true,
+    "llm_serve_paged-tiny": true,
+    "partitioned_reuse-tiny": true,
+    "taskq_steal-tiny": true
+  },
+  "timeseries_every": 0,
+  "wall_seconds": 3.4,
+  "warmup_records": 0
+}

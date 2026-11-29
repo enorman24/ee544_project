@@ -1,0 +1,12 @@
+# Region buffer: replacing a region entry drops the tag at its holder, and the
+# next read of the region goes to the directory. Config: region-one-entry.yml
+# (1 region entry) plus owner_bypass_entries: 4 and owner_bypass_ways: 4.
+# Region G 0x1000 uses lines 0x1000 and 0x1040; region H 0x1100.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 0 READ 0x1040 8 0x0 -
+2 1 READ 0x1100 8 0x0 -
+3 0 READ 0x1040 8 0x0 -
+4 0 READ 0x1000 8 0x1111111111111111 -

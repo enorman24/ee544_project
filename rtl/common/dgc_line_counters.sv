@@ -11,13 +11,17 @@
 // A message carries no cause. Under global serialization one transaction is
 // active, so dir_ev.cause in the same cycle gives the cause of every message
 // accepted then, and of a probe's invalidations, which the cache makes before
-// its ProbeDone. Not a protocol mechanism: only a measurement pairing.
+// its ProbeDone. Not a protocol mechanism: only a measurement pairing. The one
+// exception is a cache's owner bypass fill, which has no directory
+// transaction: its MemRead and MemData have cause coherence.
 module dgc_line_counters
   import dgc_pkg::*;
 (
   input logic                   clk_i,
   input logic                   rst_ni,
   input cache_ev_t              cache_ev_i      [AGENTS],
+  // A clean victim dropped without a release (clean_eviction: silent).
+  input logic      [AGENTS-1:0] silent_evict_i,
   input dir_ev_t                dir_ev_i,
   // The directory's channels, observed for message counts.
   input logic      [AGENTS-1:0] req_valid_i,
@@ -44,7 +48,11 @@ module dgc_line_counters
   input mem_req_t               mem_req_i,
   input logic                   mem_resp_valid_i,
   input logic                   mem_resp_ready_i,
-  input mem_resp_t              mem_resp_i
+  input mem_resp_t              mem_resp_i,
+  // The memory port serves a cache's bypass fill: its request this cycle, or
+  // the response it owns.
+  input logic                   mem_req_cache_i,
+  input logic                   mem_resp_cache_i
 );
   typedef struct packed {
     logic [63:0] read_ops;
@@ -77,11 +85,17 @@ module dgc_line_counters
     logic [63:0] split_owner_transfers;
     logic [63:0] forwarded_lines;
     logic [63:0] permission_only_grants;
+    logic [63:0] silent_evictions;
     logic [63:0] empty_probe_targets;
   } counters_t;
 
   counters_t cnt_d, cnt_q;
   logic [63:0] messages_d[MSGS][CAUSES], messages_q[MSGS][CAUSES];
+  logic mem_req_hs;
+  cause_e mem_req_cause, mem_resp_cause;
+  assign mem_req_hs = mem_req_valid_i && mem_req_ready_i;
+  assign mem_req_cause = mem_req_cache_i ? CAUSE_COHERENCE : dir_ev_i.cause;
+  assign mem_resp_cause = mem_resp_cache_i ? CAUSE_COHERENCE : dir_ev_i.cause;
   logic [63:0] line_entries_live_d, line_entries_live_q;
   logic [63:0] region_entries_live_d, region_entries_live_q;
 
@@ -117,6 +131,8 @@ module dgc_line_counters
       cnt_d.cache_permission_misses += cache_ev_i[a].perm_miss;
       cnt_d.downgraded_lines += cache_ev_i[a].downgrade;
       cnt_d.invalidated_cache_replacement += cache_ev_i[a].inval_release;
+      cnt_d.invalidated_cache_replacement += silent_evict_i[a];
+      cnt_d.silent_evictions += silent_evict_i[a];
       cnt_d.empty_probe_targets += cache_ev_i[a].empty_probe;
       cnt_d.forwarded_lines += fwd_valid_i[a] && fwd_ready_i[a];
       // The GrantM that answers an Upgrade carries no data.
@@ -126,7 +142,8 @@ module dgc_line_counters
       unique case (dir_ev_i.cause)
         CAUSE_COHERENCE: begin
           cnt_d.invalidated_coherence += cache_ev_i[a].inval_probe;
-          // Only region mode probes beyond the demand's line; dual probes per line.
+          // Only a coarse region-mode demand probe reaches beyond the demand's
+          // line; dual and sectored demand probes have LINE scope.
           if (REGION_MODE && cache_ev_i[a].affected_line != dir_ev_i.target_line) begin
             cnt_d.false_invalidated_lines += cache_ev_i[a].inval_probe;
             cnt_d.collateral_downgraded_lines += cache_ev_i[a].downgrade;
@@ -146,7 +163,8 @@ module dgc_line_counters
     end
     cnt_d.directory_demand_lookups += dir_ev_i.demand_lookup;
     cnt_d.directory_release_lookups += dir_ev_i.release_lookup;
-    cnt_d.memory_line_reads += dir_ev_i.mem_read;
+    // At the memory port, so a cache's bypass read counts too.
+    cnt_d.memory_line_reads += mem_req_hs && mem_req_i.op == MEM_READ;
     cnt_d.memory_line_writes += dir_ev_i.mem_write;
     cnt_d.dirty_writeback_cache_replacement += dir_ev_i.wb_put;
     unique case (dir_ev_i.cause)
@@ -201,17 +219,17 @@ module dgc_line_counters
       if (commit_valid_i[a] && commit_ready_i[a]) messages_d[MSG_COMMIT][dir_ev_i.cause] += 64'd1;
       if (cack_valid_i[a] && cack_ready_i[a]) messages_d[MSG_COMMIT_ACK][dir_ev_i.cause] += 64'd1;
     end
-    if (mem_req_valid_i && mem_req_ready_i) begin
+    if (mem_req_hs) begin
       unique case (mem_req_i.op)
-        MEM_READ: messages_d[MSG_MEM_READ][dir_ev_i.cause] += 64'd1;
-        MEM_WRITE: messages_d[MSG_MEM_WRITE][dir_ev_i.cause] += 64'd1;
+        MEM_READ: messages_d[MSG_MEM_READ][mem_req_cause] += 64'd1;
+        MEM_WRITE: messages_d[MSG_MEM_WRITE][mem_req_cause] += 64'd1;
         default: ;
       endcase
     end
     if (mem_resp_valid_i && mem_resp_ready_i) begin
       unique case (mem_resp_i.op)
-        MEM_DATA: messages_d[MSG_MEM_DATA][dir_ev_i.cause] += 64'd1;
-        MEM_ACK: messages_d[MSG_MEM_ACK][dir_ev_i.cause] += 64'd1;
+        MEM_DATA: messages_d[MSG_MEM_DATA][mem_resp_cause] += 64'd1;
+        MEM_ACK: messages_d[MSG_MEM_ACK][mem_resp_cause] += 64'd1;
         default: ;
       endcase
     end

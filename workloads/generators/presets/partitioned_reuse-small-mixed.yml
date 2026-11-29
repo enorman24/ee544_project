@@ -1,0 +1,16 @@
+# partitioned_reuse-small with shared_with_shards 1: shared line i follows the shard
+# of agent i mod 2 in its allocation, starting at an odd line, so a region holds one
+# agent's private lines and a line both agents write. Needs
+# configs/workloads/workloads-small.yml.
+pattern: partitioned_reuse
+max_records: 1000000
+buffer_align: 4096
+cpu_shard_bytes: 2816
+accel_shard_bytes: 2816
+passes: 40
+chunk_lines: 4
+shared_lines: 8
+shared_updates: 4
+shared_with_shards: 1
+structure_handoffs: 1
+access_bytes: 8

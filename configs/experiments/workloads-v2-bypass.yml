@@ -1,0 +1,28 @@
+# The owner bypass (decision 0008) against plain dual mode on workloads-v2.yml's
+# workloads, seeds and grant. Full YAML, read only by scripts/compare_modes.py.
+# Each agent's bypass table has 16 entries in 4 ways, as many regions as its
+# 64-line cache can hold whole (4-line regions): 2 * 16 * (1 + 24 - 2) = 736
+# bits. dual_bypass_charged takes those bits out of the budget, which leaves no
+# set at x0.25 or below, so only x2 to x0.5 run.
+base_config: configs/workloads/workloads-small-plru.yml
+workloads:
+  - partitioned_reuse-small
+  - partitioned_reuse-small-mixed
+  - llm_serve_paged-small
+  - agentic_colocate-small
+  - taskq_steal-small
+  - embed_zipf-small
+  - flag_queue-small
+  - read_shared-small
+  - handoff-small
+seeds: [1, 2, 3]
+modes: [dual, dual_bypass, dual_bypass_charged]
+read_grants: [exclusive]
+budgets:
+  x2: 2
+  x1: 1
+  x0.5: 0.5
+owner_bypass_entries: 16
+owner_bypass_ways: 4
+sufficient_threshold: 0.05
+full_check_every: 1000

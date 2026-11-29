@@ -1,0 +1,14 @@
+# Needs configs/workloads/workloads-headline.yml. 192 slots with payload areas of 16 lines
+# (one region each): head, tail, 192 descriptors and 3072 payload lines (3266 lines, 0.80
+# of a CPU cache) fit every cache, so misses come from claims moving lines between the
+# agents. Every agent shares the one queue, so the accelerator reuses only 0.2 of its cache.
+pattern: taskq_steal
+max_records: 4000000
+buffer_align: 4096
+slots: 192
+max_payload_lines: 16
+rounds: 30
+accel_claim_percent: 50
+separate_control: 0
+structure_handoffs: 1
+access_bytes: 8

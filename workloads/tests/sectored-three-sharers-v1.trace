@@ -1,0 +1,15 @@
+# Sectored region entries with four agents. Use configs/region/region-a4.yml (agents
+# 0 and 1 CPUs, 2 and 3 accelerators) with region_entry: sectored. Region G is
+# 0x1000 (G0 0x1000, G1 0x1040). Agents 0, 1 and 2 share G0; agent 3 owns G1.
+# Agent 0's write to G0 probes agents 1 and 2 only, in that order, and agent 3
+# keeps G1, so its second write hits.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 1 READ 0x1000 8 0x0 -
+2 2 READ 0x1000 8 0x0 -
+3 3 WRITE 0x1040 8 0x1111111111111111 -
+4 0 WRITE 0x1000 8 0x2222222222222222 -
+5 3 WRITE 0x1040 8 0x3333333333333333 -
+6 2 READ 0x1000 8 0x2222222222222222 -

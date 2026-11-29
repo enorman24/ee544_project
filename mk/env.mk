@@ -12,6 +12,8 @@ CXX ?= g++
 # Not on the lab machines by default; see the README for how to install it.
 VERIBLE_FORMAT ?= verible-verilog-format
 VERIBLE_LINT ?= verible-verilog-lint
+# Traces the programs in workloads/real/ (make real-trace).
+VALGRIND ?= valgrind
 
 # VCS runs its own helper tools, so recipes need its bin directory on PATH.
 export VCS_HOME VERDI_HOME SNPSLMD_LICENSE_FILE

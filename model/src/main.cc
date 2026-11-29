@@ -1,19 +1,25 @@
-// model_runner --config PATH --trace PATH
+// model_runner --config PATH --trace PATH [--full-check-every N] [--warmup-records N]
+//              [--timeseries-every N --timeseries PATH] [--event-log PATH] [--cxl-traffic]
 // Parses both complete inputs, replays them through the model in the
 // configuration's mode with the byte scoreboard, and prints one success JSON
-// object only after every record passes. Diagnostics go to stderr: exit 2 for usage, 1 for any other failure.
+// object only after every record passes. The time series and event log
+// (docs/metrics.md) go to their own files. Diagnostics go to stderr: exit 2 for
+// usage, 1 for any other failure.
 #include "dgc/coherence_model.hpp"
 #include "dgc/result.hpp"
 
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <set>
 #include <sstream>
+#include <tuple>
 
 namespace {
 
 const char* const usage =
-    "usage: model_runner --config PATH --trace PATH [--full-check-every N] [--cxl-traffic]\n";
+    "usage: model_runner --config PATH --trace PATH [--full-check-every N] [--warmup-records N]\n"
+    "                    [--timeseries-every N --timeseries PATH] [--event-log PATH] [--cxl-traffic]\n";
 
 template<class Parse> auto parse_file(const std::string& path, Parse parse) {
     std::ifstream input(path, std::ios::binary); // Parsers handle LF/CRLF themselves.
@@ -25,57 +31,102 @@ template<class Parse> auto parse_file(const std::string& path, Parse parse) {
     }
 }
 
+// A decimal integer argument, or nothing if the text is not one.
+std::optional<std::uint64_t> parse_count(const std::string& text) {
+    std::size_t used = 0;
+    std::uint64_t value = 0;
+    try {
+        if (text.empty() || text[0] < '0' || text[0] > '9') return std::nullopt;
+        value = std::stoull(text, &used);
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+    if (used != text.size()) return std::nullopt;
+    return value;
+}
+
+std::ofstream open_output(const std::string& path) {
+    std::ofstream output(path, std::ios::binary);
+    if (!output.is_open()) throw dgc::InputError(path + ": cannot open for writing");
+    return output;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
-    std::map<std::string, std::string> paths;
-    bool cxl_traffic = false;
+    const std::set<std::string> options{"--config", "--trace", "--full-check-every", "--warmup-records",
+                                        "--timeseries-every", "--timeseries", "--event-log"};
+    std::map<std::string, std::string> arguments;
+    dgc::ReplayOptions replay_options;
     for (int i = 1; i < argc;) {
         const std::string option = argv[i];
-        if (option == "--cxl-traffic" && !cxl_traffic) {
-            cxl_traffic = true;
+        if (option == "--cxl-traffic" && !replay_options.cxl_traffic) { // The only option without a value.
+            replay_options.cxl_traffic = true;
             ++i;
             continue;
         }
-        if ((option != "--config" && option != "--trace" && option != "--full-check-every") ||
-            i + 1 == argc || !paths.emplace(option, argv[i + 1]).second) {
+        if (!options.count(option) || i + 1 == argc || !arguments.emplace(option, argv[i + 1]).second) {
             std::cerr << "model_runner: invalid or duplicate argument '" << option << "'\n" << usage;
             return 2;
         }
         i += 2;
     }
-    if (paths.count("--config") == 0 || paths.count("--trace") == 0) {
+    if (arguments.count("--config") == 0 || arguments.count("--trace") == 0) {
         std::cerr << "model_runner: --config and --trace are required\n" << usage;
         return 2;
     }
+    if (arguments.count("--timeseries-every") != arguments.count("--timeseries")) {
+        std::cerr << "model_runner: --timeseries-every and --timeseries go together\n" << usage;
+        return 2;
+    }
     std::uint64_t full_check_every = 1;
-    if (paths.count("--full-check-every")) {
-        const auto& text = paths.at("--full-check-every");
-        std::size_t used = 0;
-        try {
-            if (text.empty() || text[0] < '0' || text[0] > '9') throw std::invalid_argument(text);
-            full_check_every = std::stoull(text, &used);
-        } catch (const std::exception&) {
-            used = 0;
-        }
-        if (used != text.size() || full_check_every == 0) {
-            std::cerr << "model_runner: --full-check-every needs a positive integer\n" << usage;
+    for (const auto& [option, value, positive] :
+         {std::tuple{"--full-check-every", &full_check_every, true},
+          std::tuple{"--warmup-records", &replay_options.warmup_records, false},
+          std::tuple{"--timeseries-every", &replay_options.timeseries_every, true}}) {
+        if (!arguments.count(option)) continue;
+        const auto count = parse_count(arguments.at(option));
+        if (!count || (positive && *count == 0)) {
+            std::cerr << "model_runner: " << option << " needs a " << (positive ? "positive" : "nonnegative")
+                      << " integer\n" << usage;
             return 2;
         }
+        *value = *count;
     }
-    const auto& config_path = paths.at("--config");
-    const auto& trace_path = paths.at("--trace");
+    const auto& config_path = arguments.at("--config");
+    const auto& trace_path = arguments.at("--trace");
     try {
         const auto config = parse_file(config_path, [](std::istream& in) { return dgc::parse_config(in); });
         const auto records = parse_file(trace_path, [&](std::istream& in) { return dgc::parse_trace(in, config); });
+        // Before any output file exists, so a refused run leaves none.
+        try {
+            dgc::check_replay_options(replay_options.warmup_records, arguments.count("--event-log") != 0,
+                                      records.size());
+        } catch (const dgc::InputError& e) {
+            throw dgc::InputError(trace_path + ": " + e.what());
+        }
+        std::ofstream timeseries, event_log;
+        if (arguments.count("--timeseries")) {
+            timeseries = open_output(arguments.at("--timeseries"));
+            replay_options.timeseries = &timeseries;
+        }
+        if (arguments.count("--event-log")) {
+            event_log = open_output(arguments.at("--event-log"));
+            replay_options.event_log = &event_log;
+        }
         dgc::ReplayResult result;
         try {
-            result = dgc::replay(config, records, full_check_every, cxl_traffic);
+            result = dgc::replay(config, records, full_check_every, replay_options);
         } catch (const dgc::InputError& e) {
             throw dgc::InputError(trace_path + ": " + e.what());
         } catch (const dgc::ModelError& e) {
             throw dgc::ModelError(trace_path + ": " + e.what());
         }
+        for (auto* output : {&timeseries, &event_log})
+            if (output->is_open() && !output->flush()) {
+                std::cerr << "model_runner: failed to write the time series or event log\n";
+                return 1;
+            }
         std::ostringstream json;
         dgc::write_result_json(json, config, result);
         std::cout << json.str() << std::flush;

@@ -48,9 +48,11 @@ SystemVerilog assertions (SVA) check message handling between completed operatio
 - **Line mode works:** the model and the RTL agree after every record, with a
   data scoreboard and SVA, across the test traces and small generated workloads
   in `make rtl-test`.
-- **Workload generators** cover the four proposal patterns and six more
-  (sparse gather, flag queue, read sharing, random, and SpMV and BFS on a real
-  matrix and graph). Their traces are synthetic access patterns, not application
+- **Workload generators** cover the four proposal patterns and eleven more:
+  sparse gather, flag queue, read sharing, random, SpMV and BFS on a real
+  matrix and graph, and five sized so coherence rather than cache capacity
+  drives the misses (partitioned reuse, paged LLM serving, agentic
+  co-location, a task queue with work stealing, Zipf embedding lookups). Their traces are synthetic access patterns, not application
   executions.
 - **Region mode works in the model and the RTL:** directed traces match
   hand-calculated counters, with a byte scoreboard, and the RTL agrees with the
@@ -73,8 +75,8 @@ SystemVerilog assertions (SVA) check message handling between completed operatio
 1. [The protocol](docs/protocol.md): states, messages, and transitions.
 2. [The trace walkthrough](workloads/tests/README.md): one small trace, step by
    step, with the expected result of each record.
-3. [`model/src/coherence_model.cc`](model/src/coherence_model.cc): the shared line
-   and region protocol, with no timing.
+3. [`model/src/coherence_model.cc`](model/src/coherence_model.cc): the protocol of all
+   four modes, with no timing.
 4. [`rtl/directory/dgc_line_dir.sv`](rtl/directory/dgc_line_dir.sv) and
    [`rtl/cache/dgc_line_cache.sv`](rtl/cache/dgc_line_cache.sv): the same protocol as
    hardware, with real channels and backpressure.
@@ -109,14 +111,18 @@ RTL_TEST_TIER=smoke make rtl-test   # 6 RTL cases against the model; needs VCS a
 | `make model-only-test` | Run `model-test` with the VCS and Verdi paths hidden, to confirm the model doesn't depend on them |
 | `make model-run` | Replay the default trace and config; saves `result.json` under `runs/model/` |
 | `make workload-fetch` | Download and verify the real input data (a matrix and a graph) for the `spmv` and `bfs` presets into `workloads/data/` |
-| `make workload-test` | Test the generators alone (`WORKLOAD_SLOW=1` adds the small presets); `make model-test` also runs it |
+| `make workload-test` | Test the generators and the real-trace converter (`WORKLOAD_SLOW=1` adds the small presets); `make model-test` also runs it |
+| `make real-trace` | Compile a real program (`REAL_PROGRAM=gemm_pipeline`, `REAL_ARGS="32 4"`), trace it under Valgrind Lackey and write a `synthetic: false` trace and manifest into `REAL_TRACE_DIR`; `REAL_SCALESIM=1` takes the accelerator phases from SCALE-Sim instead (default directory `runs/real/gemm_pipeline-scalesim`); see [`workloads/real/`](workloads/real/README.md) |
+| `make llama-trace LLAMA_DIR=... LLAMA_CONFIG=...` | Trace `LLAMA_STEPS` (default 8) tokens of LLM decode with llama2.c and the stories260K model, accelerator GEMMs from SCALE-Sim, into `runs/real/llama_decode-scalesim`; `LLAMA_DIR` holds the pinned downloads; see [LLM decode](workloads/real/README.md#llm-decode) |
 | `make workload-run WORKLOAD_PRESET=gemm-tiny` | Generate a synthetic trace and replay it in the model; `WORKLOAD_FULL_CHECK_EVERY=N` runs the full check every N records (default 1) |
 | `make compare` | Compare line, region, and dual modes on the model at equal tracking bits (`COMPARE_EXPERIMENT=`, `COMPARE_JOBS=` 1 to 8); writes `results/<experiment>/`, see [`configs/`](configs/README.md#experiments) |
+| `make plots` | Plot a comparison's `summary.csv` into `results/<experiment>/plots/` (`PLOT_RESULTS=results/<experiment>`) |
 | `make latency-estimate RESULTS="runs/model/<run>/result.json ..."` | Print a modeled latency estimate (additive, with a coefficient sweep) from saved results and `configs/experiments/latency-coefficients.yml`; never written into `result.json` |
 | `make cacti-estimate RESULTS="runs/model/<run>/result.json ..."` | Print a CACTI estimate of directory-table area, energy per access, and leakage at 22 nm (`CACTI_TECH_NM=`); builds CACTI first |
-| `make estimate-test` | Test the latency and CACTI estimate scripts |
+| `make estimate-test` | Test the latency and CACTI estimate scripts and `rtl_latency.py`'s table |
 | `make sim TEST=line_trace` | Run the line/region/dual RTL against the model on one trace |
 | `make rtl-test` | Run the full RTL regression, up to 8 jobs at once (2 simulations, `RTL_TEST_CASE_JOBS=`); logs go to `runs/rtl-test/`. `RTL_TEST_TIER=core` or `smoke` runs a subset into `runs/rtl-test-subset/`; see [`tb/sim/`](tb/sim/README.md) |
+| `make rtl-latency` | Replay the tiny presets of `configs/experiments/mode-compare-tiny.yml` through the line, region and dual RTL at `make compare`'s equal-storage capacities, in the regression's pool (memory-timing seeds 1-3), and tabulate `latency_cycles` per workload, mode and operation into `runs/rtl-latency/latency.md` (`RTL_LATENCY_OUT=`, `RTL_LATENCY_EXPERIMENT=`, `RTL_LATENCY_SEEDS=`) |
 | `make quick` | Run the checks the changed files call for (docs, lint, model tests, the core RTL tier); not a substitute for `make rtl-test` |
 | `make view TEST=line_trace` | Open the waveform in Verdi |
 | `make sv-lint`, `make sv-format-check` | Check SystemVerilog style with Verible |
@@ -140,7 +146,7 @@ Verible isn't on the lab machines: install a
 | `rtl/` | Directory, private caches, shared types, and counters |
 | `tb/` | Testbench memory, assertions, the DPI adapter, and test tops in `sim/` |
 | `model/` | C++ reference model and its tests |
-| `workloads/` | Trace generators and hand-written test traces |
+| `workloads/` | Trace generators, real-program traces, and hand-written test traces |
 | `configs/` | Run configurations: `default.yml`, one folder per mode (`line/`, `region/`, `dual/`, `software/`), `workloads/` for the generated presets, and `experiments/` for `make compare` |
 | `scripts/` | Model runner, RTL regression, and doc checks |
 | `mk/` | Tool paths; per-user overrides go in the ignored `mk/local.mk` |

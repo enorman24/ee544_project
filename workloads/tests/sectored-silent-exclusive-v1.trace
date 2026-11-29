@@ -1,0 +1,16 @@
+# Sectored region entries with silent clean evictions and read_grant: exclusive.
+# Use region-silent.yml with read_grant: exclusive (config text in the README) and
+# region_entry: sectored. Region G is 0x1000 (G0 0x1000, G1 0x1040, G2 0x1080,
+# G3 0x10c0). Seq 2 drops clean M G0 silently, so the accel's read and then write
+# of G0 each probe the stale CPU and find nothing; seq 6 is the owner's own miss
+# on G1, which it dropped at seq 5.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1040 8 0x0 -
+2 0 READ 0x1080 8 0x0 -
+3 1 READ 0x1000 8 0x0 -
+4 1 WRITE 0x1000 8 0x1111111111111111 -
+5 0 READ 0x10c0 8 0x0 -
+6 0 READ 0x1040 8 0x0 -

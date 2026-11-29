@@ -1,0 +1,15 @@
+# Region fill: when a filled line counts as unused. A ProbeS keeps the mark, a
+# ProbeI counts a marked line, a read or write of the line clears the mark, and
+# a promotion to M does not. Config: region-exclusive.yml with
+# region_fill: region.
+# Region 0x1000 uses lines 0x1000, 0x1040, 0x1080 and 0x10c0.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 1 READ 0x1000 8 0x0 -
+2 0 READ 0x1040 8 0x0 -
+3 1 WRITE 0x1080 8 0x3333333333333333 -
+4 0 READ 0x1000 8 0x0 -
+5 0 WRITE 0x1000 8 0x1111111111111111 -
+6 0 READ 0x1080 8 0x3333333333333333 -

@@ -7,8 +7,12 @@
 // Statements"), so a renamed RTL port fails at compile time.
 //
 // - ready/valid stability on op_req, op_done and the FwdData output;
-// - transaction IDs: 0, 1, 2, ... per cache, one per request (+1 each), and
-//   never past 2^32-1;
+// - transaction IDs: 0, 1, 2, ... per cache, one per request or bypass
+//   MemRead (+1 each), and never past 2^32-1;
+// - owner bypass and region buffer fills: ready/valid stability on the memory
+//   request; a MemRead
+//   only for the active operation's line, with no request outstanding, one at a
+//   time and without data; its MemData echoes it;
 // - one request at a time: a Put waits for its ReleaseAck, a Get for its
 //   CommitAck;
 // - grants, ReleaseAcks and CommitAcks echo the cache's own outstanding key
@@ -62,7 +66,13 @@ module dgc_line_cache_sva
   input commit_t     commit_o,
   input logic        cack_valid_i,
   input logic        cack_ready_o,
-  input commit_ack_t cack_i
+  input commit_ack_t cack_i,
+  input logic        mem_req_valid_o,
+  input logic        mem_req_ready_i,
+  input mem_req_t    mem_req_o,
+  input logic        mem_resp_valid_i,
+  input logic        mem_resp_ready_o,
+  input mem_resp_t   mem_resp_i
   // verilog_lint: waive-stop port-name-suffix
 );
   localparam agent_t Me = agent_t'(AgentId);
@@ -81,6 +91,8 @@ module dgc_line_cache_sva
   logic fwd_data_sent_q;      // then the same line's ProbeData accepted
   logic op_active_q;
   op_req_t op_q;
+  logic mem_pend_q;           // bypass MemRead accepted, MemData not yet
+  mem_req_t last_mem_q;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -97,11 +109,21 @@ module dgc_line_cache_sva
       fwd_data_sent_q <= 1'b0;
       op_active_q <= 1'b0;
       op_q <= '0;
+      mem_pend_q <= 1'b0;
+      last_mem_q <= '0;
     end else begin
       if (req_valid_o && req_ready_i) begin
         exp_id_q <= exp_id_q + 1'b1;
         out_req_q <= 1'b1;
         last_req_q <= req_o;
+      end
+      if (mem_req_valid_o && mem_req_ready_i) begin
+        exp_id_q <= exp_id_q + 1'b1;
+        mem_pend_q <= 1'b1;
+        last_mem_q <= mem_req_o;
+      end
+      if (mem_resp_valid_i && mem_resp_ready_o) begin
+        mem_pend_q <= 1'b0;
       end
       if (grant_valid_i && grant_ready_o) begin
         if (grant_i.op == RELEASE_ACK) begin
@@ -190,10 +212,38 @@ module dgc_line_cache_sva
     .payload_i(fwd_o)
   );
 
-  ReqId_A: assert property (req_valid_o |->
-      req_o.requester == Me && req_o.id == exp_id_q)
-    else $fatal(1, "cache %0d: request ID %0d, expected %0d", AgentId, $sampled(req_o.id),
-                $sampled(exp_id_q));
+  dgc_chan_sva #(
+    .Width($bits(mem_req_t)),
+    .Name ("cache mem_req")
+  ) u_mem_req (
+    .clk_i,
+    .rst_ni,
+    .valid_i  (mem_req_valid_o),
+    .ready_i  (mem_req_ready_i),
+    .payload_i(mem_req_o)
+  );
+
+  ReqId_A: assert property (req_valid_o || mem_req_valid_o |->
+      (req_valid_o ? req_o.requester == Me && req_o.id == exp_id_q :
+                     mem_req_o.requester == Me && mem_req_o.id == exp_id_q))
+    else $fatal(1, "cache %0d: request ID %0d or MemRead ID %0d, expected %0d", AgentId,
+                $sampled(req_o.id), $sampled(mem_req_o.id), $sampled(exp_id_q));
+  // A bypass fill reads the active operation's line, in place of a directory
+  // request: none outstanding, and one memory read at a time.
+  MemReadMatch_A: assert property (mem_req_valid_o |->
+      BYPASS_TABLE && !req_valid_o && !out_req_q && !mem_pend_q && op_active_q &&
+      mem_req_o.op == MEM_READ && mem_req_o.line == (op_q.addr & ~addr_t'(LINE_BYTES - 1)) &&
+      mem_req_o.data == '0)
+    else $fatal(1, "cache %0d: MemRead op %0d line 0x%h for operation 0x%h, request pending %0d",
+                AgentId, $sampled(mem_req_o.op), $sampled(mem_req_o.line), $sampled(op_q.addr),
+                $sampled(out_req_q));
+  MemDataMatch_A: assert property (mem_resp_valid_i |->
+      mem_pend_q && mem_resp_i.op == MEM_DATA && mem_resp_i.requester == Me &&
+      mem_resp_i.id == last_mem_q.id && mem_resp_i.line == last_mem_q.line)
+    else $fatal(1, "cache %0d: memory response op %0d key %0d:%0d line 0x%h, MemRead %0d 0x%h",
+                AgentId, $sampled(mem_resp_i.op), $sampled(mem_resp_i.requester),
+                $sampled(mem_resp_i.id), $sampled(mem_resp_i.line), $sampled(last_mem_q.id),
+                $sampled(last_mem_q.line));
   OneRequest_A: assert property (req_valid_o |-> !out_req_q)
     else $fatal(1, "cache %0d: second request while %0d is outstanding", AgentId,
                 $sampled(last_req_q.id));
@@ -281,7 +331,7 @@ module dgc_line_cache_sva
   // A miss completes only after CommitAck (protocol: "The agent reports
   // completion after CommitAck").
   OpDoneMatch_A: assert property (op_done_valid_o |->
-      op_active_q && op_done_o.seq == op_q.seq && !out_req_q)
+      op_active_q && op_done_o.seq == op_q.seq && !out_req_q && !mem_pend_q)
     else $fatal(1, "cache %0d: op_done seq %0d, active seq %0d, request outstanding %0d", AgentId,
                 $sampled(op_done_o.seq), $sampled(op_q.seq), $sampled(out_req_q));
 endmodule

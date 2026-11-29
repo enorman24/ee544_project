@@ -39,7 +39,61 @@ MEM_TOTAL = 62 * GIB
 # the SHA-256 of the names joined by newlines.
 BASE_COUNT = 849
 BASE_DIGEST = "f92af18bee588d6b518a7317d0cdfad6df1dcda9c63423322ee183d0cc83c09f"
-NEWER_CASES = ("options/directed/dual-upgrade-touch-v1/dual-sets-plru-options/seed1",)
+# The miss-cause test traces with hand values, each at seeds 1-3 (30 cases).
+MISS_CAUSE_PAIRS = (
+    ("miss-causes-exclusive-coherence-v1", "line-exclusive"), ("miss-causes-exclusive-coherence-v1", "default"),
+    ("miss-causes-exclusive-coherence-v1", "region-exclusive"),
+    ("miss-causes-exclusive-coherence-v1", "region-default"),
+    ("miss-causes-exclusive-coherence-v1", "dual-exclusive"), ("miss-causes-exclusive-coherence-v1", "dual-default"),
+    ("miss-causes-region-coherence-v1", "region-exclusive"), ("miss-causes-region-coherence-v1", "region-default"),
+    ("miss-causes-dual-line-sharer-v1", "dual-exclusive"), ("miss-causes-dual-line-sharer-v1", "dual-default"))
+NEWER_CASES = ("options/directed/dual-upgrade-touch-v1/dual-sets-plru-options/seed1",) + tuple(
+    f"directed/{trace}/{config}/seed{seed}" for trace, config in MISS_CAUSE_PAIRS for seed in (1, 2, 3))
+# Presets added after BASE_DIGEST. Each runs on the three SPARSE_CONFIGS at
+# seeds 1-3 (9), the three EXCLUSIVE_CONFIGS at seed 1 (3), and the three
+# options twins plus the three forward and three permission configs at seed 1
+# (9): 21 cases each.
+NEWER_PRESETS = ("partitioned_reuse-tiny", "llm_serve_paged-tiny", "agentic_colocate-tiny",
+                 "taskq_steal-tiny", "embed_zipf-tiny")
+NEWER_PRESET_CASES = 21 * len(NEWER_PRESETS)
+# The sectored region cases, all named sectored/: ten directed pairs at seeds
+# 1-3 (30), 19 region replays at one seed, five random configs at 2 agents and
+# two at 4 at seeds 1-3 (21), eight tiny presets at one seed, and pkg_check.
+SECTORED_CASES = 30 + 19 + 21 + 8 + 1
+# The shared pool cases, all named pool/: nine hand-counted pairs at seeds 1-3
+# (27), random at 2 agents on five pools at seeds 1-3 and one at seed 1 (16), on
+# two options twins at seeds 1-3 (6), at 4 agents on two pools at seeds 1-3 and
+# one at seed 1 (7) and at 5 agents (1), 30 dual directed pairs replayed at one
+# seed, four tiny presets at one seed, and pkg_check.
+POOL_CASES = 27 + 16 + 6 + 7 + 1 + 30 + 4 + 1
+# The silent clean eviction cases, all named silent/: seven hand-counted pairs
+# at seeds 1-3 (21), four model-checked directed pairs at seeds 1-3 (12), five
+# replays at one seed, random on eleven 2-agent and six 4-agent configs at seeds
+# 1-3 (51), and pkg_check.
+SILENT_CASES = 21 + 12 + 5 + 51 + 1
+# The lazy merge cases, all named merge/: thirteen hand-counted pairs at
+# seeds 1-3 (39), four model-checked directed pairs at seeds 1-3 (12), random on
+# eleven 2-agent and three 4-agent configs at seeds 1-3 (42), and pkg_check.
+MERGE_CASES = 39 + 12 + 42 + 1
+# The owner bypass cases, all named bypass/: 23 hand-counted pairs at seeds 1-3
+# (69), two presets on six twins at seed 1 (12), four more preset runs at seed
+# 1, four model-checked directed pairs at seeds 1-3 (12), and pkg_check on two
+# twins.
+BYPASS_CASES = 69 + 12 + 4 + 12 + 2
+# The region buffer cases, all named buffer/: twelve hand-counted pairs at
+# seeds 1-3 (36), one model-checked directed pair at seed 1, two presets on four
+# twins at seeds 1-3 (24), four more preset runs at seed 1, and pkg_check on four
+# twins.
+BUFFER_CASES = 36 + 1 + 24 + 4 + 4
+# The probe filter cases, all named filter/, last: seven hand-counted resync
+# pairs and seven split-filter pairs at seeds 1-3 (42), two model-checked pool
+# pairs at seeds 1-3 (6), at seed 1 two presets on six resync twins and six
+# split twins (24) and seven more preset runs (7), and pkg_check on four twins.
+FILTER_CASES = 42 + 6 + 24 + 7 + 4
+# The non-inclusive line directory cases, all named hidden/, last: eight
+# hand-counted line-mode pairs and eleven dual-mode pairs at seeds 1-3 (57),
+# eight line and twelve dual preset runs at seed 1, and pkg_check on three twins.
+HIDDEN_CASES = 57 + 20 + 3
 # The environment for running the real script: without these it exits before
 # clearing an output directory or taking a lock.
 NO_VCS_ENV = {name: value for name, value in os.environ.items()
@@ -794,9 +848,34 @@ class CasesTest(unittest.TestCase):
 
     def test_full_is_the_whole_regression_in_order(self):
         names = self.names(rt.select(self.all, "full"))
-        self.assertEqual(len(names), BASE_COUNT + len(NEWER_CASES))
+        sectored = [name for name in names if name.startswith("sectored/")]
+        self.assertEqual(len(sectored), SECTORED_CASES)
+        pool = [name for name in names if name.startswith("pool/")]
+        self.assertEqual(len(pool), POOL_CASES)
+        silent = [name for name in names if name.startswith("silent/")]
+        self.assertEqual(len(silent), SILENT_CASES)
+        merge = [name for name in names if name.startswith("merge/")]
+        self.assertEqual(len(merge), MERGE_CASES)
+        bypass = [name for name in names if name.startswith("bypass/")]
+        self.assertEqual(len(bypass), BYPASS_CASES)
+        buffer = [name for name in names if name.startswith("buffer/")]
+        self.assertEqual(len(buffer), BUFFER_CASES)
+        filters = [name for name in names if name.startswith("filter/")]
+        self.assertEqual(len(filters), FILTER_CASES)
+        hidden = [name for name in names if name.startswith("hidden/")]
+        self.assertEqual(len(hidden), HIDDEN_CASES)
+        tail = pool + silent + merge + bypass + buffer + filters + hidden
+        self.assertEqual(names[-len(tail):], tail)
+        newer_presets = [name for name in names if any(f"/{p}/" in name for p in NEWER_PRESETS) and
+                         name not in sectored and name not in pool]
+        self.assertEqual(len(newer_presets), NEWER_PRESET_CASES)
+        self.assertEqual(len(names), BASE_COUNT + len(NEWER_CASES) + NEWER_PRESET_CASES + SECTORED_CASES +
+                         POOL_CASES + SILENT_CASES + MERGE_CASES + BYPASS_CASES + BUFFER_CASES + FILTER_CASES +
+                         HIDDEN_CASES)
         self.assertLessEqual(set(NEWER_CASES), set(names))
-        base = [name for name in names if name not in NEWER_CASES]
+        base = [name for name in names if name not in NEWER_CASES and name not in newer_presets and
+                name not in sectored and name not in pool and name not in silent and name not in merge and
+                name not in bypass and name not in buffer and name not in filters and name not in hidden]
         self.assertEqual(hashlib.sha256("\n".join(base).encode()).hexdigest(), BASE_DIGEST)
 
     def test_named_cases_exist(self):
@@ -810,7 +889,7 @@ class CasesTest(unittest.TestCase):
         self.assertEqual({rt.config_mode(case) for case in self.smoke}, {None, "line", "region", "dual"})
 
     def test_core_size(self):
-        self.assertTrue(60 <= len(self.core) <= 100, len(self.core))
+        self.assertTrue(60 <= len(self.core) <= 220, len(self.core))
 
     def test_core_covers_every_family(self):
         configs = [flat_config(case.config) for case in self.core if case.config]
@@ -820,6 +899,11 @@ class CasesTest(unittest.TestCase):
         self.assertLessEqual({"shared", "exclusive"}, values("read_grant"))
         self.assertLessEqual({"memory", "forward"}, values("dirty_transfer"))
         self.assertLessEqual({"data", "permission"}, values("upgrade_grant"))
+        self.assertLessEqual({"coarse", "sectored"}, values("region_entry"))
+        pools = [c for c in configs if c["mode"] == "dual" and c["dual_pool_entries"] != "0"]
+        self.assertLessEqual({"round_robin", "tree_plru"}, {c["replacement"] for c in pools})
+        self.assertTrue(any(int(c["dual_pool_ways"]) < int(c["dual_pool_entries"]) for c in pools),
+                        "no pool with several sets")
         self.assertGreater(max(int(agents) for agents in values("agent_count")), 2)
         self.assertTrue(any(int(c["directory_line_ways"]) < int(c["directory_line_entries"]) or
                             int(c["directory_region_ways"]) < int(c["directory_region_entries"])
@@ -828,7 +912,8 @@ class CasesTest(unittest.TestCase):
                         "no set-associative cache")
         stems = {Path(case.config).stem for case in self.core if case.config}
         for family in ("-options", "-exclusive-forward", "-forward-permission", "-forward-permission-a3",
-                       "-forward-permission-a16", "-forward-permission-a5"):
+                       "-forward-permission-a16", "-forward-permission-a5", "-sectored",
+                       "-sectored-options"):
             self.assertTrue(any(stem.endswith(family) for stem in stems), family)
         tests = {case.test for case in self.core}
         self.assertLessEqual({"smoke", "pkg_check", "dpi_check"}, tests)
@@ -878,6 +963,33 @@ class CasesTest(unittest.TestCase):
             printed = subprocess.run(command, cwd=ROOT, check=True, capture_output=True, text=True).stdout
             run_line = next(line for line in printed.splitlines() if line.startswith("cd runs/"))
             self.assertEqual(run_line.split("&&", 1)[1].split(), rt.simv_command(case), name)
+
+
+class FinishCaseTest(unittest.TestCase):
+    """Hand values are checked against counters only; the measured latency in the
+    rtl object (docs/metrics.md) is RTL-only and never compared."""
+
+    def judge(self, counters):
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            (out / "sim.log").write_text("DGC_RESULT: PASS\n")
+            (out / "result.json").write_text(json.dumps({"counters": counters, "rtl": {
+                "simulation_seed": 1, "latency_cycles": {"read": {"count": 1, "sum": 5, "max": 5}},
+                "trace_cycles": 5}}))
+            case = rt.Case("directed/x", "line_trace", "directed", expected=(0,) * len(rt.V3_COUNTERS))
+            return rt.finish_case(case, out, 0), case.result
+
+    def test_latency_fields_do_not_affect_hand_values(self):
+        passed, result = self.judge({name: 0 for name in rt.V3_COUNTERS})
+        self.assertTrue(passed, result.get("_error"))
+        self.assertEqual(result["rtl"]["trace_cycles"], 5)
+
+    def test_counter_mismatch_still_fails(self):
+        counters = {name: 0 for name in rt.V3_COUNTERS}
+        counters[rt.V3_COUNTERS[0]] = 1
+        passed, result = self.judge(counters)
+        self.assertFalse(passed)
+        self.assertIn(rt.V3_COUNTERS[0], result["_error"])
 
 
 class OutputTest(unittest.TestCase):

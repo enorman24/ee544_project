@@ -17,10 +17,20 @@
 - [0006: Exclusive grant for a lone reader](0006-exclusive-read-grant.md) —
   accepted: an option to grant M for a GetS that finds no entry, like MESI's
   E state, so the mode comparison does not credit it to dual mode.
-- [0007: Realism pass](0007-realism-pass.md) — accepted, not yet in the specs or code: up to 16 agents,
+- [0007: Realism pass](0007-realism-pass.md) — accepted and implemented in the specs and model (software mode and silent
+  clean evictions model only; the RTL runs the rest); row 14 pending: up to 16 agents,
   set-associative tables with pseudo-LRU, forwarding, upgrades without data,
   silent clean evictions, traffic counters, and software mode, each with a
   setting that keeps today's behavior.
+- [0008: Owner bypass](0008-owner-bypass.md) — accepted, implemented in the model: a dual region's
+  owner skips the directory on its own misses, using the region entry as the
+  permission; model only, with a masked REGION probe as the sweep.
+- [0009: MGD-style dual variant](0009-mgd-dual-variant.md) — accepted,
+  implemented in the model: two dual-mode options, MGD's lazy merge and one shared pool for
+  line and region entries, with a fixed-split sweep as the control; model only.
+- [0010: Sectored region entries](0010-sectored-region.md) — accepted,
+  implemented in the model: a region-mode option that keeps one tag per region but a sharer
+  mask and M bit per line, the equal-bit control for dual mode; model only.
 
 Use `NNNN-short-title.md` for decisions that affect multiple components. Record:
 

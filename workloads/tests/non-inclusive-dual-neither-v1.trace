@@ -1,0 +1,17 @@
+# Non-inclusive line directory (0013), dual mode: a miss that finds no region
+# entry ("Neither") on a line with hidden copies allocates a line entry and
+# searches. Config: dual-small-l.yml (one line entry, 8-line caches) with
+# directory_region_entries: 1, directory_region_ways: 1,
+# hidden_filter_buckets: 4 and hidden_filter_counter_bits: 2.
+# Region G is 0x000-0x0c0 (G0-G3), counters 0-3; region H starts at 0x100
+# (H0, counter 0). Agent 0 is the CPU C, agent 1 the accelerator A.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x000 8 0x1111111111111111 -
+1 1 READ 0x040 8 0x0 -
+2 0 READ 0x040 8 0x0 -
+3 1 READ 0x080 8 0x0 -
+4 0 WRITE 0x100 8 0x4444444444444444 -
+5 1 WRITE 0x040 8 0x3333333333333333 -
+6 0 READ 0x040 8 0x3333333333333333 -

@@ -1,0 +1,14 @@
+# Region-mode permission-miss causes: a collateral downgrade (seq 3), then a
+# coherence downgrade of the target line (seq 5). Use
+# configs/region/region-exclusive.yml and configs/region/region-default.yml.
+# Lines A 0x1000, B 0x1040 and C 0x1080 are all in region 0x1000.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1040 8 0x0 -
+2 1 READ 0x1080 8 0x0 -
+3 0 WRITE 0x1040 8 0x2222222222222222 -
+4 1 READ 0x1000 8 0x0 -
+5 0 WRITE 0x1000 8 0x3333333333333333 -
+6 1 READ 0x1000 8 0x3333333333333333 -

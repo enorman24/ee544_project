@@ -3,7 +3,8 @@
 
 Each run gets a new private directory under the output root holding captured
 copies of the configuration, trace, runner binary and its build manifest, plus
-stdout/stderr logs. The captured binary is run on the captured inputs. Only a
+stdout/stderr logs. The captured binary is run on the captured inputs; with
+--shared-binary the binary is hashed and run in place, not copied. Only a
 fully checked success writes result.json; any failure writes failure.json and
 exits nonzero. This script does not parse configuration or trace contents: the
 seed and effective configuration come from the runner's own result.
@@ -21,21 +22,27 @@ import sys
 import tempfile
 
 PROVENANCE_VERSION = 1
-# Causes of the nested invalidated_lines and dirty_writeback_lines objects and of traffic.
+# Causes of the nested invalidated_lines and dirty_writeback_lines objects; traffic also
+# has the region fill's prefetch.
 CAUSES = ["coherence", "cache_replacement", "directory_replacement", "split_replacement", "software"]
+TRAFFIC_CAUSES = CAUSES + ["prefetch"]
 CONFIG_FIELDS = {
     "mode": str, "memory_bytes": int, "line_bytes": int, "region_lines": int,
     "agent_count": int, "cpu_agents": int, "cpu_cache_lines": int, "accel_cache_lines": int,
     "cache_ways": int, "directory_line_entries": int, "directory_line_ways": int,
     "directory_region_entries": int, "directory_region_ways": int, "replacement": str,
     "read_grant": str, "dirty_transfer": str, "upgrade_grant": str, "clean_eviction": str,
-    "seed": int,
+    "owner_bypass_entries": int, "owner_bypass_ways": int, "region_entry": str,
+    "dual_merge": str, "dual_pool_entries": int, "dual_pool_ways": int, "region_fill": str,
+    "bypass_resync": str, "bypass_filter_bits": int, "split_filter_bits": int, "split_filter_period": int,
+    "filter_hashes": int, "hidden_filter_buckets": int, "hidden_filter_counter_bits": int, "seed": int,
 }
 # Allowed values of the word fields other than mode.
 CONFIG_WORDS = {
     "replacement": ("round_robin", "tree_plru"), "read_grant": ("shared", "exclusive"),
     "dirty_transfer": ("memory", "forward"), "upgrade_grant": ("data", "permission"),
-    "clean_eviction": ("notify", "silent"),
+    "clean_eviction": ("notify", "silent"), "region_entry": ("coarse", "sectored"),
+    "dual_merge": ("none", "lazy"), "region_fill": ("none", "region"), "bypass_resync": ("none", "held_mask"),
 }
 COUNTERS = [
     "read_ops", "write_ops", "handoff_ops", "cache_read_hits", "cache_write_hits",
@@ -56,6 +63,31 @@ OPCODES = [
 LINKS = ["cache_to_directory", "directory_to_cache", "cache_to_cache", "directory_to_memory",
          "memory_to_directory"]
 TRAFFIC_COUNTS = ["messages", "control_bytes", "payload_bytes", "logical_bytes"]
+# The model_only_counters object, which RTL results do not have.
+MODEL_ONLY_COUNTERS = ["data_miss_causes", "permission_miss_causes", "bypass_eligible_lookups",
+                       "owner_region_lookups", "bypass", "dual_variant", "directory_line_probes",
+                       "directory_region_probes", "unused_prefetched_lines", "hidden_filter"]
+# The classes of each table-search object.
+TABLE_SEARCHES = ["demand", "release", "internal"]
+# The warm-up window's records and operations (the result's warmup object).
+WARMUP = ["records", "read_ops", "write_ops", "handoff_ops"]
+# The lazy merge and shared pool counters of model_only_counters.dual_variant.
+DUAL_VARIANT_COUNTERS = ["line_entry_merges", "unmerged_single_sharer_victims", "merged_line_upgrades",
+                         "pool_peak_entries_live", "region_entries_evicted_by_splits",
+                         "line_entries_evicted_by_region_allocations"]
+# The owner bypass counters of model_only_counters.bypass; bypass_revocations is an object.
+BYPASS_COUNTERS = ["bypassed_misses", "bypass_grants", "bypass_grants_refused", "bypass_revocations",
+                   "bypass_stale_probes", "bypass_sweep_probes", "bypass_unseen_releases", "bypass_table_evictions",
+                   "bypass_filter_skips", "bypass_grants_filtered", "bypass_filter_clears"]
+BYPASS_REVOCATIONS = ["split", "region_replacement"]
+# The non-inclusive filter counters of model_only_counters.hidden_filter.
+HIDDEN_FILTER_COUNTERS = ["hidden_victims", "hidden_victim_copies", "hidden_overflow_victims", "hidden_releases",
+                          "hidden_searches", "hidden_search_holders", "hidden_requester_copies",
+                          "hidden_empty_searches", "hidden_line_allocations", "peak_hidden_copies"]
+DATA_MISS_CAUSES = ["cold", "cache_replacement", "coherence", "false_invalidation", "directory_replacement",
+                    "split_replacement", "software"]
+PERMISSION_MISS_CAUSES = ["shared_grant", "coherence", "collateral_downgrade", "sharer_present", "region_sharer"]
+# The opcodes of the optional cxl_traffic object's events_by_opcode.
 CXL_OPCODES = ["GetS", "GetM", "PutS", "PutM", "GrantS", "GrantM", "ReleaseAck", "ProbeS",
                "ProbeI", "ProbeData", "ProbeDone"]
 RESULT_FIELDS = {
@@ -104,7 +136,7 @@ def check_traffic(counters):
     if not isinstance(by_opcode, dict) or list(by_opcode) != OPCODES:
         raise RunFailure("result", "counters.traffic_by_opcode: unexpected opcodes")
     for opcode, by_cause in by_opcode.items():
-        if not isinstance(by_cause, dict) or list(by_cause) != CAUSES:
+        if not isinstance(by_cause, dict) or list(by_cause) != TRAFFIC_CAUSES:
             raise RunFailure("result", f"counters.traffic_by_opcode.{opcode}: unexpected causes")
         for cause, value in by_cause.items():
             if not traffic_counts(value):
@@ -119,9 +151,57 @@ def check_traffic(counters):
                              "control, payload and logical bytes")
 
 
-def check_result(result, cxl_traffic=False):
+def check_model_only(model_only, counters):
+    if not isinstance(model_only, dict) or list(model_only) != MODEL_ONLY_COUNTERS:
+        raise RunFailure("result", "model_only_counters: unexpected fields")
+    for key, causes, total in (("data_miss_causes", DATA_MISS_CAUSES, "cache_data_misses"),
+                               ("permission_miss_causes", PERMISSION_MISS_CAUSES, "cache_permission_misses")):
+        value = model_only[key]
+        if not isinstance(value, dict) or list(value) != causes or not all(map(count, value.values())):
+            raise RunFailure("result", f"model_only_counters.{key}: expected integer counts by cause")
+        if sum(value.values()) != counters[total]:
+            raise RunFailure("result", f"model_only_counters.{key}: causes do not sum to counters.{total}")
+    for key in ("bypass_eligible_lookups", "owner_region_lookups", "unused_prefetched_lines"):
+        if not count(model_only[key]):
+            raise RunFailure("result", f"model_only_counters.{key}: expected a nonnegative integer")
+    bypass = model_only["bypass"]
+    if (not isinstance(bypass, dict) or list(bypass) != BYPASS_COUNTERS
+            or not isinstance(bypass["bypass_revocations"], dict)
+            or list(bypass["bypass_revocations"]) != BYPASS_REVOCATIONS
+            or not all(map(count, bypass["bypass_revocations"].values()))
+            or not all(count(v) for k, v in bypass.items() if k != "bypass_revocations")):
+        raise RunFailure("result", "model_only_counters.bypass: expected the owner bypass counters")
+    variant = model_only["dual_variant"]
+    if not isinstance(variant, dict) or list(variant) != DUAL_VARIANT_COUNTERS or not all(map(count, variant.values())):
+        raise RunFailure("result", "model_only_counters.dual_variant: expected the dual variant counters")
+    for key in ("directory_line_probes", "directory_region_probes"):
+        searches = model_only[key]
+        if not isinstance(searches, dict) or list(searches) != TABLE_SEARCHES or not all(map(count, searches.values())):
+            raise RunFailure("result", f"model_only_counters.{key}: expected integer searches by class")
+    hidden = model_only["hidden_filter"]
+    if not isinstance(hidden, dict) or list(hidden) != HIDDEN_FILTER_COUNTERS or not all(map(count, hidden.values())):
+        raise RunFailure("result", "model_only_counters.hidden_filter: expected the non-inclusive filter counters")
+
+
+def check_cxl_traffic(report):
+    byte_fields = {"host_to_device_payload_bytes", "device_to_host_payload_bytes"}
+    if not isinstance(report, dict) or set(report) != byte_fields | {"events_by_opcode"}:
+        raise RunFailure("result", "cxl_traffic: unexpected fields")
+    if not all(count(report[key]) for key in byte_fields):
+        raise RunFailure("result", "cxl_traffic: expected nonnegative payload byte counts")
+    events = report["events_by_opcode"]
+    if not isinstance(events, dict) or set(events) != set(CXL_OPCODES):
+        raise RunFailure("result", "cxl_traffic.events_by_opcode: unexpected fields")
+    for op, causes in events.items():
+        if (not isinstance(causes, dict) or set(causes) != set(TRAFFIC_CAUSES)
+                or not all(map(count, causes.values()))):
+            raise RunFailure("result", f"cxl_traffic.events_by_opcode.{op}: expected counts by cause")
+
+
+def check_result(result, warmup_records=0, cxl_traffic=False):
     """Check that the JSON fields match the C++ result format."""
-    expected_keys = set(RESULT_FIELDS) | {"mode", "completed_records", "configuration", "counters"}
+    expected_keys = set(RESULT_FIELDS) | {"mode", "completed_records", "warmup", "configuration", "counters",
+                                          "model_only_counters"}
     if cxl_traffic:
         expected_keys.add("cxl_traffic")
     if not isinstance(result, dict) or set(result) != expected_keys:
@@ -131,6 +211,11 @@ def check_result(result, cxl_traffic=False):
             raise RunFailure("result", f"{key}: expected {value!r}")
     if not count(result["completed_records"]):
         raise RunFailure("result", "completed_records: expected a nonnegative integer")
+    warmup = result["warmup"]
+    if not isinstance(warmup, dict) or list(warmup) != WARMUP or not all(map(count, warmup.values())):
+        raise RunFailure("result", "warmup: expected integer records and operations")
+    if warmup["records"] != warmup_records:
+        raise RunFailure("result", f"warmup.records: expected {warmup_records}")
     config = result["configuration"]
     if not isinstance(config, dict) or set(config) != set(CONFIG_FIELDS):
         raise RunFailure("result", "configuration: unexpected fields")
@@ -156,29 +241,21 @@ def check_result(result, cxl_traffic=False):
                 raise RunFailure("result", f"counters.{key}: expected integer counts by cause")
         elif not count(value):
             raise RunFailure("result", f"counters.{key}: expected a nonnegative integer")
+    check_model_only(result["model_only_counters"], counters)
     if cxl_traffic:
-        report = result["cxl_traffic"]
-        byte_fields = {"host_to_device_payload_bytes", "device_to_host_payload_bytes"}
-        if not isinstance(report, dict) or set(report) != byte_fields | {"events_by_opcode"}:
-            raise RunFailure("result", "cxl_traffic: unexpected fields")
-        if not all(count(report[key]) for key in byte_fields):
-            raise RunFailure("result", "cxl_traffic: expected nonnegative payload byte counts")
-        events = report["events_by_opcode"]
-        if not isinstance(events, dict) or set(events) != set(CXL_OPCODES):
-            raise RunFailure("result", "cxl_traffic.events_by_opcode: unexpected fields")
-        for op, causes in events.items():
-            if not isinstance(causes, dict) or set(causes) != set(CAUSES) or not all(map(count, causes.values())):
-                raise RunFailure("result", f"cxl_traffic.events_by_opcode.{op}: expected counts by cause")
+        check_cxl_traffic(result["cxl_traffic"])
 
 
-def capture(run_dir, name, source):
+def capture(run_dir, name, source, copy=True):
+    """Read and hash source; with copy=False, record its own path instead of a copy."""
     try:
         data = Path(source).read_bytes()
     except OSError as error:
         raise RunFailure("capture", f"{source}: {error.strerror or error}") from error
-    target = run_dir / name
-    target.write_bytes(data)
-    return data, {"original_path": str(Path(source).resolve()), "captured_path": name,
+    if copy:
+        (run_dir / name).write_bytes(data)
+    return data, {"original_path": str(Path(source).resolve()),
+                  "captured_path": name if copy else str(Path(source).resolve()),
                   "sha256": sha256(data), "bytes": len(data)}
 
 
@@ -189,7 +266,7 @@ def execute(run_dir, args, provenance):
     if args.trace_manifest is not None:
         manifest_data, inputs["trace_manifest"] = capture(run_dir, "trace.manifest.json",
                                                           args.trace_manifest)
-    binary, inputs["binary"] = capture(run_dir, "model_runner", args.binary)
+    binary, inputs["binary"] = capture(run_dir, "model_runner", args.binary, copy=not args.shared_binary)
     manifest_bytes, inputs["build_info"] = capture(run_dir, "model_runner.build.json", args.build_info)
     generator = None
     if args.trace_manifest is not None:
@@ -205,10 +282,20 @@ def execute(run_dir, args, provenance):
     if recorded != sha256(binary):
         raise RunFailure("build_info", "runner binary does not match its build manifest",
                          recorded_sha256=recorded, binary_sha256=sha256(binary))
-    runner = run_dir / "model_runner"
-    runner.chmod(0o700)
+    if args.shared_binary:
+        runner = Path(args.binary).resolve()
+    else:
+        runner = run_dir / "model_runner"
+        runner.chmod(0o700)
     argv = [str(runner), "--config", str(run_dir / "config.yml"), "--trace", str(run_dir / "input.trace"),
             "--full-check-every", str(args.full_check_every)]
+    # Added only when used, so a run without them keeps its runner command.
+    if args.warmup_records:
+        argv += ["--warmup-records", str(args.warmup_records)]
+    if args.timeseries_every:
+        argv += ["--timeseries-every", str(args.timeseries_every), "--timeseries", str(run_dir / "timeseries.csv")]
+    if args.event_log:
+        argv += ["--event-log", str(run_dir / "events.jsonl")]
     if args.cxl_traffic:
         argv.append("--cxl-traffic")
     provenance["invocation"]["runner_argv"] = argv
@@ -225,7 +312,10 @@ def execute(run_dir, args, provenance):
         result = json.loads(process.stdout.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise RunFailure("result", f"runner output is not JSON: {error}") from error
-    check_result(result, args.cxl_traffic)
+    check_result(result, args.warmup_records, args.cxl_traffic)
+    for wanted, name in ((args.timeseries_every, "timeseries.csv"), (args.event_log, "events.jsonl")):
+        if wanted and not (run_dir / name).is_file():
+            raise RunFailure("result", f"the runner wrote no {name}")
     provenance["config_seed"] = result["configuration"]["seed"]
     if generator is not None:
         # The handoff rules were checked at the generator's line size, so the
@@ -241,7 +331,9 @@ def execute(run_dir, args, provenance):
             if generator["agents"][field] != configuration[field]:
                 raise RunFailure("trace_manifest", f"trace was generated with {field} "
                                  f"{generator['agents'][field]}, run uses {configuration[field]}")
-        counted = {op: result["counters"][f"{op.lower()}_ops"] for op in ("READ", "WRITE", "HANDOFF")}
+        # The counters leave out the warm-up's operations; the warmup object has them.
+        counted = {op: result["counters"][f"{op.lower()}_ops"] + result["warmup"][f"{op.lower()}_ops"]
+                   for op in ("READ", "WRITE", "HANDOFF")}
         if counted != generator["record_counts"]:
             raise RunFailure("trace_manifest", "manifest record_counts differ from the replay",
                              manifest=generator["record_counts"], replay=counted)
@@ -253,11 +345,10 @@ def is_int(value):
 
 
 # Required manifest fields and their checks. Everything here reaches result
-# provenance, so a manifest missing any of them, or not labeled synthetic, is
-# rejected rather than recorded.
+# provenance, so a manifest missing any of them is rejected rather than recorded.
 MANIFEST_FIELDS = {
     "schema_version": lambda v: is_int(v) and v == 1,
-    "synthetic": lambda v: v is True,
+    "synthetic": lambda v: type(v) is bool,
     "pattern": lambda v: isinstance(v, str) and v != "",
     "description": lambda v: isinstance(v, str) and v != "",
     "generator_version": lambda v: is_int(v) and v >= 1,
@@ -275,8 +366,20 @@ MANIFEST_FIELDS = {
 }
 
 
+def named_strings(v, keys):
+    return isinstance(v, dict) and all(isinstance(v.get(k), str) and v[k] != "" for k in keys)
+
+
+# A real trace (`synthetic: false`) must also name the program and the tracer,
+# so a generator manifest with the label flipped is still rejected.
+REAL_TRACE_FIELDS = {
+    "program": lambda v: named_strings(v, ("name", "source_sha256", "binary_sha256")),
+    "tracer": lambda v: named_strings(v, ("tool", "version")),
+}
+
+
 def check_trace_manifest(data, trace):
-    """Return a complete synthetic-generator manifest for the captured trace.
+    """Return a complete generator or real-trace manifest for the captured trace.
 
     It checks the manifest's form and trace hash; after the replay, execute()
     checks geometry and record counts. The remaining fields (parameters,
@@ -288,7 +391,8 @@ def check_trace_manifest(data, trace):
         raise RunFailure("trace_manifest", f"unreadable trace manifest: {error}") from error
     if not isinstance(manifest, dict):
         raise RunFailure("trace_manifest", "unreadable trace manifest: expected a JSON object")
-    bad = sorted(k for k, ok in MANIFEST_FIELDS.items() if k not in manifest or not ok(manifest[k]))
+    required = MANIFEST_FIELDS | (REAL_TRACE_FIELDS if manifest.get("synthetic") is False else {})
+    bad = sorted(k for k, ok in required.items() if k not in manifest or not ok(manifest[k]))
     if bad:
         raise RunFailure("trace_manifest", f"trace manifest: missing or invalid {', '.join(bad)}")
     if manifest["trace"]["sha256"] != sha256(trace):
@@ -300,6 +404,9 @@ def check_trace_manifest(data, trace):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--binary", required=True)
+    parser.add_argument("--shared-binary", action="store_true",
+                        help="run --binary in place, recording its hash, instead of copying it "
+                             "into the run directory (the caller keeps it unchanged)")
     parser.add_argument("--build-info", required=True)
     parser.add_argument("--config", required=True)
     parser.add_argument("--trace", required=True)
@@ -309,9 +416,16 @@ def main(argv=None):
                         help="report modeled CXL.cache link traffic")
     parser.add_argument("--full-check-every", type=int, default=1, metavar="N",
                         help="full scoreboard check every N records (default 1: every record)")
+    parser.add_argument("--warmup-records", type=int, default=0, metavar="N",
+                        help="replay and check the first N records without counting them (default 0)")
+    parser.add_argument("--timeseries-every", type=int, default=0, metavar="N",
+                        help="save timeseries.csv with one row per N records (default 0: none)")
+    parser.add_argument("--event-log", action="store_true", help="save events.jsonl, one line per record")
     args = parser.parse_args(argv)
     if args.full_check_every < 1:
         parser.error("--full-check-every must be at least 1")
+    if args.warmup_records < 0 or args.timeseries_every < 0:
+        parser.error("--warmup-records and --timeseries-every must be nonnegative")
 
     started = utc_now()
     try:
@@ -333,6 +447,9 @@ def main(argv=None):
         "inputs": {},
         # How strongly the replay was checked: 1 is the full check after every record.
         "full_check_every": args.full_check_every,
+        # The optional outputs beside result.json (docs/metrics.md, Time series and event log).
+        "timeseries_every": args.timeseries_every,
+        "event_log": args.event_log,
         # Without --trace-manifest a trace has no recorded generator. The
         # configuration seed alone does not prove how the trace was produced.
         # With it, this becomes the checked generator manifest.

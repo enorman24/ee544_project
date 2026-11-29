@@ -1,0 +1,22 @@
+# Owner bypass: unseen releases, entries that survive or are freed by releases,
+# a last-line victim in the target's own region, and a lingering entry. Config:
+# dual-default.yml with cpu_cache_lines: 2, accel_cache_lines: 2, cache_ways: 2,
+# owner_bypass_entries: 4 and owner_bypass_ways: 4.
+# Regions 0x1000, 0x1100 and 0x1200; lines are named by region and offset.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 0 WRITE 0x1040 8 0x2222222222222222 -
+2 0 READ 0x1100 8 0x0 -
+3 0 READ 0x1140 8 0x0 -
+4 1 READ 0x1040 8 0x2222222222222222 -
+5 0 READ 0x1200 8 0x0 -
+6 0 READ 0x1240 8 0x0 -
+7 1 READ 0x1100 8 0x0 -
+8 1 READ 0x1000 8 0x1111111111111111 -
+9 1 WRITE 0x1200 8 0xcccccccccccccccc -
+10 1 WRITE 0x1240 8 0xdddddddddddddddd -
+11 1 READ 0x1280 8 0x0 -
+12 1 READ 0x12c0 8 0x0 -
+13 0 READ 0x1200 8 0xcccccccccccccccc -

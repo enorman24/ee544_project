@@ -1,0 +1,18 @@
+# Pool split whose line victim merges into the region being split, after the
+# round_robin skip. Config: dual-default.yml plus dual_pool_entries: 4,
+# dual_pool_ways: 4 (one set) and dual_merge: lazy. G 0x1000, H 0x1100, K 0x1200.
+# After 5: way0 G(a,{G0}), way1 line G1 M,{a}, way2 H, way3 K; pointer 0.
+# 6: b reads G2 (bit clear): pointer at G's way -> skip to way1; G1 M,{a} merges
+#    into G; G {G0,G1}; pointer 2.
+# 7: b reads G1: split of the merged dirty line; victim way2 H (region, ProbeI H0).
+# Expected values come from the model, not a hand count (workloads/tests/README.md).
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 0 WRITE 0x1040 8 0x2222222222222222 -
+2 1 READ 0x1040 8 0x2222222222222222 -
+3 0 WRITE 0x1040 8 0x5555555555555555 -
+4 0 WRITE 0x1100 8 0x3333333333333333 -
+5 0 WRITE 0x1200 8 0x4444444444444444 -
+6 1 READ 0x1080 8 0x0 -
+7 1 READ 0x1040 8 0x5555555555555555 -

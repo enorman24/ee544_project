@@ -1,0 +1,26 @@
+# headline.yml with clean_eviction: silent (configs/workloads/workloads-headline-silent.yml),
+# the second column of decisions/0007-realism-pass.md row 14. Every mode runs with
+# silent clean evictions in the model, so the modes, workloads, seeds and budgets are
+# headline.yml's. Full YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline-silent.yml
+workloads:
+  - handoff-headline
+  - bulk_shared-headline
+  - gemm-headline
+  - llm_decode-headline
+  - sparse_gather-headline
+  - flag_queue-headline
+  - read_shared-headline
+  - random-headline
+seeds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+modes: [line, region, region_sectored, dual, dual_merge, dual_pool, dual_pool_merge,
+        dual_bypass_charged, dual_bypass, software]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+owner_bypass_entries: 16
+owner_bypass_ways: 4
+sufficient_threshold: 0.05
+full_check_every: 1000

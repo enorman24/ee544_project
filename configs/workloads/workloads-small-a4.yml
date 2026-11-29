@@ -1,0 +1,38 @@
+# workloads-small-plru.yml with 4 agents (configuration format v1): 3 CPUs and 1
+# accelerator, each with the same 64-line fully associative cache, for the agent-count
+# scaling experiment (configs/experiments/agents-scaling-a4.yml). The tables hold as
+# many line entries as there are cache lines and a quarter as many region entries;
+# compare_modes.py resizes them per budget.
+mode: line
+memory_bytes: 1048576
+line_bytes: 64
+region_lines: 4
+agent_count: 4
+cpu_agents: 3
+cpu_cache_lines: 64
+accel_cache_lines: 64
+cache_ways: 64
+directory_line_entries: 256
+directory_line_ways: 4
+directory_region_entries: 64
+directory_region_ways: 4
+replacement: tree_plru
+read_grant: shared
+dirty_transfer: memory
+upgrade_grant: data
+clean_eviction: notify
+owner_bypass_entries: 0
+owner_bypass_ways: 1
+region_entry: coarse
+dual_merge: none
+dual_pool_entries: 0
+dual_pool_ways: 1
+region_fill: none
+bypass_resync: none
+bypass_filter_bits: 0
+split_filter_bits: 0
+split_filter_period: 1
+filter_hashes: 2
+hidden_filter_buckets: 0
+hidden_filter_counter_bits: 4
+seed: 0

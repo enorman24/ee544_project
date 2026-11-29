@@ -1,0 +1,12 @@
+# Region buffer with dirty_transfer: forward. A clean FwdData takes the GrantS's
+# place: it installs the requester's S tag, and the holder's M tag becomes S.
+# Config: region-forward.yml plus owner_bypass_entries: 4 and
+# owner_bypass_ways: 4.
+# Region 0x1000 uses lines 0x1000, 0x1040 and 0x1080.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 1 READ 0x1000 8 0x1111111111111111 -
+2 1 READ 0x1040 8 0x0 -
+3 0 READ 0x1080 8 0x0 -

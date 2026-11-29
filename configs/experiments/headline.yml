@@ -1,0 +1,36 @@
+# The headline comparison of decisions/0007-realism-pass.md row 14: the eight -headline
+# presets on configs/workloads/workloads-headline.yml (4 CPUs with 4096-line caches,
+# 1 accelerator with 16384 lines, 8-way caches, 16-way tables, tree_plru, 16-line
+# regions; exclusive grant, forward, permission, notify). Full YAML, read only by
+# scripts/compare_modes.py. x1 and x0.5 are row 14's budgets full and half
+# (L = 32768 and 16384 line entries); x0.25 is an extra column, where the real-trace
+# runs showed reach differences. The bypass tables are 16 entries in 4 ways per agent,
+# as in workloads-v2-bypass.yml: 5 * 16 * 21 = 1680 bits, under 1% of every budget,
+# so dual_bypass_charged has sets at all three. They cover 16 of the 256 (CPU) or
+# 1024 (accelerator) regions a cache can hold. random-headline has no software run.
+# handoff, gemm, llm_decode and flag_queue choose no addresses by seed, so their
+# counters are the same for every seed (checked on seeds 1 and 2); one seed of those
+# four gives the same summary, except that smallest_sufficient_budget needs the
+# experiment's seed count. 20 seeds is IMPROVEMENTS.md item 29's lower end.
+base_config: configs/workloads/workloads-headline.yml
+workloads:
+  - handoff-headline
+  - bulk_shared-headline
+  - gemm-headline
+  - llm_decode-headline
+  - sparse_gather-headline
+  - flag_queue-headline
+  - read_shared-headline
+  - random-headline
+seeds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+modes: [line, region, region_sectored, dual, dual_merge, dual_pool, dual_pool_merge,
+        dual_bypass_charged, dual_bypass, software]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+owner_bypass_entries: 16
+owner_bypass_ways: 4
+sufficient_threshold: 0.05
+full_check_every: 1000

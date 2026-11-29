@@ -1,0 +1,30 @@
+# phase_reclaim and the three adversarial targets at headline size, on
+# configs/workloads/workloads-headline.yml (4 CPUs with 4096-line caches, 1 accelerator
+# with 16384 lines, 8-way caches, 16-way tables, tree_plru, 16-line regions; exclusive
+# grant, forward, permission, notify). Synthetic workloads. The adversarial presets
+# (pattern adversarial) are stress cases built to make one mode lose to line mode at x1:
+# region_false_sharing (region mode), split_storm (dual) and sparse_regions
+# (region_sectored); compare reports them separately and keeps them out of every
+# cross-workload number. phase_reclaim is a workload for dual_merge: reclaimed line
+# entries pile up past dual's 15072 line entries at x1. Sizes in
+# workloads/generators/README.md. Full YAML, read only by scripts/compare_modes.py.
+# Modes, budgets (x1, x0.5, x0.25 of L = 32768 line entries) and bypass tables (16
+# entries in 4 ways per agent) as in headline.yml.
+base_config: configs/workloads/workloads-headline.yml
+workloads:
+  - phase_reclaim-headline
+  - adversarial-region_false_sharing-headline
+  - adversarial-split_storm-headline
+  - adversarial-sparse_regions-headline
+seeds: [1, 2, 3, 4, 5]
+modes: [line, region, region_sectored, dual, dual_merge, dual_pool, dual_pool_merge,
+        dual_bypass_charged, dual_bypass, software]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+owner_bypass_entries: 16
+owner_bypass_ways: 4
+sufficient_threshold: 0.05
+full_check_every: 1000

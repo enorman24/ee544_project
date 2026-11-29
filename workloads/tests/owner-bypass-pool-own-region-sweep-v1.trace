@@ -1,0 +1,23 @@
+# Owner bypass with the pool: a sweep of the requester's own region. Seq 6: the
+# accelerator's split of G evicts its own granted H (it is swept while it waits
+# for its grant), then the demand probe revokes G. Seq 7 sweeps revoked G with
+# G1 masked. Seq 9: the CPU's allocation of G sweeps its own K and is refused
+# (G1's line entry). Seq 11: a split's victim is the CPU's granted M.
+# Config: dual-default.yml with dual_pool_entries: 4, dual_pool_ways: 4,
+# owner_bypass_entries: 4 and owner_bypass_ways: 4.
+# G 0x1000, H 0x1100, K 0x1200, M 0x1300.
+# Expected values come from the model, not a hand count (workloads/tests/README.md).
+DGTRACE 1
+# seq agent op address size value peer
+0 1 WRITE 0x1100 8 0xaaaaaaaaaaaaaaaa -
+1 1 WRITE 0x1140 8 0xbbbbbbbbbbbbbbbb -
+2 0 READ 0x1000 8 0x0 -
+3 0 READ 0x1200 8 0x0 -
+4 0 READ 0x1300 8 0x0 -
+5 0 WRITE 0x1040 8 0xcccccccccccccccc -
+6 1 READ 0x1040 8 0xcccccccccccccccc -
+7 1 READ 0x1140 8 0xbbbbbbbbbbbbbbbb -
+8 0 READ 0x1040 8 0xcccccccccccccccc -
+9 0 WRITE 0x1000 8 0xdddddddddddddddd -
+10 1 READ 0x1100 8 0xaaaaaaaaaaaaaaaa -
+11 1 READ 0x1000 8 0xdddddddddddddddd -
