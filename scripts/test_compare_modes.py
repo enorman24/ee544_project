@@ -1007,6 +1007,8 @@ class ExpansionTest(unittest.TestCase):
         for name, text in (("unknown key", good + "extra: 1\n"),
                            ("bad CXL flag", good + "cxl_traffic: 1\n"),
                            ("CXL with region mode", good + "cxl_traffic: true\n"),
+                           ("CXL with owner bypass", good.replace("[line, region, dual]", "[line, dual_bypass]")
+                            + "owner_bypass_entries: 4\nowner_bypass_ways: 4\ncxl_traffic: true\n"),
                            ("bad mode", good.replace("[line, region, dual]", "[line, bogus]")),
                            ("bad workload", good.replace("handoff-tiny", "nope-tiny")),
                            ("bad budget", good.replace("full: 1", "full: 0")),
@@ -1083,14 +1085,17 @@ COUNTERS = {
     "split_line_allocations": 0, "split_owner_transfers": 0, "empty_probe_targets": 0,
     # The traffic entries the summaries read: 30 messages and 500 logical bytes in all.
     "traffic_by_opcode": {"MemRead": {"prefetch": {"messages": 0, "control_bytes": 0, "payload_bytes": 0,
-                                                   "logical_bytes": 0}}},
+                                                   "logical_bytes": 0}},
+                          **{op: {"coherence": {"messages": messages, "control_bytes": 10 * messages,
+                                                "payload_bytes": 0, "logical_bytes": 10 * messages}}
+                             for op, messages in (("ProbeS", 12), ("ProbeI", 8))}},
     "traffic_by_link": {link: {"messages": messages, "control_bytes": 10 * messages,
                                "payload_bytes": payload, "logical_bytes": 10 * messages + payload}
                         for link, messages, payload in (("cache_to_directory", 20, 0), ("directory_to_cache", 10, 200),
                                                         ("cache_to_cache", 0, 0), ("directory_to_memory", 0, 0),
                                                         ("memory_to_directory", 0, 0))},
 }
-STATS = {"region_lines": 4, "lines_touched": 40, "lines_touched_by_agent": [30, 20],
+STATS = {"agent_count": 2, "region_lines": 4, "lines_touched": 40, "lines_touched_by_agent": [30, 20],
          "lines_touched_by_both": 10, "regions_touched": 12, "regions_touched_by_both": 6,
          "regions_touched_by_both_without_shared_line": 2, "mean_lines_per_region": 40 / 12,
          "max_lines_per_region": 4}
@@ -1169,6 +1174,20 @@ class AggregationTest(unittest.TestCase):
         self.assertAlmostEqual(dual["cxl_traffic.replacement_snoops_per_1k_ratio_to_line"], 1 / 3)
         self.assertEqual(dual["cxl_traffic.device_to_host_payload_bytes_per_1k_median"], 128)
         self.assertIn("replacement snoops", cm.summary_markdown("cxl", "cmd", rows, [line, dual], [], 0.05, []))
+
+    def test_broadcast_baseline_from_line_at_its_largest_budget(self):
+        quiet = fake_outcome("line", 1, 100)
+        quiet["result"]["counters"]["line_directory_evictions"] = 0
+        rows = [cm.raw_row(quiet)]
+        entries = cm.summarize(rows)
+        self.assertEqual(entries[0]["coherence_probes_per_1k_median"], 20)
+        # 2 agents, so each of 100 demands per 1,000 records probes 1 other; 20 were needed.
+        self.assertIn("| exclusive | full | 5 | 100 | 20 | 0.8 |",
+                      cm.summary_markdown("b", "cmd", rows, entries, [], 0.05, []))
+        # The fixture's line mode evicts directory entries, so there is no baseline.
+        text = cm.summary_markdown("b", "cmd", self.rows, list(self.summary.values()), [], 0.05, [])
+        self.assertIn("No broadcast baseline at exclusive full", text)
+        self.assertNotIn("broadcast probes", text)
 
     def test_raw_row_keeps_counters_and_details(self):
         row = self.rows[0]

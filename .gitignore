@@ -5,6 +5,9 @@
 # Downloaded input data for the spmv and bfs generators (make workload-fetch)
 /workloads/data/
 
+# Prior-work papers and their list, kept locally only
+/docs/papers/
+
 # Python environments and caches
 .venv/
 venv/

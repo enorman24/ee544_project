@@ -18,12 +18,14 @@ ReplayResult replay(const Config& config, const std::vector<TraceRecord>& record
     if (full_check_every == 0) throw InputError("full_check_every: must be at least 1");
     std::optional<CxlTraffic> link;
     if (options.cxl_traffic) {
-        if ((config.mode != Mode::Line && config.mode != Mode::Dual) ||
+        // A bypassed miss reads memory without crossing the directory, which this count misses.
+        if ((config.mode != Mode::Line && config.mode != Mode::Dual) || owner_bypass(config) ||
             config.agent_count != 2 || config.cpu_agents != 1 || config.line_bytes != 64 ||
             config.dirty_transfer != DirtyTransfer::Memory ||
             config.upgrade_grant != UpgradeGrant::Data ||
             config.clean_eviction != CleanEviction::Notify) {
-            throw InputError("CXL traffic requires line or dual mode, one CPU and one accelerator, "
+            throw InputError("CXL traffic requires line or dual mode without the owner bypass, one CPU "
+                             "and one accelerator, "
                              "64-byte lines, dirty_transfer: memory, upgrade_grant: data, and "
                              "clean_eviction: notify");
         }

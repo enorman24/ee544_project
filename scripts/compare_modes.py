@@ -213,7 +213,7 @@ PER_1K = (
     *(f"data_miss_causes.{c}" for c in DATA_MISS_CAUSES),
     *(f"permission_miss_causes.{c}" for c in PERMISSION_MISS_CAUSES),
     "coherence_caused_misses", "bypass_eligible_lookups", "owner_region_lookups",
-    "empty_probe_targets", "bypass.bypassed_misses", "bypass.bypass_grants", "bypass.bypass_grants_filtered",
+    "empty_probe_targets", "coherence_probes", "bypass.bypassed_misses", "bypass.bypass_grants", "bypass.bypass_grants_filtered",
     "bypass.bypass_stale_probes",
     "bypass.bypass_sweep_probes", "bypass.bypass_unseen_releases", "bypass.bypass_filter_skips",
     "bypass.bypass_filter_clears", "messages.total", "logical_bytes.total",
@@ -694,8 +694,11 @@ def load_experiment(path):
             {"hidden_filter_buckets", "hidden_filter_counter_bits"} <= experiment_keys and buckets > 0):
         raise ValueError(f"{path}: {', '.join(HIDDEN_MODES)} need a nonzero hidden_filter_buckets and a "
                          "hidden_filter_counter_bits")
-    if experiment["cxl_traffic"] and set(NOT_LINE_OR_DUAL_MODES) & set(experiment["modes"]):
-        raise ValueError(f"{path}: cxl_traffic supports only modes that run as line or dual configurations")
+    if experiment["cxl_traffic"] and (set(NOT_LINE_OR_DUAL_MODES) & set(experiment["modes"])
+                                      or any(bypass_mode(m) for m in experiment["modes"])):
+        # A bypassed miss reads memory without the directory, so the link count would miss it.
+        raise ValueError(f"{path}: cxl_traffic supports only modes that run as line or dual configurations "
+                         "without the owner bypass")
     choices("read_grants", READ_GRANTS)
     workloads, real = experiment["workloads"], experiment["real_traces"]
     if not isinstance(workloads, list) or not all(
@@ -995,6 +998,7 @@ def derived(row):
         "directory_evictions.total": row["line_directory_evictions"] + row["region_directory_evictions"],
         "coherence_caused_misses": sum(row[c] for c in COHERENCE_CAUSED),
         "cache_misses.total": row["cache_data_misses"] + row["cache_permission_misses"],
+        "coherence_probes": sum(row[f"traffic_by_opcode.{op}.coherence.messages"] for op in ("ProbeS", "ProbeI")),
     }
     numbers = {}
     for name in per_1k_metrics(row):
@@ -1293,6 +1297,7 @@ def summary_markdown(experiment_name, command, rows, summary, failures, threshol
         software = next((e for e in entries if e["mode"] == SOFTWARE), None)
         if software:
             text += software_lines(software, [e for e in entries if e["mode"] == "line"])
+        text += broadcast_lines(entries, raw_by_key)
     if failures:
         text += ["## Failed runs (excluded from the tables)", ""]
         text += [f"- {f['run_id']}: {f['stage']}: {f['message']} ({f['path']})" for f in failures]
@@ -1439,6 +1444,35 @@ def software_lines(software, line_entries):
              "mode's median is 0). Software has no permission misses, so the data-miss ratio "
              "leaves out line mode's permission misses:", ""]
             + table(["line grant", "line budget"] + [h for h, _ in SOFTWARE_VERSUS_LINE], cells))
+
+
+def broadcast_lines(entries, raw_by_key):
+    """The broadcast baseline per read grant, from line mode at its largest budget
+    (docs/metrics.md, comparison summaries)."""
+    line = [e for e in entries if e["mode"] == "line"]
+    cells, evicting = [], []
+    for grant in dict.fromkeys(e["read_grant"] for e in line):
+        largest = max((e for e in line if e["read_grant"] == grant), key=lambda e: e["budget_factor"])
+        if largest["line_directory_evictions_per_1k_max"]:
+            evicting.append(f"{grant} {largest['budget']}")
+            continue
+        others = raw_by_key[group_key(largest)]["trace_agent_count"] - 1
+        broadcast = others * largest["directory_demand_lookups_per_1k_median"]
+        needed = largest["coherence_probes_per_1k_median"] - largest["empty_probe_targets_per_1k_median"]
+        cells.append([grant, largest["budget"], fmt(largest["cache_misses.total_per_1k_median"]),
+                      fmt(broadcast), fmt(needed), fmt(1 - needed / broadcast if broadcast else None)])
+    text = []
+    if cells:
+        text += ["Broadcast baseline (no directory, 0 tracking bits; derived from line mode at its largest "
+                 "budget, which evicted no directory entry): its misses are line mode's, and every demand "
+                 "probes every other agent. Unnecessary: the share of those probes that line mode's exact "
+                 "directory did not send (medians):", ""]
+        text += table(["grant", "line budget", "misses", "broadcast probes", "needed probes", "unnecessary"],
+                      cells)
+    if evicting:
+        text += [f"No broadcast baseline at {', '.join(evicting)}: line mode there still evicts directory "
+                 "entries, so its misses are not a broadcast system's.", ""]
+    return text
 
 
 def git_state():

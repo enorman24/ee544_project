@@ -305,6 +305,11 @@ class RunnerTest(unittest.TestCase):
         config = self.write("region.yml", CONFIG.read_text().replace("mode: line", "mode: region"))
         run, _ = self.reject("runner exited", config=config, cxl_traffic=True)
         self.assertIn("CXL traffic requires line or dual mode", (run / "stderr.log").read_text())
+        bypass = self.write("bypass.yml", (ROOT / "configs/dual/dual-default.yml").read_text()
+                            .replace("owner_bypass_entries: 0", "owner_bypass_entries: 4")
+                            .replace("owner_bypass_ways: 1", "owner_bypass_ways: 4"))
+        run, _ = self.reject("runner exited", config=bypass, cxl_traffic=True)
+        self.assertIn("without the owner bypass", (run / "stderr.log").read_text())
 
     def test_handoff_result_and_provenance(self):
         path, result = self.succeed()
