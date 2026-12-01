@@ -35,10 +35,11 @@ void validate_snapshot(const Config& c, const ModelSnapshot& s) {
     const auto unit_bytes = c.mode == Mode::Region ? region_bytes : c.line_bytes;
     const auto unit_base = [=](std::uint64_t line) { return line - line % unit_bytes; };
     const bool software = c.mode == Mode::Software;
-    // Software mode has no directory. The dual pool's slots back both entry
-    // types, with one replacement state.
+    const bool broadcast = c.mode == Mode::Broadcast;
+    // Software and broadcast modes have no directory. The dual pool's slots
+    // back both entry types, with one replacement state.
     const bool pool = dual_pool(c);
-    const auto capacity = software ? 0
+    const auto capacity = software || broadcast ? 0
         : c.mode == Mode::Region ? c.directory_region_entries
         : pool ? c.dual_pool_entries : c.directory_line_entries;
     const auto directory_ways = c.mode == Mode::Region ? c.directory_region_ways
@@ -82,7 +83,7 @@ void validate_snapshot(const Config& c, const ModelSnapshot& s) {
         require(!bypass_resync(c) || entry.bypass != BypassState::Revoked, "revoked region entry with the resync");
         check_line(c, entry.base);
         require(entry.base % region_bytes == 0, "invalid aligned region address");
-        require(index / region_ways == entry.base / region_bytes % region_sets,
+        require(index / region_ways == table_set(directory_index(c), entry.base / region_bytes, region_sets),
                 "region entry is in the wrong set");
         require(regions.emplace(entry.base, &entry).second, "duplicate region tag");
         require(entry.owner < c.agent_count, "region owner names nonexistent agent");
@@ -161,7 +162,7 @@ void validate_snapshot(const Config& c, const ModelSnapshot& s) {
         }
         check_line(c, entry.base);
         require(entry.base % unit_bytes == 0, "invalid aligned unit address");
-        require(index / directory_ways == entry.base / unit_bytes % directory_sets,
+        require(index / directory_ways == table_set(directory_index(c), entry.base / unit_bytes, directory_sets),
                 "directory entry is in the wrong set");
         require(directory.emplace(entry.base, &entry).second, "duplicate directory tag");
         require((entry.mask & ~valid_mask) == 0, "directory mask names nonexistent agent");
@@ -256,7 +257,8 @@ void validate_snapshot(const Config& c, const ModelSnapshot& s) {
                     require(state == DirectoryState::M && mask == bit, "M copy has conflicting directory permissions");
                 else
                     require(!line.dirty && state == DirectoryState::S, "S copy is dirty or has incompatible permissions");
-            } else {
+            } else if (!broadcast) {
+                // Broadcast mode registers nothing, so it has no coverage to check.
                 // Without a line entry, the line must be its owner's present line, or
                 // any owner's line of a granted or revoked entry (dual mode), or a hidden
                 // copy (non-inclusive filter); regions is empty outside dual mode.

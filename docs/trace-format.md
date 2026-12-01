@@ -1,7 +1,8 @@
 # Trace format v1
 
-Status: accepted and implemented. HANDOFF does nothing in hardware modes;
-its software-mode behavior is accepted in the protocol and runs in the model. The agent range
+Status: accepted and implemented. HANDOFF does nothing in hardware modes,
+except to an accelerator under `accel_coherence: self_invalidate` (accepted,
+not yet implemented); its software-mode behavior is accepted in the protocol and runs in the model. The agent range
 0..A-1 is accepted ([0007](decisions/0007-realism-pass.md)) and runs in the
 model; the RTL runs only the [RTL subset](configuration.md#rtl-subset). Generators, the model, and RTL use this format. One
 C++ parser reads traces for both the standalone model and the simulator; do not
@@ -66,7 +67,9 @@ are encoded. Concurrency requires explicit dependency and serialization rules
 under a future version.
 
 HANDOFF identifies publication even in this serialized stream. Hardware modes
-complete it without maintenance; software mode flushes dirty producer lines and
+complete it without maintenance, except that an accelerator consumer under
+`accel_coherence: self_invalidate` drops its copies of the range
+([untracked accelerators](protocol.md#untracked-accelerators)); software mode flushes dirty producer lines and
 invalidates consumer copies. Valid comparison traces include every handoff
 required to make written data visible to the next reader. Global order alone
 cannot fix a stale private software cache.

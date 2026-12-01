@@ -130,8 +130,8 @@ struct Event {
     std::optional<DirectoryEntry> found_entry{};
     std::optional<std::uint32_t> found_region_owner{};
     bool found_region_present{};
-    // ProbeI: the owner bypass's REGION-scope sweep, whose header carries the
-    // R-bit exclusion mask.
+    // ProbeI: a REGION-scope ProbeI whose header carries an R-bit exclusion
+    // mask: the owner bypass's sweep or the region victim probe.
     bool sweep{};
     // GetS/GetM: the dual region entry found is granted or revoked, so a split
     // starts its line entry M, {owner} whatever the presence bit says, unless
@@ -145,7 +145,9 @@ struct Event {
     bool held_mask{};
     // With the non-inclusive filter: a GetM's held bit (the requester holds the
     // target in S), a search ProbeDone's (the responder had the target), and
-    // HiddenSearch's (the requester's copy was hidden).
+    // HiddenSearch's (the requester's copy was hidden). In broadcast mode, every
+    // ProbeDone's (the responder had the target) unless it is forwarded, which
+    // implies held.
     bool held{};
     // HiddenVictim, HiddenOverflow and HiddenSearch: a mask of agents, bit a for agent a.
     std::uint32_t holders{};
@@ -231,7 +233,8 @@ struct BypassTable {
 };
 
 // Tables index sets by unit number mod sets: the line number in caches and the
-// line table, the region number in the region table. With the dual shared pool,
+// line table, the region number in the region table; the dual pool may hash
+// instead (table_set). With the dual shared pool,
 // directory and dual_regions are the pool's two entry types: each has the
 // pool's P slots, slot i holds a valid entry in at most one of them, and
 // directory_replacement is the pool's one state per set.
@@ -268,6 +271,12 @@ inline std::size_t hidden_bucket(const Config& config, std::uint64_t line) {
 // bits buckets, a power of two (docs/protocol.md, Filter hash): the XOR of
 // Q[hash][j] over the set bits j < 32 of x, mod bits.
 std::uint64_t filter_bucket(std::uint64_t x, std::size_t hash, std::uint64_t bits);
+// The set of unit number u (a line or region number) in a table of sets sets:
+// u mod sets, or with PoolIndex::Hash, which only the dual pool uses
+// (docs/protocol.md, Pool index), (u mod sets) XOR (H(u / sets) mod sets), H
+// being filter hash 0. Hash needs a power-of-two sets, so u / sets is the
+// stored tag u >> log2(sets).
+std::uint64_t table_set(PoolIndex index, std::uint64_t u, std::uint64_t sets);
 // Whether x is maybe present in a Bloom filter of filter.size() bits: all of
 // its first hashes buckets set. Otherwise x is absent.
 bool filter_maybe_present(const std::vector<bool>& filter, std::uint64_t x, std::uint64_t hashes);
@@ -339,7 +348,7 @@ private:
                                const Transaction&, StepResult&);
     void clear_presence(RegionEntry&, std::uint64_t line, const Transaction&, StepResult&);
     void free_region(RegionEntry&, const Transaction&, StepResult&);
-    void sweep(const RegionEntry& victim, const Transaction&, StepResult&);
+    void sweep(const RegionEntry& victim, const std::vector<bool>& masked, const Transaction&, StepResult&);
     void release(std::uint32_t agent, std::size_t slot, StepResult&);
     std::size_t allocate_cache(std::uint32_t agent, std::uint64_t line, StepResult&);
     void evict_line_entry(std::size_t index, Cause, const Transaction&, StepResult&);
@@ -353,6 +362,7 @@ private:
     void access(CacheLine&, const TraceRecord&, StepResult&);
     void bypass_fill(const TraceRecord&, std::size_t index, std::size_t tag, StepResult&);
     void demand(const TraceRecord&, std::size_t index, bool present, StepResult&);
+    void broadcast_demand(const TraceRecord&, std::size_t index, bool present, StepResult&);
     // found is a copy: the fill appends to the events that hold the demand's.
     void fill_region(std::uint32_t agent, std::uint64_t target, CacheState grant,
                      std::optional<DirectoryEntry> found, StepResult&);

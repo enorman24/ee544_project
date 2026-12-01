@@ -1,0 +1,15 @@
+# f2-headline.yml for the four seed-invariant headline presets, at seed 1. Full
+# YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline.yml
+workloads:
+  - handoff-headline
+  - gemm-headline
+  - llm_decode-headline
+  - flag_queue-headline
+seeds: [1]
+modes: [dual, dual_pool, dual_region_probe, dual_pool_region_probe]
+read_grants: [exclusive]
+budgets:
+  x0.5: 0.5
+  x0.25: 0.25
+full_check_every: 1000

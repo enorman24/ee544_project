@@ -1,0 +1,39 @@
+# MGD's Sparse0.5x hand configuration (prior-work plan item 7, W1; Zebchuk et al.,
+# MICRO 2013, Figs. 8 and 9a) on workloads-mgd16.yml's system: line mode with
+# 32768 line entries, 8 ways (half the 65536 cached lines). Sparse1x is
+# workloads-mgd16.yml itself (65536 line entries).
+mode: line
+memory_bytes: 67108864
+line_bytes: 64
+region_lines: 16
+agent_count: 16
+cpu_agents: 16
+cpu_cache_lines: 4096
+accel_cache_lines: 4096
+cache_ways: 8
+directory_line_entries: 32768
+directory_line_ways: 8
+directory_region_entries: 4096
+directory_region_ways: 8
+replacement: tree_plru
+read_grant: exclusive
+dirty_transfer: forward
+upgrade_grant: permission
+clean_eviction: notify
+owner_bypass_entries: 0
+owner_bypass_ways: 1
+region_entry: coarse
+dual_merge: none
+dual_pool_entries: 0
+dual_pool_ways: 1
+dual_pool_index: modulo
+region_victim_probe: per_line
+region_fill: none
+bypass_resync: none
+bypass_filter_bits: 0
+split_filter_bits: 0
+split_filter_period: 1
+filter_hashes: 2
+hidden_filter_buckets: 0
+hidden_filter_counter_bits: 4
+seed: 0

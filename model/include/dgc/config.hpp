@@ -12,7 +12,9 @@ public:
     using std::runtime_error::runtime_error;
 };
 
-enum class Mode { Line, Region, Dual, Software };
+// Software and broadcast modes have no directory; a broadcast demand probes
+// every other agent (docs/protocol.md, Broadcast mode).
+enum class Mode { Line, Region, Dual, Software, Broadcast };
 
 // What a GetS that finds its entry U or absent receives: GrantS or GrantM (MESI's E).
 enum class ReadGrant { Shared, Exclusive };
@@ -36,6 +38,14 @@ enum class RegionEntryFormat { Coarse, Sectored };
 // Whether a dual line-entry victim whose only sharer owns its region folds
 // back into the region entry (lazy) or is always probed (none).
 enum class DualMerge { None, Lazy };
+
+// How the dual pool picks a unit's set: unit number mod sets, or the hashed
+// index of docs/protocol.md, Pool index.
+enum class PoolIndex { Modulo, Hash };
+
+// What a dual region entry's replacement sends its owner: one LINE ProbeI per
+// present line (per_line), or one masked REGION ProbeI (region).
+enum class RegionVictimProbe { PerLine, Region };
 
 // Whether a coarse region grant also brings the region's other lines the
 // requester lacks into its cache (region) or not (none).
@@ -76,6 +86,8 @@ struct Config {
     DualMerge dual_merge{DualMerge::None};
     std::uint64_t dual_pool_entries{};
     std::uint64_t dual_pool_ways{1};
+    PoolIndex dual_pool_index{PoolIndex::Modulo}; // Active only with the pool on.
+    RegionVictimProbe region_victim_probe{RegionVictimProbe::PerLine}; // Active only in dual mode.
     // Active only in coarse region mode; dual mode rejects region until its
     // fill is specified (decision 0014 row 6).
     RegionFill region_fill{RegionFill::None};
@@ -148,6 +160,18 @@ inline bool lazy_merge(const Config& config) {
 // Whether one shared pool replaces dual mode's two tables (docs/protocol.md, Shared pool).
 inline bool dual_pool(const Config& config) {
     return config.mode == Mode::Dual && config.dual_pool_entries != 0;
+}
+
+// Whether a dual region victim gets one masked REGION ProbeI (docs/protocol.md,
+// Dual region victim probe).
+inline bool region_victim_probe(const Config& config) {
+    return config.mode == Mode::Dual && config.region_victim_probe == RegionVictimProbe::Region;
+}
+
+// The set index of the directory tables: the pool's configured one, and
+// modulo for every other table (docs/protocol.md, Pool index).
+inline PoolIndex directory_index(const Config& config) {
+    return dual_pool(config) ? config.dual_pool_index : PoolIndex::Modulo;
 }
 
 // Lines in agent's cache: CPUs are agents 0..cpu_agents-1, the rest accelerators.

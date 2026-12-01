@@ -4,7 +4,8 @@
 Each run gets a new private directory under the output root holding captured
 copies of the configuration, trace, runner binary and its build manifest, plus
 stdout/stderr logs. The captured binary is run on the captured inputs; with
---shared-binary the binary is hashed and run in place, not copied. Only a
+--shared-binary the binary is hashed and run in place, not copied, and with
+--shared-trace the trace is hashed and read in place. Only a
 fully checked success writes result.json; any failure writes failure.json and
 exits nonzero. This script does not parse configuration or trace contents: the
 seed and effective configuration come from the runner's own result.
@@ -33,7 +34,8 @@ CONFIG_FIELDS = {
     "directory_region_entries": int, "directory_region_ways": int, "replacement": str,
     "read_grant": str, "dirty_transfer": str, "upgrade_grant": str, "clean_eviction": str,
     "owner_bypass_entries": int, "owner_bypass_ways": int, "region_entry": str,
-    "dual_merge": str, "dual_pool_entries": int, "dual_pool_ways": int, "region_fill": str,
+    "dual_merge": str, "dual_pool_entries": int, "dual_pool_ways": int, "dual_pool_index": str,
+    "region_victim_probe": str, "region_fill": str,
     "bypass_resync": str, "bypass_filter_bits": int, "split_filter_bits": int, "split_filter_period": int,
     "filter_hashes": int, "hidden_filter_buckets": int, "hidden_filter_counter_bits": int, "seed": int,
 }
@@ -42,7 +44,9 @@ CONFIG_WORDS = {
     "replacement": ("round_robin", "tree_plru"), "read_grant": ("shared", "exclusive"),
     "dirty_transfer": ("memory", "forward"), "upgrade_grant": ("data", "permission"),
     "clean_eviction": ("notify", "silent"), "region_entry": ("coarse", "sectored"),
-    "dual_merge": ("none", "lazy"), "region_fill": ("none", "region"), "bypass_resync": ("none", "held_mask"),
+    "dual_merge": ("none", "lazy"), "dual_pool_index": ("modulo", "hash"),
+    "region_victim_probe": ("per_line", "region"), "region_fill": ("none", "region"),
+    "bypass_resync": ("none", "held_mask"),
 }
 COUNTERS = [
     "read_ops", "write_ops", "handoff_ops", "cache_read_hits", "cache_write_hits",
@@ -66,7 +70,8 @@ TRAFFIC_COUNTS = ["messages", "control_bytes", "payload_bytes", "logical_bytes"]
 # The model_only_counters object, which RTL results do not have.
 MODEL_ONLY_COUNTERS = ["data_miss_causes", "permission_miss_causes", "bypass_eligible_lookups",
                        "owner_region_lookups", "bypass", "dual_variant", "directory_line_probes",
-                       "directory_region_probes", "unused_prefetched_lines", "hidden_filter"]
+                       "directory_region_probes", "unused_prefetched_lines", "hidden_filter",
+                       "oracle_line_private_misses", "oracle_region_private_misses"]
 # The classes of each table-search object.
 TABLE_SEARCHES = ["demand", "release", "internal"]
 # The warm-up window's records and operations (the result's warmup object).
@@ -161,9 +166,15 @@ def check_model_only(model_only, counters):
             raise RunFailure("result", f"model_only_counters.{key}: expected integer counts by cause")
         if sum(value.values()) != counters[total]:
             raise RunFailure("result", f"model_only_counters.{key}: causes do not sum to counters.{total}")
-    for key in ("bypass_eligible_lookups", "owner_region_lookups", "unused_prefetched_lines"):
+    for key in ("bypass_eligible_lookups", "owner_region_lookups", "unused_prefetched_lines",
+                "oracle_line_private_misses", "oracle_region_private_misses"):
         if not count(model_only[key]):
             raise RunFailure("result", f"model_only_counters.{key}: expected a nonnegative integer")
+    # A region-private miss is line-private (docs/metrics.md, Oracle counters).
+    if model_only["oracle_region_private_misses"] > model_only["oracle_line_private_misses"]:
+        raise RunFailure("result", "model_only_counters.oracle_region_private_misses: more than line-private")
+    if model_only["oracle_line_private_misses"] > counters["cache_data_misses"] + counters["cache_permission_misses"]:
+        raise RunFailure("result", "model_only_counters.oracle_line_private_misses: more than the misses")
     bypass = model_only["bypass"]
     if (not isinstance(bypass, dict) or list(bypass) != BYPASS_COUNTERS
             or not isinstance(bypass["bypass_revocations"], dict)
@@ -225,8 +236,8 @@ def check_result(result, warmup_records=0, cxl_traffic=False):
     for key, allowed in CONFIG_WORDS.items():
         if config[key] not in allowed:
             raise RunFailure("result", f"configuration.{key}: expected {' or '.join(allowed)}")
-    if result["mode"] not in ("line", "region", "dual", "software"):
-        raise RunFailure("result", "mode: expected line, region, dual, or software")
+    if result["mode"] not in ("line", "region", "dual", "software", "broadcast"):
+        raise RunFailure("result", "mode: expected line, region, dual, software, or broadcast")
     if config["mode"] != result["mode"]:
         raise RunFailure("result", "configuration.mode differs from result mode")
     counters = result["counters"]
@@ -262,7 +273,7 @@ def capture(run_dir, name, source, copy=True):
 def execute(run_dir, args, provenance):
     inputs = provenance["inputs"]
     _, inputs["config"] = capture(run_dir, "config.yml", args.config)
-    trace, inputs["trace"] = capture(run_dir, "input.trace", args.trace)
+    trace, inputs["trace"] = capture(run_dir, "input.trace", args.trace, copy=not args.shared_trace)
     if args.trace_manifest is not None:
         manifest_data, inputs["trace_manifest"] = capture(run_dir, "trace.manifest.json",
                                                           args.trace_manifest)
@@ -287,7 +298,8 @@ def execute(run_dir, args, provenance):
     else:
         runner = run_dir / "model_runner"
         runner.chmod(0o700)
-    argv = [str(runner), "--config", str(run_dir / "config.yml"), "--trace", str(run_dir / "input.trace"),
+    trace_path = Path(args.trace).resolve() if args.shared_trace else run_dir / "input.trace"
+    argv = [str(runner), "--config", str(run_dir / "config.yml"), "--trace", str(trace_path),
             "--full-check-every", str(args.full_check_every)]
     # Added only when used, so a run without them keeps its runner command.
     if args.warmup_records:
@@ -410,6 +422,9 @@ def main(argv=None):
     parser.add_argument("--build-info", required=True)
     parser.add_argument("--config", required=True)
     parser.add_argument("--trace", required=True)
+    parser.add_argument("--shared-trace", action="store_true",
+                        help="read --trace in place, recording its hash, instead of copying it "
+                             "into the run directory (the caller keeps it unchanged)")
     parser.add_argument("--output-root", required=True)
     parser.add_argument("--trace-manifest", help="generator manifest.json for --trace")
     parser.add_argument("--cxl-traffic", action="store_true",

@@ -170,6 +170,11 @@ struct ModelOnlyCounters {
     // Region fill counters); 0 with the fill off.
     std::uint64_t unused_prefetched_lines{};
     HiddenFilterCounters hidden_filter;
+    // Misses where no other agent's cache held a valid copy of the target line,
+    // or of any line of its region, when the record issued (docs/metrics.md,
+    // Oracle counters).
+    std::uint64_t oracle_line_private_misses{};
+    std::uint64_t oracle_region_private_misses{};
 };
 
 // Flat result-JSON paths, such as data_miss_causes.cold, in result-JSON order.
@@ -208,6 +213,7 @@ private:
     };
     bool holds(std::uint32_t agent, std::uint64_t line) const;
     void count_miss(const Event&);
+    void count_oracle(const Event&);
     LineChange shared_fill(const Event&) const;
     bool bypass_eligible(const Event&) const;
     bool owner_region(const Event&) const;
@@ -216,9 +222,12 @@ private:
     bool sectored_; // Region mode with sectored entries: miss causes follow the line-entry rules.
     bool pool_; // The dual shared pool: its peak counts both entry types together.
     bool resync_; // The owner bypass's resync: a split never leaves a stale owner registered.
+    // The owner bypass: a masked ProbeI is its sweep. Without it, one is the region
+    // victim probe, which the bypass counters leave out.
+    bool bypass_;
     ReadGrant read_grant_;
     std::uint64_t header_bytes_;
-    // The header plus R mask bits: the sweep's exclusion mask or the resync's held mask.
+    // The header plus R mask bits: a masked ProbeI's exclusion mask or the resync's held mask.
     std::uint64_t sweep_header_bytes_;
     std::uint64_t line_bytes_;
     std::uint64_t region_lines_;

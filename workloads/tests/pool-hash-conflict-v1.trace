@@ -1,0 +1,19 @@
+# Hashed pool index: four lines that share one pool set under modulo.
+# Config: dual-default.yml plus dual_pool_entries: 32 and dual_pool_ways: 2
+# (S = 16 sets of two ways), round_robin. Lines 0x0, 0x400, 0x800 and 0xc00 are
+# line numbers 0, 16, 32 and 48: u mod 16 = 0 for each, so under modulo they
+# all index set 0, and under hash they index sets 0, 15, 4 and 11.
+# Each CPU write makes a region entry and each accel read splits it into a line
+# entry. The last read misses under modulo and hits under hash.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x0000 8 0x1111111111111111 -
+1 1 READ 0x0000 8 0x1111111111111111 -
+2 0 WRITE 0x0400 8 0x2222222222222222 -
+3 1 READ 0x0400 8 0x2222222222222222 -
+4 0 WRITE 0x0800 8 0x3333333333333333 -
+5 1 READ 0x0800 8 0x3333333333333333 -
+6 0 WRITE 0x0c00 8 0x4444444444444444 -
+7 1 READ 0x0c00 8 0x4444444444444444 -
+8 0 READ 0x0400 8 0x2222222222222222 -

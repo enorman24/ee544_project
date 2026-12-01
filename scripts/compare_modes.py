@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare line, region, dual, and software modes on synthetic and real traces (model only).
+"""Compare line, region, dual, software and broadcast modes on synthetic and real traces (model only).
 
 usage: compare_modes.py --experiment FILE.yml --binary RUNNER --build-info INFO.json
                         [--jobs N] [--work-root DIR] [--results-root DIR]
@@ -10,7 +10,8 @@ usage: compare_modes.py --experiment FILE.yml --binary RUNNER --build-info INFO.
 The experiment file (full YAML, read only here; see configs/experiments/) is
 expanded into one flat run configuration per workload, seed, budget, read grant,
 and directory mode, plus one software-mode run per workload and seed, which has
-no directory and no active read grant. Each (workload, seed) trace is generated
+no directory and no active read grant, and one broadcast-mode run per workload,
+seed and read grant, which has no directory either. Each (workload, seed) trace is generated
 once and replayed in every configuration through scripts/run_model.py. Runs that
 fail keep their failure.json under the work directory and stay out of every table.
 
@@ -55,21 +56,31 @@ F = buckets * bits count in tracking_bits: line_hidden gets the largest line tab
 B - F, dual_hidden each table within (B - F) / 2. Every other mode runs with the filter
 off, and line_hidden, like line, runs once with region_sizes. The modes dual_merge, dual_pool and dual_pool_merge are dual mode with lazy merge
 on dual's tables, and with the shared pool, which takes the most whole sets of
-the base line table's ways within all of B. The experiment key dual_line_shares
+the base line table's ways within all of B. The modes dual_pool_hash and
+dual_pool_merge_hash are dual_pool and dual_pool_merge with dual_pool_index: hash
+at the same pool; a budget at which that pool's set count is not a power of two
+stops the experiment before any run. The modes dual_region_probe, dual_pool_region_probe
+and dual_pool_merge_region_probe are dual, dual_pool and dual_pool_merge with
+region_victim_probe: region at the same tables; every other mode runs with per_line.
+The experiment key dual_line_shares
 adds a mode dual_line<p> for each p: plain dual mode with the largest line table
 within p% of B and the largest region table within the rest. The experiment key
 region_sizes runs every mode with regions once per region size R at the same
-budget, so their tables are resized at each R; line and software modes do not
-depend on R and run once, with a blank region_lines. The experiment key
+budget, so their tables are resized at each R; line, software and broadcast modes
+do not depend on R and run once, with a blank region_lines. The experiment key
 warmup_records N leaves each trace's first N records out of every counter, and
 timeseries_every N saves each run's timeseries.csv (docs/metrics.md, Warm-up and
 Time series and event log).
 
 Outputs: <work-root>/<name>/ holds traces, configurations, and every run's saved
 inputs; <results-root>/<name>/ holds raw.csv (counters and run details per run),
-summary.csv, summary.md, run-details.json, and a copy of the experiment file.
+summary.csv, deciders_by_cell.csv and deciders.csv (each mode against the best other
+of line, region and dual mode, per cell and across workloads), summary.md,
+run-details.json, and a copy of the experiment file. The summaries line results up
+with prior work's (docs/metrics.md, comparison summaries), and their modeled cycles
+come from latency_estimate.py's cost model on each raw.csv row.
 
---summarize-from rebuilds raw.csv, summary.csv and summary.md in
+--summarize-from rebuilds raw.csv, the summaries and summary.md in
 <results-root>/<name>/ from saved raw.csv files, without running anything: the
 files are concatenated, so an experiment split across result directories (say,
 one seed for the workloads whose counters do not follow the seed and all seeds
@@ -96,6 +107,8 @@ import time
 import numpy
 import yaml
 
+import latency_estimate
+from latency_estimate import flatten_counters, raw_value
 import rtl_test
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -109,8 +122,8 @@ CONFIG_FIELDS = ("mode", "memory_bytes", "line_bytes", "region_lines", "agent_co
                  "directory_line_ways", "directory_region_entries", "directory_region_ways",
                  "replacement", "read_grant", "dirty_transfer", "upgrade_grant", "clean_eviction",
                  "owner_bypass_entries", "owner_bypass_ways", "region_entry", "dual_merge",
-                 "dual_pool_entries", "dual_pool_ways", "region_fill", "bypass_resync", "bypass_filter_bits",
-                 "split_filter_bits", "split_filter_period", "filter_hashes", "hidden_filter_buckets",
+                 "dual_pool_entries", "dual_pool_ways", "dual_pool_index", "region_victim_probe", "region_fill",
+                 "bypass_resync", "bypass_filter_bits", "split_filter_bits", "split_filter_period", "filter_hashes", "hidden_filter_buckets",
                  "hidden_filter_counter_bits", "seed")
 EXPERIMENT_KEYS = {"base_config", "modes", "read_grants", "budgets", "full_check_every"}
 # seeds is required only with workloads; a real-only experiment runs each trace once.
@@ -158,15 +171,27 @@ SECTORED = "region_sectored"
 REGION_FILL = "region_fill"
 # Dual mode's MGD-style variant (docs/metrics.md, Dual variant storage): lazy merge on
 # dual's two tables, and the shared pool, which gets the whole budget, without and with
-# merge. The fixed-split control dual_line<p>, one mode per p of the experiment's
+# merge, and the same two pools with the hashed set index (decision 0015). The
+# fixed-split control dual_line<p>, one mode per p of the experiment's
 # dual_line_shares, is plain dual mode with p% of the budget for the line table. All
 # their runs are dual-mode configurations.
-VARIANT_MODES = ("dual_merge", "dual_pool", "dual_pool_merge")
-# The modes whose runs are region or software configurations, which the CXL traffic
-# count does not support (docs/metrics.md, Modeled CXL.cache traffic).
-NOT_LINE_OR_DUAL_MODES = ("region", SECTORED, REGION_FILL, "software") + REGION_BUFFER_MODES
+# The region victim probe modes are dual, dual_pool and dual_pool_merge with
+# region_victim_probe: region at the same tables, since the probe adds no bits
+# (decision 0016).
+REGION_PROBE_MODES = ("dual_region_probe", "dual_pool_region_probe", "dual_pool_merge_region_probe")
+POOL_MODES = ("dual_pool", "dual_pool_merge", "dual_pool_hash", "dual_pool_merge_hash", "dual_pool_region_probe",
+              "dual_pool_merge_region_probe")
+HASH_MODES = ("dual_pool_hash", "dual_pool_merge_hash")
+MERGE_MODES = ("dual_merge", "dual_pool_merge", "dual_pool_merge_hash", "dual_pool_merge_region_probe")
+VARIANT_MODES = ("dual_merge",) + POOL_MODES + ("dual_region_probe",)
+# Broadcast mode (decision 0018): no directory, so no budget; it runs once per workload,
+# seed and read grant, with every directory option off.
+BROADCAST = "broadcast"
+# The modes whose runs are region, software or broadcast configurations, which the CXL
+# traffic count does not support (docs/metrics.md, Modeled CXL.cache traffic).
+NOT_LINE_OR_DUAL_MODES = ("region", SECTORED, REGION_FILL, "software", BROADCAST) + REGION_BUFFER_MODES
 LINE_SHARE = "dual_line"
-VARIANT_OFF = {"dual_merge": "none", "dual_pool_entries": 0, "dual_pool_ways": 1}
+VARIANT_OFF = {"dual_merge": "none", "dual_pool_entries": 0, "dual_pool_ways": 1, "dual_pool_index": "modulo"}
 # Line and dual mode with the non-inclusive filter of the experiment's hidden_filter_buckets
 # and hidden_filter_counter_bits (docs/metrics.md, Non-inclusive filter storage), its
 # F = buckets * bits charged: the tables fit within B - F. Every other mode runs with
@@ -187,13 +212,23 @@ DATA_MISS_CAUSES = ("cold", "cache_replacement", "coherence", "false_invalidatio
 PERMISSION_MISS_CAUSES = ("shared_grant", "coherence", "collateral_downgrade", "sharer_present",
                           "region_sharer")
 # Coherence-caused misses (docs/metrics.md, comparison summaries): every cause but
-# cold, the agent's own replacement, and its own shared grant.
+# cold, the agent's own replacement, and its own shared grant. A self-invalidation is a
+# HANDOFF's maintenance, like software.
 COHERENCE_CAUSED = (
-    *(f"data_miss_causes.{c}" for c in ("coherence", "false_invalidation",
-                                         "directory_replacement", "split_replacement", "software")),
+    *(f"data_miss_causes.{c}" for c in ("coherence", "false_invalidation", "directory_replacement",
+                                         "split_replacement", "software", "self_invalidation")),
     *(f"permission_miss_causes.{c}" for c in ("coherence", "collateral_downgrade", "sharer_present",
                                                "region_sharer")),
 )
+# Modes with no directory, so no budget: never in a cell, never a cell's best other mode.
+NO_DIRECTORY_MODES = (SOFTWARE, "software_uncached", BROADCAST)
+# raw.csv columns added after files were saved without them (read_saved_rows). An old run
+# could only have counted the first group, and the ReadNC, WriteNC, DataNC and AckNC
+# traffic, as 0; it had what the oracle counters measure but did not count it.
+ZERO_IF_MISSING = ("uncached_reads", "uncached_writes", "self_invalidated_lines",
+                   "data_miss_causes.self_invalidation")
+NC_TRAFFIC = tuple(f"traffic_by_opcode.{op}." for op in ("ReadNC", "WriteNC", "DataNC", "AckNC"))
+BLANK_IF_MISSING = ("oracle_line_private_misses", "oracle_region_private_misses")
 
 # The non-inclusive filter's counters that summary.csv gives per 1,000 records.
 HIDDEN_PER_1K = tuple(f"hidden_filter.{c}" for c in ("hidden_victims", "hidden_searches", "hidden_empty_searches",
@@ -222,6 +257,7 @@ PER_1K = (
                                     "region_entries_evicted_by_splits",
                                     "line_entries_evicted_by_region_allocations")),
     *HIDDEN_PER_1K,
+    "directory_lookups.total", "cache_misses.non_cold", *BLANK_IF_MISSING,
 )
 # Per-1,000 metrics with a bootstrap 95% interval of the median over seeds in summary.csv
 # (_ci95_low, _ci95_high): percentile bootstrap, a fixed number of resamples from a fixed
@@ -235,6 +271,19 @@ ADVERSARIAL_PATTERN = "adversarial"
 # owner_region_share are those lookups over directory_demand_lookups.
 PEAKS = ("peak_line_over_capacity", "peak_region_over_capacity", "peak_pool_over_capacity")
 SHARES = ("bypass_eligible_share", "owner_region_share")
+# The oracle counters over all misses (docs/metrics.md, Oracle counters).
+ORACLE_SHARES = ("oracle_line_private_share", "oracle_region_private_share")
+# Broadcast mode's unnecessary probe share: empty_probe_targets over its coherence probes
+# (docs/metrics.md, Broadcast mode counters); blank in every other mode, whose probes do not
+# all go to every agent.
+PROBE_SHARE = "unnecessary_probe_share"
+# Decider table (docs/metrics.md, comparison summaries): decider, and the summary.csv median
+# it reads.
+DECIDERS = (*((name, f"{name}_per_1k_median") for name in (
+    "cache_misses.total", "cache_misses.non_cold", "logical_bytes.total", "messages.total",
+    "directory_lookups.total")), ("modeled_cycles_per_op", "modeled_cycles_per_op_median"))
+# Paired per-seed ratio intervals: the misses, against line mode and the conflict-free line.
+PAIRED_METRICS = ("cache_misses.total", "cache_misses.non_cold")
 # Headline columns of summary.md: (heading, per-1,000 metric)
 HEADLINE = (
     ("demand lookups", "directory_demand_lookups"), ("invalidated", "invalidated_lines.total"),
@@ -278,6 +327,14 @@ VARIANT_HEADLINE = (
     ("region victims of splits", "dual_variant.region_entries_evicted_by_splits"),
     ("line victims of region allocations", "dual_variant.line_entries_evicted_by_region_allocations"),
 )
+# Dual modes against their region victim probe modes in summary.md: (heading, per-1,000
+# metric). The probe changes no miss, so it shows in messages and bytes (docs/metrics.md,
+# Region victim probe counters).
+REGION_PROBE_HEADLINE = (
+    ("misses", "cache_misses.total"), ("dir. evictions", "directory_evictions.total"),
+    ("messages", "messages.total"), ("logical bytes", "logical_bytes.total"),
+    ("empty probes", "empty_probe_targets"),
+)
 # Line and dual mode against their non-inclusive modes in summary.md: (heading, per-1,000 metric)
 HIDDEN_HEADLINE = (
     ("demand lookups", "directory_demand_lookups"), ("misses", "cache_misses.total"),
@@ -290,6 +347,12 @@ HIDDEN_HEADLINE = (
 SOFTWARE_VERSUS_LINE = (
     ("data misses only", "cache_data_misses"), ("coherence-caused misses", "coherence_caused_misses"),
     ("invalidated", "invalidated_lines.total"), ("dirty writebacks", "dirty_writeback_lines.total"),
+    ("mem reads", "memory_line_reads"), ("mem writes", "memory_line_writes"),
+)
+# Broadcast mode against line mode in summary.md: (heading, per-1,000 metric)
+BROADCAST_VERSUS_LINE = (
+    ("misses", "cache_misses.total"), ("coherence-caused misses", "coherence_caused_misses"),
+    ("messages", "messages.total"), ("logical bytes", "logical_bytes.total"),
     ("mem reads", "memory_line_reads"), ("mem writes", "memory_line_writes"),
 )
 CXL_HEADLINE = (
@@ -436,9 +499,9 @@ def tracking_bits(config):
     """Provisioned tracking bits of the active tables, entries times entry bits, plus the probe
     filters' and the non-inclusive filter's bits.
 
-    Software mode has no directory, so it has none.
+    Software and broadcast mode have no directory, so they have none.
     """
-    if config["mode"] == "software":
+    if config["mode"] in ("software", "broadcast"):
         return 0
     return (sum(t["entries"] * (t["tag_bits"] + t["other_bits"]) for t in directory_tables(config))
             + filter_bits(config) + hidden_filter_bits(config))
@@ -555,7 +618,8 @@ def budget_capacities(base, mode, line_entries):
         config = dict(base, mode="region", region_entry="sectored", **no_bypass, **VARIANT_OFF)
     elif mode in VARIANT_MODES:
         config = dict(base, mode="dual", region_entry="coarse", **no_bypass,
-                      **dict(VARIANT_OFF, dual_merge="none" if mode == "dual_pool" else "lazy"))
+                      **dict(VARIANT_OFF, dual_merge="lazy" if mode in MERGE_MODES else "none",
+                             dual_pool_index="hash" if mode in HASH_MODES else "modulo"))
     elif mode == REGION_FILL:
         config = dict(base, mode="region", region_entry="coarse", **no_bypass, **VARIANT_OFF)
     elif mode in HIDDEN_MODES:
@@ -563,6 +627,7 @@ def budget_capacities(base, mode, line_entries):
     else:
         config = dict(base, mode="dual" if share else mode, region_entry="coarse", **no_bypass, **VARIANT_OFF)
     config["region_fill"] = "region" if mode == REGION_FILL else "none"
+    config["region_victim_probe"] = "region" if mode in REGION_PROBE_MODES else "per_line"
     config.update(PROBE_FILTERS_OFF, bypass_resync="held_mask" if mode in RESYNC_MODES else "none")
     if mode in SPLIT_MODES:
         if base["split_filter_bits"] == 0:
@@ -583,9 +648,13 @@ def budget_capacities(base, mode, line_entries):
     elif mode == "line_hidden":
         config["directory_line_entries"], config["directory_line_ways"] = largest_table(
             unit_tag_bits(base, "line"), other_bits(config, "line"), ways["line"], budget - hidden_filter_bits(config))
-    elif mode in ("dual_pool", "dual_pool_merge"):
+    elif mode in POOL_MODES:
         # The pool gets whole sets within all of the budget, with the base line table's ways.
         config["dual_pool_entries"], config["dual_pool_ways"] = largest_pool(config, ways["line"], budget)
+        sets = config["dual_pool_entries"] // config["dual_pool_ways"]
+        # Rounding down to a power of two would break equal storage (decision 0015 row 3).
+        if mode in HASH_MODES and sets & (sets - 1):
+            raise ValueError(f"the pool's {sets} sets are not a power of two, which dual_pool_index: hash needs")
     else:
         # Dual mode gives each table half of the budget; a charged bypass variant
         # first takes the agents' bypass tables and the probe filters out of it,
@@ -654,7 +723,7 @@ def load_experiment(path):
 
     if experiment["workloads"] or "seeds" in experiment_keys:
         integers("seeds")
-    choices("modes", MODES + TABLE_MODES + VARIANT_MODES + HIDDEN_MODES + (SECTORED, REGION_FILL, SOFTWARE))
+    choices("modes", MODES + TABLE_MODES + VARIANT_MODES + HIDDEN_MODES + (SECTORED, REGION_FILL, SOFTWARE, BROADCAST))
     shares = experiment["dual_line_shares"]
     if not isinstance(shares, list) or not all(type(p) is int and 1 <= p <= 99 for p in shares):
         raise ValueError(f"{path}: dual_line_shares must be a list of whole percentages from 1 to 99")
@@ -769,18 +838,20 @@ def load_real_traces(names, root, base):
 def expand(experiment, base, real=None):
     """One entry per run, in the order workload, seed, budget, read grant, mode.
 
-    Each (workload, seed) ends with its software run, if the experiment has software
-    mode and the workload a software trace: no budget or read grant applies there, so
-    those fields are blank, and its inactive fields keep the base values. real is
+    Each (workload, seed) ends with its broadcast runs, one per read grant, if the
+    experiment has broadcast mode, and then its software run, if the experiment has
+    software mode and the workload a software trace. No budget applies to either, so
+    those fields are blank, as is software's read grant. Their inactive fields keep the
+    base values; broadcast's directory options, which it rejects, are off. real is
     load_real_traces' result; the real traces come after the synthetic workloads.
 
     With region_sizes, line and line_hidden run once per grant and then every other mode
     once per region size, smallest first. Each run then has region_lines, blank for those
-    two and software: their storage (T_L, the line entry) and their protocol have no regions.
-    The budget is line mode's, so it is the same at every R.
+    two, broadcast and software: their storage (T_L, the line entry, or none) and their
+    protocol have no regions. The budget is line mode's, so it is the same at every R.
     """
     experiment = OPTIONAL_EXPERIMENT_KEYS | experiment
-    hardware_modes = ([m for m in experiment["modes"] if m != SOFTWARE]
+    hardware_modes = ([m for m in experiment["modes"] if m not in (SOFTWARE, BROADCAST)]
                       + [f"{BLOOM}{m}{charged}" for m in experiment["bypass_filter_sizes"] for charged in ("", "_charged")]
                       + [f"{LINE_SHARE}{p}" for p in experiment["dual_line_shares"]])
     sizes = experiment["region_sizes"]
@@ -825,6 +896,17 @@ def expand(experiment, base, real=None):
                             **({} if region_lines is None else {"region_lines": region_lines}),
                             "config": {field: config[field] for field in CONFIG_FIELDS},
                         })
+            broadcast_grants = experiment["read_grants"] if BROADCAST in experiment["modes"] else []
+            for grant in broadcast_grants:
+                config = dict(base, mode=BROADCAST, read_grant=grant, seed=seed, owner_bypass_entries=0,
+                              owner_bypass_ways=1, region_entry="coarse", region_victim_probe="per_line",
+                              region_fill="none", **VARIANT_OFF, **PROBE_FILTERS_OFF, **HIDDEN_FILTER_OFF)
+                runs.append({
+                    "run_id": f"{workload}.s{seed}.{grant}.{BROADCAST}", "workload": workload,
+                    "seed": seed, "mode": BROADCAST, "read_grant": grant, "budget": "",
+                    "budget_factor": "", "budget_bits": 0, **({"region_lines": ""} if sizes else {}),
+                    "config": {field: config[field] for field in CONFIG_FIELDS},
+                })
             if has_software:
                 config = dict(base, mode=SOFTWARE, seed=seed)
                 runs.append({
@@ -837,8 +919,8 @@ def expand(experiment, base, real=None):
 
 
 def flat_config_text(run):
-    if run["mode"] == SOFTWARE:
-        note = "software mode, no directory: no budget, inactive fields from the base config."
+    if run["mode"] in (SOFTWARE, BROADCAST):
+        note = f"{run['mode']} mode, no directory: no budget, inactive fields from the base config."
     else:
         note = f"budget {run['budget']} = {run['budget_bits']} tracking bits (line mode)."
     lines = [f"# {run['run_id']}: expanded by scripts/compare_modes.py; {note}"]
@@ -873,7 +955,7 @@ def run_one(run, trace, args, experiment, work):
     process = subprocess.run(
         [sys.executable, str(RUN_MODEL), "--binary", args.binary, "--shared-binary",
          "--build-info", args.build_info,
-         "--config", str(config_path), "--trace", str(trace["trace"]),
+         "--config", str(config_path), "--trace", str(trace["trace"]), "--shared-trace",
          "--trace-manifest", str(trace["manifest_path"]), "--output-root", str(output_root),
          "--full-check-every", str(experiment["full_check_every"]), *outputs],
         capture_output=True, text=True)
@@ -913,17 +995,6 @@ def run_experiment(experiment, runs, base_config_path, args, work, real):
 
 # -- aggregation -------------------------------------------------------------
 
-def flatten_counters(counters, prefix=""):
-    """Counter names with nested objects joined by dots, e.g. traffic_by_link.cache_to_directory.messages."""
-    flat = {}
-    for name, value in counters.items():
-        if isinstance(value, dict):
-            flat.update(flatten_counters(value, f"{prefix}{name}."))
-        else:
-            flat[f"{prefix}{name}"] = value
-    return flat
-
-
 def display_path(path):
     path = Path(path).resolve()
     return str(path.relative_to(ROOT)) if ROOT in path.parents else str(path)
@@ -932,10 +1003,11 @@ def display_path(path):
 def raw_row(outcome):
     """One raw.csv row: run description, counters as the model reported them, trace statistics.
 
-    Blank fields are inactive: L or E for a table the mode lacks, and the budget and
-    read grant of a software run, and the preset hash of a real trace, which has none.
-    With region_sizes, region_lines is the run's configured R, blank for line and
-    software runs; the trace's own trace_region_lines is the base config's.
+    Blank fields are inactive: L or E for a table the mode lacks, the budget of a
+    broadcast run and the budget and read grant of a software run, and the preset hash
+    of a real trace, which has none. With region_sizes, region_lines is the run's
+    configured R, blank for line, broadcast and software runs; the trace's own
+    trace_region_lines is the base config's.
     """
     run, result, manifest = outcome["run"], outcome["result"], outcome["trace"]["manifest"]
     config = result["configuration"]
@@ -996,14 +1068,23 @@ def derived(row):
         "invalidated_lines.total": sum(row[f"invalidated_lines.{c}"] for c in CAUSES),
         "dirty_writeback_lines.total": sum(row[f"dirty_writeback_lines.{c}"] for c in CAUSES),
         "directory_evictions.total": row["line_directory_evictions"] + row["region_directory_evictions"],
-        "coherence_caused_misses": sum(row[c] for c in COHERENCE_CAUSED),
+        "coherence_caused_misses": sum(row.get(c, 0) for c in COHERENCE_CAUSED),
         "cache_misses.total": row["cache_data_misses"] + row["cache_permission_misses"],
+        "cache_misses.non_cold": row["cache_data_misses"] + row["cache_permission_misses"]
+                                 - row["data_miss_causes.cold"],
+        "directory_lookups.total": row["directory_demand_lookups"] + row["directory_release_lookups"],
         "coherence_probes": sum(row[f"traffic_by_opcode.{op}.coherence.messages"] for op in ("ProbeS", "ProbeI")),
     }
     numbers = {}
     for name in per_1k_metrics(row):
-        count = totals[name] if name in totals else row[name]
-        numbers[f"{name}_per_1k"] = 1000 * count / operations if operations else None
+        # A blank oracle counter (a run before the counters) stays blank.
+        count = totals[name] if name in totals else row.get(name, "") if name in BLANK_IF_MISSING else row[name]
+        numbers[f"{name}_per_1k"] = 1000 * count / operations if operations and count != "" else None
+    for share, counter in zip(ORACLE_SHARES, BLANK_IF_MISSING):
+        misses = totals["cache_misses.total"]
+        numbers[share] = row[counter] / misses if row.get(counter, "") != "" and misses else None
+    probes = totals["coherence_probes"]
+    numbers[PROBE_SHARE] = row["empty_probe_targets"] / probes if row["mode"] == BROADCAST and probes else None
     numbers["peak_line_over_capacity"] = (
         row["peak_line_entries_live"] / row["L"] if row["L"] != "" else None)
     numbers["peak_region_over_capacity"] = (
@@ -1042,22 +1123,29 @@ def group_key(row):
 
 
 def summarize(rows, threshold=OPTIONAL_EXPERIMENT_KEYS["sufficient_threshold"], budgets=None, seeds=None,
-              seed_invariant=()):
+              seed_invariant=(), base=None, coefficients=None):
     """Median, min, and max over seeds per (workload, mode, grant, budget), and region size with
     region_sizes, plus ratios to line mode and the smallest sufficient budget. A real trace
     has one run per group, so its median, min and max are that run's.
 
     A software group has a blank grant and budget, so it has no line-mode counterpart and
-    blank ratios; summary.md compares it with line mode at each budget. budgets (label to
+    blank ratios; summary.md compares it with line mode at each budget. A broadcast group
+    has a blank budget, likewise, and summary.md compares it with line mode at each budget
+    of its grant. budgets (label to
     factor) and seeds (a count) are the experiment's, for mark_smallest_sufficient, as are the
-    seed_invariant workloads, whose one seed stands for all of them.
+    seed_invariant workloads, whose one seed stands for all of them. base, the experiment's
+    base configuration, gives the cached lines behind the storage columns (blank without it);
+    coefficients are the latency estimate's, by default its coefficient file.
     """
+    settings = latency_estimate.sweep_settings(
+        coefficients or latency_estimate.load_coefficients(latency_estimate.COEFFICIENTS_FILE))
     groups = {}
     for row in rows:
         groups.setdefault(group_key(row), []).append(row)
-    summary = {}
+    summary, per_seed = {}, {}
     for key, members in groups.items():
         numbers = [derived(row) for row in members]
+        per_seed[key] = {row["seed"]: n for row, n in zip(members, numbers)}
         entry = {"workload": key[0], "synthetic": members[0]["synthetic"], "pattern": members[0]["pattern"],
                  "mode": key[1], "read_grant": key[2], "budget": key[3]}
         if "region_lines" in members[0]:
@@ -1066,25 +1154,201 @@ def summarize(rows, threshold=OPTIONAL_EXPERIMENT_KEYS["sufficient_threshold"], 
                   "tracking_bits": members[0]["tracking_bits"],
                   "bypass_table_bits": members[0]["bypass_table_bits"],
                   "hidden_filter_bits": members[0]["hidden_filter_bits"]}
-        for name in PEAKS + SHARES + tuple(f"{n}_per_1k" for n in per_1k_metrics(members[0])):
+        # A group with a run from before the oracle counters gets none of their cells.
+        no_oracle = any(row.get(c, "") == "" for row in members for c in BLANK_IF_MISSING)
+        for name in (PEAKS + SHARES + tuple(f"{n}_per_1k" for n in per_1k_metrics(members[0]))
+                     + ORACLE_SHARES + (PROBE_SHARE,)):
             values = [n[name] for n in numbers]
+            if no_oracle and name.startswith("oracle_"):
+                values = []
             for stat, value in spread(values).items():
                 entry[f"{name}_{stat}"] = value
             if name.removesuffix("_per_1k") in INTERVAL_METRICS:
                 entry[f"{name}_ci95_low"], entry[f"{name}_ci95_high"] = median_interval(values)
+        entry |= storage_columns(members[0], base)
+        entry |= modeled_columns(members, settings)
         summary[key] = entry
+    references = conflict_free_references(summary)
     for key, entry in summary.items():
-        workload, mode, grant, budget, _ = key
+        workload, _, grant, budget, size = key
         metrics = per_1k_metrics(groups[key][0])
-        line = summary.get((workload, "line", grant, budget, ""))
+        line_key = (workload, "line", grant, budget, "")
+        line = summary.get(line_key)
         entry["tracking_bits_ratio_to_line"] = ratio(entry["tracking_bits"],
                                                      line["tracking_bits"] if line else None)
-        for name in metrics:
-            column = f"{name}_per_1k"
+        for column in [f"{name}_per_1k" for name in metrics] + ["modeled_cycles_per_op"]:
             entry[f"{column}_ratio_to_line"] = ratio(
                 entry[f"{column}_median"], line[f"{column}_median"] if line else None)
+        reference_key = references.get((workload, grant))
+        reference = summary.get(reference_key) if reference_key else None
+        entry["conflict_free_budget"] = reference["budget"] if reference else ""
+        for name in PAIRED_METRICS:
+            column = f"{name}_per_1k"
+            entry[f"{column}_ratio_to_conflict_free_line"] = ratio(
+                entry[f"{column}_median"], reference[f"{column}_median"] if reference else None)
+            for suffix, other in (("line", line_key), ("conflict_free_line", reference_key)):
+                entry[f"{column}_ratio_to_{suffix}_ci95_low"], entry[f"{column}_ratio_to_{suffix}_ci95_high"] = (
+                    paired_interval(per_seed[key], per_seed.get(other), column))
+        # Modes without a directory have no budget, so no line or region run in their cell.
+        region = summary.get((workload, "region", grant, budget, size))
+        for suffix, metric in (("demand", "directory_demand_lookups"), ("demand_release", "directory_lookups.total")):
+            column = f"{metric}_per_1k_median"
+            for name, other in (("line", line), ("region", region)):
+                share = ratio(entry[column], other[column] if other else None)
+                entry[f"lookups_removed_vs_{name}_{suffix}"] = None if share is None else 1 - share
     mark_smallest_sufficient(summary.values(), threshold, budgets, seeds, seed_invariant)
     return list(summary.values())
+
+
+def storage_columns(sample, base):
+    """Storage in the papers' units (docs/metrics.md, comparison summaries) from one raw.csv row:
+    entries (L, E, L + E or P; 0 without a directory), entries per cached line of the storage
+    budget and tracking bits as a percentage of the cache data bits, both blank without the
+    base configuration, and KiB of tracking bits."""
+    entries = sum(sample[t] for t in ("L", "E", "P") if sample.get(t, "") != "")
+    lines = cached_lines(base) if base else None
+    return {"directory_entries": entries,
+            "entries_per_cached_line": entries / lines if lines else None,
+            "tracking_kib": sample["tracking_bits"] / 8192,
+            "tracking_percent_of_cache_data": (100 * sample["tracking_bits"] / (lines * base["line_bytes"] * 8)
+                                               if lines else None)}
+
+
+def modeled_columns(members, settings):
+    """Modeled cycles per READ/WRITE and directory busy share of one group (latency_estimate.py's
+    cost model on each raw.csv row): spread and interval over seeds at the base coefficients,
+    and the medians over seeds of each run's least and greatest value over the sweep."""
+    estimates = [latency_estimate.row_estimate(row, settings) for row in members]
+    per_op = [e["per_op"][0] for e in estimates]
+    swept = [[v for v in e["per_op"] if v is not None] for e in estimates]
+    busy = [e["busy"] for e in estimates]
+
+    def median(values):
+        return spread(values)["median"]
+
+    columns = {f"modeled_cycles_per_op_{stat}": value for stat, value in spread(per_op).items()}
+    columns["modeled_cycles_per_op_ci95_low"], columns["modeled_cycles_per_op_ci95_high"] = median_interval(per_op)
+    return columns | {"modeled_cycles_per_op_sweep_min": median([min(v) for v in swept if v]),
+                      "modeled_cycles_per_op_sweep_max": median([max(v) for v in swept if v]),
+                      "directory_busy_share_median": median([b[0] for b in busy]),
+                      "directory_busy_share_sweep_min": median([min(b) for b in busy]),
+                      "directory_busy_share_sweep_max": median([max(b) for b in busy])}
+
+
+def conflict_free_references(summary):
+    """Per (workload, read grant), the summary key of line mode at its conflict-free budget: the
+    smallest budget at which line_directory_evictions is 0 in every seed and stays 0 at every
+    larger budget. None qualifies when the largest budget still evicts."""
+    sweeps = {}
+    for key, entry in summary.items():
+        if entry["mode"] == "line":
+            sweeps.setdefault((entry["workload"], entry["read_grant"]), []).append(key)
+    references = {}
+    for cell, keys in sweeps.items():
+        for key in sorted(keys, key=lambda k: summary[k]["budget_factor"], reverse=True):
+            if summary[key]["line_directory_evictions_per_1k_max"] != 0:
+                break
+            references[cell] = key
+    return references
+
+
+def paired_interval(members, reference, column):
+    """Bootstrap 95% interval of the median per-seed ratio of `column` to the reference's in the
+    same seed, which replays the same trace. None with fewer than two seeds, one ratio for
+    every seed, a seed the reference lacks, or a reference count of 0."""
+    if reference is None or len(members) < 2:
+        return None, None
+    ratios = []
+    for seed, numbers in members.items():
+        other = reference.get(seed, {}).get(column)
+        if not other or numbers[column] is None:
+            return None, None
+        ratios.append(numbers[column] / other)
+    return median_interval(ratios)
+
+
+def decider_ratio(value, best):
+    """A decider's ratio to the best other base mode: blank where that median is 0, and 1 where
+    the mode's is 0 too."""
+    if value is None or best is None:
+        return None
+    if best == 0:
+        return 1 if value == 0 else None
+    return value / best
+
+
+def decider_cells(summary):
+    """{(workload, grant, budget, R): summary keys in the cell} (docs/metrics.md, Decider table).
+
+    A mode without region sizes (line) stands at every R of its workload, grant and budget. A mode
+    without a budget stands beside every cell of its workload: software at every grant,
+    broadcast at its own.
+    """
+    sizes, cells = {}, {}
+    for workload, _, grant, budget, size in summary:
+        if budget != "":
+            sizes.setdefault((workload, grant, budget), set()).update([size] if size != "" else [])
+    for key in summary:
+        workload, _, grant, budget, size = key
+        if budget != "":
+            for r in [size] if size != "" else sorted(sizes[(workload, grant, budget)]) or [""]:
+                cells.setdefault((workload, grant, budget, r), []).append(key)
+    for key, entry in summary.items():
+        if entry["budget"] == "":
+            for cell, members in cells.items():
+                if cell[0] == entry["workload"] and entry["read_grant"] in ("", cell[1]):
+                    members.append(key)
+    return cells
+
+
+def decider_tables(summary, rows, settings):
+    """The rows of deciders_by_cell.csv and deciders.csv (docs/metrics.md, Decider table and
+    Decider aggregates). summary is summarize's list; settings latency_estimate.sweep_settings'."""
+    keyed = {group_key(entry): entry for entry in summary}
+    runs = {}
+    for row in rows:
+        runs.setdefault(group_key(row), []).append(latency_estimate.row_estimate(row, settings)["per_op"])
+    # Each group's median per-operation modeled cycles at every coefficient setting.
+    swept = {key: [spread(values)["median"] for values in zip(*per_op)] for key, per_op in runs.items()}
+    by_cell = []
+    for (workload, grant, budget, size), members in decider_cells(keyed).items():
+        base_keys = [k for k in members if k[1] in MODES]
+        for key in members:
+            entry = keyed[key]
+            for decider, column in DECIDERS:
+                best = min((k for k in base_keys if k[1] != key[1] and keyed[k][column] is not None),
+                           key=lambda k: keyed[k][column], default=None)
+                best_median = keyed[best][column] if best else None
+                row = {"workload": workload, "synthetic": entry["synthetic"], "mode": key[1], "read_grant": grant,
+                       "budget": budget, "region_lines": size, "decider": decider, "median": entry[column],
+                       "best_other_mode": best[1] if best else "", "best_other_median": best_median,
+                       "ratio": decider_ratio(entry[column], best_median),
+                       "ratio_sweep_min": None, "ratio_sweep_max": None}
+                if decider == "modeled_cycles_per_op" and best:
+                    ratios = [r for r in map(decider_ratio, swept[key], swept[best]) if r is not None]
+                    row["ratio_sweep_min"], row["ratio_sweep_max"] = min(ratios, default=None), max(ratios, default=None)
+                by_cell.append(row)
+    adversarial = {e["workload"] for e in summary if e["pattern"] == ADVERSARIAL_PATTERN}
+    groups = {}
+    for row in by_cell:
+        if row["workload"] not in adversarial:
+            groups.setdefault(tuple(row[c] for c in ("mode", "read_grant", "budget", "region_lines", "decider",
+                                                     "synthetic")), []).append(row)
+    aggregates = []
+    for (mode, grant, budget, size, decider, synthetic), members in groups.items():
+        rated = [(r["ratio"], r["workload"]) for r in members if r["ratio"] is not None]
+        ratios = [r for r, _ in rated]
+        positive = bool(ratios) and min(ratios) > 0
+        worst, best = max(rated, default=(None, "")), min(rated, default=(None, ""))
+        aggregates.append({
+            "mode": mode, "read_grant": grant, "budget": budget, "region_lines": size, "decider": decider,
+            "synthetic": synthetic, "workloads": len(rated),
+            "geometric_mean_ratio": statistics.geometric_mean(ratios) if positive else None,
+            "arithmetic_mean_ratio": statistics.fmean(ratios) if ratios else None,
+            "harmonic_mean_ratio": statistics.harmonic_mean(ratios) if positive else None,
+            "worst_ratio": worst[0], "worst_workload": worst[1], "best_ratio": best[0], "best_workload": best[1],
+            "wins_below_1": sum(r < 1 for r in ratios), "wins_below_0_95": sum(r < 0.95 for r in ratios)})
+    return by_cell, aggregates
 
 
 def mark_smallest_sufficient(entries, threshold, budgets=None, seeds=None, seed_invariant=()):
@@ -1100,15 +1364,15 @@ def mark_smallest_sufficient(entries, threshold, budgets=None, seeds=None, seed_
     `seeds` seeds (one for a real trace or a seed_invariant workload) has no answer: a blank,
     with smallest_sufficient_incomplete naming those budgets. Without budgets, each sweep's
     own budgets are expected; seeds defaults to the most seeds of any synthetic entry.
-    Software entries have no budget and get a blank.
+    Software and broadcast entries have no budget and get a blank.
     """
     if seeds is None:
-        seeds = max((e["seeds"] for e in entries if e["mode"] != SOFTWARE and e["synthetic"]), default=0)
+        seeds = max((e["seeds"] for e in entries if e["budget"] != "" and e["synthetic"]), default=0)
     sweeps = {}
     for entry in entries:
         entry["smallest_sufficient_budget"] = ""
         entry["smallest_sufficient_incomplete"] = ""
-        if entry["mode"] != SOFTWARE:
+        if entry["budget"] != "":
             sweeps.setdefault((entry["workload"], entry["mode"], entry["read_grant"],
                                entry.get("region_lines", "")), []).append(entry)
     for sweep in sweeps.values():
@@ -1194,7 +1458,7 @@ def run_heads(entries):
 
 
 def summary_markdown(experiment_name, command, rows, summary, failures, threshold, no_software,
-                     seed_invariant=(), seeds=None):
+                     seed_invariant=(), seeds=None, aggregates=()):
     synthetic = list(dict.fromkeys(r["workload"] for r in rows if r["synthetic"]))
     real = list(dict.fromkeys(r["workload"] for r in rows if not r["synthetic"]))
     if real:
@@ -1222,6 +1486,11 @@ def summary_markdown(experiment_name, command, rows, summary, failures, threshol
         "([comparison summaries](../../docs/metrics.md#comparison-summaries)). Misses are all data "
         "and permission misses. Brackets after a median: its bootstrap 95% interval over seeds "
         f"({BOOTSTRAP_RESAMPLES:,} resamples), absent where every seed gives the same value.", "",
+        "Modeled cycles per READ/WRITE and the directory busy share in summary.csv are modeled, not "
+        "measured: additive and serial, from each run's counters with the assumed coefficients of "
+        f"`{display_path(latency_estimate.COEFFICIENTS_FILE)}` and their one-at-a-time sweep "
+        "([latency](../../docs/metrics.md#latency-and-software-maintenance)). The busy share is the time "
+        "spent in directory lookups, not contention: one operation runs at a time.", "",
     ]
     warmup = rows[0]["warmup_records"] if rows else 0
     text += [f"Warm-up: the first {warmup} records of each trace are replayed but not counted, so per-1,000 "
@@ -1232,14 +1501,18 @@ def summary_markdown(experiment_name, command, rows, summary, failures, threshol
                  "budget and no read grant (`-` below)."
                  + (f" No software column for {', '.join(no_software)}: no software trace."
                     if no_software else ""), ""]
+    if any(e["mode"] == BROADCAST for e in summary):
+        text += ["Broadcast mode has no directory (0 tracking bits): every demand probes every other agent. "
+                 "It runs once per workload, read grant and seed, with no budget (`-` below).", ""]
     if any(e["mode"] == SECTORED for e in summary):
         text += [f"`{SECTORED}` is region mode with sectored entries "
                  "([storage](../../docs/metrics.md#sectored-region-storage)); its lines covered, E * R, "
                  "are reached only when every line of every tracked region is in use.", ""]
     if summary and "region_lines" in summary[0]:
         text += ["R is the region size in lines. Every budget is line mode's, the same at each R, and "
-                 "each mode gets the largest tables within it at each R. Line and software modes have no "
-                 "regions, so they run once (`-`); trace statistics use the base config's region size.", ""]
+                 "each mode gets the largest tables within it at each R. Line, software and broadcast modes "
+                 "have no regions, so they run once (`-`); trace statistics use the base config's region "
+                 "size.", ""]
     if seed_invariant:
         text += [f"{', '.join(seed_invariant)} choose no addresses by seed, so one seed stands for all "
                  f"{seeds} of the experiment: their min and max equal the median.", ""]
@@ -1287,22 +1560,89 @@ def summary_markdown(experiment_name, command, rows, summary, failures, threshol
                                                      ("permission", PERMISSION_MISS_CAUSES))
                                  for c in names])
         text += table(heads, headline)
+        text += conflict_free_lines(entries)
         text += bypass_lines(entries, raw_by_key)
         text += region_buffer_lines(entries, raw_by_key)
+        text += lookups_removed_lines(entries)
         text += region_fill_lines(entries)
         text += hidden_lines(entries, raw_by_key)
         text += variant_lines(entries, raw_by_key)
+        text += region_probe_lines(entries)
         text += smallest_sufficient_lines(entries)
         text += ["Miss causes:", ""] + table(cause_heads, causes)
         software = next((e for e in entries if e["mode"] == SOFTWARE), None)
         if software:
             text += software_lines(software, [e for e in entries if e["mode"] == "line"])
-        text += broadcast_lines(entries, raw_by_key)
+        text += broadcast_lines(entries)
+    text += decider_lines(aggregates, "region_lines" in summary[0] if summary else False)
     if failures:
         text += ["## Failed runs (excluded from the tables)", ""]
         text += [f"- {f['run_id']}: {f['stage']}: {f['message']} ({f['path']})" for f in failures]
         text.append("")
     return "\n".join(text)
+
+
+def conflict_free_lines(entries):
+    """Per read grant, the conflict-free line reference and the misses over it of the modes
+    without a directory: software's at every grant, broadcast's at its own."""
+    line = [e for e in entries if e["mode"] == "line"]
+    parts = []
+    for grant in dict.fromkeys(e["read_grant"] for e in line):
+        budget = next(e["conflict_free_budget"] for e in line if e["read_grant"] == grant)
+        if not budget:
+            parts.append(f"{grant}: no budget qualifies, since line mode still evicts directory entries at "
+                         "its largest budget; the experiment needs a larger budget")
+            continue
+        reference = next(e for e in line if e["read_grant"] == grant and e["budget"] == budget)
+        part = (f"{grant}: {budget} (misses {fmt(reference['cache_misses.total_per_1k_median'])}, "
+                f"non-cold {fmt(reference['cache_misses.non_cold_per_1k_median'])} per 1,000 records)")
+        for entry in (e for e in entries if e["mode"] in NO_DIRECTORY_MODES and e["read_grant"] in ("", grant)):
+            part += (f"; {entry['mode']} over it "
+                     + ", non-cold ".join(fmt(ratio(entry[f"{m}_per_1k_median"], reference[f"{m}_per_1k_median"]))
+                                          or "-" for m in PAIRED_METRICS))
+        parts.append(part)
+    if not parts:
+        return []
+    return ["Conflict-free line reference (MGD's Sparse-infinity): the smallest budget from which line mode "
+            "evicts no directory entry in any seed. summary.csv gives each row's misses over it. "
+            + "; ".join(parts) + ".", ""]
+
+
+def lookups_removed_lines(entries):
+    """The owner bypass and region buffer modes' share of line and region mode's lookups removed
+    (HSC Fig. 9), if the experiment has any."""
+    rows = [e for e in entries if bypass_mode(e["mode"]) or e["mode"] in REGION_BUFFER_MODES]
+    if not rows:
+        return []
+    columns = [f"lookups_removed_vs_{m}_{s}" for m in ("line", "region") for s in ("demand", "demand_release")]
+    cells = [run_cells(e) + [fmt(e[c]) for c in columns] for e in rows]
+    return (["Lookups removed: one minus the mode's median lookups over line or region mode's in the same cell, "
+             "demand lookups alone and with releases; line mode is HSC's denominator.", ""]
+            + table(run_heads(rows) + ["vs line, demand", "vs line, demand + release", "vs region, demand",
+                                       "vs region, demand + release"], cells))
+
+
+def decider_lines(aggregates, sized):
+    """The decider aggregates per workload class: geometric mean beside the worst workload."""
+    text = []
+    for synthetic in dict.fromkeys(a["synthetic"] for a in aggregates):
+        cells = {}
+        for a in aggregates:
+            if a["synthetic"] == synthetic:
+                run = [a["read_grant"] or "-", a["budget"] or "-"] + ([a["region_lines"] or "-"] if sized else [])
+                cell = (f"{fmt(a['geometric_mean_ratio']) or '-'} (worst {a['worst_workload']} "
+                        f"{fmt(a['worst_ratio'])})" if a["workloads"] else "-")
+                cells.setdefault(tuple(run + [a["mode"]]), {})[a["decider"]] = cell
+        text += [f"Deciders, {'synthetic' if synthetic else 'real-trace'} workloads: each mode's median over the "
+                 "best other base mode's (line, region, dual) in the same cell, geometric mean over the "
+                 "non-adversarial workloads with the worst workload beside it. Conditions: equal budget bits; "
+                 "misses with cold misses (`cache_misses.total`) and without (`cache_misses.non_cold`); modeled "
+                 "cycles at the base coefficients, whose sweep range per cell is in deciders_by_cell.csv. The "
+                 "other means, the best workload and wins are in deciders.csv. These are counts per decider, "
+                 "not a winner rule.", ""]
+        text += table(["grant", "budget"] + (["R"] if sized else []) + ["mode"] + [d for d, _ in DECIDERS],
+                      [list(run) + [by_decider.get(d, "") for d, _ in DECIDERS] for run, by_decider in cells.items()])
+    return (["## Deciders", ""] + text) if text else []
 
 
 def bypass_lines(entries, raw_by_key):
@@ -1374,7 +1714,8 @@ def table_sizes(sample):
 
 def variant_lines(entries, raw_by_key):
     """Plain dual mode beside its variant and fixed-split modes, if the experiment has any."""
-    rows = [e for e in entries if e["mode"] == "dual" or e["mode"] in VARIANT_MODES or line_share(e["mode"])]
+    rows = [e for e in entries if (e["mode"] == "dual" or e["mode"] in VARIANT_MODES or line_share(e["mode"]))
+            and e["mode"] not in REGION_PROBE_MODES]
     if not any(e["mode"] != "dual" for e in rows):
         return []
     cells = []
@@ -1389,18 +1730,31 @@ def variant_lines(entries, raw_by_key):
                     cells))
 
 
+def region_probe_lines(entries):
+    """Each base dual mode beside its region victim probe mode, if the experiment has one."""
+    bases = ("dual", "dual_pool", "dual_pool_merge")
+    rows = [e for e in entries if e["mode"] in bases + REGION_PROBE_MODES]
+    if not any(e["mode"] in REGION_PROBE_MODES for e in rows):
+        return []
+    cells = [run_cells(entry) + [fmt(entry[f"{metric}_per_1k_median"]) for _, metric in REGION_PROBE_HEADLINE]
+             for entry in rows]
+    return (["Region victim probe: a dual region victim gets one masked REGION ProbeI instead of one ProbeI "
+             "per present line, at the base mode's tables; misses are unchanged.", ""]
+            + table(run_heads(rows) + [h for h, _ in REGION_PROBE_HEADLINE], cells))
+
+
 def smallest_sufficient_lines(entries):
     """One row per read grant (and region size, with region_sizes): each mode's smallest
     sufficient budget, with both medians and, for the other modes, line mode's median at its
     largest budget. Line mode has no region size, so it repeats on every R's row."""
     sweeps = {}
     for entry in entries:
-        if entry["mode"] != SOFTWARE:
+        if entry["budget"] != "":
             sweeps.setdefault(entry["read_grant"], {}).setdefault(
                 (entry["mode"], entry.get("region_lines", "")), []).append(entry)
     if not sweeps:
         return []
-    modes = list(dict.fromkeys(e["mode"] for e in entries if e["mode"] != SOFTWARE))
+    modes = list(dict.fromkeys(e["mode"] for e in entries if e["budget"] != ""))
     sized = "region_lines" in entries[0]
     sizes = sorted({e["region_lines"] for e in entries if sized and e["region_lines"] != ""}) or [""]
     cells = []
@@ -1446,32 +1800,26 @@ def software_lines(software, line_entries):
             + table(["line grant", "line budget"] + [h for h, _ in SOFTWARE_VERSUS_LINE], cells))
 
 
-def broadcast_lines(entries, raw_by_key):
-    """The broadcast baseline per read grant, from line mode at its largest budget
-    (docs/metrics.md, comparison summaries)."""
-    line = [e for e in entries if e["mode"] == "line"]
-    cells, evicting = [], []
-    for grant in dict.fromkeys(e["read_grant"] for e in line):
-        largest = max((e for e in line if e["read_grant"] == grant), key=lambda e: e["budget_factor"])
-        if largest["line_directory_evictions_per_1k_max"]:
-            evicting.append(f"{grant} {largest['budget']}")
-            continue
-        others = raw_by_key[group_key(largest)]["trace_agent_count"] - 1
-        broadcast = others * largest["directory_demand_lookups_per_1k_median"]
-        needed = largest["coherence_probes_per_1k_median"] - largest["empty_probe_targets_per_1k_median"]
-        cells.append([grant, largest["budget"], fmt(largest["cache_misses.total_per_1k_median"]),
-                      fmt(broadcast), fmt(needed), fmt(1 - needed / broadcast if broadcast else None)])
+def broadcast_lines(entries):
+    """The broadcast baseline per read grant (docs/metrics.md, comparison summaries): its probes
+    and unnecessary shares, then broadcast over line mode at each budget of that grant."""
     text = []
-    if cells:
-        text += ["Broadcast baseline (no directory, 0 tracking bits; derived from line mode at its largest "
-                 "budget, which evicted no directory entry): its misses are line mode's, and every demand "
-                 "probes every other agent. Unnecessary: the share of those probes that line mode's exact "
-                 "directory did not send (medians):", ""]
-        text += table(["grant", "line budget", "misses", "broadcast probes", "needed probes", "unnecessary"],
-                      cells)
-    if evicting:
-        text += [f"No broadcast baseline at {', '.join(evicting)}: line mode there still evicts directory "
-                 "entries, so its misses are not a broadcast system's.", ""]
+    for broadcast in (e for e in entries if e["mode"] == BROADCAST):
+        grant = broadcast["read_grant"]
+        own = ", ".join(f"{name} {fmt(broadcast[column]) or '-'}" for name, column in (
+            ("probes", "coherence_probes_per_1k_median"), ("empty probes", "empty_probe_targets_per_1k_median"),
+            ("unnecessary probe share", f"{PROBE_SHARE}_median"),
+            ("per-request share", "oracle_line_private_share_median")))
+        cells = [[line["budget"]] + [fmt(ratio(broadcast[f"{metric}_per_1k_median"], line[f"{metric}_per_1k_median"]))
+                                     for _, metric in BROADCAST_VERSUS_LINE]
+                 for line in entries if line["mode"] == "line" and line["read_grant"] == grant]
+        text += [f"Broadcast baseline, {grant} (medians): {own}. The probe share is empty probes over its probes, "
+                 "counting messages; a ProbeS to an S holder answers held, so it counts as needed although a "
+                 "line directory sends none there. The per-request share is the misses no other cache could "
+                 "answer, Cantin et al.'s (ISCA 2005) unnecessary broadcasts per request."
+                 + (" Broadcast over line mode (blank where line mode's median is 0):" if cells else ""), ""]
+        if cells:
+            text += table(["line budget"] + [h for h, _ in BROADCAST_VERSUS_LINE], cells)
     return text
 
 
@@ -1489,18 +1837,24 @@ def git_state():
 
 
 def write_tables(results_dir, experiment, rows, failures, command, seed_invariant=()):
-    """raw.csv, summary.csv and summary.md of the rows; nothing when there are none."""
+    """raw.csv, summary.csv, deciders_by_cell.csv, deciders.csv and summary.md of the rows;
+    nothing when there are none."""
     if not rows:
         return
     threshold, seeds = experiment["sufficient_threshold"], len(experiment["seeds"])
-    summary = summarize(rows, threshold, experiment["budgets"], seeds, seed_invariant)
+    base = read_flat_config(ROOT / experiment["base_config"])
+    coefficients = latency_estimate.load_coefficients(latency_estimate.COEFFICIENTS_FILE)
+    summary = summarize(rows, threshold, experiment["budgets"], seeds, seed_invariant, base, coefficients)
+    by_cell, aggregates = decider_tables(summary, rows, latency_estimate.sweep_settings(coefficients))
     no_software = ([w for w in experiment["workloads"] if not has_software_trace(w)]
                    if SOFTWARE in experiment["modes"] else [])
     write_csv(results_dir / "raw.csv", rows)
     write_csv(results_dir / "summary.csv", summary)
+    write_csv(results_dir / "deciders_by_cell.csv", by_cell)
+    write_csv(results_dir / "deciders.csv", aggregates)
     (results_dir / "summary.md").write_text(
         summary_markdown(results_dir.name, command, rows, summary, failures, threshold, no_software,
-                         seed_invariant, seeds),
+                         seed_invariant, seeds, aggregates),
         encoding="utf-8")
 
 
@@ -1532,23 +1886,23 @@ def write_results(results_dir, experiment_path, experiment, outcomes, command, a
     return len(successes), failures
 
 
-# raw.csv columns that hold text even where it looks like a number (a budget label "2").
-RAW_TEXT_COLUMNS = {"workload", "pattern", "preset_sha256", "mode", "read_grant", "budget", "backend",
-                    "trace_sha256", "result_path"}
+def added_column(column):
+    """Whether a raw.csv column is one that files saved before it existed lack
+    (docs/metrics.md, comparison summaries)."""
+    return (column in ZERO_IF_MISSING + BLANK_IF_MISSING + ("tracked_cache_lines",)
+            or column.startswith(NC_TRAFFIC))
 
 
-def raw_value(column, text):
-    """A raw.csv cell back as raw_row made it: blank stays blank, then booleans, integers, floats."""
-    if column in RAW_TEXT_COLUMNS or text == "":
-        return text
-    if text in ("True", "False"):
-        return text == "True"
-    for kind in (int, float):
-        try:
-            return kind(text)
-        except ValueError:
-            pass
-    return text
+def missing_value(column, row, base):
+    """An added column's value in a file saved without it. A run before the uncached and
+    self-invalidating accelerators made no such access, and its directory tracked every
+    cache (none in a mode without a directory); the oracle counters measure what an old run
+    had but did not count, so they are blank."""
+    if column in BLANK_IF_MISSING:
+        return ""
+    if column == "tracked_cache_lines":
+        return 0 if row["mode"] in NO_DIRECTORY_MODES else cached_lines(base)
+    return 0
 
 
 def read_saved_rows(paths, experiment, base):
@@ -1556,16 +1910,20 @@ def read_saved_rows(paths, experiment, base):
 
     A file without region_lines predates region_sizes, so each of its runs used the base
     config's region size: with region_sizes in the experiment its rows get that R (blank for
-    line and software). The files must have the same columns, and no run may appear twice.
+    line and software). The files must have the same columns, apart from the added columns of
+    added_column, which a file without them gets by missing_value when another file has them;
+    no run may appear twice.
     """
     sized = bool(experiment["region_sizes"])
     order = {name: i for i, name in enumerate(experiment["workloads"] + experiment["real_traces"])}
-    rows, seen, columns = [], set(), None
+    rows, seen, columns, added = [], set(), None, {}
     for path in paths:
         with open(path, newline="", encoding="utf-8") as handle:
             reader = csv.DictReader(handle)
             file_rows = list(reader)
-            file_columns = [c for c in reader.fieldnames or [] if c not in ("region_lines", "warmup_records")]
+            file_columns = [c for c in reader.fieldnames or []
+                            if c not in ("region_lines", "warmup_records") and not added_column(c)]
+            added |= dict.fromkeys(c for c in reader.fieldnames or [] if added_column(c))
         if columns is None:
             columns = file_columns
         elif set(file_columns) != set(columns):
@@ -1597,6 +1955,10 @@ def read_saved_rows(paths, experiment, base):
                 raise ValueError(f"{path}: the run {'/'.join(map(str, key))} is in the files twice")
             seen.add(key)
             rows.append(row)
+    for row in rows:
+        for column in added:
+            if column not in row:
+                row[column] = missing_value(column, row, base)
     if len({row["warmup_records"] for row in rows}) > 1:
         raise ValueError("the raw.csv files have runs with different warmup_records")
     rows.sort(key=lambda r: order[r["workload"]])

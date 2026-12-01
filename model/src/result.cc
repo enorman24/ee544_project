@@ -122,7 +122,9 @@ std::string model_only(const ModelOnlyCounters& c) {
                        {"hidden_requester_copies", std::to_string(h.hidden_requester_copies)},
                        {"hidden_empty_searches", std::to_string(h.hidden_empty_searches)},
                        {"hidden_line_allocations", std::to_string(h.hidden_line_allocations)},
-                       {"peak_hidden_copies", std::to_string(h.peak_hidden_copies)}}, "    ")}},
+                       {"peak_hidden_copies", std::to_string(h.peak_hidden_copies)}}, "    ")},
+                   {"oracle_line_private_misses", std::to_string(c.oracle_line_private_misses)},
+                   {"oracle_region_private_misses", std::to_string(c.oracle_region_private_misses)}},
                   "  ");
 }
 
@@ -185,7 +187,7 @@ std::string cxl_traffic(const CxlTraffic& traffic) {
 void write_result_json(std::ostream& out, const Config& config, const ReplayResult& result,
                        const RtlRun* rtl) {
     const auto mode = config.mode == Mode::Line ? "line" : config.mode == Mode::Region ? "region"
-                    : config.mode == Mode::Dual ? "dual" : "software";
+                    : config.mode == Mode::Dual ? "dual" : config.mode == Mode::Software ? "software" : "broadcast";
     const auto& c = result.counters;
     const auto configuration = object({
         {"mode", word(mode)},
@@ -212,6 +214,9 @@ void write_result_json(std::ostream& out, const Config& config, const ReplayResu
         {"dual_merge", word(config.dual_merge == DualMerge::Lazy ? "lazy" : "none")},
         {"dual_pool_entries", std::to_string(config.dual_pool_entries)},
         {"dual_pool_ways", std::to_string(config.dual_pool_ways)},
+        {"dual_pool_index", word(config.dual_pool_index == PoolIndex::Hash ? "hash" : "modulo")},
+        {"region_victim_probe",
+         word(config.region_victim_probe == RegionVictimProbe::Region ? "region" : "per_line")},
         {"region_fill", word(config.region_fill == RegionFill::Region ? "region" : "none")},
         {"bypass_resync", word(config.bypass_resync == BypassResync::HeldMask ? "held_mask" : "none")},
         {"bypass_filter_bits", std::to_string(config.bypass_filter_bits)},

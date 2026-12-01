@@ -1,0 +1,21 @@
+# The equal-entries point on the headline (prior-work plan item 2; Elliot: report
+# both equal entries and equal bits): the shared pool at x0.6875, which holds about
+# line x0.5's 16384 entries at about 1.375x its bits (reviewer A's arithmetic from
+# the storage formulas; summary.csv's directory_entries and tracking_bits check it).
+# Full YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline.yml
+workloads:
+  - handoff-headline
+  - bulk_shared-headline
+  - gemm-headline
+  - llm_decode-headline
+  - sparse_gather-headline
+  - flag_queue-headline
+  - read_shared-headline
+  - random-headline
+seeds: [1, 2, 3]
+modes: [dual_pool, dual_pool_merge]
+read_grants: [exclusive]
+budgets:
+  x0.6875: 0.6875
+full_check_every: 1000

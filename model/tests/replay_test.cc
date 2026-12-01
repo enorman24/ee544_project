@@ -38,6 +38,10 @@ bool table_search(const std::string& path) {
     return path.compare(0, 22, "directory_line_probes.") == 0 || path.compare(0, 24, "directory_region_probes.") == 0;
 }
 
+// Whether a flat model-only path is an oracle counter. Only their own hand counts
+// (oracle-counters) give them, so the other hand counts check them only if listed.
+bool oracle(const std::string& path) { return path.compare(0, 7, "oracle_") == 0; }
+
 // Two agents, fully associative tables, and the default protocol options.
 Config geometry(std::uint64_t cache = 2, std::uint64_t directory = 4) {
     Config c;
@@ -341,7 +345,15 @@ std::uint64_t messages(const V4Counters& v, Opcode opcode) {
 void check_traffic_totals(const Config& config, const ReplayResult& result, const std::string& context) {
     const auto& c = result.counters;
     const auto& v = result.v4_counters;
-    const auto demands = c.directory_demand_lookups, releases = c.directory_release_lookups;
+    // Broadcast mode makes no lookups: every miss is a demand that probes all
+    // other agents, and every release is a dirty victim's PutM.
+    const bool broadcast = config.mode == Mode::Broadcast;
+    const auto demands = broadcast ? c.cache_data_misses + c.cache_permission_misses : c.directory_demand_lookups;
+    const auto releases = broadcast ? c.dirty_writeback_lines.cache_replacement : c.directory_release_lookups;
+    check(!broadcast || (demands == messages(v, Opcode::GetS) + messages(v, Opcode::GetM) +
+                                       messages(v, Opcode::Upgrade) &&
+                         messages(v, Opcode::ProbeS) + messages(v, Opcode::ProbeI) == (config.agent_count - 1) * demands),
+          context + ": broadcast probes");
     check(messages(v, Opcode::GetS) + messages(v, Opcode::GetM) + messages(v, Opcode::Upgrade) == demands &&
           messages(v, Opcode::Commit) == demands && messages(v, Opcode::CommitAck) == demands,
           context + ": demand messages");
@@ -379,7 +391,7 @@ void check_traffic_totals(const Config& config, const ReplayResult& result, cons
           v.permission_only_grants == messages(v, Opcode::Upgrade), context + ": option messages");
     check((config.dirty_transfer == DirtyTransfer::Forward || v.forwarded_lines == 0) &&
           (config.upgrade_grant == UpgradeGrant::Permission || v.permission_only_grants == 0) &&
-          (config.clean_eviction == CleanEviction::Silent ||
+          (config.clean_eviction == CleanEviction::Silent || broadcast ||
            (v.silent_evictions == 0 &&
             (owner_bypass(config) || non_inclusive(config) || v.empty_probe_targets == 0))),
           context + ": v4 scalars");
@@ -811,6 +823,8 @@ void result_json() {
         "    \"dual_merge\": \"none\",\n"
         "    \"dual_pool_entries\": 0,\n"
         "    \"dual_pool_ways\": 1,\n"
+        "    \"dual_pool_index\": \"modulo\",\n"
+        "    \"region_victim_probe\": \"per_line\",\n"
         "    \"region_fill\": \"none\",\n"
         "    \"bypass_resync\": \"none\",\n"
         "    \"bypass_filter_bits\": 0,\n"
@@ -968,7 +982,9 @@ void result_json() {
         "      \"hidden_empty_searches\": 0,\n"
         "      \"hidden_line_allocations\": 0,\n"
         "      \"peak_hidden_copies\": 0\n"
-        "    }\n"
+        "    },\n"
+        "    \"oracle_line_private_misses\": 1,\n"
+        "    \"oracle_region_private_misses\": 1\n"
         "  }\n"
         "}\n";
     const auto text = out.str();
@@ -2110,7 +2126,8 @@ void replay_full_check_interval() {
 
 // Hand-derived counts from workloads/tests/README.md (Miss causes and
 // bypass-eligible lookups), made before running the model. Every model-only
-// counter is checked, 0 unless listed; listed shared counters are checked too.
+// counter but the oracle counters is checked, 0 unless listed; listed shared
+// counters are checked too.
 void miss_cause_trace_replay() {
     struct Row {
         const char* path;
@@ -2304,7 +2321,7 @@ void miss_cause_trace_replay() {
         };
         CHECK(result.model_only_counters.has_value());
         for (const auto& [path, value] : model_only_counter_values(*result.model_only_counters))
-            if (!table_search(path)) compare(path, value, true);
+            if (!table_search(path)) compare(path, value, !oracle(path));
         for (const auto& [path, value] : counter_values(result.counters)) compare(path, value, false);
         for (const auto& [path, value] : v4_counter_values(result.v4_counters))
             if (path.compare(0, 8, "traffic_") != 0) compare(path, value, false);
@@ -2352,7 +2369,7 @@ Config bypass_config(const std::string& name, std::uint64_t entries = 4, std::ui
 }
 
 // A hand-counted run of workloads/tests/<trace>-v1.trace. Every counter outside
-// traffic is 0 unless listed. Messages are per opcode over all causes, or
+// traffic, but the oracle counters, is 0 unless listed. Messages are per opcode over all causes, or
 // "Opcode.cause"; "total.cause" sums one cause over every opcode. Links are
 // messages, control, payload and logical bytes. Empty messages or links are
 // not checked; otherwise unlisted ones are 0.
@@ -2384,6 +2401,7 @@ void compare_hand_count(const HandCount& test, std::string& mismatches) {
     const auto counters = scalar_counters(result);
     for (const auto& item : counters) {
         const auto found = test.counters.find(item.first);
+        if (found == test.counters.end() && oracle(item.first)) continue;
         compare(item.first, found == test.counters.end() ? 0 : found->second, item.second);
     }
     for (const auto& item : test.counters)
@@ -2745,7 +2763,7 @@ void bypass_properties() {
                 total.bypass_table_evictions += b.bypass_table_evictions;
             }
     // The probe filters are off here, so their keys stay 0.
-    for (const auto& item : model_only_counter_values({{}, {}, 0, 0, total, {}, {}, {}, 0, {}}))
+    for (const auto& item : model_only_counter_values({{}, {}, 0, 0, total, {}, {}, {}, 0, {}, 0, 0}))
         if (item.first.compare(0, 7, "bypass.") == 0 && item.first != "bypass.bypass_filter_skips" &&
             item.first != "bypass.bypass_grants_filtered" && item.first != "bypass.bypass_filter_clears")
             check(item.second > 0, "never exercised by the generated traces: " + item.first);
@@ -3094,14 +3112,17 @@ bool same_caches(const ModelSnapshot& a, const ModelSnapshot& b) {
 // a run on two tables never counts, and the bypassed-line filter's clears,
 // which a run with the filter counts whether or not it skips. The shared
 // counters come separately so the caller can first clear or rename the table peaks.
-bool same_counts(const Counters& a, const Counters& b, const Metrics& run_a, const Metrics& run_b) {
+// Runs with different region_lines skip oracle_region_private_misses, whose
+// region is R lines.
+bool same_counts(const Counters& a, const Counters& b, const Metrics& run_a, const Metrics& run_b,
+                 bool same_region_lines = true) {
     // The table searches compare per class over both tables: line mode counts
     // in the line table what sectored entries count in the region table.
-    const auto model_only = [](const Metrics& run) {
+    const auto model_only = [&](const Metrics& run) {
         auto values = model_only_counter_values(run.model_only_counters());
-        values.erase(std::remove_if(values.begin(), values.end(), [](const std::pair<std::string, std::uint64_t>& v) {
+        values.erase(std::remove_if(values.begin(), values.end(), [&](const std::pair<std::string, std::uint64_t>& v) {
             return v.first == "dual_variant.pool_peak_entries_live" || v.first == "bypass.bypass_filter_clears" ||
-                   table_search(v.first);
+                   table_search(v.first) || (!same_region_lines && v.first == "oracle_region_private_misses");
         }), values.end());
         const auto& line = run.model_only_counters().directory_line_probes;
         const auto& region = run.model_only_counters().directory_region_probes;
@@ -3180,7 +3201,8 @@ bool lockstep(const std::string& trace_path, const Config& first, const Config& 
         check(x.read_bytes == y.read_bytes, at + ": read bytes differ");
         check(probes(x) == probes(y), at + ": probe order differs");
         check(same_caches(a.snapshot(), b.snapshot()), at + ": caches differ");
-        check(same_counts(counters_a, counters_b, metrics_a, metrics_b), at + ": counters differ");
+        check(same_counts(counters_a, counters_b, metrics_a, metrics_b, first.region_lines == second.region_lines),
+              at + ": counters differ");
     }
     return true;
 }
@@ -4540,7 +4562,8 @@ void dual_variant_trace_replay() {
 // trace and the generated random traces (DGC_REPLAY_TEST_TRACES), on every dual
 // config (2 and 4 agents, every option, small tables), bypass off and on (two
 // tags in two ways), each with lazy merge, a 4-slot 2-way pool, and both with
-// an 8-slot 4-way pool:
+// an 8-slot 4-way pool, and with the hashed index on a 32-slot 2-way pool and,
+// with merge, an 8-slot 2-way pool:
 // - the invariants and the full scoreboard after every record, read data
 //   equal to the run with the options off, and the misses equal to lookups
 //   plus bypassed misses;
@@ -4576,8 +4599,11 @@ void dual_variant_properties() {
                 } catch (const std::exception&) {
                     continue; // Too many agents for the config, or a negative test.
                 }
+                auto pool_hash = with_pool(off, 32, 2), both_hash = merge_on(with_pool(off, 8, 2));
+                pool_hash.dual_pool_index = both_hash.dual_pool_index = PoolIndex::Hash;
                 const std::vector<std::pair<std::string, Config>> variants{
-                    {"merge", merge_on(off)}, {"pool", with_pool(off, 4, 2)}, {"both", merge_on(with_pool(off, 8, 4))}};
+                    {"merge", merge_on(off)}, {"pool", with_pool(off, 4, 2)}, {"both", merge_on(with_pool(off, 8, 4))},
+                    {"pool hash", pool_hash}, {"both hash", both_hash}};
                 for (const auto& variant : variants) {
                     const auto& on = variant.second;
                     const auto at = context + ", " + variant.first;
@@ -4639,7 +4665,7 @@ void dual_variant_properties() {
                       context + ": the fully associative pool replaced an entry");
                 ++pool_equal;
             }
-    for (const auto& item : model_only_counter_values({{}, {}, 0, 0, {}, total, {}, {}, 0, {}}))
+    for (const auto& item : model_only_counter_values({{}, {}, 0, 0, {}, total, {}, {}, 0, {}, 0, 0}))
         if (item.first.compare(0, 13, "dual_variant.") == 0)
             check(item.second > 0, "never exercised by the generated traces: " + item.first);
     check(passed > 1000 && merge_equal > 100 && pool_equal > 100,
@@ -4647,8 +4673,577 @@ void dual_variant_properties() {
               " merge equalities, " + std::to_string(pool_equal) + " pool equalities");
 }
 
+// The valid pool slots in slot order, each as slot:L<line> or slot:R<region>
+// with the base in hex.
+std::string pool_slots(const ModelSnapshot& s) {
+    std::ostringstream out;
+    out << std::hex;
+    for (std::size_t slot = 0; slot < s.directory.size(); ++slot) {
+        if (s.directory[slot].valid) out << std::dec << slot << ":L" << std::hex << s.directory[slot].base << ' ';
+        if (s.dual_regions[slot].valid) out << std::dec << slot << ":R" << std::hex << s.dual_regions[slot].base << ' ';
+    }
+    return out.str();
+}
+
+// Hand-derived counts from workloads/tests/README.md (Hashed pool index), made
+// from the specification before the model had the hashed index: both traces on
+// dual-default with a 2-way pool, under modulo and hash. Counters cannot tell
+// every wrong index from the right one, so the pool's slots are checked after
+// every record too, and the demand table searches. Under hash neither trace
+// replaces an entry, so each equals the two-table run; dual-variant-pool-sets
+// keeps its modulo counts under hash, with its entries in the hashed sets.
+void pool_hash_trace_replay() {
+    const auto pool = [](std::uint64_t entries, PoolIndex index) {
+        auto config = with_pool(config_file("dual-default"), entries, 2);
+        config.dual_pool_index = index;
+        return config;
+    };
+    const auto regions_modulo = pool(8, PoolIndex::Modulo), regions_hash = pool(8, PoolIndex::Hash);
+    const auto conflict_modulo = pool(32, PoolIndex::Modulo), conflict_hash = pool(32, PoolIndex::Hash);
+    const std::vector<HandCount> cases{
+        {"pool-hash-regions", "dual-default, 8-slot 2-way pool, modulo", regions_modulo,
+         {{"read_ops", 1}, {"write_ops", 3}, {"cache_data_misses", 4}, {"directory_demand_lookups", 4},
+          {"memory_line_reads", 4}, {"memory_line_writes", 2}, {"invalidated_lines.directory_replacement", 2},
+          {"dirty_writeback_lines.directory_replacement", 2}, {"region_directory_evictions", 2},
+          {"peak_region_entries_live", 2}, {"data_miss_causes.cold", 3}, {"data_miss_causes.directory_replacement", 1},
+          {"dual_variant.pool_peak_entries_live", 2}},
+         {{"GetS", 1}, {"GetM", 3}, {"GrantM", 4}, {"ProbeI", 2}, {"ProbeData", 2}, {"ProbeDone", 2}, {"Commit", 4},
+          {"CommitAck", 4}, {"MemRead", 4}, {"MemWrite", 2}, {"MemData", 4}, {"MemAck", 2}, {"total.coherence", 24},
+          {"total.directory_replacement", 10}},
+         {{"cache_to_directory", {12, 120, 128, 248}}, {"directory_to_cache", {10, 100, 256, 356}},
+          {"directory_to_memory", {6, 60, 128, 188}}, {"memory_to_directory", {6, 60, 256, 316}}}},
+        {"pool-hash-regions", "dual-default, 8-slot 2-way pool, hash", regions_hash,
+         {{"read_ops", 1}, {"write_ops", 3}, {"cache_read_hits", 1}, {"cache_data_misses", 3},
+          {"directory_demand_lookups", 3}, {"memory_line_reads", 3}, {"peak_region_entries_live", 3},
+          {"data_miss_causes.cold", 3}, {"dual_variant.pool_peak_entries_live", 3}},
+         {{"GetM", 3}, {"GrantM", 3}, {"Commit", 3}, {"CommitAck", 3}, {"MemRead", 3}, {"MemData", 3},
+          {"total.coherence", 18}},
+         {{"cache_to_directory", {6, 60, 0, 60}}, {"directory_to_cache", {6, 60, 192, 252}},
+          {"directory_to_memory", {3, 30, 0, 30}}, {"memory_to_directory", {3, 30, 192, 222}}}},
+        {"pool-hash-conflict", "dual-default, 32-slot 2-way pool, modulo", conflict_modulo,
+         {{"read_ops", 5}, {"write_ops", 4}, {"cache_data_misses", 9}, {"directory_demand_lookups", 9},
+          {"memory_line_reads", 9}, {"memory_line_writes", 4}, {"downgraded_lines", 4},
+          {"dirty_writeback_lines.coherence", 4}, {"invalidated_lines.split_replacement", 4},
+          {"split_line_allocations", 4}, {"split_owner_transfers", 4}, {"line_directory_evictions", 2},
+          {"peak_line_entries_live", 2}, {"peak_region_entries_live", 1}, {"data_miss_causes.cold", 8},
+          {"data_miss_causes.split_replacement", 1}, {"dual_variant.pool_peak_entries_live", 3}},
+         {{"GetS", 5}, {"GetM", 4}, {"GrantS", 4}, {"GrantM", 5}, {"ProbeS", 4}, {"ProbeI", 4}, {"ProbeData", 4},
+          {"ProbeDone", 8}, {"Commit", 9}, {"CommitAck", 9}, {"MemRead", 9}, {"MemWrite", 4}, {"MemData", 9},
+          {"MemAck", 4}, {"total.coherence", 74}, {"total.split_replacement", 8}},
+         {{"cache_to_directory", {30, 300, 256, 556}}, {"directory_to_cache", {26, 260, 576, 836}},
+          {"directory_to_memory", {13, 130, 256, 386}}, {"memory_to_directory", {13, 130, 576, 706}}}},
+        {"pool-hash-conflict", "dual-default, 32-slot 2-way pool, hash", conflict_hash,
+         {{"read_ops", 5}, {"write_ops", 4}, {"cache_read_hits", 1}, {"cache_data_misses", 8},
+          {"directory_demand_lookups", 8}, {"memory_line_reads", 8}, {"memory_line_writes", 4},
+          {"downgraded_lines", 4}, {"dirty_writeback_lines.coherence", 4}, {"split_line_allocations", 4},
+          {"split_owner_transfers", 4}, {"peak_line_entries_live", 4}, {"peak_region_entries_live", 1},
+          {"data_miss_causes.cold", 8}, {"dual_variant.pool_peak_entries_live", 4}},
+         {{"GetS", 4}, {"GetM", 4}, {"GrantS", 4}, {"GrantM", 4}, {"ProbeS", 4}, {"ProbeData", 4}, {"ProbeDone", 4},
+          {"Commit", 8}, {"CommitAck", 8}, {"MemRead", 8}, {"MemWrite", 4}, {"MemData", 8}, {"MemAck", 4},
+          {"total.coherence", 68}},
+         {{"cache_to_directory", {24, 240, 256, 496}}, {"directory_to_cache", {20, 200, 512, 712}},
+          {"directory_to_memory", {12, 120, 256, 376}}, {"memory_to_directory", {12, 120, 512, 632}}}}};
+    std::string mismatches;
+    for (const auto& test : cases) compare_hand_count(test, mismatches);
+    check(mismatches.empty(), "hand values differ:\n" + mismatches);
+
+    // The README's pool after each record (slot = set * 2 + way) and demand searches.
+    const std::vector<std::tuple<const char*, Config, std::vector<std::string>, std::uint64_t>> slots{
+        {"pool-hash-regions", regions_modulo,
+         {"0:R0 ", "0:R0 1:R400 ", "0:R800 1:R400 ", "0:R800 1:R0 "}, 4},
+        {"pool-hash-regions", regions_hash,
+         {"0:R0 ", "0:R0 6:R400 ", "0:R0 1:R800 6:R400 ", "0:R0 1:R800 6:R400 "}, 3},
+        {"pool-hash-conflict", conflict_modulo,
+         {"0:R0 ", "1:L0 ", "1:L0 8:R400 ", "0:L400 1:L0 ", "0:L400 1:L0 16:R800 ", "0:L400 1:L800 ",
+          "0:L400 1:L800 24:Rc00 ", "0:Lc00 1:L800 ", "0:Lc00 1:L800 9:R400 "}, 9},
+        {"pool-hash-conflict", conflict_hash,
+         {"0:R0 ", "1:L0 ", "1:L0 8:R400 ", "1:L0 30:L400 ", "1:L0 16:R800 30:L400 ", "1:L0 9:L800 30:L400 ",
+          "1:L0 9:L800 24:Rc00 30:L400 ", "1:L0 9:L800 22:Lc00 30:L400 ", "1:L0 9:L800 22:Lc00 30:L400 "}, 8}};
+    for (const auto& run : slots) {
+        const auto& config = std::get<1>(run);
+        const auto context = std::string(std::get<0>(run)) + (config.dual_pool_index == PoolIndex::Hash ? ", hash" : ", modulo");
+        std::ifstream file(std::string("workloads/tests/") + std::get<0>(run) + "-v1.trace");
+        const auto records = parse_trace(file, config);
+        CoherenceModel model(config);
+        TableSearches line_searches, region_searches;
+        for (const auto& record : records) {
+            const auto step = model.apply(record);
+            line_searches.demand += step.line_searches.demand;
+            region_searches.demand += step.region_searches.demand;
+            check(pool_slots(model.snapshot()) == std::get<2>(run).at(record.seq),
+                  context + " seq " + std::to_string(record.seq) + ": pool " + pool_slots(model.snapshot()));
+        }
+        check(line_searches.demand == std::get<3>(run) && region_searches.demand == std::get<3>(run),
+              context + ": demand searches " + std::to_string(line_searches.demand) + " / " +
+                  std::to_string(region_searches.demand));
+    }
+
+    const auto two_tables = config_file("dual-default");
+    for (const auto& item : {std::make_pair("pool-hash-regions", regions_hash),
+                             std::make_pair("pool-hash-conflict", conflict_hash)}) {
+        const auto trace = std::string("workloads/tests/") + item.first + "-v1.trace";
+        check(lockstep(trace, two_tables, item.second, trace + ", hash against two tables", [](Counters&, Counters&) {}),
+              trace + ": did not run");
+    }
+    const auto sets_modulo = with_pool(config_file("dual-default"), 8, 2);
+    auto sets_hash = sets_modulo;
+    sets_hash.dual_pool_index = PoolIndex::Hash;
+    const std::string sets_trace = "workloads/tests/dual-variant-pool-sets-v1.trace";
+    check(lockstep(sets_trace, sets_modulo, sets_hash, sets_trace + ", hash against modulo", [](Counters&, Counters&) {}),
+          sets_trace + ": did not run");
+    // Region G (0x1000) and G0's line entry share set 3 (slots 6 and 7) until
+    // seq 7's split frees G; seq 8's region 0x4000 then takes way 0 beside G0.
+    std::ifstream file(sets_trace);
+    const auto records = parse_trace(file, sets_hash);
+    CoherenceModel model(sets_hash);
+    for (const auto& record : records) {
+        model.apply(record);
+        const auto& s = model.snapshot();
+        if (record.seq == 4)
+            check(s.dual_regions[6].valid && s.dual_regions[6].base == 0x1000 && s.directory[7].valid &&
+                      s.directory[7].base == 0x1000, sets_trace + " seq 4: pool " + pool_slots(s));
+        if (record.seq == 8)
+            check(s.dual_regions[6].valid && s.dual_regions[6].base == 0x4000 && s.directory[7].valid &&
+                      s.directory[7].base == 0x1000, sets_trace + " seq 8: pool " + pool_slots(s));
+    }
+}
+
+// Hand-derived counts from workloads/tests/README.md (Region victim probe), made
+// from the specification before the option was built: each trace under per_line
+// and region, at R = 4 and R = 8 where the README lists both. The values differ
+// only in the victim's replacement-cause ProbeI and ProbeDone, their bytes, and
+// empty_probe_targets under silent. A masked ProbeI is 10 bytes at R = 4 and 11
+// at R = 8; every other message is 10.
+void region_probe_trace_replay() {
+    using Value = RegionVictimProbe;
+    const auto set = [](Config config, Value value, std::uint64_t region_lines) {
+        config.region_victim_probe = value;
+        config.region_lines = region_lines;
+        return config;
+    };
+    const auto label = [](const std::string& base, Value value, std::uint64_t region_lines) {
+        return base + (value == Value::Region ? ", region" : ", per_line") + ", R = " + std::to_string(region_lines);
+    };
+    auto two = config_file("dual-default");
+    two.directory_region_entries = two.directory_region_ways = 2;
+    auto silent = config_file("dual-silent");
+    silent.directory_region_entries = silent.directory_region_ways = 2;
+    const auto pool3 = with_pool(config_file("dual-default"), 3, 3);
+    const auto pool2 = with_pool(config_file("dual-default"), 2, 2);
+    std::vector<HandCount> cases;
+    for (const auto value : {Value::PerLine, Value::Region})
+        for (const std::uint64_t r : {4, 8}) {
+            const bool region = value == Value::Region;
+            // The R = 8 masked ProbeI's extra control byte, one per victim.
+            const std::uint64_t mask_byte = region && r == 8 ? 1 : 0;
+            cases.push_back(
+                {"region-probe-simple", label("dual-small-e", value, r), set(config_file("dual-small-e"), value, r),
+                 {{"read_ops", 4}, {"write_ops", 1}, {"cache_data_misses", 5}, {"directory_demand_lookups", 5},
+                  {"memory_line_reads", 5}, {"memory_line_writes", 1}, {"invalidated_lines.directory_replacement", 4},
+                  {"dirty_writeback_lines.directory_replacement", 1}, {"region_directory_evictions", 2},
+                  {"peak_region_entries_live", 1}, {"data_miss_causes.cold", 4},
+                  {"data_miss_causes.directory_replacement", 1}, {"owner_region_lookups", 2}},
+                 {{"GetS", 4}, {"GetM", 1}, {"GrantM", 5}, {"Commit", 5}, {"CommitAck", 5}, {"MemRead", 5},
+                  {"MemData", 5}, {"ProbeData", 1}, {"MemWrite", 1}, {"MemAck", 1},
+                  {"ProbeI.directory_replacement", region ? 2u : 4u},
+                  {"ProbeDone.directory_replacement", region ? 2u : 4u}, {"ProbeI", region ? 2u : 4u},
+                  {"ProbeDone", region ? 2u : 4u}, {"total.coherence", 30}, {"total.directory_replacement", region ? 7u : 11u}},
+                 {{"cache_to_directory", {region ? 13u : 15u, region ? 130u : 150u, 64, region ? 194u : 214u}},
+                  {"directory_to_cache", {region ? 12u : 14u, (region ? 120u : 140u) + 2 * mask_byte, 320,
+                                          (region ? 440u : 460u) + 2 * mask_byte}},
+                  {"directory_to_memory", {6, 60, 64, 124}}, {"memory_to_directory", {6, 60, 320, 380}}}});
+            for (const auto& tables : {std::make_pair("dual-default, 2 region slots", two),
+                                       std::make_pair("dual-default, 3-slot pool", pool3)}) {
+                HandCount line_entry{
+                    "region-probe-line-entry", label(tables.first, value, r), set(tables.second, value, r),
+                    {{"read_ops", 8}, {"write_ops", 1}, {"cache_read_hits", 1}, {"cache_data_misses", 8},
+                     {"directory_demand_lookups", 8}, {"memory_line_reads", 8}, {"memory_line_writes", 1},
+                     {"downgraded_lines", 1}, {"invalidated_lines.directory_replacement", 4},
+                     {"dirty_writeback_lines.directory_replacement", 1}, {"region_directory_evictions", 2},
+                     {"peak_region_entries_live", 2}, {"peak_line_entries_live", 1}, {"split_line_allocations", 1},
+                     {"split_owner_transfers", 1}, {"data_miss_causes.cold", 8}, {"owner_region_lookups", 3}},
+                    {{"GetS", 7}, {"GetM", 1}, {"GrantS", 1}, {"GrantM", 7}, {"ProbeS", 1}, {"Commit", 8},
+                     {"CommitAck", 8}, {"MemRead", 8}, {"MemData", 8}, {"ProbeData", 1}, {"MemWrite", 1}, {"MemAck", 1},
+                     {"ProbeI.directory_replacement", region ? 2u : 4u},
+                     {"ProbeDone.directory_replacement", region ? 2u : 4u}, {"ProbeI", region ? 2u : 4u},
+                     {"ProbeDone", region ? 3u : 5u}, {"total.coherence", 50},
+                     {"total.directory_replacement", region ? 7u : 11u}},
+                    {{"cache_to_directory", {region ? 20u : 22u, region ? 200u : 220u, 64, region ? 264u : 284u}},
+                     {"directory_to_cache", {region ? 19u : 21u, (region ? 190u : 210u) + 2 * mask_byte, 512,
+                                             (region ? 702u : 722u) + 2 * mask_byte}},
+                     {"directory_to_memory", {9, 90, 64, 154}}, {"memory_to_directory", {9, 90, 512, 602}}}};
+                if (dual_pool(tables.second)) line_entry.counters["dual_variant.pool_peak_entries_live"] = 3;
+                cases.push_back(line_entry);
+            }
+            cases.push_back(
+                {"region-probe-pool-split", label("dual-default, 2-slot pool", value, r), set(pool2, value, r),
+                 {{"read_ops", 4}, {"write_ops", 1}, {"cache_data_misses", 5}, {"directory_demand_lookups", 5},
+                  {"memory_line_reads", 5}, {"memory_line_writes", 1}, {"downgraded_lines", 1},
+                  {"invalidated_lines.split_replacement", 2}, {"dirty_writeback_lines.split_replacement", 1},
+                  {"region_directory_evictions", 1}, {"peak_region_entries_live", 2}, {"peak_line_entries_live", 1},
+                  {"split_line_allocations", 1}, {"split_owner_transfers", 1}, {"data_miss_causes.cold", 4},
+                  {"data_miss_causes.split_replacement", 1}, {"owner_region_lookups", 1},
+                  {"dual_variant.pool_peak_entries_live", 2}, {"dual_variant.region_entries_evicted_by_splits", 1}},
+                 {{"GetS", 4}, {"GetM", 1}, {"GrantS", 1}, {"GrantM", 4}, {"ProbeS", 1}, {"Commit", 5},
+                  {"CommitAck", 5}, {"MemRead", 5}, {"MemData", 5}, {"ProbeData", 1}, {"MemWrite", 1}, {"MemAck", 1},
+                  {"ProbeI.split_replacement", region ? 1u : 2u}, {"ProbeDone.split_replacement", region ? 1u : 2u},
+                  {"ProbeI", region ? 1u : 2u}, {"ProbeDone", region ? 2u : 3u}, {"total.coherence", 32},
+                  {"total.split_replacement", region ? 5u : 7u}},
+                 {{"cache_to_directory", {region ? 13u : 14u, region ? 130u : 140u, 64, region ? 194u : 204u}},
+                  {"directory_to_cache", {region ? 12u : 13u, (region ? 120u : 130u) + mask_byte, 320,
+                                          (region ? 440u : 450u) + mask_byte}},
+                  {"directory_to_memory", {6, 60, 64, 124}}, {"memory_to_directory", {6, 60, 320, 380}}}});
+        }
+    // Stale present bits under silent, R = 4 only: per_line counts an empty
+    // target per stale bit, region one per victim whose owner holds no present line.
+    for (const auto value : {Value::PerLine, Value::Region}) {
+        const bool region = value == Value::Region;
+        cases.push_back(
+            {"region-probe-silent", label("dual-silent, 2 region slots", value, 4), set(silent, value, 4),
+             {{"read_ops", 6}, {"cache_data_misses", 6}, {"directory_demand_lookups", 6}, {"memory_line_reads", 6},
+              {"silent_evictions", 3}, {"invalidated_lines.cache_replacement", 3},
+              {"invalidated_lines.directory_replacement", 1}, {"empty_probe_targets", region ? 1u : 3u},
+              {"region_directory_evictions", 2}, {"peak_region_entries_live", 2}, {"data_miss_causes.cold", 6},
+              {"owner_region_lookups", 2}},
+             {{"GetS", 6}, {"GrantM", 6}, {"Commit", 6}, {"CommitAck", 6}, {"MemRead", 6}, {"MemData", 6},
+              {"ProbeI.directory_replacement", region ? 2u : 4u}, {"ProbeDone.directory_replacement", region ? 2u : 4u},
+              {"ProbeI", region ? 2u : 4u}, {"ProbeDone", region ? 2u : 4u}, {"total.coherence", 36},
+              {"total.directory_replacement", region ? 4u : 8u}},
+             {{"cache_to_directory", {region ? 14u : 16u, region ? 140u : 160u, 0, region ? 140u : 160u}},
+              {"directory_to_cache", {region ? 14u : 16u, region ? 140u : 160u, 384, region ? 524u : 544u}},
+              {"directory_to_memory", {6, 60, 0, 60}}, {"memory_to_directory", {6, 60, 384, 444}}}});
+    }
+    std::string mismatches;
+    for (const auto& test : cases) compare_hand_count(test, mismatches);
+    check(mismatches.empty(), "hand values differ:\n" + mismatches);
+
+    // The README's seq 3 of the simple trace under region: one masked REGION
+    // ProbeI of G to the CPU, flagged as a sweep, and one ProbeDone.
+    const auto simple = set(config_file("dual-small-e"), Value::Region, 4);
+    std::ifstream file("workloads/tests/region-probe-simple-v1.trace");
+    const auto records = parse_trace(file, simple);
+    CoherenceModel model(simple);
+    for (const auto& record : records) {
+        const auto step = model.apply(record);
+        if (record.seq != 3) continue;
+        std::vector<std::tuple<EventKind, std::uint64_t, bool>> probes;
+        for (const auto& e : step.events)
+            if ((e.kind == EventKind::ProbeI || e.kind == EventKind::ProbeDone) &&
+                e.cause == Cause::DirectoryReplacement)
+                probes.emplace_back(e.kind, e.line, e.sweep);
+        check(probes == std::vector<std::tuple<EventKind, std::uint64_t, bool>>{
+                            {EventKind::ProbeI, 0x1000, true}, {EventKind::ProbeDone, 0x1000, false}},
+              "region-probe-simple seq 3: the victim's probe is not one masked ProbeI and one ProbeDone");
+    }
+}
+
+// With region_victim_probe: region, every test trace and the generated
+// random-tiny traces, on every dual config with two tables, lazy merge, the pool
+// and (under notify) the non-inclusive filter, run side by side with per_line.
+// After every record the read bytes, caches, memory, directory and every counter
+// agree, misses included, but the replacement-cause ProbeI and ProbeDone, the
+// cache-directory links that carry them and empty_probe_targets, whose message
+// counts can only fall (docs/protocol.md, Dual region victim probe). The
+// equality runs more than 100 times, and some runs send fewer ProbeI.
+void region_probe_properties() {
+    const char* generated_env = std::getenv("DGC_REPLAY_TEST_TRACES");
+    check(generated_env != nullptr && *generated_env != '\0', "DGC_REPLAY_TEST_TRACES names no generated traces");
+    auto traces = files("workloads/tests", ".trace");
+    std::istringstream words(generated_env);
+    for (std::string path; words >> path;) traces.push_back(path);
+    // The values the option may change; their message counts may only fall.
+    const auto may_fall = [](const std::string& path) {
+        for (const char* prefix : {"traffic_by_opcode.ProbeI.directory_replacement.",
+                                   "traffic_by_opcode.ProbeI.split_replacement.",
+                                   "traffic_by_opcode.ProbeDone.directory_replacement.",
+                                   "traffic_by_opcode.ProbeDone.split_replacement.",
+                                   "traffic_by_link.cache_to_directory.", "traffic_by_link.directory_to_cache.",
+                                   "empty_probe_targets"})
+            if (path.compare(0, std::string(prefix).size(), prefix) == 0) return true;
+        return false;
+    };
+    const auto same_tables = [](const ModelSnapshot& a, const ModelSnapshot& b) {
+        if (a.directory.size() != b.directory.size() || a.dual_regions.size() != b.dual_regions.size()) return false;
+        for (std::size_t i = 0; i < a.directory.size(); ++i) {
+            const auto &p = a.directory[i], &q = b.directory[i];
+            if (p.valid != q.valid || p.base != q.base || p.state != q.state || p.mask != q.mask) return false;
+        }
+        for (std::size_t i = 0; i < a.dual_regions.size(); ++i) {
+            const auto &p = a.dual_regions[i], &q = b.dual_regions[i];
+            if (p.valid != q.valid || p.base != q.base || p.owner != q.owner || p.presence != q.presence) return false;
+        }
+        return a.directory_replacement.next_way == b.directory_replacement.next_way &&
+               a.directory_replacement.tree == b.directory_replacement.tree &&
+               a.dual_region_replacement.next_way == b.dual_region_replacement.next_way &&
+               a.dual_region_replacement.tree == b.dual_region_replacement.tree &&
+               a.hidden_counters == b.hidden_counters && a.memory == b.memory;
+    };
+    std::uint64_t equal = 0, fewer = 0;
+    for (const auto& trace_path : traces)
+        for (const auto& config_path : files("configs/dual", ".yml")) {
+            std::ifstream config_file(config_path);
+            const auto base = parse_config(config_file);
+            auto hidden = base;
+            hidden.hidden_filter_buckets = 4;
+            std::vector<std::pair<std::string, Config>> variants{
+                {"two tables", base}, {"merge", merge_on(base)}, {"pool", with_pool(base, 4, 2)},
+                {"pool merge", merge_on(with_pool(base, 8, 4))}};
+            if (base.clean_eviction == CleanEviction::Notify) variants.emplace_back("hidden", hidden);
+            for (const auto& variant : variants) {
+                const auto& off = variant.second;
+                auto on = off;
+                on.region_victim_probe = RegionVictimProbe::Region;
+                const auto context = trace_path + " on " + config_path + ", " + variant.first;
+                std::ifstream trace_file(trace_path);
+                std::vector<TraceRecord> records;
+                try {
+                    records = parse_trace(trace_file, off);
+                    replay(off, records);
+                } catch (const std::exception&) {
+                    continue; // Too many agents for the config, or a negative test.
+                }
+                CoherenceModel a(off), b(on);
+                ByteScoreboard board(on);
+                Metrics metrics_a(off), metrics_b(on);
+                for (const auto& record : records) {
+                    const auto at = context + " seq " + std::to_string(record.seq);
+                    StepResult x, y;
+                    try {
+                        x = a.apply(record, false);
+                        y = b.apply(record);
+                        board.observe(record, y, b.snapshot(), true);
+                    } catch (const std::exception& e) {
+                        throw std::runtime_error(at + ": " + e.what());
+                    }
+                    metrics_a.observe(x);
+                    metrics_b.observe(y);
+                    check(x.read_bytes == y.read_bytes, at + ": read bytes differ");
+                    check(same_caches(a.snapshot(), b.snapshot()), at + ": caches differ");
+                    check(same_tables(a.snapshot(), b.snapshot()), at + ": directory or memory differs");
+                    check(fields(metrics_a.counters()) == fields(metrics_b.counters()) &&
+                              model_only_counter_values(metrics_a.model_only_counters()) ==
+                                  model_only_counter_values(metrics_b.model_only_counters()),
+                          at + ": counters differ");
+                    const auto p = v4_counter_values(metrics_a.v4_counters());
+                    const auto q = v4_counter_values(metrics_b.v4_counters());
+                    for (std::size_t i = 0; i < p.size(); ++i) {
+                        const bool count = p[i].first.size() > 9 &&
+                                           p[i].first.compare(p[i].first.size() - 9, 9, ".messages") == 0;
+                        if (!may_fall(p[i].first))
+                            check(p[i].second == q[i].second, at + ": " + p[i].first + " differs");
+                        else if (count || p[i].first == "empty_probe_targets")
+                            check(q[i].second <= p[i].second, at + ": " + p[i].first + " grew");
+                    }
+                }
+                ++equal;
+                if (messages(metrics_b.v4_counters(), Opcode::ProbeI) < messages(metrics_a.v4_counters(), Opcode::ProbeI))
+                    ++fewer;
+            }
+        }
+    check(equal > 100 && fewer > 0,
+          "region probe equality ran " + std::to_string(equal) + " times, " + std::to_string(fewer) + " with fewer ProbeI");
+}
+
 std::vector<std::string> split_on(const std::string& line, char separator);
 std::size_t occurrences(const std::string& text, const std::string& word);
+
+// Hand-derived counts from workloads/tests/README.md (Broadcast mode), made
+// from the specification before the mode was built, on configs I to IV
+// (configs/broadcast/).
+void broadcast_trace_replay() {
+    const auto one = config_file("broadcast-default"), two = config_file("broadcast-exclusive");
+    const auto three = config_file("broadcast-forward"), four = config_file("broadcast-permission");
+    auto two_silent = two;
+    two_silent.clean_eviction = CleanEviction::Silent; // Ignored: broadcast drops every clean victim.
+    std::map<std::string, std::uint64_t> basic{
+        {"read_ops", 4}, {"write_ops", 1}, {"cache_data_misses", 5}, {"memory_line_reads", 5},
+        {"memory_line_writes", 1}, {"invalidated_lines.coherence", 1}, {"invalidated_lines.cache_replacement", 2},
+        {"dirty_writeback_lines.cache_replacement", 1}, {"silent_evictions", 1}, {"empty_probe_targets", 8},
+        {"data_miss_causes.cold", 5}, {"oracle_line_private_misses", 3}, {"oracle_region_private_misses", 2}};
+    auto basic_exclusive = basic;
+    basic_exclusive["downgraded_lines"] = 1;
+    std::map<std::string, std::uint64_t> basic_messages{
+        {"GetS", 4}, {"GetM", 1}, {"PutM", 1}, {"GrantS", 4}, {"GrantM", 1}, {"ReleaseAck", 1}, {"ProbeS", 8},
+        {"ProbeI", 2}, {"ProbeDone", 10}, {"Commit", 5}, {"CommitAck", 5}, {"MemRead", 5}, {"MemWrite", 1},
+        {"MemData", 5}, {"MemAck", 1}, {"total.coherence", 50}, {"total.cache_replacement", 4}};
+    auto basic_exclusive_messages = basic_messages;
+    basic_exclusive_messages["GrantS"] = 1;
+    basic_exclusive_messages["GrantM"] = 4;
+    const Links basic_links{{"cache_to_directory", {21, 210, 64, 274}}, {"directory_to_cache", {21, 210, 320, 530}},
+                            {"directory_to_memory", {6, 60, 64, 124}}, {"memory_to_directory", {6, 60, 320, 380}}};
+    std::map<std::string, std::uint64_t> holders{
+        {"read_ops", 3}, {"write_ops", 3}, {"cache_data_misses", 4}, {"cache_permission_misses", 2},
+        {"memory_line_reads", 6}, {"memory_line_writes", 2}, {"downgraded_lines", 1}, {"invalidated_lines.coherence", 3},
+        {"dirty_writeback_lines.coherence", 2}, {"empty_probe_targets", 7}, {"data_miss_causes.cold", 2},
+        {"data_miss_causes.coherence", 2}, {"permission_miss_causes.shared_grant", 1},
+        {"permission_miss_causes.coherence", 1}, {"oracle_line_private_misses", 1},
+        {"oracle_region_private_misses", 1}};
+    auto holders_exclusive = holders, holders_forward = holders, holders_permission = holders;
+    holders_exclusive.erase("permission_miss_causes.shared_grant");
+    holders_exclusive["permission_miss_causes.sharer_present"] = 1;
+    holders_exclusive["downgraded_lines"] = 2;
+    holders_forward["memory_line_reads"] = 4;
+    holders_forward["memory_line_writes"] = 1;
+    holders_forward["dirty_writeback_lines.coherence"] = 1;
+    holders_forward["forwarded_lines"] = 2;
+    holders_permission["memory_line_reads"] = 4;
+    holders_permission["permission_only_grants"] = 2;
+    std::map<std::string, std::uint64_t> holders_messages{
+        {"GetS", 3}, {"GetM", 3}, {"GrantS", 3}, {"GrantM", 3}, {"ProbeS", 6}, {"ProbeI", 6}, {"ProbeDone", 12},
+        {"ProbeData", 2}, {"Commit", 6}, {"CommitAck", 6}, {"MemRead", 6}, {"MemData", 6}, {"MemWrite", 2},
+        {"MemAck", 2}, {"total.coherence", 66}};
+    auto holders_exclusive_messages = holders_messages;
+    holders_exclusive_messages["GrantS"] = 2;
+    holders_exclusive_messages["GrantM"] = 4;
+    const std::map<std::string, std::uint64_t> holders_forward_messages{
+        {"GetS", 3}, {"GetM", 3}, {"GrantS", 2}, {"GrantM", 2}, {"ProbeS", 6}, {"ProbeI", 6}, {"ProbeDone", 12},
+        {"ProbeData", 1}, {"FwdData", 2}, {"Commit", 6}, {"CommitAck", 6}, {"MemRead", 4}, {"MemData", 4},
+        {"MemWrite", 1}, {"MemAck", 1}, {"total.coherence", 59}};
+    auto holders_permission_messages = holders_messages;
+    holders_permission_messages["GetM"] = 1;
+    holders_permission_messages["Upgrade"] = 2;
+    holders_permission_messages["MemRead"] = holders_permission_messages["MemData"] = 4;
+    holders_permission_messages["total.coherence"] = 62;
+    const Links holders_links{
+        {"cache_to_directory", {26, 260, 128, 388}}, {"directory_to_cache", {24, 240, 384, 624}},
+        {"directory_to_memory", {8, 80, 128, 208}}, {"memory_to_directory", {8, 80, 384, 464}}};
+    const Links holders_forward_links{
+        {"cache_to_directory", {25, 250, 64, 314}}, {"directory_to_cache", {22, 220, 256, 476}},
+        {"cache_to_cache", {2, 20, 128, 148}}, {"directory_to_memory", {5, 50, 64, 114}},
+        {"memory_to_directory", {5, 50, 256, 306}}};
+    const Links holders_permission_links{
+        {"cache_to_directory", {26, 260, 128, 388}}, {"directory_to_cache", {24, 240, 256, 496}},
+        {"directory_to_memory", {6, 60, 128, 188}}, {"memory_to_directory", {6, 60, 256, 316}}};
+    const std::map<std::string, std::uint64_t> silent{
+        {"read_ops", 3}, {"write_ops", 1}, {"cache_write_hits", 1}, {"cache_data_misses", 3},
+        {"memory_line_reads", 3}, {"invalidated_lines.cache_replacement", 1}, {"silent_evictions", 1},
+        {"empty_probe_targets", 6}, {"data_miss_causes.cold", 3}, {"oracle_line_private_misses", 3},
+        {"oracle_region_private_misses", 2}};
+    const std::map<std::string, std::uint64_t> silent_messages{
+        {"GetS", 3}, {"GrantM", 3}, {"ProbeS", 6}, {"ProbeDone", 6}, {"Commit", 3}, {"CommitAck", 3},
+        {"MemRead", 3}, {"MemData", 3}, {"total.coherence", 30}};
+    const Links silent_links{{"cache_to_directory", {12, 120, 0, 120}}, {"directory_to_cache", {12, 120, 192, 312}},
+                             {"directory_to_memory", {3, 30, 0, 30}}, {"memory_to_directory", {3, 30, 192, 222}}};
+    const std::vector<HandCount> cases{
+        {"broadcast-basic", "I", one, basic, basic_messages, basic_links},
+        {"broadcast-basic", "II", two, basic_exclusive, basic_exclusive_messages, basic_links},
+        {"broadcast-holders", "I", one, holders, holders_messages, holders_links},
+        {"broadcast-holders", "II", two, holders_exclusive, holders_exclusive_messages, holders_links},
+        {"broadcast-holders", "III", three, holders_forward, holders_forward_messages, holders_forward_links},
+        {"broadcast-holders", "IV", four, holders_permission, holders_permission_messages, holders_permission_links},
+        {"broadcast-silent", "II", two, silent, silent_messages, silent_links},
+        {"broadcast-silent", "II, silent", two_silent, silent, silent_messages, silent_links}};
+    std::string mismatches;
+    for (const auto& test : cases) compare_hand_count(test, mismatches);
+    check(mismatches.empty(), "hand values differ:\n" + mismatches);
+
+    // The event log flags each ProbeDone held or empty: on basic under I, 2 and 8.
+    std::ifstream trace_file("workloads/tests/broadcast-basic-v1.trace");
+    std::ostringstream log;
+    ReplayOptions options;
+    options.event_log = &log;
+    replay(one, parse_trace(trace_file, one), 1, options);
+    CHECK(occurrences(log.str(), "\"flags\":[\"held\"]") == 2 && occurrences(log.str(), "\"flags\":[\"empty\"]") == 8);
+    // The CXL traffic count is an input error with broadcast mode, which it does not support.
+    ReplayOptions cxl;
+    cxl.cxl_traffic = true;
+    auto cxl_config = one;
+    cxl_config.agent_count = 2;
+    rejects<InputError>([&] { replay(cxl_config, {read(0, 0)}, 1, cxl); }, "CXL traffic requires line or dual mode");
+}
+
+// docs/protocol.md, Broadcast mode (Correctness), as decision 0018's
+// equivalence test. Each line config runs with a table of one set per line of
+// memory, so it evicts nothing, beside the same config in broadcast mode, in
+// lockstep. Under notify, and under silent with read_grant: shared, every
+// cache, read and memory is line mode's after each record, so the misses are
+// too. Under notify, broadcast's ProbeI that find a copy equal line mode's
+// ProbeI of cause coherence, and its ProbeS that find a copy are at least line
+// mode's, equal when no line-mode GetS finds an S sharer, which line mode does
+// not probe.
+void broadcast_equivalence() {
+    const char* generated_env = std::getenv("DGC_REPLAY_TEST_TRACES");
+    check(generated_env != nullptr && *generated_env != '\0', "DGC_REPLAY_TEST_TRACES names no generated traces");
+    auto traces = files("workloads/tests", ".trace");
+    std::istringstream words(generated_env);
+    for (std::string path; words >> path;) traces.push_back(path);
+    auto configs = files("configs/line", ".yml");
+    configs.insert(configs.begin(), "configs/default.yml");
+    std::uint64_t notify_runs = 0, silent_runs = 0, more_probe_s = 0, probes_found = 0;
+    for (const auto& trace_path : traces)
+        for (const auto& config_path : configs) {
+            std::ifstream config_file(config_path);
+            auto line = parse_config(config_file);
+            const bool notify = line.clean_eviction == CleanEviction::Notify;
+            if (!notify && line.read_grant == ReadGrant::Exclusive) continue; // Not equivalent (protocol).
+            line.directory_line_entries = line.memory_bytes / line.line_bytes;
+            line.directory_line_ways = 1;
+            auto broadcast = line;
+            broadcast.mode = Mode::Broadcast;
+            const auto context = trace_path + " on " + config_path;
+            std::ifstream trace_file(trace_path);
+            std::vector<TraceRecord> records;
+            try {
+                validate_config(broadcast);
+                records = parse_trace(trace_file, line);
+                replay(line, records);
+            } catch (const std::exception&) {
+                continue; // A directory option, too many agents for the config, or a negative test.
+            }
+            CoherenceModel a(line), b(broadcast);
+            std::uint64_t line_probe_s = 0, line_probe_i = 0, found_probe_s = 0, found_probe_i = 0, evictions = 0;
+            bool s_sharer = false;
+            for (const auto& record : records) {
+                const auto at = context + " seq " + std::to_string(record.seq);
+                StepResult x, y;
+                try {
+                    x = a.apply(record);
+                    y = b.apply(record);
+                } catch (const std::exception& e) {
+                    throw std::runtime_error(at + ": " + e.what());
+                }
+                // A hardware-mode HANDOFF has no events.
+                check(x.events.empty() == y.events.empty() &&
+                          (x.events.empty() || x.events.front().kind == y.events.front().kind),
+                      at + ": cache outcome differs");
+                check(x.read_bytes == y.read_bytes, at + ": read bytes differ");
+                check(same_caches(a.snapshot(), b.snapshot()), at + ": caches differ");
+                check(a.snapshot().memory == b.snapshot().memory, at + ": memory differs");
+                for (const auto& e : x.events) {
+                    evictions += e.kind == EventKind::DirectoryEvict;
+                    if (e.cause != Cause::Coherence) continue;
+                    line_probe_s += e.kind == EventKind::ProbeS;
+                    line_probe_i += e.kind == EventKind::ProbeI;
+                    if (e.kind == EventKind::GetS && e.found_entry && e.found_entry->state == DirectoryState::S &&
+                        (e.found_entry->mask & ~(std::uint32_t{1} << e.agent)) != 0)
+                        s_sharer = true;
+                }
+                // A ProbeDone follows the events of its probe, so the latest probe is its own.
+                EventKind probe = EventKind::ProbeS;
+                for (const auto& e : y.events) {
+                    if (e.kind == EventKind::ProbeS || e.kind == EventKind::ProbeI) probe = e.kind;
+                    if (e.kind == EventKind::ProbeDone && !e.empty_probe)
+                        ++(probe == EventKind::ProbeS ? found_probe_s : found_probe_i);
+                }
+            }
+            check(evictions == 0, context + ": line mode evicted a directory entry");
+            if (notify) {
+                const auto counts = " ProbeS " + std::to_string(found_probe_s) + " / " + std::to_string(line_probe_s) +
+                                    ", ProbeI " + std::to_string(found_probe_i) + " / " + std::to_string(line_probe_i);
+                check(found_probe_i == line_probe_i, context + ": probes that find a copy," + counts);
+                check(s_sharer ? found_probe_s >= line_probe_s : found_probe_s == line_probe_s,
+                      context + ": probes that find a copy," + counts);
+                more_probe_s += found_probe_s > line_probe_s;
+                probes_found += found_probe_s + found_probe_i;
+                ++notify_runs;
+            } else {
+                ++silent_runs;
+            }
+        }
+    check(notify_runs > 100 && silent_runs > 10 && more_probe_s > 0 && probes_found > 0,
+          "broadcast equivalence ran " + std::to_string(notify_runs) + " notify and " + std::to_string(silent_runs) +
+              " silent runs, " + std::to_string(more_probe_s) + " with more ProbeS");
+}
 
 // A config file with the owner bypass (4 tags in 4 ways) and the resync on.
 Config resync_config(const std::string& name) {
@@ -5950,9 +6545,142 @@ void non_inclusive_properties() {
     check(passed > 1000 && equal > 100 && all, "too few runs or events: " + summary);
 }
 
+// Hand-derived counts from workloads/tests/README.md (Oracle counters), made
+// before running the model: the line-mode column in full, with its traffic, and
+// the dual column's rows.
+void oracle_trace_replay() {
+    const HandCount line{"oracle-misses", "default", config_file("default"),
+        {{"read_ops", 8}, {"write_ops", 2}, {"cache_read_hits", 1}, {"cache_data_misses", 7},
+         {"cache_permission_misses", 2}, {"oracle_line_private_misses", 5}, {"oracle_region_private_misses", 3},
+         {"directory_demand_lookups", 9}, {"memory_line_reads", 9}, {"memory_line_writes", 1},
+         {"downgraded_lines", 1}, {"invalidated_lines.coherence", 1}, {"dirty_writeback_lines.coherence", 1},
+         {"peak_line_entries_live", 4}, {"data_miss_causes.cold", 6}, {"data_miss_causes.coherence", 1},
+         {"permission_miss_causes.shared_grant", 2}},
+        {{"GetS", 7}, {"GetM", 2}, {"GrantS", 7}, {"GrantM", 2}, {"ProbeS", 1}, {"ProbeI", 1}, {"ProbeData", 1},
+         {"ProbeDone", 2}, {"Commit", 9}, {"CommitAck", 9}, {"MemRead", 9}, {"MemWrite", 1}, {"MemData", 9},
+         {"MemAck", 1}, {"total.coherence", 61}},
+        {{"cache_to_directory", {21, 210, 64, 274}}, {"directory_to_cache", {20, 200, 576, 776}},
+         {"directory_to_memory", {10, 100, 64, 164}}, {"memory_to_directory", {10, 100, 576, 676}}}};
+    std::string mismatches;
+    compare_hand_count(line, mismatches);
+    compare_listed("oracle-misses", "dual-default", config_file("dual-default"),
+                   {{"read_ops", 8}, {"write_ops", 2}, {"cache_read_hits", 1}, {"cache_write_hits", 1},
+                    {"cache_data_misses", 7}, {"cache_permission_misses", 1}, {"oracle_line_private_misses", 4},
+                    {"oracle_region_private_misses", 2}, {"directory_demand_lookups", 8},
+                    {"memory_line_reads", 8}, {"memory_line_writes", 1}},
+                   mismatches);
+    check(mismatches.empty(), "hand values differ:\n" + mismatches);
+}
+
+// The oracle counters against the caches themselves (docs/metrics.md, Oracle
+// counters): before each record is applied, the other agents' snapshot caches
+// say whether a miss would be line- or region-private, and the totals must equal
+// what Metrics counted from the events. Every test trace and the generated
+// random traces run on every config of every mode, and again with an option
+// that changes what caches hold: the non-inclusive filter (line, dual), the
+// owner bypass (dual), and sectored entries, the region buffer and the region
+// fill (region).
+void oracle_properties() {
+    const char* generated_env = std::getenv("DGC_REPLAY_TEST_TRACES");
+    check(generated_env != nullptr && *generated_env != '\0', "DGC_REPLAY_TEST_TRACES names no generated traces");
+    auto traces = files("workloads/tests", ".trace");
+    std::istringstream words(generated_env);
+    for (std::string path; words >> path;) traces.push_back(path);
+    std::vector<std::string> configs{"configs/default.yml"};
+    for (const auto* mode : {"line", "region", "dual", "software", "broadcast"}) {
+        const auto more = files(std::string("configs/") + mode, ".yml");
+        configs.insert(configs.end(), more.begin(), more.end());
+    }
+    std::uint64_t passed = 0, line_only = 0, region_private = 0;
+    for (const auto& trace_path : traces)
+        for (const auto& config_path : configs) {
+            std::ifstream config_file(config_path), trace_file(trace_path);
+            const auto base = parse_config(config_file);
+            std::vector<TraceRecord> records;
+            try {
+                records = parse_trace(trace_file, base);
+                replay(base, records);
+            } catch (const std::exception&) {
+                continue; // Too many agents for the config, or a negative test.
+            }
+            std::vector<std::pair<std::string, Config>> variants{{"", base}};
+            // A config the option does not fit (validate_config rejects it) is left out.
+            const auto add = [&](const char* label, const Config& config) {
+                try {
+                    validate_config(config);
+                    variants.emplace_back(label, config);
+                } catch (const InputError&) {}
+            };
+            auto option = base;
+            if (base.mode == Mode::Line || base.mode == Mode::Dual) {
+                option.hidden_filter_buckets = 4;
+                option.hidden_filter_counter_bits = 2;
+                add(", non-inclusive", option);
+            }
+            if (base.mode == Mode::Dual) {
+                option = base;
+                option.owner_bypass_entries = option.owner_bypass_ways = 2;
+                add(", owner bypass", option);
+            }
+            if (base.mode == Mode::Region && base.region_entry == RegionEntryFormat::Coarse) {
+                add(", sectored", sectored_config(base));
+                option = base;
+                option.owner_bypass_entries = option.owner_bypass_ways = 2;
+                add(", region buffer", option);
+                option = base;
+                option.region_fill = RegionFill::Region;
+                add(", region fill", option);
+            }
+            for (const auto& [label, config] : variants) {
+                const auto context = trace_path + " on " + config_path + label;
+                CoherenceModel model(config);
+                Metrics metrics(config);
+                std::uint64_t misses = 0, want_line = 0, want_region = 0;
+                const auto region_bytes = config.line_bytes * config.region_lines;
+                for (const auto& record : records) {
+                    const auto line = record.address - record.address % config.line_bytes;
+                    const auto region = line - line % region_bytes;
+                    bool line_held = false, region_held = false;
+                    const auto& caches = model.snapshot().caches;
+                    for (std::uint32_t agent = 0; agent < config.agent_count; ++agent) {
+                        if (agent == record.agent) continue;
+                        const auto& cache = caches[agent];
+                        line_held = line_held || find_cache_slot(config, cache, line) != cache.slots.size();
+                        for (auto other = region; other < region + region_bytes; other += config.line_bytes)
+                            region_held = region_held || find_cache_slot(config, cache, other) != cache.slots.size();
+                    }
+                    StepResult result;
+                    try {
+                        result = model.apply(record, false);
+                        metrics.observe(result);
+                    } catch (const std::exception& e) {
+                        throw std::runtime_error(context + " seq " + std::to_string(record.seq) + ": " + e.what());
+                    }
+                    const auto kind = result.events.empty() ? EventKind::ReadHit : result.events.front().kind;
+                    if (kind != EventKind::DataMiss && kind != EventKind::PermissionMiss) continue;
+                    ++misses;
+                    want_line += !line_held;
+                    want_region += !region_held;
+                }
+                const auto& m = metrics.model_only_counters();
+                check(m.oracle_line_private_misses == want_line && m.oracle_region_private_misses == want_region,
+                      context + ": oracle counters " + std::to_string(m.oracle_line_private_misses) + " / " +
+                          std::to_string(m.oracle_region_private_misses) + ", caches " + std::to_string(want_line) +
+                          " / " + std::to_string(want_region));
+                check(want_region <= want_line && want_line <= misses, context + ": oracle bounds");
+                line_only += want_line - want_region;
+                region_private += want_region;
+                ++passed;
+            }
+        }
+    check(passed > 2000 && line_only > 0 && region_private > 0,
+          "too few runs or private misses: " + std::to_string(passed) + " runs, " + std::to_string(line_only) +
+              " line-only and " + std::to_string(region_private) + " region-private misses");
+}
+
 void miss_cause_sums() {
     std::vector<std::string> configs{"configs/default.yml"};
-    for (const auto* mode : {"line", "region", "dual", "software"}) {
+    for (const auto* mode : {"line", "region", "dual", "software", "broadcast"}) {
         const auto more = files(std::string("configs/") + mode, ".yml");
         configs.insert(configs.end(), more.begin(), more.end());
     }
@@ -5980,10 +6708,14 @@ void miss_cause_sums() {
             const auto permission_sum = permission.shared_grant + permission.coherence + permission.collateral_downgrade +
                                         permission.sharer_present + permission.region_sharer;
             const bool software = config.mode == Mode::Software;
+            const bool broadcast = config.mode == Mode::Broadcast;
             check(data_sum == c.cache_data_misses, context + ": data-miss causes");
             check(permission_sum == c.cache_permission_misses, context + ": permission-miss causes");
-            check(software || data_sum + permission_sum == c.directory_demand_lookups + m.bypass.bypassed_misses,
+            check(software || broadcast ||
+                      data_sum + permission_sum == c.directory_demand_lookups + m.bypass.bypassed_misses,
                   context + ": lookups");
+            check(!broadcast || c.directory_demand_lookups + c.directory_release_lookups == 0,
+                  context + ": broadcast lookups");
             // A removal or downgrade explains at most one later miss.
             check(data.coherence + data.false_invalidation <= c.invalidated_lines.coherence &&
                   data.false_invalidation <= c.false_invalidated_lines &&
@@ -5995,7 +6727,8 @@ void miss_cause_sums() {
                   permission.collateral_downgrade <= c.collateral_downgraded_lines,
                   context + ": more misses than removals");
             check(m.bypass_eligible_lookups <= c.directory_demand_lookups, context + ": bypass bound");
-            if (config.mode == Mode::Line || software) check(m.bypass_eligible_lookups == 0, context + ": bypass");
+            if (config.mode == Mode::Line || software || broadcast)
+                check(m.bypass_eligible_lookups == 0, context + ": bypass");
             // A set dual presence bit is exact under notify, so the owner hits.
             if (config.mode == Mode::Dual && config.clean_eviction == CleanEviction::Notify)
                 check(m.bypass_eligible_lookups == 0, context + ": dual bypass under notify");
@@ -6101,7 +6834,7 @@ void table_searches() {
 // region one, on every test trace and config.
 void table_search_sums() {
     std::vector<std::string> configs{"configs/default.yml"};
-    for (const auto* mode : {"line", "region", "dual", "software"}) {
+    for (const auto* mode : {"line", "region", "dual", "software", "broadcast"}) {
         const auto more = files(std::string("configs/") + mode, ".yml");
         configs.insert(configs.end(), more.begin(), more.end());
     }
@@ -6230,7 +6963,7 @@ void run_outputs() {
         "split_line_allocations,line_directory_evictions,region_directory_evictions,probe_messages,messages,"
         "logical_bytes,line_entries_live,region_entries_live";
     std::vector<std::string> configs{"configs/default.yml"};
-    for (const auto* mode : {"line", "region", "dual", "software"}) {
+    for (const auto* mode : {"line", "region", "dual", "software", "broadcast"}) {
         const auto more = files(std::string("configs/") + mode, ".yml");
         configs.insert(configs.end(), more.begin(), more.end());
     }
@@ -6451,12 +7184,16 @@ int main(int argc, char** argv) {
         {"pointers", directed_pointers}, {"eof", directed_eof}, {"sets-traces", sets_trace_replay},
         {"option-traces", option_trace_replay}, {"software-traces", software_trace_replay},
         {"miss-cause-traces", miss_cause_trace_replay}, {"miss-cause-sums", miss_cause_sums},
+        {"oracle-traces", oracle_trace_replay}, {"oracle-properties", oracle_properties},
         {"bypass-traces", bypass_trace_replay}, {"bypass-properties", bypass_properties},
         {"sectored-traces", sectored_trace_replay}, {"sectored-properties", sectored_properties},
         {"region-buffer-traces", region_buffer_trace_replay}, {"region-buffer-properties", region_buffer_properties},
         {"region-buffer-equivalence", region_buffer_equivalence},
         {"region-fill-traces", region_fill_trace_replay}, {"region-fill-properties", region_fill_properties},
         {"dual-variant-traces", dual_variant_trace_replay}, {"dual-variant-properties", dual_variant_properties},
+        {"pool-hash-traces", pool_hash_trace_replay},
+        {"region-probe-traces", region_probe_trace_replay}, {"region-probe-properties", region_probe_properties},
+        {"broadcast-traces", broadcast_trace_replay}, {"broadcast-equivalence", broadcast_equivalence},
         {"resync-traces", resync_trace_replay}, {"resync-properties", resync_properties},
         {"split-filter-traces", split_filter_trace_replay}, {"split-filter-properties", split_filter_properties},
         {"bloom-traces", bloom_trace_replay}, {"bloom-properties", bloom_properties},

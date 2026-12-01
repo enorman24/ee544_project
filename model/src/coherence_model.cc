@@ -85,9 +85,9 @@ CoherenceModel::CoherenceModel(const Config& config) : config_(config) {
 void CoherenceModel::reset() {
     try {
         ModelSnapshot fresh;
-        // Software mode has no directory. The dual pool's slots back both entry types.
+        // Software and broadcast modes have no directory. The dual pool's slots back both entry types.
         const bool pool = dual_pool(config_);
-        const auto directory_entries = config_.mode == Mode::Software ? 0
+        const auto directory_entries = config_.mode == Mode::Software || config_.mode == Mode::Broadcast ? 0
             : config_.mode == Mode::Region ? config_.directory_region_entries
             : pool ? config_.dual_pool_entries : config_.directory_line_entries;
         const auto region_entries = config_.mode != Mode::Dual ? 0
@@ -146,6 +146,13 @@ std::uint64_t filter_bucket(std::uint64_t x, std::size_t hash, std::uint64_t bit
     for (std::size_t j = 0; j < 32; ++j)
         if ((x >> j) & 1) value ^= h3.at(hash)[j];
     return value & (bits - 1);
+}
+
+std::uint64_t table_set(PoolIndex index, std::uint64_t u, std::uint64_t sets) {
+    if (index == PoolIndex::Modulo) return u % sets;
+    // For one tag, XOR with a constant is a bijection on u mod sets, so the set
+    // and the tag give back u and tags keep their modulo width.
+    return (u & (sets - 1)) ^ filter_bucket(u / sets, 0, sets);
 }
 
 bool filter_maybe_present(const std::vector<bool>& filter, std::uint64_t x, std::uint64_t hashes) {
@@ -218,12 +225,14 @@ ReplacementState& CoherenceModel::region_replacement() {
 std::size_t CoherenceModel::directory_set(std::uint64_t unit) const {
     const auto unit_bytes = config_.mode == Mode::Region ? config_.line_bytes * config_.region_lines
                                                          : config_.line_bytes;
-    return static_cast<std::size_t>(unit / unit_bytes % (state_.directory.size() / directory_ways()));
+    return static_cast<std::size_t>(
+        table_set(directory_index(config_), unit / unit_bytes, state_.directory.size() / directory_ways()));
 }
 
 std::size_t CoherenceModel::region_set(std::uint64_t base) const {
     const auto sets = state_.dual_regions.size() / region_ways();
-    return static_cast<std::size_t>(base / (config_.line_bytes * config_.region_lines) % sets);
+    return static_cast<std::size_t>(
+        table_set(directory_index(config_), base / (config_.line_bytes * config_.region_lines), sets));
 }
 
 std::size_t CoherenceModel::find_directory(std::uint64_t unit) const {
@@ -272,7 +281,7 @@ std::vector<std::size_t> CoherenceModel::span_slots(std::uint32_t agent, std::ui
 }
 
 // One bit per line of the region, set where a line entry tracks the line: R
-// line-table searches, one per set, since consecutive lines map to consecutive sets.
+// line-table searches, one per line.
 // They serve the owner bypass's own checks, so they are internal searches.
 std::vector<bool> CoherenceModel::tracked_lines(std::uint64_t region, StepResult& result) const {
     result.line_searches.internal += config_.region_lines;
@@ -421,14 +430,13 @@ void CoherenceModel::free_region(RegionEntry& region, const Transaction& tx, Ste
     emit(result, EventKind::DirectoryFree, tx.key.requester, base, tx, DataSource::None, DirectoryTable::Region);
 }
 
-// The owner bypass's replacement of a granted or revoked victim: one
-// REGION-scope ProbeI to the owner, masking the lines a line entry tracks
-// (none in a granted region). An unmasked copy can only be the owner's, covered
-// by the victim alone, so it goes; a masked copy stays covered by its line
-// entry. The owner answers ProbeDone even if it held nothing unmasked.
-void CoherenceModel::sweep(const RegionEntry& victim, const Transaction& tx, StepResult& result) {
-    const auto masked = victim.bypass == BypassState::Revoked
-        ? tracked_lines(victim.base, result) : std::vector<bool>(static_cast<std::size_t>(config_.region_lines));
+// One REGION-scope ProbeI to a region victim's owner that skips the masked
+// lines: the owner bypass's sweep of a granted or revoked victim, or the region
+// victim probe. An unmasked copy can only be the owner's, covered by the victim
+// alone, so it goes; a masked copy stays covered by its line entry (or hidden).
+// The owner answers ProbeDone even if it held nothing unmasked.
+void CoherenceModel::sweep(const RegionEntry& victim, const std::vector<bool>& masked, const Transaction& tx,
+                           StepResult& result) {
     emit(result, EventKind::ProbeI, victim.owner, victim.base, tx);
     result.events.back().sweep = true;
     auto& cache = state_.caches[victim.owner];
@@ -453,9 +461,11 @@ void CoherenceModel::sweep(const RegionEntry& victim, const Transaction& tx, Ste
 void CoherenceModel::release(std::uint32_t agent, std::size_t index, StepResult& result) {
     auto& slot = state_.caches[agent].slots[index];
     const auto line = slot.line;
-    if (!slot.dirty && config_.clean_eviction == CleanEviction::Silent) {
+    const bool broadcast = config_.mode == Mode::Broadcast;
+    if (!slot.dirty && (config_.clean_eviction == CleanEviction::Silent || broadcast)) {
         // No message and no transaction: the directory keeps the agent
         // registered, so registration becomes covering rather than exact.
+        // Broadcast mode has no entry to update, whatever clean_eviction says.
         result.events.push_back({EventKind::SilentEviction, Cause::CacheReplacement, agent, line, std::nullopt,
                                  DataSource::None, line});
         slot = CacheLine{};
@@ -465,6 +475,15 @@ void CoherenceModel::release(std::uint32_t agent, std::size_t index, StepResult&
     }
     const auto tx = request(agent, line, slot.dirty ? EventKind::PutM : EventKind::PutS,
                             Cause::CacheReplacement, result);
+    if (broadcast) {
+        // A dirty victim: the ordering point writes it back and acknowledges,
+        // searching nothing.
+        writeback(slot, agent, tx, result);
+        emit(result, EventKind::ReleaseAck, agent, line, tx);
+        slot = CacheLine{};
+        emit(result, EventKind::Invalidate, agent, line, tx);
+        return;
+    }
     if (config_.mode == Mode::Region || owner_bypass(config_))
         result.events.back().last_line =
             span_slots(agent, region_base(line), config_.region_lines).size() == 1; // Only the victim.
@@ -619,21 +638,33 @@ void CoherenceModel::evict_line_entry(std::size_t index, Cause cause, const Tran
 // Removes the valid dual region entry in slot index for an allocation whose
 // victims have the given cause. Line entries of the region stay. A none victim
 // gets one line-scope probe per present line; each names its own line, so the
-// transaction keeps the target's unit. A granted or revoked victim is swept.
+// transaction keeps the target's unit. With the region victim probe it gets one
+// masked REGION probe instead, whose unmasked lines are exactly the present
+// ones, so it invalidates the same copies. A granted or revoked victim is swept.
 void CoherenceModel::evict_region_entry(std::size_t index, Cause cause, const Transaction& tx,
                                         StepResult& result) {
     auto& entry = state_.dual_regions[index];
     auto victim_tx = tx;
     victim_tx.cause = cause;
-    if (entry.bypass == BypassState::None) {
+    if (entry.bypass != BypassState::None) {
+        if (entry.bypass == BypassState::Granted)
+            emit(result, EventKind::BypassRevoke, entry.owner, entry.base, victim_tx);
+        // A granted region has no line entries to mask.
+        sweep(entry, entry.bypass == BypassState::Revoked ? tracked_lines(entry.base, result)
+                                                          : std::vector<bool>(entry.presence.size()),
+              victim_tx, result);
+        lose_bypass_entry(entry.owner);
+    } else if (region_victim_probe(config_) &&
+               std::find(entry.presence.begin(), entry.presence.end(), true) != entry.presence.end()) {
+        // An empty present vector sends nothing, as per_line does; without the
+        // bypass a valid region entry always has a set bit, so it does not arise.
+        auto masked = entry.presence;
+        masked.flip();
+        sweep(entry, masked, victim_tx, result);
+    } else {
         for (std::size_t offset = 0; offset < entry.presence.size(); ++offset)
             if (entry.presence[offset])
                 probe(entry.owner, entry.base + offset * config_.line_bytes, 1, true, victim_tx, result);
-    } else {
-        if (entry.bypass == BypassState::Granted)
-            emit(result, EventKind::BypassRevoke, entry.owner, entry.base, victim_tx);
-        sweep(entry, victim_tx, result);
-        lose_bypass_entry(entry.owner);
     }
     emit(result, EventKind::DirectoryEvict, tx.key.requester, entry.base, victim_tx, DataSource::None,
          DirectoryTable::Region);
@@ -1077,6 +1108,48 @@ void CoherenceModel::demand(const TraceRecord& r, std::size_t index, bool presen
     if (region_fill(config_)) fill_region(r.agent, line, grant, result.events[demand_event].found_entry, result);
 }
 
+// A broadcast-mode demand (docs/protocol.md, Broadcast mode): there is no entry
+// to search, so every other agent gets the demand's line-mode probe, and the
+// agents that answer held stand for the entry's holders in the grant. A GetS
+// that finds a holder gets S, as line mode's S and M rows give; with none held
+// it takes the U row's grant. Holders end as line mode's probes leave them.
+void CoherenceModel::broadcast_demand(const TraceRecord& r, std::size_t index, bool present, StepResult& result) {
+    const auto line = r.address - r.address % config_.line_bytes;
+    auto& cache = state_.caches[r.agent];
+    const bool writing = r.op == Op::Write;
+    const bool upgrade = present && writing && config_.upgrade_grant == UpgradeGrant::Permission;
+    const auto tx = request(r.agent, line, upgrade ? EventKind::Upgrade : writing ? EventKind::GetM : EventKind::GetS,
+                            Cause::Coherence, result);
+    bool held = false;
+    std::optional<Bytes> forwarded; // At most one holder has the target dirty.
+    for (std::uint32_t other = 0; other < config_.agent_count; ++other) {
+        if (other == r.agent) continue;
+        if (auto data = probe(other, line, 1, writing, tx, result)) forwarded = std::move(data);
+        // The forwarded bit already means held, and the two never combine in one ProbeDone.
+        auto& done = result.events.back();
+        done.held = !done.empty_probe && !done.forwarded;
+        held = held || !done.empty_probe;
+    }
+    const auto grant = writing || (!held && config_.read_grant == ReadGrant::Exclusive) ? CacheState::M
+                                                                                        : CacheState::S;
+    Bytes data;
+    if (forwarded) {
+        data = std::move(*forwarded);
+    } else if (upgrade) {
+        data = cache.slots[index].data;
+        emit(result, EventKind::GrantM, r.agent, line, tx); // No data source: no payload.
+    } else {
+        data = memory_read(tx, result);
+        emit(result, grant == CacheState::M ? EventKind::GrantM : EventKind::GrantS, r.agent, line, tx,
+             DataSource::Memory);
+    }
+    cache.slots[index] = {grant, forwarded && writing, line, std::move(data)};
+    touch(cache.replacement, config_.replacement, index, static_cast<std::size_t>(config_.cache_ways));
+    access(cache.slots[index], r, result);
+    emit(result, EventKind::Commit, r.agent, line, tx);
+    emit(result, EventKind::CommitAck, r.agent, line, tx);
+}
+
 // The region fill after a coarse region grant (docs/protocol.md, Region fill),
 // in the same operation, after CommitAck: the directory accepts one request at a
 // time, so a victim's release cannot go during the demand. The protocol plans
@@ -1236,6 +1309,7 @@ StepResult CoherenceModel::apply(const TraceRecord& r, bool validate_state) {
                 const bool serves = tag && (r.op == Op::Read || !region_buffer(config_) ||
                                             state_.bypass_tables[r.agent].slots[*tag].m);
                 if (serves) bypass_fill(r, index, *tag, result);
+                else if (config_.mode == Mode::Broadcast) broadcast_demand(r, index, present, result);
                 else demand(r, index, present, result);
             }
         }

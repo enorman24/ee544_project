@@ -1369,6 +1369,46 @@ void filter_hash() {
     CHECK(filter_bucket(0x2a5, 1, 1024) == (filter_bucket(0x2a0, 1, 1024) ^ filter_bucket(0x5, 1, 1024)));
 }
 
+// The pool index (docs/protocol.md, Pool index) against the hand table of
+// workloads/tests/README.md (Hashed pool index, Index values): rows of S, u and
+// the hash set. modulo gives u mod S; for each tag the S units go to S different
+// sets; at S = 1 every unit is set 0.
+void pool_index() {
+    const std::uint64_t rows[][3] = {
+        {4, 0, 0}, {4, 4, 3}, {4, 5, 2}, {4, 8, 0}, {4, 12, 3}, {4, 64, 3}, {4, 65, 2}, {4, 256, 1}, {4, 257, 0},
+        {16, 0, 0}, {16, 16, 15}, {16, 17, 14}, {16, 20, 11}, {16, 32, 4}, {16, 48, 11}, {16, 64, 15},
+        {16, 80, 0}, {16, 256, 11}, {16, 257, 10}};
+    for (const auto& row : rows) {
+        check(table_set(PoolIndex::Hash, row[1], row[0]) == row[2],
+              "hash set of u " + std::to_string(row[1]) + " at S " + std::to_string(row[0]));
+        CHECK(table_set(PoolIndex::Modulo, row[1], row[0]) == row[1] % row[0]);
+    }
+    for (const std::uint64_t sets : {4, 16})
+        for (std::uint64_t tag = 0; tag < 40; ++tag) {
+            std::vector<bool> used(sets);
+            for (std::uint64_t low = 0; low < sets; ++low)
+                used.at(table_set(PoolIndex::Hash, tag * sets + low, sets)) = true;
+            CHECK(std::find(used.begin(), used.end(), false) == used.end());
+        }
+    for (const std::uint64_t u : {0, 1, 17, 1000})
+        CHECK(table_set(PoolIndex::Hash, u, 1) == 0 && table_set(PoolIndex::Modulo, u, 1) == 0);
+
+    // In a hashed 8-slot 2-way pool, region G (region number 16, tag 4) is in set
+    // 3, slots 6 and 7; in its modulo set 0 it breaks the invariant.
+    auto pool = dual_geometry();
+    pool.dual_pool_entries = 8;
+    pool.dual_pool_ways = 2;
+    pool.dual_pool_index = PoolIndex::Hash;
+    RegionRun hashed(pool);
+    hashed.apply(read(0, 0, 0x1000));
+    auto s = hashed.snapshot();
+    CHECK(s.dual_regions[6].valid && s.dual_regions[6].base == 0x1000);
+    std::swap(s.dual_regions[0], s.dual_regions[6]);
+    rejects<ModelError>([&] { validate_snapshot(pool, s); }, "region entry is in the wrong set");
+    pool.dual_pool_index = PoolIndex::Modulo;
+    validate_snapshot(pool, s);
+}
+
 // Set placement, set-local victims and per-set state in the model.
 void set_lookup() {
     const auto line = [](std::uint64_t n) { return 0x1000 + 64 * n; }; // Line number 64 + n, set n % 2.
@@ -1468,7 +1508,7 @@ int main(int argc, char** argv) {
         {"exclusive-line", exclusive_line_grants}, {"exclusive-region", exclusive_region_grants},
         {"exclusive-dual", exclusive_dual_grants},
         {"tree-plru", tree_plru_order}, {"sets", set_lookup}, {"software", software_caches},
-        {"filter-hash", filter_hash}};
+        {"filter-hash", filter_hash}, {"pool-index", pool_index}};
     unsigned ran = 0;
     for (const auto& test : tests) {
         if (argc == 2 && test.first != argv[1]) continue;

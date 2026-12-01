@@ -194,18 +194,22 @@ std::vector<std::pair<std::string, std::uint64_t>> model_only_counter_values(con
             {"hidden_filter.hidden_requester_copies", hidden.hidden_requester_copies},
             {"hidden_filter.hidden_empty_searches", hidden.hidden_empty_searches},
             {"hidden_filter.hidden_line_allocations", hidden.hidden_line_allocations},
-            {"hidden_filter.peak_hidden_copies", hidden.peak_hidden_copies}};
+            {"hidden_filter.peak_hidden_copies", hidden.peak_hidden_copies},
+            {"oracle_line_private_misses", c.oracle_line_private_misses},
+            {"oracle_region_private_misses", c.oracle_region_private_misses}};
 }
 
 // The reference header: 5-bit opcode, 32-bit ID, source and destination of
 // ceil(log2(A + 2)) bits each (A agents, the directory and memory), 32-bit
-// address and 1-bit scope, rounded up to whole bytes. A sweep, and a ProbeDone
-// with the resync's held mask, adds its R mask bits before rounding.
+// address and 1-bit scope, rounded up to whole bytes. A masked ProbeI (a sweep or
+// a region victim probe), and a ProbeDone with the resync's held mask, adds its R
+// mask bits before rounding.
 Metrics::Metrics(const Config& config)
     : mode_(config.mode),
       sectored_(sectored_region(config)),
       pool_(dual_pool(config)),
       resync_(bypass_resync(config)),
+      bypass_(owner_bypass(config)),
       read_grant_(config.read_grant),
       header_bytes_((5 + 32 + 2 * ceil_log2(config.agent_count + std::uint64_t{2}) + 32 + 1 + 7) / 8),
       sweep_header_bytes_((5 + 32 + 2 * ceil_log2(config.agent_count + std::uint64_t{2}) + 32 + 1 +
@@ -300,6 +304,25 @@ void Metrics::count_miss(const Event& e) {
     changes[e.line] = LineChange::FilledSharedGrant;
 }
 
+// The miss is a step's first event, so the other caches are still as the record
+// found them at issue: before the requester's victim release and any probe.
+// Every valid line counts, stale or not, and R is region_lines in every mode. A
+// region-private miss is line-private, so the region is read only after the line.
+void Metrics::count_oracle(const Event& e) {
+    const auto other_holds = [&](std::uint64_t line) {
+        for (std::uint32_t agent = 0; agent < line_changes_.size(); ++agent)
+            if (agent != e.agent && holds(agent, line)) return true;
+        return false;
+    };
+    if (other_holds(e.line)) return;
+    ++model_only_.oracle_line_private_misses;
+    const auto region_bytes = region_lines_ * line_bytes_;
+    const auto base = e.line - e.line % region_bytes;
+    for (auto line = base; line < base + region_bytes; line += line_bytes_)
+        if (other_holds(line)) return;
+    ++model_only_.oracle_region_private_misses;
+}
+
 // Why a GetS granted S (docs/metrics.md, Miss causes). With read_grant: shared
 // every read gets S. With exclusive, a reader that finds no other agent
 // registered gets M, so S means another agent was registered: in the line
@@ -309,6 +332,9 @@ void Metrics::count_miss(const Event& e) {
 // entry's found_entry is the line's own bits, read as a line entry's.
 Metrics::LineChange Metrics::shared_fill(const Event& e) const {
     if (read_grant_ == ReadGrant::Shared) return LineChange::FilledSharedGrant;
+    // Broadcast mode has no entry: an S fill under exclusive means some cache
+    // answered held, and a GrantM that follows overrides this.
+    if (mode_ == Mode::Broadcast) return LineChange::FilledSharerPresent;
     const auto others = e.found_entry ? e.found_entry->mask & ~(std::uint32_t{1} << e.agent) : 0;
     if (mode_ == Mode::Region && !sectored_ && others != 0) {
         for (std::uint32_t agent = 0; agent < line_changes_.size(); ++agent)
@@ -381,10 +407,11 @@ void Metrics::observe(const StepResult& result) {
         switch (e.kind) {
         case EventKind::ReadHit: ++c.cache_read_hits; break;
         case EventKind::WriteHit: ++c.cache_write_hits; break;
-        case EventKind::DataMiss: ++c.cache_data_misses; count_miss(e); break;
-        case EventKind::PermissionMiss: ++c.cache_permission_misses; count_miss(e); break;
+        case EventKind::DataMiss: ++c.cache_data_misses; count_oracle(e); count_miss(e); break;
+        case EventKind::PermissionMiss: ++c.cache_permission_misses; count_oracle(e); count_miss(e); break;
         case EventKind::GetS: case EventKind::GetM: case EventKind::Upgrade:
-            ++c.directory_demand_lookups;
+            // Broadcast mode searches nothing; its requests count only by opcode.
+            if (mode_ != Mode::Broadcast) ++c.directory_demand_lookups;
             if (bypass_eligible(e)) ++model_only_.bypass_eligible_lookups;
             if (owner_region(e)) ++model_only_.owner_region_lookups;
             // Only a lazy merge leaves an S copy under its owner's presence bit;
@@ -398,7 +425,9 @@ void Metrics::observe(const StepResult& result) {
             line_changes_.at(e.agent)[e.line] = e.kind == EventKind::GetS ? shared_fill(e) : LineChange::FilledM;
             break;
         case EventKind::GrantM: line_changes_.at(e.agent)[e.line] = LineChange::FilledM; break;
-        case EventKind::PutS: case EventKind::PutM: ++c.directory_release_lookups; break;
+        case EventKind::PutS: case EventKind::PutM:
+            if (mode_ != Mode::Broadcast) ++c.directory_release_lookups;
+            break;
         case EventKind::MemRead: ++c.memory_line_reads; break;
         case EventKind::MemWrite: ++c.memory_line_writes; break;
         case EventKind::Downgrade: {
@@ -460,7 +489,7 @@ void Metrics::observe(const StepResult& result) {
         }
         case EventKind::ProbeS: case EventKind::ProbeI:
             if (e.sweep) {
-                ++bypass.bypass_sweep_probes;
+                if (bypass_) ++bypass.bypass_sweep_probes;
             } else if (stale_owner_lines_.at(e.agent).count(e.line)) {
                 ++bypass.bypass_stale_probes;
                 // A ProbeI removes the stale owner from the line entry.

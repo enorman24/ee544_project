@@ -38,6 +38,45 @@ and [storage](#sectored-region-storage) are accepted in
 and [storage](#dual-variant-storage) are accepted in
 [0009](decisions/0009-mgd-dual-variant.md) and implemented in the model and
 `scripts/compare_modes.py`.
+The [probe filter counters](#probe-filter-counters) and
+[storage](#probe-filter-storage) are accepted in
+[0012](decisions/0012-probe-filters.md) and implemented: the counters in the
+model only, the storage in `scripts/compare_modes.py`. The
+[region buffer counters](#region-buffer-counters) and
+[storage](#region-buffer-storage) are accepted in
+[0011](decisions/0011-region-buffer.md) and implemented the same way. The
+[region fill counters](#region-fill-counters) are accepted in
+[0014](decisions/0014-region-fill.md) and implemented in the model only.
+The [non-inclusive filter counters](#non-inclusive-filter-counters) and
+[storage](#non-inclusive-filter-storage) are accepted in
+[0013](decisions/0013-non-inclusive.md) and implemented the same way. The RTL
+runs the region buffer, the resync, the recently-split filter and the
+non-inclusive filter, counting none of their counters; the bypassed-line filter
+and the region fill stay model only.
+The [table searches](#table-searches), [warm-up](#warm-up), [oracle counters](#oracle-counters), and the
+[time series and event log](#time-series-and-event-log) are accepted and
+implemented in the model and scripts. The directory energy of the
+[area and energy estimate](#area-and-energy-estimate), the latency
+estimate's pricing of misses that skip the directory and of the region fill,
+and the run details of [saved RTL results](#saved-rtl-results) (`make
+rtl-run`) are implemented in the scripts. The winner and oracle rules of the
+[comparison summaries](#comparison-summaries) are accepted for the model and
+scripts and not yet implemented. The RTL counts none of them.
+The counters and storage of the [hashed pool index](#hashed-pool-index-counters)
+and the [region victim probe](#region-victim-probe-counters)
+([0015](decisions/0015-hashed-pool-index.md),
+[0016](decisions/0016-region-victim-invalidate.md)), and of
+[broadcast mode](#broadcast-mode-counters)
+([0018](decisions/0018-broadcast-mode.md)) with its summary rows, are
+implemented in the model and scripts. Accepted and not yet implemented, in the
+model and scripts only: the counters and storage of
+[untracked accelerators](#untracked-accelerator-counters)
+([0017](decisions/0017-accelerator-coherence.md));
+the `--shared-trace` run details;
+the comparison summaries' conflict-free reference, storage units, decider
+table, lookups removed, paired intervals and modeled cycles; and the
+[directory busyness estimate](#latency-and-software-maintenance). The RTL
+counts none of them.
 Remaining counters and reporting rules are proposed; see the
 [approved model plan](plans/2026-10-25-line-model.md) for the acceptance scope.
 The [trace walkthrough](../workloads/tests/README.md) gives expected values
@@ -45,7 +84,8 @@ calculated by hand, not measurements.
 
 ## Measurement interval and run details
 
-Start after cold reset, immediately before issuing the first trace record. Stop
+Start after cold reset, immediately before issuing the first trace record (with
+[warm-up](#warm-up), the first record after the warm-up window). Stop
 at the final record's completion. Include internal replacements, split work,
 and explicit maintenance; exclude setup, input parsing, and any diagnostic drain.
 Only completed, error-free runs can enter comparison plots. Preserve failure
@@ -63,11 +103,51 @@ result produced above 1.
 Keep raw integer counters separate from calculated ratios and figures;
 see [results](../results/README.md) for what to keep for the report.
 
+### Warm-up
+
+`warmup_records` N (default 0, off) leaves the first N records (seq 0 to
+N - 1) out of every counter, so a comparison can skip the cold start. It is a
+`model_runner` flag (`--warmup-records N`), a `scripts/run_model.py` flag of the
+same name, and an optional key of `compare_modes.py` experiments, passed to
+every run. It is not a configuration field: configurations and RTL results do
+not change. N must be below the trace's record count; otherwise the runner
+reports an input error before replay.
+
+- The model replays and checks every record as usual (the scoreboard, and the
+  full check at `full_check_every`). Only counting waits: every counter in
+  `counters` and `model_only_counters` counts only events of records N onward.
+  Records run one at a time and every message of a record is accepted before
+  the next record issues, so each message and its traffic fall wholly inside
+  or outside the window.
+- Model state that counters read keeps running through the window: each
+  agent's latest change per line for the [miss causes](#miss-causes), the
+  stale-owner marks behind `bypass_stale_probes`, and the unused-fill marks
+  behind `unused_prefetched_lines`: a line filled during the window and removed
+  unused after it counts. A miss after the window on a
+  line the agent held during it gets that line's real latest change, never
+  `cold`.
+- The peaks (`peak_line_entries_live`, `peak_region_entries_live`,
+  `pool_peak_entries_live`, and the non-inclusive filter's
+  `peak_hidden_copies`) are maximums over the measured records, starting
+  from the entries (or hidden copies) live at the end of the window: those the
+  warm-up left live count. Evictions count only entries replaced during measured records.
+- The result holds a `warmup` object after `completed_records`, which still
+  counts every record: `records` (N), then `read_ops`, `write_ops` and
+  `handoff_ops`, the window's operations. Every key is present in every run
+  and is 0 with N = 0. `measurement_scope` stays `diagnostics_v4`.
+- Per-1,000-record figures divide by the measured READ and WRITE records,
+  `read_ops` + `write_ops`. Every run of one experiment uses its one N;
+  raw.csv has a `warmup_records` column, and summary.md states N. A saved
+  result or raw.csv without the field was run with N = 0.
+- The [time series and event log](#time-series-and-event-log) ignore the
+  window: both cover every record from seq 0.
+
 ## Model result format v1
 
 `model_runner` prints a JSON object: `schema_version` 1, `status` `success`,
-`backend` `model`, `mode` `line`, `region`, `dual`, or `software`, `measurement_scope`
-`diagnostics_v4`, `completed_records`, `configuration` (all 25 effective
+`backend` `model`, `mode` `line`, `region`, `dual`, `software`, or `broadcast`, `measurement_scope`
+`diagnostics_v4`, `completed_records` (every record, warm-up included), `warmup`
+(the [warm-up](#warm-up) object), `configuration` (all 36 effective
 fields of the [configuration](configuration.md#fields), in that table's order,
 including the same mode), and `counters`: the shared integer counters listed
 above, then the `diagnostics_v4` additions below, one set for every mode.
@@ -77,9 +157,18 @@ and, in `diagnostics_v4` only, `software` (0 in hardware modes). After
 `counters` comes `model_only_counters`, which is outside the measurement scope:
 `data_miss_causes` and `permission_miss_causes`, each an object of causes in
 the order [below](#model-only-counters), then `bypass_eligible_lookups`,
-`owner_region_lookups`, the [`bypass` object](#owner-bypass-counters), and the
-[`dual_variant` object](#dual-variant-counters). No
-cycle or latency fields and no memory dump.
+`owner_region_lookups`, the [`bypass` object](#owner-bypass-counters), the
+[`dual_variant` object](#dual-variant-counters), the
+`directory_line_probes` and `directory_region_probes` objects of the
+[table searches](#table-searches),
+[`unused_prefetched_lines`](#region-fill-counters), the
+[`hidden_filter` object](#non-inclusive-filter-counters), the three
+[untracked accelerator counters](#untracked-accelerator-counters)
+(`uncached_reads`, `uncached_writes`, `self_invalidated_lines`), and the two
+[oracle counters](#oracle-counters) (`oracle_line_private_misses`,
+`oracle_region_private_misses`). With
+`--cxl-traffic`, a top-level [`cxl_traffic`](#modeled-cxlcache-traffic)
+object follows. No cycle or latency fields and no memory dump.
 `false_invalidated_lines` and `collateral_downgraded_lines` are 0 in line mode,
 and in dual mode and with [sectored](#sectored-region-counters) region entries
 because they send no demand REGION-scope probes (the owner bypass's sweep is a
@@ -103,9 +192,10 @@ fields.
   no valid line in the probe's scope, counted at that target's ProbeDone.
 - `traffic_by_opcode`: an object keyed by opcode, in the order GetS, GetM,
   Upgrade, PutS, PutM, GrantS, GrantM, ReleaseAck, ProbeS, ProbeI, ProbeData,
-  ProbeDone, FwdData, Commit, CommitAck, MemRead, MemWrite, MemData, MemAck.
+  ProbeDone, FwdData, Commit, CommitAck, MemRead, MemWrite, MemData, MemAck,
+  ReadNC, WriteNC, DataNC, AckNC.
   Each holds one object per cause (`coherence`, `cache_replacement`,
-  `directory_replacement`, `split_replacement`, `software`), and each of those
+  `directory_replacement`, `split_replacement`, `software`, `prefetch`), and each of those
   holds `messages`, `control_bytes`, `payload_bytes`, and `logical_bytes`.
 - `traffic_by_link`: the same four counts for each link class, summed over
   causes: `cache_to_directory`, `directory_to_cache`, `cache_to_cache`
@@ -115,14 +205,23 @@ Counting follows [Traffic](#traffic-data-movement-and-invalidation). Every
 entry is present in every run. `forwarded_lines`, the FwdData row and
 `cache_to_cache` are 0 unless `dirty_transfer` is `forward`;
 `permission_only_grants` and the Upgrade row are 0 unless `upgrade_grant` is
-`permission`; `silent_evictions` is 0 unless `clean_eviction` is `silent`.
-Under `notify` every probe target holds a line of the unit, so
+`permission`; `silent_evictions` is 0 unless `clean_eviction` is `silent` or
+the mode is [`broadcast`](#broadcast-mode-counters), which drops every clean
+victim. Under `notify` every probe target holds a line of the unit, so
 `empty_probe_targets` is 0 too, except with the
-[owner bypass](#owner-bypass-counters). The `software` cause is
-nonzero only in software mode, where every message has it.
+[owner bypass](#owner-bypass-counters) or the
+[non-inclusive filter](#non-inclusive-filter-counters), whose searches probe
+every other agent, and in broadcast mode, whose every demand does. The `software` cause is
+nonzero only in software mode, where every message has it, and the `prefetch`
+cause only with the [region fill](#region-fill-counters). The ReadNC, WriteNC,
+DataNC and AckNC entries are 0 unless `accel_coherence` is `uncached` or
+`self_invalidate` in a hardware mode
+([untracked accelerator counters](#untracked-accelerator-counters)); RTL
+results carry them as 0, and `measurement_scope` stays `diagnostics_v4`.
 
 RTL results (decision 0003, the DPI adapter's `dgc_finish`) use
-the same object with `backend` `rtl` and without `model_only_counters`. After
+the same object with `backend` `rtl` and without `warmup` and
+`model_only_counters`. After
 `counters` they add an `rtl` object:
 `fairness_bound_cycles` (the protocol's F), `watchdog_cycles` and
 `simulation_seed`. Their `measurement_scope` is `diagnostics_v4`, and every
@@ -132,8 +231,9 @@ derives the byte counts and link totals from those message counts with the
 byte rule below. FwdData crosses no directory port, so the RTL counts it, and
 `forwarded_lines`, at each cache's FwdData handshake, and
 `permission_only_grants` at each GrantM handshake without data, which the byte
-rule then counts with no payload. The RTL subset has no silent eviction or
-software cause, so those entries are 0 (`empty_probe_targets` is counted).
+rule then counts with no payload. The RTL subset has no
+software or prefetch cause, so those entries are 0 (`silent_evictions` and
+`empty_probe_targets` are counted).
 
 The `rtl` object of a trace run (`line_trace`) also holds the measured cycles
 of [Latency and software maintenance](#latency-and-software-maintenance),
@@ -145,18 +245,21 @@ completion - issue. `trace_cycles` is the final completion minus the first
 issue. `driver_gap_cycles`, `{"count", "sum", "max"}` of each issue minus the
 previous record's completion, is present only with two or more records, so
 `trace_cycles` is the latency sums plus the gap sum. A type with no records
-gets no object, never zeros. The model never writes these fields and no
+gets no object, never zeros. A model run never writes these fields and no
 comparison with the model reads them; the modeled estimate is not a result
-field. RTL
-results do not yet save the inputs and build details that `make model-run` saves;
-`make rtl-run` is not implemented.
+field. `make rtl-run` saves an RTL result with its run details
+([saved RTL results](#saved-rtl-results)).
 
 `scripts/run_model.py` saves that object as `result.json`, adding `provenance`
 (schema_version 1): run_id, UTC run time, invocation and runner argv, Python
 version; original paths, captured names, SHA-256 and sizes of config, trace,
 binary and build manifest (with `--shared-binary`, which `make compare` uses
 to keep one copy per experiment, the binary's captured name is that shared
-copy's path); the full build manifest (per-file and aggregate input
+copy's path; with `--shared-trace`, which `make compare` also passes, the
+trace is hashed and read in place: its `captured_path` is the original's
+absolute path and the run directory holds no `input.trace` copy, so the run
+cannot be repeated from its own directory once the compare work directory's
+`traces/` is deleted, though the SHA-256 still identifies the trace); the full build manifest (per-file and aggregate input
 hashes, compiler command/version, compile/link flags, Git commit and worktree
 flag); `config_seed` (from the result); and `trace_generator`.
 `trace_generator` is `unspecified` for traces supplied directly. With
@@ -175,35 +278,142 @@ like the other inputs. The run fails at stage `trace_manifest` unless:
 - its `line_bytes`, `agents.agent_count` and `agents.cpu_agents` match the run
   configuration; and
 - its READ/WRITE/HANDOFF `record_counts` equal the replayed operation
-  counters.
+  counters plus the `warmup` object's (all of a run's records).
 
 Mode and capacities may differ, since one trace replays in every mode. The
 parameters and source hashes are recorded as given, not re-derived. Failed
 runs write `failure.json` with stage, message, and the same run details instead;
 it is never a plot input.
 
+### Saved RTL results
+
+`make rtl-run` replays one trace and configuration in the RTL, as one
+`make sim` case under the lock, and saves its result as `result.json` in its
+own run directory, `runs/rtl-run/<name>/` (`RTL_RUN_ROOT` overrides the root, so
+the history survives `make clean`; an existing directory is replaced only with
+`RTL_RUN_REPLACE=1`). The result is the RTL object above; its
+`provenance` (schema_version 1) holds the
+[run details](#measurement-interval-and-run-details) as a model run's does:
+
+- The same as `run_model.py`: run_id, UTC run time, invocation (with its Make
+  variables, `SEED` among them), Python version; the original paths, captured
+  names, SHA-256 and sizes of the configuration and trace; `config_seed`; and
+  `trace_generator`, with the same `--trace-manifest` checks. The RTL's
+  counters equal the model's, so the record counts check them unchanged.
+- In place of the runner binary and its build manifest: the simulator
+  executable's SHA-256 and size, the VCS version, the compile and elaboration
+  flags as passed, and a per-file and aggregate SHA-256 of every input of the
+  simulation build, including the generated configuration package and the
+  model sources the DPI adapter links, with the Git commit and worktree flag.
+- No `full_check_every`: the testbench compares every cache slot, directory
+  entry and counter with the model after every record. No warm-up, time
+  series or event log: they are model only.
+- The `rtl` object already holds `simulation_seed`, F and the watchdog, and
+  the measured latency fields, which depend on the seed.
+
+A run is a success only when the simulation log reports `DGC_RESULT: PASS`
+and `dgc_finish` wrote the result. Any failure writes `failure.json` with
+stage, message and the same run details instead, keeps the simulation log,
+and is never a plot input.
+
+### Time series and event log
+
+Two optional model outputs, for the per-phase analysis and the viewer. Neither
+changes `result.json` or any counter, and the RTL writes neither.
+`run_model.py` records both settings in `provenance`: `timeseries_every` (0
+when off) and `event_log` (true or false).
+
+**Time series.** `model_runner --timeseries-every N --timeseries PATH` (both
+or neither; N positive) writes a CSV file. `run_model.py --timeseries-every N`
+saves it as `timeseries.csv` beside `result.json`, and the experiment key
+`timeseries_every` (default 0, off) does so for every run of an experiment.
+The records are cut into windows of N consecutive records from seq 0; the last
+window may be shorter. Runs of one trace with the same N therefore have the
+same windows in every mode, and a phase in a comparison is a window. The file
+has one header row, then one row per window, comma separated, every value a
+decimal integer, in this column order:
+
+| Column | Value for the window |
+| --- | --- |
+| window | Index from 0 |
+| first_seq, last_seq | seq of its first and last record |
+| read_ops, write_ops, handoff_ops | Operations completed |
+| cache_data_misses, cache_permission_misses | As the counters |
+| directory_demand_lookups, directory_release_lookups | As the counters |
+| directory_line_probes, directory_region_probes | [Table searches](#table-searches), the three classes summed |
+| split_line_allocations | As the counter |
+| line_directory_evictions, region_directory_evictions | As the counters |
+| probe_messages | ProbeS and ProbeI messages, every cause |
+| messages, logical_bytes | Totals over `traffic_by_link` |
+| line_entries_live, region_entries_live | Valid published entries of each type after its last record (in the pool, by type) |
+
+Each count is the increment its counter gets from the window's records,
+whatever the warm-up, so a column summed over all windows equals that counter
+of the same run without warm-up. The two live columns are levels, not sums.
+
+**Event log.** `model_runner --event-log PATH` writes JSON lines, and
+`run_model.py --event-log` saves them as `events.jsonl` beside `result.json`.
+The runner refuses the log, as an input error before replay, for a trace of
+more than 50,000 records. The file has one line per record in seq order, a
+JSON object with these keys in this order:
+
+- `seq`, `agent`, `op` (`READ`, `WRITE` or `HANDOFF`), and `address`, the
+  record's byte address. Every address in the log is a JSON integer.
+- `outcome`: `hit`, `data_miss`, `permission_miss`, `none` for a HANDOFF, or
+  `uncached` for an accelerator READ or WRITE that is neither a hit nor a miss
+  ([untracked accelerator counters](#untracked-accelerator-counters)).
+- `miss_cause`: the record's [miss cause](#miss-causes) key, or null.
+- `messages`: every message of the record, in the order the model accepts
+  them. Each is an object: `opcode` (a `traffic_by_opcode` key); `source` and
+  `destination`, numbered as in the byte encoding (agent a is a, the directory
+  A, memory A + 1); `address`, the line or region base the message names;
+  `scope` (`line` or `region`); `cause` (a traffic cause); `payload_bytes`
+  (0, B, or a WriteNC's size); `transaction`, [requester, ID], or null for a message outside a
+  transaction; and `flags`, a list, empty when none applies, of `grant` (a
+  GrantM's bypass grant bit), `revoke` (a probe's revoke bit), `sweep` (a
+  masked REGION ProbeI), `forwarded` (a ProbeDone's forwarded bit), `dirty`
+  (a FwdData's dirty flag), `empty` (a ProbeDone counted in
+  `empty_probe_targets`), `held_mask` (a ProbeDone that carries the
+  resync's [held mask](protocol.md#held-mask)), `held` (the
+  [non-inclusive](protocol.md#search) held bit of a GetM, or of a search's
+  ProbeDone, or the held bit of a [broadcast-mode](protocol.md#broadcast-mode)
+  ProbeDone) and `last_line` (a release's last-line bit). Endpoints
+  are the real ones: a bypass, region fill or software-mode MemRead goes from
+  the agent to memory, and its MemData back, although traffic counts them on
+  `directory_to_memory` and `memory_to_directory`.
+- `entries`: each directory slot whose published contents the record changed,
+  found by comparing the directory before and after the record, in table order
+  (line, then region) and slot order. Each is an object: `table` (`line`,
+  `region`, or `pool` for the shared pool); `slot` (set * ways + way); and
+  `entry`, the slot's contents after the record, or null for an invalid slot.
+  A line entry or coarse region entry is `{"type", "base", "state", "mask"}`,
+  with `state` `U`, `S` or `M` and bit a of `mask` for agent a. A dual region
+  entry is `{"type", "base", "owner", "presence", "bypass"}`, with bit j of
+  `presence` for line j of the region in address order and `bypass` `none`,
+  `granted` or `revoked`. A sectored entry is `{"type", "base", "lines"}`, with
+  R objects `{"mask", "m"}` in address order. `type` is `line` or `region`.
+  Replacement state is not logged.
+
+Every table is empty at cold reset, so the entries of each slot at any record
+follow from these changes and the configuration in `result.json`. An option
+that adds a message flag or entry field names it in its decision record.
+
 ## Operations and lookups
 
 | Counter | Increment boundary |
 | --- | --- |
 | read_ops / write_ops / handoff_ops | Once per completed trace operation of that kind |
-| cache_read_hits / cache_write_hits | Read in S/M or write in M at initial issue; software hit in any valid line |
-| cache_data_misses | READ/WRITE initially finds target I (in software mode, no valid copy), regardless of later retries/stalls |
+| cache_read_hits / cache_write_hits | Read in S/M or write in M at initial issue; software hit in any valid line; under `accel_coherence: self_invalidate`, an accelerator READ that finds its line valid (an accelerator WRITE is never a hit) |
+| cache_data_misses | READ/WRITE initially finds target I (in software mode, no valid copy), regardless of later retries/stalls; never an accelerator access under `uncached` or an accelerator WRITE under `self_invalidate` ([untracked accelerator counters](#untracked-accelerator-counters)) |
 | cache_permission_misses | Hardware WRITE initially finds S; separate from data misses |
-| directory_demand_lookups | Once per accepted GetS/GetM/Upgrade, including one that triggers a split |
-| directory_release_lookups | Once per accepted PutS/PutM |
-| directory_line_probes / directory_region_probes | Proposed, not emitted. Once per associative tag search in the named table |
-| replacement_slots_examined | Proposed, not emitted. One per candidate slot inspected by free/victim selection |
+| directory_demand_lookups | Once per accepted GetS/GetM/Upgrade, including one that triggers a split, and once per accepted ReadNC/WriteNC; 0 in broadcast mode |
+| directory_release_lookups | Once per accepted PutS/PutM; 0 in broadcast mode, which keeps no table |
 
-If the proposed table-probe counters are added: classify table probes by
-demand, release, or split/internal work; a dual demand or release counts one
-line-table search, plus one region-table search when no line entry tracks the
-target; RTL searches both tables in the same cycle, so count only searches
-whose result is used; direct updates of an already located entry are not extra
-tag probes; and slot iteration is counted separately, not as a tag search.
+The model also counts each directory table's tag searches, outside the shared
+counters ([table searches](#table-searches)).
 
-Local cache hits cause no directory demand lookup, and no software access
-causes a directory lookup. Counter updates occur on accepted
+Local cache hits cause no directory demand lookup, and no software-mode or
+broadcast-mode access causes a directory lookup. Counter updates occur on accepted
 work, not every stalled cycle; repeated valid cycles are not repeated requests.
 
 ## Traffic, data movement, and invalidation
@@ -225,7 +435,11 @@ ceil(log2(A + 2)) bits, 32-bit address, and 1-bit scope. Agent IDs are
 0..A-1; directory is A and memory is A+1. Round this common header up to whole
 bytes for every message; unused fields are zero. Add B payload bytes for each
 data-bearing message: PutM, GrantS, GrantM (except a grant without data),
-ProbeData, FwdData, MemWrite, and MemData. For every A from 2 to 16 the header
+ProbeData, FwdData, MemWrite, MemData, and DataNC. A WriteNC instead carries
+its record's size (1, 2, 4 or 8 bytes) as payload, and its header is the
+common header plus a 2-bit size code, rounded up together:
+ceil((72 + 2 * ceil(log2(A + 2))) / 8) bytes, which is 10 for A up to 14 and
+11 for A = 15 and 16; its address field holds the write's byte address. For every A from 2 to 16 the common header
 is 74 to 80 bits, so 10 bytes. Forwarding's three new fields fit in header
 space those messages leave unused, so they add no bits: ProbeDone's forwarded
 bit and FwdData's dirty flag are encoded in the opcode field, which has 13 of
@@ -233,6 +447,11 @@ its 32 values free (traffic still counts them as ProbeDone and FwdData), and a
 demand probe's requester is carried in the probe's source field, which would
 otherwise always name the directory. A demand probe's address field carries the
 target line ([protocol](protocol.md#direct-forwarding)).
+ReadNC, WriteNC, DataNC and AckNC take four free opcode values, so the common
+header is unchanged. Of the 13 free values, forwarding uses two, the owner
+bypass's grant and revoke bits three, the non-inclusive held bits two (the
+ProbeDone one also carries broadcast mode's held bit), and these four
+opcodes four, leaving two.
 This is an assumed logical encoding, not a claim about bus wiring or RTL flits.
 Future physical-link measurements must be reported separately.
 
@@ -247,14 +466,20 @@ memory. Trace records,
 local cache changes, and internal metadata writes are not network messages.
 
 Use causes `coherence`, `cache_replacement`, `directory_replacement`,
-`split_replacement`, and `software`. In hardware modes each transfer has one
+`split_replacement`, and `software`, and in traffic counts also `prefetch`,
+the [region fill](#region-fill-counters)'s reads. In hardware modes each transfer has one
 primary cause, and responses inherit their initiating transaction/probe's
 cause. In software mode every message has cause `software`, because a software
-cache sends only memory requests, which belong to no coherence transaction.
+cache sends only memory requests, which belong to no coherence transaction;
+an accelerator's direct memory reads and writes under `accel_coherence:
+uncached` have it too. In a hardware mode, a ReadNC or WriteNC, its
+DataNC or AckNC, and the probes, writebacks and memory messages of its
+transaction have cause `coherence`.
 Its line counters still name the reason: a replaced line counts under
 `cache_replacement` in `invalidated_lines` and `dirty_writeback_lines`, and
 HANDOFF maintenance under `software`. Traffic from a
-line-table victim evicted to make room for a split is split_replacement, even
+line-table victim evicted to make room for a split (or a non-inclusive
+hidden-line allocation) is split_replacement, even
 though it uses the ordinary eviction mechanism; region-table victims are
 directory_replacement. In dual mode's shared pool a victim of either type takes
 the cause of the allocation instead ([dual variant counters](#dual-variant-counters)).
@@ -263,7 +488,8 @@ Count invalidated_lines.<cause> for each actual valid cache line changed to I,
 not for empty probes or an already invalid line. A silent eviction counts
 `invalidated_lines.cache_replacement` and `silent_evictions` and sends no
 message. Coherence ProbeI differs from
-ProbeS: a downgrade is not an invalidation. Expose downgraded_lines and
+ProbeS: a downgrade is not an invalidation. downgraded_lines counts every valid
+line a ProbeS takes from M to S, clean or dirty. Expose downgraded_lines and
 collateral_downgraded_lines separately; a collateral downgrade affects a line
 other than the demand's target due to coarse scope. Collateral downgrades are a
 subset of downgraded_lines, and false invalidations (below) are a subset of
@@ -278,10 +504,19 @@ invalidations. Preserve the trigger's address and reason to classify each event.
 
 ## Modeled CXL.cache traffic
 
+Status: implemented in the model and scripts (Joydeep, 69099bb); model only.
+
 Pass `--cxl-traffic` to the standalone model runner or `scripts/run_model.py`.
 The report models one CPU and one Type 1 accelerator sharing host DRAM.
 It supports line and dual modes with 64-byte lines, memory-mediated dirty
-transfers, data-bearing grants, and clean eviction notifications.
+transfers, data-bearing grants, and clean eviction notifications. The
+runner and `compare_modes.py` reject anything else. The owner bypass is
+rejected: a bypassed miss reads host memory without crossing the directory,
+so this count would leave out a read that must cross the link. Region and
+software modes are rejected too, as are broadcast mode, `accel_coherence`
+other than `tracked`, and the region buffer and region fill,
+which run only in region mode. Like every counter, the report starts after
+the [warm-up](#warm-up).
 
 The optional top-level `cxl_traffic` object records logical
 `events_by_opcode` by cause and data payload bytes in each direction.
@@ -295,14 +530,16 @@ wire overhead, and timing are outside this measurement.
 The comparison reports demand requests (`GetS`, `GetM`), snoops
 (`ProbeS`, `ProbeI`), the subset of snoops due to directory or split
 replacement, and payload bytes in both directions per 1,000 reads and
-writes. The raw CSV includes counts by opcode and cause.
+writes. The accelerator's releases (`PutS`, `PutM`) are CXL device-to-host
+requests too, but are not in "requests"; the raw CSV includes them, with
+every count by opcode and cause.
 
 ## Split and capacity work
 
 | Counter | Definition |
 | --- | --- |
 | split_line_allocations | Line entries created by splits, counted at Commit |
-| split_owner_transfers | Splits whose target's presence bit was set, so the owner was probed; the rest are first uses of an unshared line. With `clean_eviction: silent` the bit may be stale; it still counts, because split counters follow directory state |
+| split_owner_transfers | Splits whose target's presence bit was set, so the owner was probed; the rest are first uses of an unshared line, or with the [non-inclusive filter](#non-inclusive-filter-counters) splits that search. With `clean_eviction: silent` the bit may be stale; it still counts, because split counters follow directory state |
 | line_directory_evictions / region_directory_evictions | Reused valid directory entries in that table |
 | peak_line_entries_live / peak_region_entries_live | Maximum valid published entries in that table |
 
@@ -328,9 +565,12 @@ Every cache miss gets exactly one cause: the latest change to that line in the
 requester's own cache, which the model records per agent and line from the
 fills, downgrades and invalidations of each step. Data-miss causes sum to
 cache_data_misses and permission-miss causes to cache_permission_misses, so in
-hardware modes all causes together sum to directory_demand_lookups (plus
-`bypassed_misses` with the [owner bypass](#owner-bypass-counters)). Software
-mode has misses but no lookups. Unlike invalidated_lines, where false
+line, region and dual mode all causes together sum to directory_demand_lookups (plus
+`bypassed_misses` with the [owner bypass](#owner-bypass-counters) or the
+[region buffer](#region-buffer-counters); with
+[untracked accelerators](#untracked-accelerator-counters), less
+`uncached_writes`, and under `uncached` less `uncached_reads` too). Software
+and broadcast mode have misses but no lookups. Unlike invalidated_lines, where false
 invalidations are a subset of `coherence`, these causes are disjoint.
 
 `data_miss_causes`, for a READ or WRITE that finds no valid copy:
@@ -342,8 +582,9 @@ invalidations are a subset of `coherence`, these causes are disjoint.
 | coherence | A demand's ProbeI for that line invalidated it |
 | false_invalidation | A coarse region-mode ProbeI for another line invalidated it (the false_invalidated_lines case) |
 | directory_replacement | Replacing the entry that tracked it sent a ProbeI: a line- or region-mode entry, or a dual region entry (in the shared pool, any entry a region allocation replaced) |
-| split_replacement | Replacing a dual line entry to make room for a split sent a ProbeI (in the shared pool, any entry a split's allocation replaced) |
+| split_replacement | Replacing a dual line entry to make room for a split or a [hidden-line allocation](protocol.md#non-inclusive-dual-rows) sent a ProbeI (in the shared pool, any entry such an allocation replaced) |
 | software | A software-mode HANDOFF invalidated it |
+| self_invalidation | A HANDOFF to it invalidated it: an accelerator under `accel_coherence: self_invalidate` ([untracked accelerators](protocol.md#untracked-accelerators)) |
 
 `permission_miss_causes`, for a hardware WRITE that finds S:
 
@@ -371,7 +612,15 @@ line directory would have granted M, and the miss is `region_sharer`, a cost of
 coarse tracking like `collateral_downgrade`. Line, dual line and sectored
 entries go by the mask, the directory state, so under `clean_eviction: silent`
 a stale registration counts as `sharer_present`, while in coarse region mode an
-agent that dropped the line silently does not hold it.
+agent that dropped the line silently does not hold it. A
+[non-inclusive search](protocol.md#search) finds no entry to go by, so with
+`read_grant: exclusive` its fill is classified by its probes' answers:
+`sharer_present` when some agent answered held, and as for an absent entry
+otherwise. Under `shared` its S fill is `shared_grant`, as every S fill is.
+Broadcast mode has no entry either and classifies its fills the same way, by
+its probes' held answers. A self-invalidating accelerator has no permission
+misses; its data misses are `cold`, `cache_replacement` or
+`self_invalidation`, since no probe reaches its cache.
 
 Edge cases:
 - The most recent change wins. A line downgraded and later replaced by its own
@@ -423,7 +672,8 @@ would end in the same state:
   definition. A line-mode agent holds permission only per line, and a region
   buffer tracks regions, of which line mode has none; a sectored entry grants
   no region permission. Software
-  mode: 0, since it makes no lookups.
+  and broadcast mode: 0, since they make no lookups. A ReadNC or WriteNC is
+  never eligible: the count takes only GetS, GetM and Upgrade.
 
 Eligibility follows directory state, so under `clean_eviction: silent` a
 stale registration still counts: memory is current, because a silently
@@ -435,9 +685,10 @@ presence bit, or a region replacement. A buffer that kept permission past
 those releases could skip more misses than this counts, and `silent` runs,
 which keep clean registrations, come closer to it. A real buffer is also finite
 and must be probed and filled by a grant, and a skipped lookup would not touch
-the directory's replacement state. Line and region modes have no such buffer;
-dual mode's [owner bypass](protocol.md#owner-bypass) is one, with
-conservative presence, and its saving is `bypassed_misses`.
+the directory's replacement state. Line mode has no such buffer. Coarse region
+mode's [region buffer](protocol.md#region-buffer) is this buffer, and dual
+mode's [owner bypass](protocol.md#owner-bypass) is one with conservative
+presence; the saving of each is `bypassed_misses`.
 
 ### Owner-region lookups
 
@@ -446,7 +697,10 @@ find no line entry for the target and the requester's own region entry (the
 "Region entry owned by a" row), whatever the target's presence bit says.
 Allocating a new region entry does not count. An Upgrade finds a line entry,
 so it counts only after a [lazy merge](#dual-variant-counters) has put its S
-copy under a set bit. Line, region and software mode count 0.
+copy under a set bit. With the non-inclusive filter, a
+[hidden-line allocation](protocol.md#non-inclusive-dual-rows) that finds the
+requester's own region entry counts, an Upgrade's included. Line, region and
+software mode count 0.
 
 It is the input to the owner-bypass bound under conservative presence, not an
 upper bound for the protocol without the bypass. The
@@ -465,10 +719,11 @@ bypass are [below](#owner-bypass-counters).
 ### Owner bypass counters
 
 Status: **accepted** in [0008](decisions/0008-owner-bypass.md) and emitted by
-the model. A `bypass` object comes last in `model_only_counters`, after
-`owner_region_lookups`, with these keys in this order. Every key is present in
-every run and is 0 outside dual mode or with `owner_bypass_entries: 0`. The
-RTL rejects bypass configurations, so nothing here is compared with the RTL.
+the model. The `bypass` object follows `owner_region_lookups` in
+`model_only_counters`, with these keys in this order. Every key is present in
+every run and is 0 outside dual mode or with `owner_bypass_entries: 0`, except
+the two keys the [region buffer](#region-buffer-counters) counts. The
+RTL runs the bypass but counts none of these, so nothing here is compared with the RTL.
 
 | Counter | Counted at |
 | --- | --- |
@@ -476,10 +731,13 @@ RTL rejects bypass configurations, so nothing here is compared with the RTL.
 | bypass_grants | Each GrantM sent with the grant bit, re-grants included |
 | bypass_grants_refused | Each "Neither" allocation with bypass on that starts in none because a line entry tracks a line of the region |
 | bypass_revocations | An object: `split` counts granted entries revoked by a split, at Commit; `region_replacement` counts granted victims swept |
-| bypass_stale_probes | Each line-scope probe sent to the owner only because of the bypass: a split of a granted or revoked entry whose target's presence bit was clear, and each later probe of that line to the owner while it is registered only by such a split of a GetS that found it holding nothing, until its own demand for the line or a ProbeI ends that. Sweeps count in `bypass_sweep_probes` instead |
+| bypass_stale_probes | Each line-scope probe sent to the owner only because of the bypass: a split of a granted or revoked entry whose target's presence bit was clear, and each later probe of that line to the owner while it is registered only by such a split of a GetS that found it holding nothing, until its own demand for the line or a ProbeI ends that. Sweeps count in `bypass_sweep_probes` instead. With the [resync](protocol.md#resync-at-revocation) the split never leaves such a registration, and a [bypassed-line filter](protocol.md#bypassed-line-filter) skip sends no probe |
 | bypass_sweep_probes | REGION-scope sweep ProbeIs, one per granted or revoked victim |
 | bypass_unseen_releases | Accepted owner releases of a line whose presence bit was clear and no line entry tracks |
 | bypass_table_evictions | Valid tags dropped from a full bypass-table set to install another |
+| bypass_filter_skips | [Probe filters](#probe-filter-counters): each split of a revoked entry whose line entry starts in U because the owner's bypassed-line filter says the target is absent, at Commit |
+| bypass_grants_filtered | Each "Neither" allocation whose line-table check passed and that starts in none because the recently-split filter hit |
+| bypass_filter_clears | Each clear of an agent's bypassed-line filter because the agent no longer owns a granted or revoked entry, whether or not the filter held anything; reset is not counted |
 
 Effects on the accepted counters, with bypass on:
 
@@ -513,20 +771,68 @@ Effects on the accepted counters, with bypass on:
 - `split_owner_transfers` still counts only splits whose presence bit was set;
   the clear-bit probes are `bypass_stale_probes`.
 
+### Probe filter counters
+
+Status: **accepted** in [0012](decisions/0012-probe-filters.md) and implemented
+in the model. The [probe filters](protocol.md#owner-bypass-probe-filters) add
+the last three keys of the `bypass` object, model only like the rest. Each is
+present in every run and is 0 unless its filter is active. The five fields
+follow `region_fill` in results. With the filters on, the accepted counters
+behave as follows:
+
+- **Held-mask header.** A ProbeDone with a [held mask](protocol.md#held-mask)
+  has the common header plus the R mask bits, rounded up to whole bytes
+  together, as for the sweep: ceil((70 + 2 * ceil(log2(A + 2)) + R) / 8)
+  bytes. That is 10 at A = 2, R = 4 and 12 at A = 5, R = 16. It still counts
+  as ProbeDone. The RTL counts no held masks: the DPI takes them per cause
+  from the model's ProbeDone events, as it does sweeps.
+- **Stale and empty probes.** `bypass_stale_probes` and `empty_probe_targets`
+  measure the resync and the bypassed-line filter.
+  - With the resync, a revocation still sends its revoke probe, which counts
+    as before when the target's bit was clear. The split then never leaves the
+    owner registered for a line it does not hold, so neither the later stale
+    probes nor the merged-line mark of the
+    [dual variant counters](#dual-variant-counters) start.
+  - A skip sends no probe and counts in neither.
+  - A false positive counts as the probe does today.
+- **Revocations and grants.**
+  - `bypass_revocations.split` still counts each granted entry a split
+    revokes, although with the resync it is published none.
+  - A filtered allocation counts in `bypass_grants_filtered` only, not in
+    `bypass_grants` or `bypass_grants_refused`.
+  - An allocation that fails the line-table check counts in
+    `bypass_grants_refused` whatever the filter says.
+- **Miss causes.** These follow the directory state the GetS found.
+  - With the resync the split's line entry still starts M, {owner}. So under
+    `exclusive` b's S fill is `sharer_present` even when the owner held
+    nothing.
+  - A skip starts the line entry in U, so the fill is classified as for a U
+    entry.
+- **Unchanged.** `split_owner_transfers` is unchanged.
+- **Table searches** ([table searches](#table-searches)).
+  - The resync adds none: it updates entries the split already found.
+  - A filter's tests and inserts access its own bit array and are not table
+    searches.
+  - The recently-split filter keeps the grant check's R `internal` line-table
+    searches, made before its test.
+  - An entry the resync frees can make later demands take "Neither", whose
+    grant check searches as usual.
+
 ### Dual variant counters
 
 Status: **accepted** in [0009](decisions/0009-mgd-dual-variant.md) and
-emitted by the model. A `dual_variant` object comes last in `model_only_counters`,
-after `bypass`, with these keys in this order. Every key is present in every
+emitted by the model. The `dual_variant` object follows `bypass` in
+`model_only_counters`, with these keys in this order. Every key is present in every
 run and is 0 outside dual mode or with its option off
 ([lazy merge, shared pool](protocol.md#dual-variant-lazy-merge-and-shared-pool)).
-The RTL rejects both options, so nothing here is compared with the RTL. The
-three configuration fields follow `region_entry` in results (25 fields).
+The RTL runs the shared pool and `dual_merge: lazy`, but these
+counters stay model only, so nothing here is compared with the RTL. The
+three configuration fields follow `region_entry` in results.
 
 | Counter | Counted at |
 | --- | --- |
 | line_entry_merges | Each line-entry victim merged instead of probed, at Commit |
-| unmerged_single_sharer_victims | With merge on, each line-entry victim whose mask names one agent and that was probed because no published region entry of that agent covers its region |
+| unmerged_single_sharer_victims | With merge on, each line-entry victim whose mask names one agent and that does not merge because no published region entry of that agent covers its region: it is probed, or with the [non-inclusive filter](#non-inclusive-filter-counters) it may be hidden, and counts either way |
 | merged_line_upgrades | Each GetM or Upgrade answered by the requester's own region entry while the requester holds the target in S |
 | pool_peak_entries_live | With the pool, the maximum valid published slots of both types together, after each Commit: a split's new line entry and the region entry its Commit frees never count together |
 | region_entries_evicted_by_splits | With the pool, each region-entry victim of a split's allocation |
@@ -557,9 +863,12 @@ Effects on the accepted counters, with `dual_merge: lazy`:
   stale-owner state behind `bypass_stale_probes` continues through it: a
   later split's probe of the merged line to an owner that still holds nothing
   counts there, once. Besides the two endings in that counter's definition,
-  the state ends when the region entry holding the merged bit is freed or
+  the state on a merged bit ends when the region entry holding it is freed or
   replaced; otherwise a later split of a clear-bit line would count its one
-  probe twice. No other `bypass` counter is affected.
+  probe twice. A split of a merged line moves the mark onto the new line
+  entry, and a mark on a line entry ends only by its own demand or a ProbeI:
+  freeing or replacing the region entry does not end it. No other `bypass`
+  counter is affected.
 
 With the pool on:
 
@@ -570,7 +879,8 @@ With the pool on:
 - Evictions no longer give the cause
   ([Split and capacity work](#split-and-capacity-work)). A victim's traffic,
   invalidations and writebacks take the cause of the allocation:
-  `split_replacement` when a split needed the slot, `directory_replacement`
+  `split_replacement` when a split or a hidden-line allocation needed the
+  slot, `directory_replacement`
   when a "Neither" row's region entry did, whatever the victim's type.
 - The data-miss causes follow: `split_replacement` means a split's allocation
   replaced the entry that tracked the line (a line entry or a region entry),
@@ -583,9 +893,9 @@ With the pool on:
 ### Sectored region counters
 
 Status: **accepted** in [0010](decisions/0010-sectored-region.md) and
-implemented in the model. [Sectored region entries](protocol.md#sectored-region-entries)
+implemented in the model and RTL. [Sectored region entries](protocol.md#sectored-region-entries)
 add no counter. The only new result key is the `region_entry` configuration
-field, after `owner_bypass_ways` (22 fields); `mode` stays `region`. With
+field, after `owner_bypass_ways`; `mode` stays `region`. With
 `region_entry: sectored` the accepted counters behave as follows:
 
 - `false_invalidated_lines` and `collateral_downgraded_lines` are 0, because
@@ -603,8 +913,8 @@ field, after `owner_bypass_ways` (22 fields); `mode` stays `region`. With
   entry's replacement ProbeI invalidated misses as `directory_replacement`.
 - `bypass_eligible_lookups` is 0 by definition, as in line mode: a sectored
   entry grants no region permission that a buffer could hold.
-  `owner_region_lookups` and the `bypass` object are 0, as in every
-  region-mode run.
+  `owner_region_lookups` and the `bypass` object are 0: the region buffer is
+  inactive with sectored entries.
 - `region_directory_evictions` and `peak_region_entries_live` keep their
   meaning; the line-table and split counters stay 0. An entry freed by a
   release and later reused is not an eviction. Copies lost per replaced entry
@@ -618,7 +928,388 @@ field, after `owner_bypass_ways` (22 fields); `mode` stays `region`. With
   and writebacks have cause `directory_replacement`.
 
 When neither run replaces a directory entry, every counter equals line mode's
-except the two table peaks ([line equivalence](protocol.md#sectored-invariants)).
+except the two table peaks and the [table searches](#table-searches), which
+line mode counts in the line table and sectored entries in the region table
+([line equivalence](protocol.md#sectored-invariants)).
+
+### Table searches
+
+Status: **accepted**, model only; implemented.
+`directory_line_probes` and `directory_region_probes` are objects after
+`dual_variant` in `model_only_counters`, each with `demand`, `release` and
+`internal`, in that order. Every key is present in every run. The RTL does
+not count them, and `measurement_scope` stays `diagnostics_v4`.
+
+One search is one compare of a unit's tag against the ways of its set in the
+named table. In the [shared pool](protocol.md#shared-pool), a search for a line
+entry counts in `directory_line_probes` and a search for a region entry in
+`directory_region_probes`, although both read the one pool array. The class
+is the work the search serves:
+
+- `demand`: the lookup of an accepted GetS, GetM or Upgrade.
+- `release`: the lookup of an accepted PutS or PutM.
+- `internal`: every other search, made for a split, a replacement or an
+  option's own check.
+
+| Work | Line table | Region table |
+| --- | --- | --- |
+| Line-mode demand or release | 1 | 0 |
+| Region-mode demand or release, coarse or sectored | 0 | 1 |
+| Dual demand, with two tables or the pool | 1 | 1 |
+| Dual release | 1 | 1 when no line entry tracks the line, else 0 |
+| Dual split, a "Neither" allocation, a re-grant | 0 more: the demand's searches found everything they use | 0 more |
+| Lazy merge check of a line-entry victim whose mask names one agent | 0 | 1 internal |
+| Owner bypass grant check at a "Neither" allocation | R internal, all R whatever they find | 0 |
+| Sweep of a revoked victim (its exclusion mask) | R internal | 0 |
+| Sweep of a granted victim | 0: it has no line entries | 0 |
+| A miss served by the owner bypass or the region buffer | 0 | 0 |
+| A ReadNC or WriteNC (demand) | 1 in line and dual mode | 1 in region and dual mode |
+| Software mode, broadcast mode | 0 | 0 |
+
+A dual demand searches the region table even when a line entry tracks the
+target, because it touches the region entry it finds
+([capacity and replacement](protocol.md#capacity-and-replacement)); a release
+touches nothing, so its region search counts only when it is used. Not
+searches: choosing a victim (it reads the indexed set's valid bits and
+replacement state), updating an entry already found (probe responses, Commit,
+presence and mask changes, freeing), and allocating the chosen slot. A
+victim's mask is read from its slot, so a merge check of a victim with two or
+more sharers makes no search.
+
+With every option off these follow from other counters: in line mode
+`directory_line_probes` `demand` and `release` equal `directory_demand_lookups`
+and `directory_release_lookups`, and every other key is 0; region mode is the
+same in the region table. In dual mode both `demand` keys equal
+`directory_demand_lookups`, line `release` equals `directory_release_lookups`,
+and both `internal` keys are 0. With lazy merge, region `internal` equals
+`line_entry_merges` + `unmerged_single_sharer_victims`.
+
+Each later option's decision record says which searches it adds or removes,
+by table and class. A search of a structure outside the two directory tables
+(an agent's bypass table or region buffer, a probe filter) is not a table
+search.
+
+### Region buffer counters
+
+Status: **accepted** in [0011](decisions/0011-region-buffer.md) and emitted by
+the model only; the RTL runs the buffer but counts neither key, as for the
+owner bypass. The [region buffer](protocol.md#region-buffer) reuses the
+[`bypass` object](#owner-bypass-counters). In coarse region mode with the
+buffer on, two of its keys count:
+
+- `bypassed_misses`: each data miss served by a tag, at its install.
+- `bypass_table_evictions`: each valid tag dropped from a full set to install
+  another. An upgrade from S to M takes no way and evicts nothing.
+
+Every other key is 0: there is no grant bit, no directory bypass state, no
+revocation, no unseen release, no sweep and no probe filter.
+
+Effects on the accepted counters, with the buffer on:
+
+- A bypassed miss counts `cache_data_misses` and `memory_line_reads` but no
+  `directory_demand_lookups`, so the miss causes sum to
+  `directory_demand_lookups` + `bypassed_misses`. A bypass fill is the line's
+  latest change, like a grant install.
+- Its MemRead and MemData have cause `coherence`, count on
+  `directory_to_memory` and `memory_to_directory`, and keep the common header,
+  as the owner bypass's do. The MemRead uses a transaction ID of its requester.
+- `bypass_eligible_lookups` counts only lookups that reach the directory: the
+  eligible misses the buffer did not serve, because a tag was dropped for
+  capacity. `owner_region_lookups` stays 0.
+- A bypassed S fill gets its permission-miss cause at the bypass, as a GetS
+  lookup of the target would from the directory state then: `shared_grant`
+  under `read_grant: shared`; under `exclusive`, by the
+  [rule above](#miss-causes): `shared_grant` when the mask names only the
+  requester, `sharer_present` when another agent in the mask holds the
+  target, `region_sharer` when none does.
+- `empty_probe_targets` stays 0 under `notify`: a bypass fill only adds a line
+  for an agent already in the mask, and no tag rule changes a registration.
+  Under `silent` it counts as in plain region mode.
+- `false_invalidated_lines` and `collateral_downgraded_lines` can rise: an
+  agent holds more lines of a region when a coarse probe arrives.
+- Neither a bypassed miss nor a tag install searches a directory table
+  ([table searches](#table-searches)).
+
+### Region fill counters
+
+Status: **accepted** in [0014](decisions/0014-region-fill.md) for coarse
+region mode and implemented in the model only. With `region_fill: region`
+([region fill](protocol.md#region-fill)):
+
+- **The `prefetch` cause.** A fill's MemRead and MemData have cause `prefetch`
+  in `traffic_by_opcode`, the sixth cause, and count on `directory_to_memory`
+  and `memory_to_directory`. The cause is present in every result and is 0
+  unless the fill runs; RTL results carry it as 0, and `measurement_scope`
+  stays `diagnostics_v4`. `invalidated_lines` and `dirty_writeback_lines` do
+  not gain it: a fill invalidates and writes back nothing itself, and its
+  victims' releases, invalidations and writebacks have cause
+  `cache_replacement`, as any miss's victim's do. The filled lines are the
+  `prefetch` MemRead messages; `memory_line_reads` includes them.
+- **`unused_prefetched_lines`** counts filled lines that leave the cache
+  before their first use. A fill install marks the line, and the first READ or
+  WRITE record of its agent that finds it valid (a hit, or a permission miss
+  on an S fill) clears the mark. A marked line counts once when it becomes
+  invalid: by its own cache's replacement, with a release or silently, or by
+  any ProbeI. A ProbeS keeps the mark, and so does region-mode promotion of a
+  marked S line to M at another line's grant, which is not a use. Lines still marked when the trace ends
+  count nowhere. It is present in every run and 0 unless the fill runs.
+- **Unchanged:** `cache_data_misses`, the lookups and the miss-cause sums,
+  since a fill is no miss. A fill install is the line's latest change for the
+  [miss causes](#miss-causes), so a filled line its own cache replaces later
+  misses as `cache_replacement`. An S fill line's permission-miss cause is
+  decided as its demand's target's was, from the directory state at that
+  lookup, with the fill line in the target's place.
+- `silent_evictions` counts fill victims dropped silently.
+  `empty_probe_targets` stays 0 under `notify`. `false_invalidated_lines` and
+  `collateral_downgraded_lines` can rise with the extra lines held.
+- **Table searches** ([table searches](#table-searches)): none. Each fill
+  victim's release is a release lookup, as any release is.
+- **Storage:** none. `compare_modes.py` runs mode `region_fill`: `region`
+  with `region_fill: region` at the same tables.
+
+### Non-inclusive filter counters
+
+Status: **accepted** in [0013](decisions/0013-non-inclusive.md), model only;
+implemented. A `hidden_filter` object follows `unused_prefetched_lines` in
+`model_only_counters`, with these keys in
+this order. Every key is present in every run and is 0 with
+`hidden_filter_buckets: 0` or outside line and dual mode. Nothing here is
+compared with the RTL, which runs the filter but counts none of these keys;
+the DPI compares its counter array with the model's every record
+([0003 section 10](decisions/0003-line-rtl-interface.md#10-non-inclusive-line-directory)).
+
+| Counter | Counted at |
+| --- | --- |
+| hidden_victims | Each line-entry victim [hidden](protocol.md#hidden-copies-and-the-filter) instead of probed |
+| hidden_victim_copies | The number of agents in each hidden victim's mask |
+| hidden_overflow_victims | Each S line-entry victim probed because its counter had no room |
+| hidden_releases | Each [hidden release](protocol.md#non-inclusive-releases) |
+| hidden_searches | Each demand that [searched](protocol.md#search) |
+| hidden_search_holders | Each search ProbeDone with its held bit set |
+| hidden_requester_copies | Each search whose requester's own copy was hidden (an Upgrade, or a GetM with its held bit set) |
+| hidden_empty_searches | Each search in which no agent held the target, the requester included: a false positive of the filter |
+| hidden_line_allocations | Each dual [hidden-line allocation](protocol.md#non-inclusive-dual-rows): a search that is not a split |
+| peak_hidden_copies | The largest sum of all counters after any record |
+
+With `warmup_records` 0, after every record the sum of all counters equals
+`hidden_victim_copies` - `hidden_releases` - `hidden_search_holders` -
+`hidden_requester_copies`. With [warm-up](#warm-up) the keys count only the
+measured records, so the sum is that difference plus the sum at the end of
+the window.
+
+Effects on the accepted counters, with the filter on:
+
+- A hidden victim counts in `line_directory_evictions` and sends no message:
+  no traffic, invalidation or writeback. Only probed victims count
+  `invalidated_lines.directory_replacement` (line mode) or
+  `split_replacement` (dual mode).
+- Search probes are demand probes with cause `coherence`. A search ProbeI
+  counts `invalidated_lines.coherence` for each holder; a search ProbeS finds
+  only S copies, so it counts no downgrade and no ProbeData. A probe to an
+  agent that does not hold the target counts `empty_probe_targets`.
+- Each held bit uses one spare opcode value (GetM, ProbeDone), so every
+  message keeps the common header and counts under its own opcode.
+- A search is one `directory_demand_lookups`; a hidden release is one
+  `directory_release_lookups`. In the [table searches](#table-searches),
+  reading or updating a filter counter is not a table search: a search or a
+  hidden release counts the table searches its demand or release already
+  makes, and the victim choice counts none. The lazy merge check comes before
+  the hide, so with lazy merge region `internal` still equals
+  `line_entry_merges` + `unmerged_single_sharer_victims`, hidden victims
+  included.
+- `split_line_allocations` counts splits that search;
+  `split_owner_transfers` does not, since their bit is clear.
+- `owner_region_lookups` counts a hidden-line allocation that found the
+  requester's own region entry. A search is never bypass-eligible: the
+  target's bit is clear.
+- Miss causes: a copy invalidated by a search ProbeI misses as `coherence`.
+  With `read_grant: exclusive`, a GetS search that installs S because some
+  agent answered held is `sharer_present`; with no holder it installs M.
+  Under `shared` a search's S fill is `shared_grant`.
+
+### Hashed pool index counters
+
+Status: **accepted** in [0015](decisions/0015-hashed-pool-index.md);
+implemented; model only. The [hashed pool index](protocol.md#pool-index) adds
+no counter. Results gain the `dual_pool_index` field in `configuration`,
+after `dual_pool_ways`. Every counter keeps its definition; a table search
+still reads one set, the hashed one. Storage is unchanged
+([dual variant storage](#dual-variant-storage)).
+
+### Region victim probe counters
+
+Status: **accepted** in [0016](decisions/0016-region-victim-invalidate.md);
+implemented; model only. The
+[region victim probe](protocol.md#dual-region-victim-probe) adds no counter.
+Results gain the `region_victim_probe` field after `dual_pool_index`. With
+`region`:
+
+- Each region victim sends one ProbeI and gets one ProbeDone, where
+  `per_line` sends one of each per set presence bit. So the `traffic_by_opcode`
+  ProbeI and ProbeDone counts of the victim's cause fall: `directory_replacement`
+  with two tables, the allocation's cause in the pool
+  ([dual variant counters](#dual-variant-counters)). ProbeData, MemWrite,
+  MemAck, `invalidated_lines`, `dirty_writeback_lines`, the miss causes and the
+  misses are unchanged. A total-miss comparison cannot see this option; it is
+  reported by messages and bytes.
+- The ProbeI's header is the common header plus the R mask bits, rounded up
+  together, as for the [sweep](#owner-bypass-counters):
+  ceil((70 + 2 * ceil(log2(A + 2)) + R) / 8) bytes. Its ProbeData and
+  ProbeDone keep the common header.
+- `empty_probe_targets` uses the unmasked lines as the probe's scope. Under
+  `notify` the owner holds every present line, so it stays 0; under `silent`
+  a victim whose owner dropped every present line counts 1, where `per_line`
+  counts 1 per stale bit.
+- `false_invalidated_lines` stays 0: this is a replacement probe. The `bypass`
+  object stays 0 (`bypass_sweep_probes` included), since the owner bypass is
+  off.
+- [Table searches](#table-searches): none added; the mask comes from the
+  victim's presence bits.
+- The event log flags the probe `sweep` (a masked REGION ProbeI).
+- Storage: none. `compare_modes.py` runs modes `dual_region_probe` (`dual`
+  with `region_victim_probe: region`), `dual_pool_region_probe` (`dual_pool`
+  with it) and `dual_pool_merge_region_probe` (`dual_pool_merge` with it),
+  each at its base mode's tables. summary.md puts each beside its base mode
+  with misses, directory evictions, messages, logical bytes and empty probes.
+
+### Untracked accelerator counters
+
+Status: **accepted** in [0017](decisions/0017-accelerator-coherence.md); not
+yet implemented; model only (the RTL rejects these settings). Three keys follow
+`hidden_filter` in `model_only_counters`, each present in every run and 0
+with `accel_coherence: tracked`:
+
+| Counter | Counted at |
+| --- | --- |
+| uncached_reads | Each accelerator READ served without its own cache: each ReadNC (every READ under `uncached`, every READ miss under `self_invalidate`), and in software mode with `uncached` each direct memory read |
+| uncached_writes | Each accelerator WRITE: each WriteNC, and in software mode with `uncached` each direct read-modify-write |
+| self_invalidated_lines | Each valid accelerator line invalidated by a HANDOFF to it under `self_invalidate` |
+
+Effects on the other counters, with `uncached` or `self_invalidate`:
+
+- **Operations.** An uncached access is no cache miss, so under `uncached`
+  read_ops + write_ops = cache hits + cache misses + `uncached_reads` +
+  `uncached_writes`, and under `self_invalidate` read_ops + write_ops = cache
+  hits + cache misses + `uncached_writes`, since every ReadNC there is also a
+  data miss. An accelerator has no permission misses.
+- **Lookups.** Each ReadNC and WriteNC counts one `directory_demand_lookups`
+  and the demand [table searches](#table-searches) of a GetS or GetM in its
+  mode. It is never bypass-eligible or an owner-region lookup.
+- **Messages and bytes.** ReadNC and WriteNC count on `cache_to_directory`,
+  DataNC and AckNC on `directory_to_cache`. ReadNC and AckNC have the common
+  header and no payload, DataNC the common header and B, and WriteNC its own
+  header and its size ([traffic](#traffic-data-movement-and-invalidation)). A
+  ReadNC's transaction is ReadNC, its probes and their ProbeData, MemWrite,
+  MemAck and ProbeDone, then MemRead, MemData and DataNC. A WriteNC's ends
+  MemRead, MemData, MemWrite, MemAck and AckNC. `memory_line_reads` and
+  `memory_line_writes` count those memory reads and writes. A WriteNC's
+  MemWrite is no writeback: `dirty_writeback_lines` counts only the holders'
+  ProbeData lines.
+- **Probes.** A ReadNC's or WriteNC's probe is a demand probe for every
+  counter: `invalidated_lines.coherence`, `downgraded_lines`,
+  `false_invalidated_lines` and `collateral_downgraded_lines` (coarse region
+  scope), `empty_probe_targets`, and the CPUs' miss causes `coherence`,
+  `false_invalidation` and `collateral_downgrade`.
+- **Accelerator cache.** Under `self_invalidate` a replaced accelerator line
+  counts `invalidated_lines.cache_replacement` only (no message, and not
+  `silent_evictions`, which counts `clean_eviction`'s drops), as a software
+  cache's does. A self-invalidation counts `self_invalidated_lines` only, not
+  `invalidated_lines`, whose `software` cause is software mode's.
+- **Software mode with `uncached`.** A direct read counts
+  `memory_line_reads`; a direct write counts `memory_line_reads` and
+  `memory_line_writes`. Their messages have cause `software` and count on
+  `directory_to_memory` and `memory_to_directory`. They are not misses.
+- **Unchanged.** Every other counter keeps its definition, with accelerators
+  never registered.
+
+**Budget.** At equal budget the directory gets the same tables, and so the
+same `tracking_bits`, as the tracked run at that budget factor, with A
+permission bits per entry, although it tracks CPU caches only. raw.csv and
+summary.csv give `tracked_cache_lines`: the lines of the caches the directory
+tracks, every agent's under `tracked` (the storage budget's cached lines) and
+`cpu_agents` × `cpu_cache_lines` otherwise; 0 in software and broadcast mode.
+
+**Compare modes.** `compare_modes.py` runs `line_uncached`, `region_uncached`,
+`line_self_invalidate` and `region_self_invalidate`, each its base mode's
+configuration at each budget with the value, and `software_uncached`,
+software mode with `uncached`, run once per workload and seed like
+`software`. They run only on workloads whose traces carry the handoffs
+software mode needs (not `random`).
+
+**Comparison measure.** Total misses cannot rank these runs: `uncached` has
+no accelerator misses, and `self_invalidate`'s write-throughs are not misses.
+They are read through messages, bytes, memory reads and writes, and modeled
+cycles: the decider table of the [comparison summaries](#comparison-summaries)
+and the [modeled latency](#latency-and-software-maintenance). With no timing,
+every WRITE is its own write-through, so `self_invalidate`'s traffic is an
+upper bound against a GPU L1 that coalesces writes.
+
+### Broadcast mode counters
+
+Status: **accepted** in [0018](decisions/0018-broadcast-mode.md); implemented
+in the model and scripts; model only. [Broadcast mode](protocol.md#broadcast-mode) adds no
+counter; results say `mode` `broadcast`. In it:
+
+- `tracking_bits` is 0. `directory_demand_lookups`,
+  `directory_release_lookups`, both table-search objects, the table evictions
+  and peaks, the split counters, `bypass_eligible_lookups`,
+  `owner_region_lookups`, and every `bypass`, `dual_variant` and
+  `hidden_filter` key are 0, since nothing is searched. Requests are counted
+  by opcode in `traffic_by_opcode`.
+- Every demand sends A - 1 probes of cause `coherence`. `empty_probe_targets`
+  counts each ProbeDone with held clear, so the unnecessary probe share is
+  `empty_probe_targets` over the ProbeS and ProbeI messages of cause
+  `coherence`, with no derivation. A ProbeS to a cache that holds the target
+  in S changes nothing but answers held, so it is not counted as unnecessary,
+  though line mode's S, Q row sends no probe there.
+- The per-request share of unnecessary broadcasts, Cantin et al.'s measure
+  (ISCA 2005), is `oracle_line_private_misses` over total misses
+  ([oracle counters](#oracle-counters)): the requests no other cache could
+  answer.
+- A clean victim counts `silent_evictions` and
+  `invalidated_lines.cache_replacement` and sends nothing. A dirty victim's
+  PutM, MemWrite, MemAck and ReleaseAck have cause `cache_replacement`, as in
+  line mode.
+- Every message keeps the common header; the held bit uses the spare opcode
+  value of the non-inclusive ProbeDone ([traffic](#traffic-data-movement-and-invalidation)),
+  and a forwarded ProbeDone implies held, so the two values never combine.
+- Miss causes: no directory or split replacement exists. With
+  `read_grant: exclusive` an S fill is `sharer_present`, since an S grant
+  means some cache answered held.
+- The latency estimate charges no lookup: the ordering point's work is its
+  messages.
+
+### Oracle counters
+
+Status: **accepted** (the plan's M14 spec); implemented; model only.
+Two keys follow `self_invalidated_lines`, last in `model_only_counters`. Both
+are present in every run, in every mode:
+
+| Counter | Counted at |
+| --- | --- |
+| oracle_line_private_misses | Each cache miss, data or permission (a bypassed miss included), where no other agent's cache holds a valid copy of the target line when the record issues |
+| oracle_region_private_misses | Each such miss where no other agent's cache holds a valid copy of any line of the target's region (R = `region_lines`, in every mode) |
+
+- A valid copy is any valid line: S or M in a hardware cache, any valid line
+  of a software cache or of a self-invalidating accelerator's cache, stale or
+  not. An `uncached` accelerator holds nothing, and its accesses are not
+  misses.
+- "When the record issues" is before the requester's own victim release and
+  any probe of the record.
+- A region-private miss is line-private, so
+  `oracle_region_private_misses` ≤ `oracle_line_private_misses` ≤ total misses.
+- They read cache contents, which vary with mode and budget, since a directory
+  eviction removes copies. So a row set beside CGCT reads them at the
+  conflict-free line reference ([comparison summaries](#comparison-summaries)).
+- They count misses, not write-backs. CGCT's Fig. 2 counts write-backs too, so
+  a row beside it says so.
+- With [warm-up](#warm-up) they count the measured records, like every
+  counter.
+
+Example, R = 4, region G = lines G0-G3, region H = lines H0-H3, agents a and
+b, and a holds only G0. b's miss on G1 is line-private (nobody else holds G1)
+but not region-private (a holds G0). b's miss on H0 is both. a's write to G0,
+which it holds in S, after b read G0, is neither: b holds G0.
 
 ## Configured metadata storage
 
@@ -670,7 +1361,8 @@ one set, so its ways follow the chosen entries. Report the achieved bits.
 
 Status: **accepted** in [0008](decisions/0008-owner-bypass.md) and
 implemented in `scripts/compare_modes.py`. With bypass
-on, a dual region slot adds g = 2 bypass-state bits (g = 0 when off), and the
+on, a dual region slot adds g = 2 bypass-state bits (1 with the
+[resync](protocol.md#resync-at-revocation); g = 0 when off), and the
 agents' bypass tables are reported separately from tracking_bits. With N_b =
 `owner_bypass_entries` and W_b = `owner_bypass_ways`:
 
@@ -688,6 +1380,48 @@ tables: each dual table gets (B - bypass_table_bits) / 2, and a budget that
 leaves no set stops the experiment by the usual rule. `compare_modes.py` runs
 these as modes `dual_bypass` and `dual_bypass_charged`, with the experiment's
 table size ([configs/](../configs/README.md#experiments)); plain `dual` stays off.
+Reports give both and lead with `dual_bypass_charged`, the equal-storage
+comparison; `dual_bypass` follows, labeled as keeping its tables outside B.
+
+### Probe filter storage
+
+Status: **accepted** in [0012](decisions/0012-probe-filters.md) and implemented
+in `scripts/compare_modes.py`. With the resync, g = 1. The
+filters' bits are tracking bits, each term 0 when its filter is inactive:
+
+```text
+filter_bits = A * bypass_filter_bits + split_filter_bits
+dual:       L * (1 + T'_L + 2 + A) + E * (1 + T'_R + p(A) + R + g) + filter_bits
+dual, pool: P * (2 + max(T'_L + 2 + A, T'_R + p(A) + R + g)) + filter_bits
+```
+
+The recently-split filter's period count is control state and is not
+counted, like replacement state.
+
+`compare_modes.py` runs dual mode with the experiment's bypass tables, merge
+and pool off, in these modes:
+
+- `dual_bypass_resync`, `dual_bypass_bloom<m>`, `dual_bypass_split` and
+  `dual_bypass_resync_split`: `dual_bypass` with the option. Each dual table
+  gets B / 2, so tracking_bits exceed B by filter_bits.
+- A `_charged` twin of each: `dual_bypass_charged` with the option. Each dual
+  table gets (B - bypass_table_bits - filter_bits) / 2.
+
+The experiment keys are:
+
+- `bypass_filter_sizes`: powers of two, each adding `dual_bypass_bloom<m>`
+  and its twin;
+- `split_filter_bits` and `split_filter_period`: required by the split modes.
+
+The planned sizes are in [0012](decisions/0012-probe-filters.md#compare-modes).
+Reports lead with the charged twins, as they do with `dual_bypass_charged`.
+summary.md's owner bypass table gives, per 1,000 READ and WRITE records,
+demand lookups and messages and logical bytes (each summed over
+`traffic_by_link`) beside the empty and stale probes, with the bypassed-line
+filter's skips and the recently-split filter's filtered grants: the filters
+trade lookups for probes, so neither count decides alone
+([0012](decisions/0012-probe-filters.md#decision), row 10).
+summary.csv also has `bypass_filter_clears` per 1,000 records.
 
 ### Dual variant storage
 
@@ -696,7 +1430,7 @@ implemented in `scripts/compare_modes.py`. Lazy merge adds no bits. A [pool](pro
 is a valid bit, a type bit, and the larger of the two entry bodies. Both tags
 lose the pool's set-index bits: with S = P / W sets,
 T'_L = T_L - floor(log2(S)) and T'_R = T_R - floor(log2(S)). With g the
-bypass-state bits (0 or 2):
+bypass-state bits (0, 1 or 2):
 
 ```text
 dual, pool: P * (2 + max(T'_L + 2 + A, T'_R + p(A) + R + g))
@@ -712,11 +1446,19 @@ one table. One-set sizes, in bits:
 
 For the [CACTI estimate](#area-and-energy-estimate) the pool is one array
 with tag bits T'_L and the rest of the slot as the block.
+`dual_pool_index: hash` changes none of this: the stored tag is the unit
+number shifted right by log2(S) under either index
+([pool index](protocol.md#pool-index)), so T'_L, T'_R and the slot are the
+same.
 
 At equal budget the pool gets the largest whole number of sets within the
 whole budget B, with the base line table's ways; there is no half.
 `compare_modes.py` runs `dual_merge` (two tables as `dual`, merge on),
-`dual_pool` and `dual_pool_merge` beside plain `dual`, which stays off. The
+`dual_pool` and `dual_pool_merge` beside plain `dual`, which stays off, and
+`dual_pool_hash` and `dual_pool_merge_hash`: `dual_pool` and
+`dual_pool_merge` with `dual_pool_index: hash` at the same P. A hashed mode
+needs S = P / W to be a power of two: an experiment that lists one at a budget
+where it is not stops before any run, naming the budget and mode. The
 rule gives these sizes (arithmetic, not results):
 
 | Budget | Line L | Dual L + E | Pool P (slot bits) |
@@ -791,6 +1533,56 @@ cached lines than line mode only where regions average five or more lines in
 use at once; at `workloads-v2` x1 (26-bit line entries) the break-even is two
 of four.
 
+### Region buffer storage
+
+Status: **accepted** in [0011](decisions/0011-region-buffer.md) and
+implemented in `scripts/compare_modes.py`. The directory is unchanged, so
+coarse region mode's tracking_bits are too. The agents' tables are reported as
+`bypass_table_bits`, apart from tracking_bits, with a permission bit per entry
+beside the owner bypass's valid bit and tag:
+
+```text
+bypass_table_bits, region buffer: A * N_b * (2 + T_R - floor(log2(N_b / W_b)))
+```
+
+On the example configuration a 16-entry, one-set table is 16 * 26 = 416 bits
+per agent, 832 for two (the owner bypass's are 400 and 800).
+`compare_modes.py` runs mode `region_buffer`: coarse region mode with the
+experiment's table size and `region`'s region table, its tables kept outside
+B. Mode `region_buffer_charged` gives its one region table the largest size
+within B - `bypass_table_bits` (dual's charged variant splits the rest
+between two tables); a budget that leaves no set stops the experiment by the
+usual rule. Plain `region` stays off. Reports lead with
+`region_buffer_charged`, the equal-storage comparison; `region_buffer`
+follows, labeled as keeping its tables outside B.
+
+### Non-inclusive filter storage
+
+Status: **accepted** in [0013](decisions/0013-non-inclusive.md); implemented
+in `scripts/compare_modes.py`. The filter costs F =
+`hidden_filter_buckets` × `hidden_filter_counter_bits` bits, added to
+tracking_bits in line and dual mode, the pool included:
+
+```text
+line:       L * (1 + T'_L + 2 + A) + F
+dual:       L * (1 + T'_L + 2 + A) + E * (1 + T'_R + p(A) + R) + F
+dual, pool: P * (2 + max(T'_L + 2 + A, T'_R + p(A) + R)) + F
+```
+
+The owner bypass is rejected with the filter in dual mode, so g is 0 and the
+probe filters are inactive. On the example configuration with 64 counters of
+4 bits, line mode's 496 bits become 752.
+
+At equal budget the filter is charged: `compare_modes.py` mode `line_hidden`
+gets the largest line table within B - F, and `dual_hidden` the largest line
+and region tables within (B - F) / 2 each, by the selection rule above. An
+experiment that lists either mode sets `hidden_filter_buckets` and
+`hidden_filter_counter_bits`; a budget that leaves no set stops it by the
+usual rule. Report the achieved bits and F beside every result: raw.csv and
+summary.csv have a `hidden_filter_bits` column (F, 0 with the filter off or
+inactive), and summary.md sets `line` and `dual` beside the hidden modes with
+their tables, tracking bits and F.
+
 ### Storage budgets
 
 `scripts/compare_modes.py` compares the directory modes at equal storage. A
@@ -812,26 +1604,57 @@ the largest region table within B/2 each, by the selection rule above (the pool
 and the fixed splits: [dual variant storage](#dual-variant-storage)). A budget
 that leaves less than one set of some table (L below one line-table set, or
 no set of a region table or dual half that fits) stops the experiment before
-any run, naming the budget and mode. Software mode has no directory, so no
-budget applies to it.
+any run, naming the budget and mode. Software and broadcast mode have no
+directory, so no budget applies to them. The untracked-accelerator modes get
+their tracked base mode's tables ([untracked accelerator counters](#untracked-accelerator-counters)).
+
+**Region-size sweep.** An experiment may set `region_sizes`, a list of powers of
+two. The budget B stays line mode's at each factor, which does not depend on R (the
+line entry has no region term), so it is the same at every R. Every mode with
+regions (`region` and its buffer, fill and accelerator modes, `region_sectored`, `dual` and its bypass, merge, pool,
+hashed-pool, region-probe, fixed-split and `dual_hidden` modes) runs once per R, with the largest tables within B by the
+selection rule above at that R; `line`, `line_hidden`, `line_uncached`,
+`line_self_invalidate`, `software`, `software_uncached` and `broadcast` run once. A larger R shortens
+the region tag by a bit per doubling, so coarse region entries grow in number, while
+the dual region entry's R presence bits and the sectored entry's R * (A + 1) bits
+make those entries, and pool slots, fall. An R that leaves some table no set stops
+the experiment like a budget does. Traces do not depend on R, so each one is
+generated once and replayed at every R; its trace statistics use the base config's
+region size. The rule gives these headline sizes at x1 (753,664 bits; arithmetic,
+not results):
+
+| R | Region E | Sectored E | Dual L + E | Pool P |
+| --- | --- | --- | --- | --- |
+| 4 | 35,888 | 19,312 | 15,072 + 17,120 | 30,144 |
+| 8 | 37,680 | 11,952 | 15,072 + 14,480 | 28,976 |
+| 16 | 39,664 | 6,784 | 15,072 + 11,408 | 22,832 |
+| 32 | 41,856 | 3,632 | 15,072 + 7,680 | 15,376 |
+| 64 | 44,320 | 1,888 | 15,072 + 4,704 | 9,408 |
 
 ## Comparison summaries
 
 `scripts/compare_modes.py` keeps every run's counters in raw.csv and
 summarizes them per workload, mode, read grant and budget: the median, min and
 max over seeds of each count per 1,000 READ and WRITE records, and each
-median's ratio to line mode at the same grant and budget.
+median's ratio to line mode at the same grant and budget. A real trace's
+address stream is fixed, so it runs once per configuration, under its
+manifest's write-value seed, and its median, min and max are that one run's.
+raw.csv and summary.csv mark each workload `synthetic` or not, and summary.md
+labels each real trace as [comparison discipline](#comparison-discipline)
+requires.
 
 - Coherence-caused misses are the [miss causes](#miss-causes) another agent or
   the directory caused: data causes `coherence`, `false_invalidation`,
-  `directory_replacement`, `split_replacement` and `software`, and permission
+  `directory_replacement`, `split_replacement`, `software` and
+  `self_invalidation` (a HANDOFF's maintenance, like `software`), and permission
   causes `coherence`, `collateral_downgrade`, `sharer_present` and
   `region_sharer`. Excluded are `cold`, the agent's own `cache_replacement`,
   and `shared_grant`, which follows from the requester's own read being
   granted S with no other agent registered (the `read_grant` choice), not from
   any other agent. They are the misses that sharing, a coarser granularity or
   software maintenance caused, which a better directory, a finer granularity
-  or no software maintenance could avoid.
+  or no software maintenance could avoid. They explain a mechanism; they do
+  not decide which mode wins (the winner rule below).
 - The smallest sufficient budget, per workload, directory mode and read grant,
   is the smallest budget from which every larger budget keeps the median
   coherence-caused misses within (1 + t) times those at the largest budget,
@@ -840,24 +1663,229 @@ median's ratio to line mode at the same grant and budget.
   pass keeps a lucky small budget below a failing one from counting. With 0
   coherence-caused misses at the largest budget, only budgets with 0 pass. A
   mode with a budget missing (all its runs failed) or run with fewer seeds
-  than the experiment's has no answer; summary.csv's
+  than the experiment's (one for a real trace or a seed-invariant workload in
+  a rebuilt summary) has no answer; summary.csv's
   `smallest_sufficient_incomplete` names those budgets. The budget says where
   a mode's own misses stop falling, not how it compares with another mode, so
   summary.md shows each mode's misses at its largest budget next to line
   mode's. The method is adapted from Zebchuk et al., MICRO 2013 (MGD, sections
   5.2 and 5.3), with coherence-caused misses as the measure and the
   every-larger-budget condition added.
+- **Winner rule.** A cell is one workload, read grant, budget and R (line
+  mode's one run per grant and budget stands at every R). A mode wins the cell
+  only if its median total misses (`cache_data_misses` +
+  `cache_permission_misses`) per 1,000 READ and WRITE records are below 0.95
+  times the lowest median of line, region and dual other than itself. So at
+  most one of the three wins a cell, and any other mode wins only by beating
+  all three by more than 5%. Where that lowest median is 0 nothing wins; a
+  cell without a winner is reported as "no winner". Software mode has no
+  budget or grant, so it is in no cell. summary.csv marks each winning row
+  (`wins`, 1 or 0) and summary.md lists each cell's winners. Coherence-caused
+  misses do not decide, because a large share of their differences between
+  modes only relabels misses: a line-mode directory replacement back-invalidates
+  a line that the agent's own cache would have replaced before its next use,
+  so that miss changes its cause, not the count
+  ([relabeling](../workload-wins.md#2-why-the-existing-results-are-not-enough-relabeling)).
+  Demand lookups do not decide
+  either: a miss served by the owner bypass or a region buffer makes no
+  lookup, so lookups would count those misses as avoided.
+- **Broadcast baseline.** The baseline is the broadcast-mode run
+  ([protocol](protocol.md#broadcast-mode)): 0 tracking bits, and every demand
+  probes all A - 1 other agents. Beside its rows (shown as the bullet on
+  broadcast mode below says), summary.md gives per workload and read grant,
+  as medians over seeds:
+  - its probes (ProbeS and ProbeI of cause `coherence`) and
+    `empty_probe_targets` per 1,000 records, and the unnecessary probe share,
+    `empty_probe_targets` over those probes (summary.csv
+    `unnecessary_probe_share`, median, min and max over seeds of each run's
+    share; blank in every other mode);
+  - the per-request share, `oracle_line_private_misses` over total misses:
+    Cantin et al. (ISCA 2005) count unnecessary broadcasts per request, which
+    this gives, while the probe share counts messages.
+
+  A ProbeS to a cache that holds the target in S answers held, so the probe
+  share counts it as needed, although a line directory sends no probe there.
+  Broadcast sends PutM for a dirty victim and nothing for a clean one, so
+  release traffic differs from line mode's under `notify`. Under `notify`, and
+  under `silent` with `read_grant: shared`, broadcast's misses, caches and
+  memory equal line mode's at a budget that evicts no directory entry; that is
+  a test ([broadcast mode](protocol.md#broadcast-mode)), not a summary rule.
+- **Hybrid oracle.** A bound on what switching modes could gain, with
+  switching free. Per workload it takes each workload's best mode. Per phase,
+  from time series with the same `timeseries_every` of one trace and seed in
+  several modes, its misses are the sum over windows of the lowest window
+  total misses among those modes, compared with the best single mode's total
+  over the same windows. Label it "oracle bound" with its window size: a real
+  switch would rebuild the directory's entries and pay for it.
 - Bypass-eligible lookups and their share of demand lookups are reported as
   an upper bound, with the limits [above](#bypass-eligible-lookups).
   Owner-region lookups and their share sit next to them, as the owner-bypass
   input [above](#owner-region-lookups).
-- Software mode runs once per workload and seed, since neither a budget nor
+- Software mode (and `software_uncached`) runs once per workload and seed, since neither a budget nor
   the read grant applies. Its group has a blank budget and grant and no ratio
   to line mode in summary.csv; summary.md shows it once per workload with its
   ratios to line mode at each grant and budget. Software caches have no
   permission states, so they have no permission misses, and the data-miss
   ratio compares data misses only. Workloads whose traces lack the handoffs
   software mode needs (`random`) get no software run.
+- Broadcast mode runs once per workload, read grant and seed, since no budget
+  applies but the read grant does. Its group has a blank budget and no ratio
+  to line mode in summary.csv; summary.md shows it once per workload and read
+  grant with its ratios to line mode at each budget of that grant.
+- With `region_sizes`, raw.csv, summary.csv and summary.md carry `region_lines`,
+  blank for the modes that run once (see [storage budgets](#storage-budgets)). Each mode's summary and smallest sufficient
+  budget are per R; ratios to line mode use line mode's one run per grant and
+  budget.
+- summary.csv gives a percentile bootstrap 95% interval of the median over seeds
+  (`_ci95_low`, `_ci95_high`) for coherence-caused misses and total misses (all
+  data and permission misses) per 1,000 records: 10,000 resamples of the seeds'
+  values with replacement from a fixed RNG seed, the 2.5th and 97.5th
+  percentiles of their medians. There is no interval where every seed gives the
+  same value, so none for a real trace's one run or a seed-invariant workload.
+  summary.md shows it in brackets after the median, and the misses-versus-budget
+  figures draw it in place of the min-max band.
+- A summary can be rebuilt from saved raw.csv files without rerunning
+  (`compare_modes.py --summarize-from`). An experiment split across result
+  directories is summarized as one; a synthetic workload whose rows cover a
+  single seed of a several-seed experiment is taken as seed-invariant (its
+  addresses do not follow the seed), so that seed stands for all of them: no
+  interval, and its smallest sufficient budget needs one run per budget.
+  summary.md names those workloads.
+- Saved raw.csv files with and without the columns this specification adds
+  summarize together. A missing column that the old run could only have
+  counted as 0, because its option did not exist (`uncached_reads`,
+  `uncached_writes`, `self_invalidated_lines`,
+  `data_miss_causes.self_invalidation`, the ReadNC, WriteNC, DataNC and AckNC
+  traffic, `tracked_cache_lines` as the cached lines), reads as that value.
+  A missing column that measures something the old run had
+  (`oracle_line_private_misses`, `oracle_region_private_misses`) reads blank,
+  and so does every summary cell computed from it.
+- Workloads whose pattern is `adversarial` are built to defeat a mode, so they
+  are in no geometric mean or other number taken across workloads; summary.md
+  lists them in their own section, and the storage figure shows them only in
+  their own panels.
+- The storage figure (`plot_results.py`, `storage-vs-misses`): x is the bits
+  used, tracking_bits plus all agents' bypass tables, which is about the budget
+  for the equal-storage modes (within one set, the charged modes' tables
+  included) and the budget plus the tables for `dual_bypass` and
+  `region_buffer`. y is the geometric
+  mean over the non-adversarial workloads of the median coherence-caused misses
+  per 1,000 records over line mode's at budget factor 1, with both floored at
+  0.1 per 1,000 records, so a workload whose line mode at x1 has none (handoff)
+  stays defined, at ratio 1 where the mode has none either. One point per mode,
+  budget and R, plus a panel per workload; software, which has no bits, is a
+  horizontal line where it ran on every workload of the panel.
+
+The rules below line our results up with prior work's numbers. They are
+computed from saved raw.csv files (and each run's `result.json`, which
+raw.csv's `result_path` names, for the CACTI area) with no reruns. Every
+column name is exact.
+
+- **Base modes.** `line`, `region` and `dual`. Every other directory mode is a
+  variant of one of them. Software and broadcast mode have no budget, so they
+  are in no cell and are never a cell's best other mode; they are rows of
+  their own.
+- **Derived counts.** `directory_lookups.total` is `directory_demand_lookups`
+  + `directory_release_lookups`, the lookups the latency estimate charges.
+  `cache_misses.non_cold` is `cache_misses.total` -
+  `data_miss_causes.cold`. Both are per-1,000 metrics like the others, with
+  `_median`, `_min`, `_max` and `_ratio_to_line` columns.
+- **Conflict-free reference** (MGD's Sparse-infinity denominator). Per
+  workload and read grant, `conflict_free_budget` is the smallest budget at
+  which line mode's `line_directory_evictions` is 0 in every seed and stays 0
+  at every larger budget (counted over the measured records, as every counter
+  is). Every summary row of that workload and grant gets
+  `cache_misses.total_per_1k_ratio_to_conflict_free_line` and
+  `cache_misses.non_cold_per_1k_ratio_to_conflict_free_line`: its median over
+  line mode's at that budget (line's one run stands at every R). Software
+  rows have no grant, so summary.md gives their ratio at each grant. Where no
+  budget qualifies both columns are blank, and summary.md says the experiment
+  needs a larger budget.
+- **Storage in the papers' units.** Each row gets `directory_entries` (L, E,
+  L + E or P; 0 for software and broadcast), `entries_per_cached_line`
+  (directory_entries over the cached lines of the storage budget, from the
+  experiment's base configuration), `tracking_kib` (tracking_bits / 8,192:
+  KiB of 1,024 bytes, the papers' KB) and `tracking_percent_of_cache_data`
+  (100 × tracking_bits over the cache data bits of
+  [configured storage](#configured-metadata-storage)). Budgets set equal
+  bits; an equal-entries point is a hand-chosen budget or configuration and
+  states its bits. CACTI area relative to line mode at x1 is
+  [the CACTI estimate](#area-and-energy-estimate)'s `area_ratio_to_line_x1`.
+- **Decider table.** For each cell (workload, read grant, budget and R, line's
+  one run standing at every R), each mode in it, and each decider:
+  `cache_misses.total`, `cache_misses.non_cold`, `logical_bytes.total`,
+  `messages.total`, `directory_lookups.total` and `modeled_cycles_per_op`
+  (below). The ratio is the mode's median per 1,000 READ and WRITE records
+  (per operation for modeled cycles) over the best other base mode's: the
+  lowest median of that decider among `line`, `region` and `dual` in the cell,
+  leaving out the mode itself. Software and broadcast get the ratio to the
+  best base mode of each cell of their workload: every grant and budget for
+  software, their own grant for broadcast. A ratio is blank where the best
+  other median is 0, and 1 where the mode's median is 0 too.
+  `deciders_by_cell.csv` has one row per cell, mode and decider, with columns
+  `workload`, `synthetic`, `mode`, `read_grant`, `budget`, `region_lines`,
+  `decider`, `median`, `best_other_mode`, `best_other_median` and `ratio`,
+  and for `modeled_cycles_per_op` also `ratio_sweep_min` and
+  `ratio_sweep_max`: the least and greatest ratio, against the same best other
+  mode, over the coefficient settings of the
+  [latency sweep](#latency-and-software-maintenance).
+- **Decider aggregates.** `deciders.csv` has one row per mode, read grant,
+  budget, R, decider and workload class (`synthetic` true or false, kept
+  apart; adversarial workloads left out), with columns `workloads` (those
+  with a ratio), `geometric_mean_ratio` (blank if any ratio is 0),
+  `arithmetic_mean_ratio`, `harmonic_mean_ratio` (blank if any ratio is 0),
+  `worst_ratio` and `worst_workload` (the largest ratio), `best_ratio` and
+  `best_workload`, and `wins_below_1` and `wins_below_0_95` (workloads whose
+  ratio is below 1, and below 0.95). summary.md leads with the geometric mean
+  beside the worst workload; a row set beside a paper uses that paper's own
+  mean (HSC and CGCT arithmetic, MGD harmonic). These are counts per decider,
+  each with its conditions stated (equal budget bits, cold misses in or out,
+  and for modeled cycles the coefficient sweep), not a winner rule.
+- **Lookups removed** (HSC Fig. 9). Each row with a directory gets the share of
+  line mode's and of coarse region mode's lookups it removes, in the same
+  cell, from the medians: `lookups_removed_vs_line_demand` = 1 - its
+  `directory_demand_lookups` over line mode's, and
+  `lookups_removed_vs_line_demand_release` the same with
+  `directory_lookups.total`; `lookups_removed_vs_region_demand` and
+  `lookups_removed_vs_region_demand_release` against `region`, blank when the
+  experiment has no `region` run. Line mode is HSC's denominator (its block
+  directory); region mode stands beside it. summary.md shows them for the
+  region buffer and owner bypass modes.
+- **Paired intervals.** Runs of one workload and seed replay the same trace,
+  so ratios can be paired by seed. For each row and seed s, the per-seed ratio
+  is the row's count in seed s over the reference's in seed s, for
+  `cache_misses.total` and `cache_misses.non_cold`, against line mode at the
+  same grant and budget and against the conflict-free reference. summary.csv
+  gives `cache_misses.total_per_1k_ratio_to_line_ci95_low`,
+  `cache_misses.total_per_1k_ratio_to_line_ci95_high`,
+  `cache_misses.total_per_1k_ratio_to_conflict_free_line_ci95_low` and
+  `cache_misses.total_per_1k_ratio_to_conflict_free_line_ci95_high`, and the
+  same four with `cache_misses.non_cold` in place of `cache_misses.total`: a
+  percentile bootstrap of the median per-seed ratio, 10,000 resamples of the
+  seeds with replacement from RNG seed 548, the 2.5th and 97.5th percentiles,
+  as for the median intervals above. It is an interval for the median
+  per-seed ratio, set beside the ratio of medians. There is none with fewer
+  than two seeds, where every seed gives the same ratio, or where any seed's
+  reference count is 0.
+- **Modeled cycles and directory busyness** (labeled modeled; their
+  definitions are in [latency](#latency-and-software-maintenance)).
+  summary.csv gives `modeled_cycles_per_op_median`,
+  `modeled_cycles_per_op_min`, `modeled_cycles_per_op_max`,
+  `modeled_cycles_per_op_ci95_low` and `modeled_cycles_per_op_ci95_high` over
+  seeds, `modeled_cycles_per_op_sweep_min` and
+  `modeled_cycles_per_op_sweep_max` (medians over seeds of each run's sweep
+  minimum and maximum), `modeled_cycles_per_op_ratio_to_line`, and
+  `directory_busy_share_median`, `directory_busy_share_sweep_min` and
+  `directory_busy_share_sweep_max` (medians over seeds of each run's base value, sweep
+  minimum and sweep maximum). summary.md names the coefficient file.
+- **Oracle shares.** `oracle_line_private_share` and
+  `oracle_region_private_share` are the [oracle counters](#oracle-counters)
+  over `cache_misses.total`, in `oracle_line_private_share_median`,
+  `oracle_line_private_share_min`, `oracle_line_private_share_max`,
+  `oracle_region_private_share_median`, `oracle_region_private_share_min` and
+  `oracle_region_private_share_max`; the counters are per-1,000 metrics too. A row set beside CGCT's Fig. 2 reads them at the
+  conflict-free budget in line mode, and says they count misses, not
+  write-backs.
 
 ## Area and energy estimate
 
@@ -871,10 +1899,30 @@ active directory table:
 - CACTI has no tag-only directory array, so this is an approximation; say so
   with every result. Check 22 nm against CACTI 7's supported nodes before
   relying on it.
-- Report area, read and write energy per access, and leakage. Dynamic energy =
-  lookups * read energy + updates * write energy, per table.
+- Report area, read and write energy per access, and leakage. Dynamic energy
+  per table = searches * read energy + updates * write energy. Searches are the
+  table's [table searches](#table-searches), the three classes summed. Updates
+  are not counted: they are an assumed number per search
+  (`--updates-per-search`, default 1), stated with every result.
+- The shared pool is one array: its searches are those of both counters, each
+  one pool read.
+- Leakage energy per table = its leakage power * the modeled trace time: the
+  run's total modeled cycles at the base coefficients of the
+  [latency estimate](#latency-and-software-maintenance), over an assumed clock
+  (`--clock-ghz`, default 1). It depends on those coefficients, so report it
+  apart from dynamic energy.
+- Directory energy is dynamic plus leakage energy over the active tables,
+  given in total and per 1,000 READ and WRITE records. Agent-side tables (the
+  owner bypass tables, a region buffer, a probe filter) are outside it; say so
+  with every result.
 - Label the numbers "CACTI estimate", never synthesized area, and report
   tracking_bits beside them.
+- `area_ratio_to_line_x1` is a result's total area over CACTI's area for line
+  mode's table at budget factor 1 of the same configuration: L is the cached
+  lines of the [storage budget](#storage-budgets), rounded down to whole sets
+  of `directory_line_ways`, or any whole number when the configuration's line
+  table is fully associative (ways equal to entries). Software and broadcast
+  results have no table, so their ratio is 0.
 
 ## Latency and software maintenance
 
@@ -897,14 +1945,69 @@ overlap probes to several sharers, so state this assumption with every
 estimate. Report a sweep over the coefficients, not one setting. RTL cycle
 fields are separate measurements outside this estimate.
 
+A miss that skips the directory (a data miss served by the
+[owner bypass](protocol.md#bypass-path) or the
+[region buffer](protocol.md#buffer-bypass-path)) makes no directory lookup and
+sends no cache-to-directory or directory-to-cache message, Commit included.
+Its MemRead and MemData count on `directory_to_memory` and
+`memory_to_directory` ([owner bypass counters](#owner-bypass-counters)), so
+the estimate charges those links' coefficients, standing for the cache's own
+crossings to and from memory, plus the payload and `memory_read_cycles`. No
+coefficient is added. The report gives `bypassed_misses` beside the totals
+and the price of one such miss:
+`directory_to_memory_message_cycles + memory_read_cycles +
+memory_to_directory_message_cycles + B * payload_cycles_per_byte`. An option
+whose misses skip the directory counts their memory messages the same way.
+`directory_lookup_cycles` is charged per demand or release lookup, whatever
+its table searches: the estimate assumes both dual tables are searched at once
+and that internal searches add no time.
+
+An untracked accelerator's ReadNC, WriteNC, DataNC and AckNC, and the memory
+reads and writes of their transactions, are charged by the same link, payload
+and memory coefficients, and each ReadNC and WriteNC by
+`directory_lookup_cycles`, as the demand lookup it is. A self-invalidation has
+no coefficient and costs nothing; the report gives `self_invalidated_lines`
+beside the totals. Broadcast mode makes no lookup, so its ordering point's
+work is charged only through its messages.
+
+**From raw.csv.** raw.csv holds every counter the estimate reads, so
+`latency_estimate.py`'s cost model also runs on each raw.csv row, with no
+rerun. Per row it gives `modeled_cycles` and `modeled_cycles_per_op` (over
+READ and WRITE records) at the base coefficients, and
+`modeled_cycles_per_op_sweep_min` and `modeled_cycles_per_op_sweep_max`, the least and greatest
+per-operation value over the one-at-a-time sweep, the base setting included.
+The software cost C applies to rows whose configuration mode is software
+(`software`, `software_uncached`).
+
+**Directory busyness.** Per row, `directory_busy_share` is
+`directory_lookup_cycles` × `directory_lookups.total` over `modeled_cycles`,
+at the base coefficients, with `directory_busy_share_sweep_min` and
+`directory_busy_share_sweep_max` over the same sweep. It is the share of the modeled, serial trace
+time spent in directory lookups, and is labeled modeled. It is not
+contention: this machine runs one operation at a time, so nothing queues at
+the directory, and measuring contention needs concurrency, which is out of
+scope. Software and broadcast rows are 0.
+
+A region fill's messages and memory reads have cause `prefetch`. The additive
+total charges them like any others, as if the fill delayed the demand; the
+report also gives the total without them, as if the fill overlapped other
+work entirely, as a real fill off the demand's critical path would. The fill's
+memory reads are its `prefetch` MemRead messages, one line each, since
+`memory_line_reads` has no cause. A filled line never used costs its read in
+both totals.
+
 Software maintenance counters include handoff_ops, software_flush_lines (dirty
 producer lines actually written, reported as `dirty_writeback_lines.software`),
 invalidated_lines.software (consumer lines invalidated by a HANDOFF), and flush
-payload bytes B * software_flush_lines (the `software` MemWrite payload of the
-flushes). Clean/absent producer lines cause no flush.
+payload bytes B * software_flush_lines (the payload of the flushes' `software`
+MemWrite messages; the accelerator's direct writes under `accel_coherence:
+uncached` add MemWrite payload that is no flush). Clean/absent producer lines
+cause no flush.
 Ordinary dirty replacement writes are separate from explicit flushes: they count
 as `dirty_writeback_lines.cache_replacement`. Both software counters are 0 in
-hardware modes, where HANDOFF does no maintenance. Software mode's
+hardware modes, where HANDOFF does no maintenance except a self-invalidating
+accelerator's ([untracked accelerator counters](#untracked-accelerator-counters)),
+which counts only `self_invalidated_lines`. Software mode's
 `tracking_bits` is 0 and it counts no directory lookups.
 
 Synchronization/instruction overhead is not implemented by this trace-driven

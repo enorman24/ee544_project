@@ -1,0 +1,15 @@
+# The conflict-free line reference for the two headline presets whose line mode
+# evicts directory entries at x1 (prior-work plan item 1; Elliot: x2 is their
+# reference): random-headline and agentic_colocate-headline, line mode at x2 (65536
+# line entries' bits). Summarized with the headline and headline-v2 results through
+# compare_modes.py --summarize-from. Full YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline.yml
+workloads:
+  - random-headline
+  - agentic_colocate-headline
+seeds: [1, 2, 3]
+modes: [line]
+read_grants: [exclusive]
+budgets:
+  x2: 2
+full_check_every: 1000

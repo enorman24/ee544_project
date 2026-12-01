@@ -27,7 +27,8 @@ const std::string config_text =
     "directory_region_entries: 4\ndirectory_region_ways: 4\nreplacement: round_robin\n"
     "read_grant: shared\ndirty_transfer: memory\nupgrade_grant: data\nclean_eviction: notify\n"
     "owner_bypass_entries: 0\nowner_bypass_ways: 1\nregion_entry: coarse\n"
-    "dual_merge: none\ndual_pool_entries: 0\ndual_pool_ways: 1\nregion_fill: none\n"
+    "dual_merge: none\ndual_pool_entries: 0\ndual_pool_ways: 1\ndual_pool_index: modulo\n"
+    "region_victim_probe: per_line\nregion_fill: none\n"
     "bypass_resync: none\nbypass_filter_bits: 0\nsplit_filter_bits: 0\nsplit_filter_period: 1\n"
     "filter_hashes: 2\nhidden_filter_buckets: 0\nhidden_filter_counter_bits: 4\nseed: 0\n";
 
@@ -102,7 +103,7 @@ void config_valid_forms() {
     CHECK(config(changed("seed", "   4294967295")).seed == 4294967295U);
     for (const auto& pair : std::vector<std::pair<std::string, dgc::Mode>>{
              {"line", dgc::Mode::Line}, {"region", dgc::Mode::Region},
-             {"dual", dgc::Mode::Dual}, {"software", dgc::Mode::Software}})
+             {"dual", dgc::Mode::Dual}, {"software", dgc::Mode::Software}, {"broadcast", dgc::Mode::Broadcast}})
         CHECK(config(changed("mode", pair.first)).mode == pair.second);
     CHECK(config(changed("read_grant", "shared")).read_grant == dgc::ReadGrant::Shared);
     CHECK(config(changed("read_grant", "exclusive")).read_grant == dgc::ReadGrant::Exclusive);
@@ -307,6 +308,42 @@ void config_semantic_rejections() {
     rejects([] { config(changed("dual_pool_entries", "6", changed("dual_pool_ways", "4"))); },
             "dual_pool_entries: must be a multiple of dual_pool_ways");
     rejects([] { config(changed("dual_pool_entries", "4")); }, "dual_pool_ways: must be at least 2");
+    // workloads/tests/README.md, Hashed pool index (Rejected and accepted
+    // settings), on default.yml's values with mode: dual: hash needs a
+    // power-of-two set count only where the pool is on.
+    rejects([] { config(changed("dual_pool_index", "other")); }, "dual_pool_index: expected modulo or hash");
+    rejects([] { config(changed("dual_pool_index", "1")); }, "dual_pool_index");
+    const auto pool_index = [](const char* entries, const char* ways, const char* index, const char* mode = "dual") {
+        return config(changed("mode", mode, changed("dual_pool_entries", entries,
+                                                    changed("dual_pool_ways", ways, changed("dual_pool_index", index)))));
+    };
+    for (const auto& rejected : std::vector<std::pair<const char*, const char*>>{{"6", "2"}, {"12", "4"}, {"24", "2"}})
+        rejects([&] { pool_index(rejected.first, rejected.second, "hash"); },
+                "dual_pool_index: hash needs a power-of-two set count");
+    CHECK(pool_index("6", "2", "modulo").dual_pool_index == dgc::PoolIndex::Modulo);
+    CHECK(dgc::directory_index(pool_index("8", "2", "hash")) == dgc::PoolIndex::Hash);
+    CHECK(dgc::directory_index(pool_index("2", "2", "hash")) == dgc::PoolIndex::Hash);
+    for (const auto& inactive : {pool_index("0", "1", "hash"), pool_index("6", "2", "hash", "line")})
+        CHECK(inactive.dual_pool_index == dgc::PoolIndex::Hash &&
+              dgc::directory_index(inactive) == dgc::PoolIndex::Modulo);
+    // workloads/tests/README.md, Region victim probe (Settings), on dual-default.yml
+    // (this text with mode: dual): region is rejected with the owner bypass only
+    // in dual mode, where the option is active.
+    rejects([] { config(changed("region_victim_probe", "other")); }, "region_victim_probe: expected per_line or region");
+    // bypass is owner_bypass_entries and owner_bypass_ways; pool, dual_pool_entries 4 and dual_pool_ways 2.
+    const auto victim_probe = [](const char* value, const char* mode, const char* bypass, bool pool = false) {
+        auto text = changed("owner_bypass_entries", bypass,
+                            changed("owner_bypass_ways", bypass == std::string("0") ? "1" : bypass));
+        if (pool) text = changed("dual_pool_entries", "4", changed("dual_pool_ways", "2", text));
+        return config(changed("region_victim_probe", value, changed("mode", mode, text)));
+    };
+    rejects([&] { victim_probe("region", "dual", "4"); }, "region_victim_probe: region is rejected with the owner bypass");
+    CHECK(victim_probe("per_line", "dual", "4").region_victim_probe == dgc::RegionVictimProbe::PerLine);
+    CHECK(dgc::region_victim_probe(victim_probe("region", "dual", "0")));
+    CHECK(dgc::region_victim_probe(victim_probe("region", "dual", "0", true)));
+    for (const auto& inactive : {victim_probe("region", "line", "0"), victim_probe("region", "region", "0"),
+                                 victim_probe("region", "region", "4")})
+        CHECK(inactive.region_victim_probe == dgc::RegionVictimProbe::Region && !dgc::region_victim_probe(inactive));
     // tree_plru needs power-of-two ways in every cache and table, active or not.
     for (const auto& ways : {"cache_ways", "directory_line_ways", "directory_region_ways", "owner_bypass_ways",
                              "dual_pool_ways"}) {
@@ -355,6 +392,40 @@ void config_semantic_rejections() {
     rejects([&] { dgc::validate_config(cfg); }, "region_fill: region is not specified in dual mode");
 }
 
+// workloads/tests/README.md, Broadcast mode (Settings), on its broadcast config:
+// each directory option is an input error naming the first field changed,
+// though the same text is valid in line mode; the active fields and the
+// inactive directory sizes take any valid value.
+void broadcast_settings() {
+    const auto base = changed("mode", "broadcast", changed("agent_count", "3", changed("cpu_cache_lines", "1",
+        changed("accel_cache_lines", "1", changed("cache_ways", "1")))));
+    using Fields = std::vector<std::pair<std::string, std::string>>;
+    const auto with = [&](const Fields& fields) {
+        auto text = base;
+        for (const auto& field : fields) text = changed(field.first, field.second, text);
+        return text;
+    };
+    const std::vector<Fields> rejected{
+        {{"owner_bypass_entries", "4"}, {"owner_bypass_ways", "4"}}, {{"region_entry", "sectored"}},
+        {{"dual_merge", "lazy"}}, {{"dual_pool_entries", "4"}, {"dual_pool_ways", "2"}},
+        {{"region_victim_probe", "region"}}, {{"region_fill", "region"}}, {{"bypass_resync", "held_mask"}},
+        {{"bypass_filter_bits", "8"}}, {{"split_filter_bits", "8"}}, {{"hidden_filter_buckets", "4"}}};
+    for (const auto& fields : rejected) {
+        const auto text = with(fields);
+        rejects([&] { config(text); }, fields.front().first + ": rejected in broadcast mode");
+        CHECK(config(changed("mode", "line", text)).mode == dgc::Mode::Line);
+    }
+    const std::vector<Fields> accepted{
+        {}, {{"clean_eviction", "silent"}}, {{"dual_pool_index", "hash"}}, {{"region_lines", "8"}},
+        {{"region_lines", "16"}},
+        {{"directory_line_entries", "1"}, {"directory_line_ways", "1"}, {"directory_region_entries", "6"},
+         {"directory_region_ways", "3"}},
+        {{"read_grant", "exclusive"}}, {{"dirty_transfer", "forward"}}, {{"upgrade_grant", "permission"}},
+        {{"read_grant", "exclusive"}, {"dirty_transfer", "forward"}, {"upgrade_grant", "permission"}},
+        {{"replacement", "tree_plru"}}};
+    for (const auto& fields : accepted) CHECK(config(with(fields)).mode == dgc::Mode::Broadcast);
+}
+
 void encoding_and_line_endings() {
     CHECK(config("# ASCII comment ~!\t\n" + config_text).seed == 0);
     // Configs are ASCII-only, so valid UTF-8 is rejected like invalid bytes,
@@ -369,7 +440,7 @@ void encoding_and_line_endings() {
         rejects([&] { config(std::string(prefix) + config_text); }, "line 1");
     auto lone_cr = config_text;
     lone_cr.back() = '\r';
-    rejects([&] { config(lone_cr); }, "line 33"); // seed, the last of the 33 fields
+    rejects([&] { config(lone_cr); }, "line 35"); // seed, the last of the 35 fields
     rejects([] { trace("DGTRACE 1\r"); }, "line 1");
     rejects([] { trace(u8"# café\nDGTRACE 1\n"); }, "line 1");
 }
@@ -481,6 +552,7 @@ int main(int argc, char** argv) {
     const std::vector<std::pair<std::string, std::function<void()>>> tests{
         {"handoff", handoff_parsing}, {"config-valid", config_valid_forms},
         {"config-lexical", config_lexical_rejections}, {"config-semantic", config_semantic_rejections},
+        {"broadcast-settings", broadcast_settings},
         {"encoding", encoding_and_line_endings},
         {"trace-valid", trace_valid_forms}, {"trace-header", trace_header_rejections},
         {"trace-records", trace_record_rejections}, {"complete-input", complete_input_and_io_errors}};

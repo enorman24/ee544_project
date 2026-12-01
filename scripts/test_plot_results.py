@@ -48,11 +48,15 @@ def fake_rows():
         rows.append(dict(workload=workload, pattern="p", mode="software", read_grant="", budget="",
                          budget_factor="", tracking_bits=0, bypass_table_bits=0, smallest_sufficient_budget="",
                          coherence_caused_misses_per_1k_median=5))
+        # Broadcast has a read grant but no budget, like software no bits.
+        rows.append(dict(workload=workload, pattern="p", mode="broadcast", read_grant="exclusive", budget="",
+                         budget_factor="", tracking_bits=0, bypass_table_bits=0, smallest_sufficient_budget="",
+                         coherence_caused_misses_per_1k_median=4))
     return rows
 
 
 def sized_rows():
-    """fake_rows with region and dual at region sizes 4 and 8, line and software once."""
+    """fake_rows with region and dual at region sizes 4 and 8, line, software and broadcast once."""
     rows = []
     for row in fake_rows():
         if row["mode"] in ("region", "dual"):
@@ -122,6 +126,8 @@ class PlotResultsTest(unittest.TestCase):
 
     def test_family_figures_follow_the_summary_modes(self):
         rows = fake_rows()
+        self.assertEqual(pr.family_modes(pr.FAMILIES[0], rows),
+                         (["line", "region", "dual", "software", "broadcast"], True))
         self.assertEqual(pr.family_modes(pr.FAMILIES[2], rows), (["dual"], False))  # no bypass rows
         extra = [dict(row, mode=mode) for row in rows if row["mode"] == "dual"
                  for mode in ("dual_bypass", "dual_bypass_charged", "dual_line75", "dual_line25")]
@@ -163,7 +169,9 @@ class PlotResultsTest(unittest.TestCase):
         added += [f"dual_bypass{kind}{charged}" for kind in ("", "_resync", "_split", "_resync_split")
                   for charged in ("", "_charged")]
         added += [f"dual_bypass_bloom{m}{charged}" for m in (1024, 65536) for charged in ("", "_charged")]
-        rows += [dict(row, mode=mode, bypass_table_bits=7) for mode in added for row in fake_rows()
+        added += ["dual_pool", "dual_pool_merge", "dual_pool_hash", "dual_pool_merge_hash", "dual_region_probe",
+                  "dual_pool_region_probe", "dual_pool_merge_region_probe"]
+        rows +=[dict(row, mode=mode, bypass_table_bits=7) for mode in added for row in fake_rows()
                  if row["mode"] == ("line" if mode == "line_hidden" else "region" if mode.startswith("region") else "dual")]
         pr.check_modes(rows)
         names = {"misses-vs-budget-region-buffer": ["region", "region_buffer_charged", "region_buffer"],
@@ -175,7 +183,12 @@ class PlotResultsTest(unittest.TestCase):
                  "misses-vs-budget-probe-filters":
                      ["dual", "dual_bypass", "dual_bypass_resync", "dual_bypass_split",
                       "dual_bypass_resync_split", "dual_bypass_bloom1024", "dual_bypass_bloom65536"],
-                 "misses-vs-budget-non-inclusive": ["line", "dual", "line_hidden", "dual_hidden"]}
+                 "misses-vs-budget-non-inclusive": ["line", "dual", "line_hidden", "dual_hidden"],
+                 "misses-vs-budget-variants":
+                     ["dual", "dual_pool", "dual_pool_merge", "dual_pool_hash", "dual_pool_merge_hash"],
+                 "misses-vs-budget-region-probe":
+                     ["dual", "dual_pool", "dual_pool_merge", "dual_region_probe", "dual_pool_region_probe",
+                      "dual_pool_merge_region_probe"]}
         for family in pr.FAMILIES:
             if family[0] in names:
                 self.assertEqual(pr.family_modes(family, rows), (names[family[0]], True))
@@ -208,7 +221,7 @@ class PlotResultsTest(unittest.TestCase):
         self.assertIsNone(pr.choose_region_lines(as_text(fake_rows()), None))
         chosen = pr.at_region_lines(rows, pr.choose_region_lines(rows, 8))
         self.assertEqual({(r["mode"], r["region_lines"]) for r in chosen},
-                         {("line", ""), ("software", ""), ("region", "8"), ("dual", "8")})
+                         {("line", ""), ("software", ""), ("broadcast", ""), ("region", "8"), ("dual", "8")})
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             write_summary(folder, rows=sized_rows())

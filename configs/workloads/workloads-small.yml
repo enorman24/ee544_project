@@ -24,6 +24,8 @@ region_entry: coarse
 dual_merge: none
 dual_pool_entries: 0
 dual_pool_ways: 1
+dual_pool_index: modulo
+region_victim_probe: per_line
 region_fill: none
 bypass_resync: none
 bypass_filter_bits: 0

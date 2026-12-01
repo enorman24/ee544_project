@@ -199,7 +199,32 @@ class CactiTest(unittest.TestCase):
         code, text = self.run_main("software", "line")
         self.assertEqual(code, 0)
         self.assertIn("## software (software)\n\nMode software; tracking_bits 0.\n\n"
-                      "Software mode has no directory tables.\n\n## line (line)", text)
+                      "Software mode has no directory tables; area_ratio_to_line_x1 0.\n\n## line (line)", text)
+
+    def test_area_ratio_to_line_x1(self):
+        # 64 + 64 cached lines, so line mode at x1 has 128 entries in 4-way sets, one byte each:
+        # stand-in area 0.128 mm2. The 64-entry line table's 0.064 is half of it; the dual
+        # tables' 0.064 + 0.064 equal it.
+        caches = {"cpu_cache_lines": 64, "accel_cache_lines": 64}
+        self.assertEqual((ce.line_x1_table(result("region", **caches)["configuration"])["entries"],
+                          ce.line_x1_table(result("region", **caches)["configuration"])["ways"]), (128, 4))
+        for mode, expected in (("line", "area_ratio_to_line_x1 0.5: total area over line mode's table at budget "
+                                        "factor 1 (128 entries, 4 ways, 0.128 mm2)."),
+                               ("dual", "area_ratio_to_line_x1 1:")):
+            (self.directory / f"large-{mode}").mkdir()
+            path = self.directory / f"large-{mode}" / "result.json"
+            path.write_text(json.dumps(result(mode, **caches)))
+            out = self.directory / "out.md"
+            self.assertEqual(ce.main(["--cacti-dir", str(self.fake), "--out", str(out), str(path)]), 0)
+            self.assertIn(expected, out.read_text())
+        # A fully associative line table stays one: x1 is every cached line, ways equal to entries.
+        table = ce.line_x1_table(result("line", directory_line_entries=16, directory_line_ways=16)["configuration"])
+        self.assertEqual((table["entries"], table["ways"], table["sets"]), (16, 16, 1))
+        # The default caches give a 16-byte table, below the stand-in CACTI's 64: the ratio is blank.
+        code, text = self.run_main("line")
+        self.assertEqual(code, 0)
+        self.assertIn("area_ratio_to_line_x1 blank: line mode's table at budget factor 1 (16 entries): "
+                      "CACTI failed: Cache size must >=64.", text)
 
     def test_cacti_failure_is_reported_not_raised(self):
         tiny = result("line", directory_line_entries=4, directory_line_ways=4)

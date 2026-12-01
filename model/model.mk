@@ -82,8 +82,9 @@ MODEL_DPI_TEST_RUN = rm -rf $(MODEL_DPI_TEST_DIR) && mkdir -p $(MODEL_DPI_TEST_D
   DGC_DPI_TEST_TRACES="$$traces" DGC_DPI_TEST_DIR=$(MODEL_DPI_TEST_DIR) $(MODEL_DPI_TEST) $(MODEL_DPI_TEST_FILTER)
 
 # The replay test's bypass-properties, sectored-properties, region-buffer-properties, region-buffer-equivalence,
-# region-fill-properties, dual-variant-properties, resync-properties, split-filter-properties, bloom-properties
-# and non-inclusive-properties groups also replay random-tiny traces
+# region-fill-properties, dual-variant-properties, resync-properties, split-filter-properties, bloom-properties,
+# non-inclusive-properties, oracle-properties, region-probe-properties and broadcast-equivalence groups also
+# replay random-tiny traces
 # (seeds 1-3 on two agents, 1-2 on four), generated fresh the same way.
 MODEL_REPLAY_TEST_DIR := $(MODEL_BUILD_DIR)/replay-test
 MODEL_REPLAY_TEST_RUN = rm -rf $(MODEL_REPLAY_TEST_DIR) && mkdir -p $(MODEL_REPLAY_TEST_DIR) && \

@@ -1,0 +1,23 @@
+# Region buffer size sweep; see region-buffer-e16.yml. This file: 256 entries in 8 ways
+# per agent, all of a CPU cache's regions and 1/4 of the accelerator's.
+base_config: configs/workloads/workloads-headline.yml
+workloads:
+  - handoff-headline
+  - bulk_shared-headline
+  - gemm-headline
+  - llm_decode-headline
+  - sparse_gather-headline
+  - flag_queue-headline
+  - read_shared-headline
+  - random-headline
+seeds: [1, 2, 3]
+modes: [region, region_buffer, region_buffer_charged]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+owner_bypass_entries: 256
+owner_bypass_ways: 8
+sufficient_threshold: 0.05
+full_check_every: 1000

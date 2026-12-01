@@ -7,7 +7,7 @@ The experiment file is the one make compare reads (default
 configs/experiments/rtl-latency-tiny.yml). Its configurations come from
 compare_modes.expand, so each mode gets the same capacities as in the model
 comparison: the largest whole-set tables within line mode's tracking bits.
-Modes outside RTL_MODES (software, and any option the RTL rejects) are
+Modes outside RTL_MODES (software, broadcast, and any option the RTL rejects) are
 skipped and named. Each (workload, experiment seed) trace is generated once
 with make workload-gen into <out>/traces/. --dry-run lists the modes and
 cases and runs nothing.

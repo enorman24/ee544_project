@@ -95,6 +95,9 @@ HANDOFF_MODEL_ONLY = {
                       "hidden_releases": 0, "hidden_searches": 0, "hidden_search_holders": 0,
                       "hidden_requester_copies": 0, "hidden_empty_searches": 0, "hidden_line_allocations": 0,
                       "peak_hidden_copies": 0},
+    # Only seq 0's write misses with no copy in the other cache.
+    "oracle_line_private_misses": 1,
+    "oracle_region_private_misses": 1,
 }
 # Region mode searches only its region table.
 REGION_MODEL_ONLY = dict(HANDOFF_MODEL_ONLY, directory_line_probes=HANDOFF_MODEL_ONLY["directory_region_probes"],
@@ -322,7 +325,7 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(result["warmup"], NO_WARMUP)
         self.assertEqual(list(result)[:7], ["schema_version", "status", "backend", "mode", "measurement_scope",
                                             "completed_records", "warmup"])
-        self.assertEqual(len(result["configuration"]), 33)
+        self.assertEqual(len(result["configuration"]), 35)
         self.assertEqual(result["configuration"]["cpu_cache_lines"], 8)
         self.assertEqual(result["configuration"]["read_grant"], "shared")
         text = path.read_text()
@@ -367,6 +370,19 @@ class RunnerTest(unittest.TestCase):
                          BUILD_INFO, "--config", CONFIG, "--trace", TRACE, "--output-root", self.out)
         self.assertNotEqual(process.returncode, 0)
         self.assertIn("does not match", process.stderr)
+
+    def test_shared_trace_is_read_in_place(self):
+        shared = self.write("shared.trace", TRACE.read_bytes())
+        _, copied = self.succeed(trace=shared)
+        path, result = self.succeed(trace=shared, extra=("--shared-trace",))
+        trace = result["provenance"]["inputs"]["trace"]
+        self.assertFalse((path.parent / "input.trace").exists())
+        self.assertEqual(trace["captured_path"], str(shared.resolve()))
+        self.assertEqual(trace["sha256"], sha256(TRACE))
+        runner_argv = result["provenance"]["invocation"]["runner_argv"]
+        self.assertEqual(runner_argv[runner_argv.index("--trace") + 1], str(shared.resolve()))
+        self.assertEqual({k: v for k, v in result.items() if k != "provenance"},
+                         {k: v for k, v in copied.items() if k != "provenance"})
 
     def test_full_check_interval(self):
         _, default = self.succeed()
@@ -502,9 +518,25 @@ class RunnerTest(unittest.TestCase):
                              .replace("dual_pool_entries: 0", "dual_pool_entries: 8")
                              .replace("dual_pool_ways: 1", "dual_pool_ways: 8"))
         _, result = self.succeed(config=variant)
-        self.assertEqual([result["configuration"][k] for k in ("dual_merge", "dual_pool_entries", "dual_pool_ways")],
-                         ["lazy", 8, 8])
+        self.assertEqual([result["configuration"][k] for k in ("dual_merge", "dual_pool_entries", "dual_pool_ways",
+                                                               "dual_pool_index")],
+                         ["lazy", 8, 8, "modulo"])
         self.assertGreater(result["model_only_counters"]["dual_variant"]["pool_peak_entries_live"], 0)
+        # The hashed index follows dual_pool_ways in the echo (docs/metrics.md, Hashed pool index counters).
+        hashed = self.write("hashed.yml", variant.read_text().replace("dual_pool_index: modulo", "dual_pool_index: hash"))
+        _, result = self.succeed(config=hashed)
+        keys = list(result["configuration"])
+        self.assertEqual(keys[keys.index("dual_pool_ways") + 1], "dual_pool_index")
+        self.assertEqual(result["configuration"]["dual_pool_index"], "hash")
+        # The region victim probe follows dual_pool_index (docs/metrics.md, Region victim probe
+        # counters) and leaves the bypass object 0.
+        probe = self.write("probe.yml", variant.read_text().replace("region_victim_probe: per_line",
+                                                                    "region_victim_probe: region"))
+        _, result = self.succeed(config=probe)
+        keys = list(result["configuration"])
+        self.assertEqual(keys[keys.index("dual_pool_index") + 1], "region_victim_probe")
+        self.assertEqual(result["configuration"]["region_victim_probe"], "region")
+        self.assertEqual(result["model_only_counters"]["bypass"]["bypass_sweep_probes"], 0)
         resync = self.write("resync.yml", dual.read_text().replace("owner_bypass_entries: 0", "owner_bypass_entries: 4")
                             .replace("owner_bypass_ways: 1", "owner_bypass_ways: 4")
                             .replace("bypass_resync: none", "bypass_resync: held_mask"))
@@ -524,7 +556,8 @@ class RunnerTest(unittest.TestCase):
         _, result = self.succeed(config=hidden)
         self.assertEqual([result["configuration"][k] for k in ("hidden_filter_buckets", "hidden_filter_counter_bits")],
                          [4, 2])
-        self.assertEqual(list(result["model_only_counters"])[-1], "hidden_filter")
+        self.assertEqual(list(result["model_only_counters"])[-3:],
+                         ["hidden_filter", "oracle_line_private_misses", "oracle_region_private_misses"])
         # The bypassed-line filter is model only; the bloom-skip hand count skips seq 3.
         bloom = self.write("bloom.yml", dual.read_text().replace("owner_bypass_entries: 0", "owner_bypass_entries: 4")
                            .replace("owner_bypass_ways: 1", "owner_bypass_ways: 4")
@@ -544,12 +577,22 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(counters["directory_demand_lookups"], 0)
         self.assertEqual(counters["traffic_by_link"]["directory_to_memory"]["messages"], 5)
 
+    def test_broadcast_result(self):
+        # Hand counts from workloads/tests/README.md (Broadcast mode, basic on config I).
+        _, result = self.succeed(config=ROOT / "configs/broadcast/broadcast-default.yml",
+                                 trace=ROOT / "workloads/tests/broadcast-basic-v1.trace")
+        self.assertEqual((result["mode"], result["configuration"]["mode"]), ("broadcast", "broadcast"))
+        counters = result["counters"]
+        self.assertEqual([counters[k] for k in ("cache_data_misses", "directory_demand_lookups",
+                                                "directory_release_lookups", "empty_probe_targets")], [5, 0, 0, 8])
+        self.assertEqual(counters["traffic_by_opcode"]["ProbeS"]["coherence"]["messages"], 8)
+
     def test_exclusive_read_grant_result(self):
         exclusive = self.write("exclusive.yml",
                                CONFIG.read_text().replace("read_grant: shared", "read_grant: exclusive"))
         _, result = self.succeed(config=exclusive)
         self.assertEqual(result["configuration"]["read_grant"], "exclusive")
-        self.assertEqual(len(result["configuration"]), 33)
+        self.assertEqual(len(result["configuration"]), 35)
 
     def test_rejected_runs_leave_no_result(self):
         rows = TRACE.read_text().splitlines()
@@ -667,6 +710,14 @@ class RunnerTest(unittest.TestCase):
         del result["model_only_counters"]["hidden_filter"]["peak_hidden_copies"]
         binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
         self.reject("model_only_counters.hidden_filter", binary=binary, build_info=info)
+        result = json.loads(good)
+        result["model_only_counters"]["oracle_region_private_misses"] = 2
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("model_only_counters.oracle_region_private_misses", binary=binary, build_info=info)
+        result = json.loads(good)
+        result["model_only_counters"]["oracle_line_private_misses"] = 5
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("model_only_counters.oracle_line_private_misses", binary=binary, build_info=info)
         result = json.loads(good)
         result["configuration"]["region_fill"] = "line"
         binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")

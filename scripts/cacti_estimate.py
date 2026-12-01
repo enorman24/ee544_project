@@ -20,6 +20,10 @@ its entries whose tag width is T' (docs/metrics.md) and whose data block is
 the entry's other bits rounded up to whole bytes, with the table's ways, or
 CACTI's fully associative option when the table has one set. Every report says
 so. Numbers are a "CACTI estimate", not synthesized area.
+
+Each result also gets area_ratio_to_line_x1: its total area over CACTI's area for
+line mode's table at budget factor 1 of the same configuration, one entry per
+cached line rounded down to whole sets; 0 for software and broadcast results.
 """
 
 import argparse
@@ -38,7 +42,7 @@ import latency_estimate  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 CACTI_DIR = ROOT / "build/tools/cacti"
-COEFFICIENTS = ROOT / "configs/experiments/latency-coefficients.yml"
+COEFFICIENTS = latency_estimate.COEFFICIENTS_FILE
 PROBE_COUNTERS = {"line": ("directory_line_probes",), "region": ("directory_region_probes",),
                   "pool": ("directory_line_probes", "directory_region_probes")}
 # CACTI 7 reads these technology files; other nodes are interpolated between them.
@@ -128,8 +132,9 @@ def num(value):
 
 
 def report(entries, tech_nm, updates_per_search, clock_ghz):
-    """`entries`: per result, (label, configuration, run, tables with estimates or errors);
-    run holds the modeled cycles and nanoseconds and the READ and WRITE records."""
+    """`entries`: per result, (label, configuration, run, tables with estimates or errors, and
+    line mode's table at budget factor 1 with its area or error); run holds the modeled cycles
+    and nanoseconds and the READ and WRITE records."""
     text = ["# CACTI estimate of directory-table area and energy", "", APPROXIMATION, "",
             f"Technology {tech_nm} nm: CACTI 7 "
             + ("has a native file for this node." if tech_nm in NATIVE_NODES_NM else
@@ -141,11 +146,12 @@ def report(entries, tech_nm, updates_per_search, clock_ghz):
     heads = ["table", "entries", "ways", "sets", "tag bits T'", "block bytes", "area mm2",
              "read nJ", "write nJ", "search nJ", "leakage mW", "searches", "updates", "dynamic nJ",
              "leakage nJ"]
-    for label, configuration, run, tables in entries:
+    for label, configuration, run, tables, reference in entries:
         text += [f"## {label}", "",
                  f"Mode {configuration['mode']}; tracking_bits {compare_modes.tracking_bits(configuration)}.", ""]
         if not tables:
-            text += ["Software mode has no directory tables.", ""]
+            text += [f"{configuration['mode'].capitalize()} mode has no directory tables; area_ratio_to_line_x1 0.",
+                     ""]
             continue
         text += ["| " + " | ".join(heads) + " |", "|" + " --- |" * len(heads)]
         totals = {"area_mm2": 0.0, "leakage_mw": 0.0, "dynamic_nj": 0.0, "leakage_nj": 0.0}
@@ -168,6 +174,11 @@ def report(entries, tech_nm, updates_per_search, clock_ghz):
         text.append(f"| **total** | | | | | | {num(totals['area_mm2'])} | | | | "
                     f"{num(totals['leakage_mw'])} | | | {num(totals['dynamic_nj'])} | "
                     f"{num(totals['leakage_nj'])} |")
+        line, area = reference
+        text += ["", f"area_ratio_to_line_x1 "
+                 + (f"{num(totals['area_mm2'] / area)}: total area over line mode's table at budget factor 1 "
+                    f"({line['entries']} entries, {line['ways']} ways, {num(area)} mm2)." if not isinstance(area, str)
+                    else f"blank: line mode's table at budget factor 1 ({line['entries']} entries): {area}.")]
         records = run["records"]
         per_1000 = (lambda nj: num(1000 * nj / records)) if records else (lambda nj: "")
         total_nj = totals["dynamic_nj"] + totals["leakage_nj"]
@@ -180,12 +191,31 @@ def report(entries, tech_nm, updates_per_search, clock_ghz):
     return "\n".join(text)
 
 
+def line_x1_table(configuration):
+    """Line mode's table at budget factor 1 of `configuration` (docs/metrics.md, Area and energy
+    estimate): one entry per cached line, rounded down to whole sets of the line ways, or any
+    whole number when the configuration's line table is fully associative."""
+    entries = compare_modes.budget_line_entries(configuration, 1)
+    ways = configuration["directory_line_ways"]
+    if ways == configuration["directory_line_entries"]:
+        ways = entries
+    config = dict(configuration, mode="line", directory_line_entries=entries, directory_line_ways=ways)
+    return compare_modes.directory_tables(config)[0]
+
+
+def cacti_row(table, cacti_dir, template, tech_nm, cache):
+    config_text, block = cacti_config(template, table, tech_nm)
+    if config_text not in cache:
+        cache[config_text] = run_cacti(cacti_dir, config_text, table["name"])
+    return cache[config_text], block
+
+
 def estimate_result(path, cacti_dir, template, tech_nm, updates_per_search, clock_ghz, base, cache):
     result = latency_estimate.load_result(path)
     configuration = result["configuration"]
     tables = []
-    if configuration["mode"] == "software":  # No directory, so nothing for CACTI to model.
-        return f"{Path(path).parent.name} (software)", configuration, None, tables
+    if configuration["mode"] in ("software", "broadcast"):  # No directory, so nothing for CACTI to model.
+        return f"{Path(path).parent.name} ({configuration['mode']})", configuration, None, tables, None
     cycles = latency_estimate.estimate(result, base)[0]
     run = {"cycles": cycles, "ns": cycles / clock_ghz,
            "records": latency_estimate.operations(result["counters"])}
@@ -194,15 +224,20 @@ def estimate_result(path, cacti_dir, template, tech_nm, updates_per_search, cloc
         raise ValueError(f"{path}: no table-search counters (directory_line_probes, "
                          "directory_region_probes); RTL results do not have them")
     for table in compare_modes.directory_tables(configuration):
-        config_text, block = cacti_config(template, table, tech_nm)
+        block = cacti_config(template, table, tech_nm)[1]
         try:
-            if config_text not in cache:
-                cache[config_text] = run_cacti(cacti_dir, config_text, table["name"])
-            estimate = estimate_table(table, cache[config_text], model_only, updates_per_search, run["ns"])
+            estimate = estimate_table(table, cacti_row(table, cacti_dir, template, tech_nm, cache)[0], model_only,
+                                      updates_per_search, run["ns"])
         except RuntimeError as error:
             estimate = str(error)
         tables.append((table, block, estimate))
-    return f"{Path(path).parent.name} ({configuration['mode']})", configuration, run, tables
+    reference = line_x1_table(configuration)
+    try:
+        reference_area = float(cacti_row(reference, cacti_dir, template, tech_nm, cache)[0]["Area (mm2)"])
+    except RuntimeError as error:
+        reference_area = str(error)
+    return (f"{Path(path).parent.name} ({configuration['mode']})", configuration, run, tables,
+            (reference, reference_area))
 
 
 def main(argv=None):
@@ -239,7 +274,7 @@ def main(argv=None):
         Path(args.out).write_text(text, encoding="utf-8")
     else:
         sys.stdout.write(text)
-    return 1 if any(isinstance(e, str) for *_, tables in entries for _, _, e in tables) else 0
+    return 1 if any(isinstance(e, str) for *_, tables, _ in entries for _, _, e in tables) else 0
 
 
 if __name__ == "__main__":

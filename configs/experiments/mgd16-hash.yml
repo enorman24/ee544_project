@@ -1,0 +1,27 @@
+# MGD-shaped hashed pool (prior-work plan item 7, W1; decision 0015): the mgd16.yml
+# setup at the three budgets in 0.2-1.2 where the equal-bits pool's set count S is a
+# power of two (8-way pool on configs/workloads/workloads-mgd16.yml): x0.2575 gives
+# P = 16384 (S = 2048), x0.5153 P = 32768 (S = 4096, MGD's DgD 4K sets x 8 ways),
+# x1.0313 P = 65536 (S = 8192). Each window is one or two line-table sets wide, so
+# the factors need four decimals. The modulo pool runs beside the hashed pool at
+# the same P, so the hash's effect reads directly; line is the denominator.
+# Full YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-mgd16.yml
+workloads:
+  - bulk_shared-mgd
+  - read_shared-mgd
+  - partitioned_reuse-mgd
+  - phase_reclaim-mgd
+  - random-mgd
+  - adversarial-region_false_sharing-mgd
+  - adversarial-split_storm-mgd
+  - adversarial-sparse_regions-mgd
+seeds: [1, 2, 3]
+modes: [line, dual_pool, dual_pool_merge, dual_pool_hash, dual_pool_merge_hash]
+read_grants: [exclusive]
+budgets:
+  x0.2575: 0.2575
+  x0.5153: 0.5153
+  x1.0313: 1.0313
+sufficient_threshold: 0.05
+full_check_every: 1000

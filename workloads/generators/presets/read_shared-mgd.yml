@@ -1,0 +1,12 @@
+# Needs configs/workloads/workloads-mgd16.yml (16 CPUs, 4096-line caches). 2880
+# lines (0.70 of a cache) read by all sixteen CPUs, twice, with 64 updates per
+# pass; the data fits every cache, so the second pass hits.
+pattern: read_shared
+max_records: 4000000
+buffer_align: 4096
+data_bytes: 184320
+passes: 2
+chunk_ops: 64
+update_every: 1
+updates: 64
+access_bytes: 8

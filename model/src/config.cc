@@ -12,14 +12,14 @@ namespace {
 
 bool power_of_two(std::uint64_t n) { return n != 0 && (n & (n - 1)) == 0; }
 
-const std::array<std::string, 33> fields{
+const std::array<std::string, 35> fields{
     "mode", "memory_bytes", "line_bytes", "region_lines", "agent_count", "cpu_agents",
     "cpu_cache_lines", "accel_cache_lines", "cache_ways", "directory_line_entries",
     "directory_line_ways", "directory_region_entries", "directory_region_ways", "replacement",
     "read_grant", "dirty_transfer", "upgrade_grant", "clean_eviction", "owner_bypass_entries",
     "owner_bypass_ways", "region_entry", "dual_merge", "dual_pool_entries", "dual_pool_ways",
-    "region_fill", "bypass_resync", "bypass_filter_bits", "split_filter_bits", "split_filter_period",
-    "filter_hashes", "hidden_filter_buckets", "hidden_filter_counter_bits", "seed"};
+    "dual_pool_index", "region_victim_probe", "region_fill", "bypass_resync", "bypass_filter_bits", "split_filter_bits",
+    "split_filter_period", "filter_hashes", "hidden_filter_buckets", "hidden_filter_counter_bits", "seed"};
 
 // A probe filter's size: 0 (off) or a power of two up to 2^24.
 void check_filter_bits(const std::string& field, std::uint64_t bits) {
@@ -45,7 +45,7 @@ struct Field {
 
 void validate_config(const Config& c) {
     switch (c.mode) {
-    case Mode::Line: case Mode::Region: case Mode::Dual: case Mode::Software: break;
+    case Mode::Line: case Mode::Region: case Mode::Dual: case Mode::Software: case Mode::Broadcast: break;
     default: throw InputError("mode: unsupported value");
     }
     switch (c.read_grant) {
@@ -139,16 +139,60 @@ void validate_config(const Config& c) {
     // A split keeps the region entry it splits and needs another slot in its set.
     if (c.dual_pool_entries != 0 && c.dual_pool_ways < 2)
         throw InputError("dual_pool_ways: must be at least 2 with the pool on");
+    switch (c.dual_pool_index) {
+    case PoolIndex::Modulo: case PoolIndex::Hash: break;
+    default: throw InputError("dual_pool_index: unsupported value");
+    }
+    // The hashed index recovers u mod S from the set and the stored tag
+    // u >> log2(S), which needs S = 2^n. The rule applies only where the pool is on.
+    if (directory_index(c) == PoolIndex::Hash && !power_of_two(c.dual_pool_entries / c.dual_pool_ways))
+        throw InputError("dual_pool_index: hash needs a power-of-two set count "
+                         "(dual_pool_entries / dual_pool_ways)");
+    switch (c.region_victim_probe) {
+    case RegionVictimProbe::PerLine: case RegionVictimProbe::Region: break;
+    default: throw InputError("region_victim_probe: unsupported value");
+    }
+    // The bypass's sweep already sends its granted and revoked victims this
+    // message (decision 0016 row 1). In region mode the bypass fields size the
+    // region buffer, and the option is inactive there.
+    if (region_victim_probe(c) && c.owner_bypass_entries != 0)
+        throw InputError("region_victim_probe: region is rejected with the owner bypass "
+                         "(owner_bypass_entries above 0)");
+    // Broadcast mode has no directory, so a directory option is an input error
+    // there rather than inactive, which would let a typo run silently
+    // (decision 0018 row 7).
+    if (c.mode == Mode::Broadcast) {
+        const std::pair<bool, const char*> rejected[]{
+            {c.owner_bypass_entries != 0, "owner_bypass_entries"},
+            {c.region_entry == RegionEntryFormat::Sectored, "region_entry"},
+            {c.dual_merge == DualMerge::Lazy, "dual_merge"},
+            {c.dual_pool_entries != 0, "dual_pool_entries"},
+            {c.region_victim_probe == RegionVictimProbe::Region, "region_victim_probe"},
+            {c.region_fill == RegionFill::Region, "region_fill"},
+            {c.bypass_resync == BypassResync::HeldMask, "bypass_resync"},
+            {c.bypass_filter_bits != 0, "bypass_filter_bits"},
+            {c.split_filter_bits != 0, "split_filter_bits"},
+            {c.hidden_filter_buckets != 0, "hidden_filter_buckets"}};
+        for (const auto& [set, field] : rejected)
+            if (set) throw InputError(std::string(field) + ": rejected in broadcast mode, which has no directory");
+    }
 }
 
 void validate_rtl_subset(const Config& c) {
-    if (c.mode == Mode::Software) throw InputError("mode: the RTL runs only line, region, and dual modes");
+    if (c.mode == Mode::Software || c.mode == Mode::Broadcast)
+        throw InputError("mode: the RTL runs only line, region, and dual modes");
     // Rejected in every mode, so the generated package needs no fill constant.
     if (c.region_fill == RegionFill::Region) throw InputError("region_fill: the RTL does not run the region fill");
     // The bypassed-line filter is model only (decision 0012 row 9), rejected in
     // every mode.
     if (c.bypass_filter_bits != 0)
         throw InputError("bypass_filter_bits: the RTL does not run the bypassed-line filter");
+    // Model only (decision 0015 row 1), rejected in every mode.
+    if (c.dual_pool_index == PoolIndex::Hash)
+        throw InputError("dual_pool_index: the RTL does not run the hashed pool index");
+    // Model only (decision 0016 row 5), rejected in every mode.
+    if (c.region_victim_probe == RegionVictimProbe::Region)
+        throw InputError("region_victim_probe: the RTL does not run the region victim probe");
 }
 
 Config parse_config(std::istream& input) {
@@ -241,7 +285,7 @@ Config parse_config(std::istream& input) {
     c.hidden_filter_counter_bits = integer("hidden_filter_counter_bits");
     c.seed = static_cast<std::uint32_t>(integer("seed", max32));
     try {
-        c.mode = static_cast<Mode>(choice("mode", {"line", "region", "dual", "software"}));
+        c.mode = static_cast<Mode>(choice("mode", {"line", "region", "dual", "software", "broadcast"}));
         c.replacement = static_cast<Replacement>(choice("replacement", {"round_robin", "tree_plru"}));
         c.read_grant = static_cast<ReadGrant>(choice("read_grant", {"shared", "exclusive"}));
         c.dirty_transfer = static_cast<DirtyTransfer>(choice("dirty_transfer", {"memory", "forward"}));
@@ -249,6 +293,9 @@ Config parse_config(std::istream& input) {
         c.clean_eviction = static_cast<CleanEviction>(choice("clean_eviction", {"notify", "silent"}));
         c.region_entry = static_cast<RegionEntryFormat>(choice("region_entry", {"coarse", "sectored"}));
         c.dual_merge = static_cast<DualMerge>(choice("dual_merge", {"none", "lazy"}));
+        c.dual_pool_index = static_cast<PoolIndex>(choice("dual_pool_index", {"modulo", "hash"}));
+        c.region_victim_probe =
+            static_cast<RegionVictimProbe>(choice("region_victim_probe", {"per_line", "region"}));
         c.region_fill = static_cast<RegionFill>(choice("region_fill", {"none", "region"}));
         c.bypass_resync = static_cast<BypassResync>(choice("bypass_resync", {"none", "held_mask"}));
         validate_config(c);

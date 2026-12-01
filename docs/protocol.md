@@ -13,18 +13,40 @@ roles, set-associative caches and tables, `tree_plru` replacement, and
 software mode, all implemented in the model. It also accepts three protocol
 options: [direct forwarding](#direct-forwarding),
 [upgrades without data](#upgrades-without-data), and
-[silent clean evictions](#silent-clean-evictions), which the model runs in
+[silent clean evictions](#silent-clean-evictions), which the model and RTL run in
 every hardware mode. The RTL runs only the [RTL subset](configuration.md#rtl-subset).
 These are project choices, not a reproduction of a paper's protocol; dual mode
 adapts the split of Zebchuk, Falsafi, and Moshovos's dual-grain directory
 (MICRO 2013).
 The RTL is checked against the model after every trace record
 (`make sim TEST=line_trace`). The dual-mode [owner bypass](#owner-bypass) is
-accepted in [0008](decisions/0008-owner-bypass.md) and implemented in the model only.
+accepted in [0008](decisions/0008-owner-bypass.md) and implemented in the model and the RTL.
 Region mode's [sectored entries](#sectored-region-entries) are accepted in
-[0010](decisions/0010-sectored-region.md) and implemented in the model only.
+[0010](decisions/0010-sectored-region.md) and implemented in the model and RTL.
 Dual mode's [lazy merge and shared pool](#dual-variant-lazy-merge-and-shared-pool)
-are accepted in [0009](decisions/0009-mgd-dual-variant.md) and implemented in the model only.
+are accepted in [0009](decisions/0009-mgd-dual-variant.md) and implemented in the model
+and the RTL. The bypass's [probe filters](#owner-bypass-probe-filters) are accepted
+in [0012](decisions/0012-probe-filters.md) and implemented in the model, and the
+resync and the recently-split filter also in the RTL.
+Coarse region mode's [region buffer](#region-buffer) is accepted in
+[0011](decisions/0011-region-buffer.md), and its [region fill](#region-fill) in
+[0014](decisions/0014-region-fill.md); the buffer is implemented in the model
+and the RTL, the fill in the model only.
+The [non-inclusive line directory](#non-inclusive-line-directory)
+is accepted in [0013](decisions/0013-non-inclusive.md) for line mode and dual
+mode's line entries, and implemented in the model and the RTL. The RTL
+(`dgc_cfg_sv` and `dgc_open`) rejects the bypassed-line filter and the region
+fill, which stay model only.
+Dual mode's [hashed pool index](#pool-index)
+([0015](decisions/0015-hashed-pool-index.md)) and
+[region victim probe](#dual-region-victim-probe)
+([0016](decisions/0016-region-victim-invalidate.md)) are accepted and
+implemented in the model only (the RTL rejects them).
+[Untracked accelerators](#untracked-accelerators)
+([0017](decisions/0017-accelerator-coherence.md)) and
+[broadcast mode](#broadcast-mode) ([0018](decisions/0018-broadcast-mode.md))
+are accepted, both model only (the RTL rejects them); broadcast mode is
+implemented in the model, untracked accelerators not yet.
 
 v1 runs one trace operation at a time, a project simplification; concurrent
 operations are planned later (see [Planned evolution](#planned-evolution)).
@@ -45,9 +67,13 @@ Trace-driven agents (`agent_count`, 2 through 16) have private write-back,
 write-allocate caches. Agents 0 through `cpu_agents` - 1 are CPUs and the rest
 accelerators. A role sets only the agent's cache size (`cpu_cache_lines` or
 `accel_cache_lines`) and its label; the protocol treats every agent alike, and
-workload generators decide what each agent does. One central directory and
+workload generators decide what each agent does. The one exception is
+`accel_coherence` other than `tracked`, under which accelerators have no cache
+or a write-through cache the directory does not track
+([untracked accelerators](#untracked-accelerators)). One central directory and
 backing memory serve line, region, and dual modes. Software mode bypasses the
-directory. Private caches always hold individual lines. No atomics,
+directory, and [broadcast mode](#broadcast-mode) has none: an ordering point at
+memory probes every other cache. Private caches always hold individual lines. No atomics,
 speculation, or real cores are needed.
 
 One trace operation is active globally, including hits and maintenance. Complete
@@ -75,7 +101,9 @@ permission), S (sharer mask), or M (one owner). Reuse an A-bit mask for ownershi
 M has exactly one bit and U has none. An invalid slot is distinct from valid U.
 
 Directory permissions may conservatively name agents without resident data.
-Every valid cached copy must be covered, but every registered agent need not
+Every valid cached copy must be covered (with the
+[non-inclusive](#non-inclusive-line-directory) filter, a hidden copy is
+covered by its counter), but every registered agent need not
 hold every line. A region-mode entry has no per-line resident/dirty bitmap
 (a [sectored](#sectored-region-entries) one tracks each line instead). Memory
 holds the newest bytes unless a cache holds a dirty line; at most one dirty
@@ -84,7 +112,8 @@ that line's authority. Never read old memory before completing owner probes.
 
 A dual region entry has one owner and a presence bit per line instead of a
 state and mask; with `clean_eviction: notify` and no owner bypass,
-registration in dual mode is exact. See [Dual-grain mode](#dual-grain-mode). Software caches have no
+registration in dual mode is exact (with the non-inclusive filter, a hidden
+copy is counted instead of registered). See [Dual-grain mode](#dual-grain-mode). Software caches have no
 permission states; see [Software baseline](#software-baseline-and-explicit-handoff).
 
 ## Cache behavior
@@ -117,7 +146,9 @@ chosen way on new allocation, never on a hit, upgrade, or probe. Before
 replacement, send PutM with full data if the victim is dirty. For a clean
 victim, send PutS with `clean_eviction: notify`, or nothing with `silent` (see
 [Silent clean evictions](#silent-clean-evictions)). Keep a released victim
-until ReleaseAck. Line releases remove the agent from the mask and free an
+until ReleaseAck. Line releases remove the agent from the mask (a release
+that finds no line entry is a [hidden release](#non-inclusive-releases) when
+the non-inclusive filter is on) and free an
 entry when its mask becomes empty. A region-mode release carries a "last line
 in region" bit, set when the releasing cache holds no valid line of that region
 other than the victim. On a set bit the directory removes the agent from the
@@ -127,6 +158,8 @@ mode ignores the bit and uses presence bits instead (see
 [Dual-grain mode](#dual-grain-mode)), except that the owner bypass uses it to
 free a granted or revoked entry ([releases](#releases-and-lingering-entries)).
 A [sectored](#sectored-region-entries) region entry ignores it too. An empty cache still acknowledges probes.
+An accelerator under `accel_coherence` other than `tracked` follows
+[its own rules](#untracked-accelerators) instead of this section.
 
 ### Silent clean evictions
 
@@ -154,7 +187,9 @@ a later demand changes it:
   probes the owner, which answers only ProbeDone. The split counters follow
   directory state too, so `split_owner_transfers` counts this split. Without
   the bypass, region replacement sends one ProbeI per set presence bit, stale
-  or not; with it, a granted or revoked victim gets one masked sweep instead
+  or not, or with `region_victim_probe: region` one masked REGION ProbeI whose
+  unmasked lines are those bits ([region victim probe](#dual-region-victim-probe));
+  with the bypass, a granted or revoked victim gets one masked sweep instead
   ([sweep](#region-replacement-sweep)).
 - A PutM always finds its registration, because a dirty line is M and M copies
   are registered.
@@ -183,23 +218,28 @@ Dependent messages echo the ID. Probe responses include responder ID; they are
 matched to that active transaction, never to the responder's own ID counter.
 Addresses are aligned byte addresses. Probe scope is LINE
 or REGION; dual mode uses only LINE, except the owner bypass's
-[sweep](#region-replacement-sweep). Data payloads are exactly B bytes; no
-partial writebacks.
+[sweep](#region-replacement-sweep) and the
+[region victim probe](#dual-region-victim-probe). Data payloads are exactly B
+bytes; no partial writebacks. The one shorter payload is a WriteNC's
+([untracked accelerators](#untracked-accelerators)), which is a write, not a
+writeback.
 
 | Message | Direction and content |
 | --- | --- |
-| GetS / GetM | Cache to directory: requester, ID, target line address |
+| GetS / GetM | Cache to directory: requester, ID, target line address; with the [non-inclusive](#non-inclusive-line-directory) filter on, a GetM carries a held bit, set when the requester holds the target in S |
 | Upgrade | Cache to directory: requester, ID, target line address, for a line the requester holds in S (`upgrade_grant: permission` only) |
 | PutS / PutM | Cache to directory: requester, ID, victim line, last-line-in-region bit (region mode, and dual mode with the [owner bypass](#owner-bypass)); PutM includes data |
 | GrantS / GrantM | Directory to requester: ID, target line, full data; the GrantM that answers an Upgrade has no data; with the owner bypass, a dual GrantM carries a [grant bit](#grant) |
 | ReleaseAck | Directory to releaser: ID, victim line, after required memory acknowledgment |
-| ProbeS / ProbeI | Directory to holder: ID, scope and base; downgrade or invalidate; a demand probe's address is its target line, and it names the requester ([Direct forwarding](#direct-forwarding)); with the owner bypass, a split's probe to the owner carries a [revoke bit](#split-revocation), and a [sweep](#region-replacement-sweep) ProbeI carries an R-bit exclusion mask |
+| ProbeS / ProbeI | Directory to holder: ID, scope and base; downgrade or invalidate; a demand probe's address is its target line, and it names the requester ([Direct forwarding](#direct-forwarding)), except a ReadNC's or WriteNC's probe, which names none; with the owner bypass, a split's probe to the owner carries a [revoke bit](#split-revocation), and a [sweep](#region-replacement-sweep) ProbeI carries an R-bit exclusion mask, as does a [region victim probe](#dual-region-victim-probe) |
 | ProbeData | Holder to directory: ID, responder, dirty line address, full data |
-| ProbeDone | Holder to directory: ID, responder, scope/base, forwarded bit, after processing all matching lines |
+| ProbeDone | Holder to directory: ID, responder, scope/base, forwarded bit, after processing all matching lines; with the [resync](#resync-at-revocation), the answer to a revoke probe carries an R-bit [held mask](#held-mask); with the non-inclusive filter, a [search](#search)'s ProbeDone, and in [broadcast mode](#broadcast-mode) every ProbeDone, carries a held bit, set when the responder had the target when the probe arrived |
 | FwdData | Holder to requester: ID, target line, full data, dirty flag (`dirty_transfer: forward` only) |
 | Commit / CommitAck | Requester/directory: ID and target line, finishing a granted demand |
 | MemRead / MemWrite | Directory to memory: ID and line address; writes include data |
 | MemData / MemAck | Memory to directory: ID, line address, read data or write completion |
+| ReadNC / WriteNC | Accelerator to directory, with `accel_coherence` other than `tracked`: requester, ID, address. ReadNC's address is the target line. WriteNC's is the write's byte address, and it carries the write's size (1, 2, 4 or 8 bytes) and that many data bytes ([untracked accelerators](#untracked-accelerators)) |
+| DataNC / AckNC | Directory to accelerator: ID and target line; DataNC carries the full line, AckNC no data |
 
 Process probe targets in agent-ID order and matching cache lines in address
 order. A probe emits data for dirty lines, then one ProbeDone even for an empty
@@ -218,7 +258,8 @@ Commit. A requester waiting for a grant accepts either the directory's grant or
 a holder's FwdData; exactly one arrives. The directory accepts Commit only
 after every ProbeDone and MemAck of the transaction. On Commit acceptance the directory publishes the new stable state and
 sends CommitAck. It holds the proposed state in its active transaction until
-then and accepts no new request. The agent reports completion after CommitAck.
+then and accepts no new request. The agent reports completion after CommitAck
+(with the [region fill](#region-fill), after the fill that follows it).
 Hits complete locally; releases complete at ReleaseAck without Commit messages.
 
 ## Demand transitions
@@ -252,17 +293,21 @@ and invalidates all matching copies. When upgrading a region-mode S unit (a GetM
 an agent in its mask, whether the target line is S or absent), the
 requester also promotes its other resident S lines in that region to M, clean,
 at grant installation. Region permission does not fetch the whole
-region; every subsequent missing line still requires a directory request.
+region; every subsequent missing line still requires a directory request,
+except with the [region buffer](#region-buffer) or the [region fill](#region-fill).
 With `read_grant: exclusive`, a reader that finds no registered agent gets a
 writable copy, installed M and clean; a later store sets dirty with no request.
 This is MESI's E state ([0006](decisions/0006-exclusive-read-grant.md)): M is
 a permission and the dirty bit is separate, so clean M is E. The cost is a
 probe when another agent first reads the line.
 In region mode a valid entry always has a nonempty mask, so "U / absent"
-means absent.
+means absent. With the [non-inclusive](#non-inclusive-line-directory) filter,
+an absent line entry whose counter is above 0 [searches](#search) instead of
+taking the "U / absent" rows.
 
-Line and region modes never bypass directory requests using a private
-region-permission table; dual mode does only with the [owner bypass](#owner-bypass).
+Line mode never bypasses directory requests using a private region-permission
+table; coarse region mode does only with the [region buffer](#region-buffer), and
+dual mode only with the [owner bypass](#owner-bypass).
 Coarse tracking changes metadata capacity and interference; a reduction
 in logical demand lookups is not guaranteed and must be measured.
 
@@ -321,7 +366,10 @@ without data. The requester changes its line to M, keeps its bytes, and
 performs the write. A write miss still sends GetM. Region mode's sibling
 promotion applies as for a GetM ([Demand transitions](#demand-transitions)).
 Dual region entries hold only M lines, so an Upgrade always finds a dual line
-entry, except after a [lazy merge](#lazy-merge).
+entry, except after a [lazy merge](#lazy-merge). With the
+[non-inclusive](#non-inclusive-line-directory) filter an Upgrade in line or
+dual mode may find no line entry: its S copy was hidden, and it
+[searches](#search).
 
 Upgrade plays the part of CHI's CleanUnique. The requester's S copy equals
 memory, because S is clean. Nothing can invalidate that copy while the Upgrade
@@ -334,18 +382,19 @@ protocol does not need that.
 
 Line mode uses L slots; region mode uses E slots; dual uses both, region slots
 for owned regions and line slots for lines split from them, or one
-[shared pool](#shared-pool) for both when that option is on. Software uses
-neither table.
+[shared pool](#shared-pool) for both when that option is on. Software and
+broadcast modes use neither table.
 
 Each table has entries / ways sets, from `directory_line_ways` and
 `directory_region_ways`. A unit goes in set (unit number) mod sets: the line
 number in the line table, the region number in the region table. A dual split
 allocates in the target line's line-table set. The [shared pool](#shared-pool)
-indexes both entry types in its own sets, with one replacement state per set. Each table follows the cache
+indexes both entry types in its own sets, by (unit number) mod sets or, with
+`dual_pool_index: hash`, by its [hashed index](#pool-index), with one replacement state per set. Each table follows the cache
 allocation policy with its own replacement state per set. Permission or
 presence changes and freeing an entry do not move a `round_robin` pointer.
 In every cache and table, slot s × W + w is way w of set s. The RTL computes
-the same modulus with a constant divisor; RTL tests use power-of-two sets.
+the same modulus with a constant divisor; RTL tests may use non-power-of-two set counts.
 
 `replacement` applies to every cache and table. `round_robin` is the rule in
 [Cache behavior](#cache-behavior). `tree_plru` keeps a binary tree of W - 1
@@ -373,11 +422,15 @@ Before reusing a directory slot, ProbeI every registered holder and finish all
 dirty writebacks and probe completions; a dual line-entry victim that
 [merges](#lazy-merge) sends nothing instead. Valid U entries require no probes. A
 dual region entry's victim probes are one LINE-scope ProbeI to the owner per
-present line, in address order; line entries of that region are unaffected.
+present line, in address order, or with `region_victim_probe: region` one
+masked REGION ProbeI ([region victim probe](#dual-region-victim-probe)); line
+entries of that region are unaffected.
 With the owner bypass, a granted or revoked victim gets one masked REGION
 ProbeI instead ([sweep](#region-replacement-sweep)).
-This is inclusive replacement: no cached permission survives removal of its
-tracking.
+With the [non-inclusive](#non-inclusive-line-directory) filter, an S line
+entry whose copies fit in its counter is hidden instead: no probe, and its
+copies stay. Otherwise this is inclusive replacement: no cached permission
+survives removal of its tracking.
 
 ## Dual-grain mode
 
@@ -392,7 +445,8 @@ too, and the region entry answers its upgrade. Line entries are as in line mode.
 
 Each line is tracked by at most one of a line entry or a set presence bit. A
 region entry and line entries for other lines of the same region may coexist.
-With `clean_eviction: notify` and no owner bypass, registration is exact in both tables: every
+With `clean_eviction: notify` and no owner bypass, registration is exact in both tables
+(with the non-inclusive filter, except that a hidden copy is counted instead of registered): every
 cached copy is registered, and every registered agent holds the line. With
 `silent` it is covering: a line entry's mask or a set presence bit may name an
 agent that dropped the line (see [Silent clean evictions](#silent-clean-evictions)).
@@ -410,7 +464,10 @@ entry for the target takes precedence:
 | Neither | Allocate a region slot; read target from memory; GrantM | Owner a, only the target present |
 
 A split happens on a GetS or GetM from a non-owner for a line no line entry
-tracks, for reads and writes alike. Hits and releases never split.
+tracks, for reads and writes alike. Hits and releases never split. With the
+[non-inclusive](#non-inclusive-line-directory) filter, a row without a line
+entry and with the target's bit clear searches when the target's counter is
+above 0 ([dual rows](#non-inclusive-dual-rows)).
 
 1. Allocate a line entry for the target with ordinary line-table replacement.
    A victim's probes and writebacks have cause `split_replacement`.
@@ -427,7 +484,8 @@ cleared bit, and a freed region entry are published at Commit.
 A release of a line that a line entry tracks follows the line rule. Otherwise
 the release must come from the owner for a present line: clear its presence bit
 after writing any PutM data, and free the region entry when no bit remains. A
-release that matches neither is an error. A granted or revoked entry follows
+release that matches neither is an error, except a hidden copy's
+[release](#non-inclusive-releases). A granted or revoked entry follows
 [its own release rule](#releases-and-lingering-entries) instead.
 
 There is no merging, unless [lazy merge](#lazy-merge) is on. A line entry is
@@ -437,7 +495,7 @@ presence bit again.
 ## Owner bypass
 
 Status: **accepted** in [0008](decisions/0008-owner-bypass.md), dual mode,
-implemented in the model only. With
+implemented in the model and the RTL. With
 [`owner_bypass_entries`](configuration.md#fields) at 0 none of it applies and
 dual mode runs exactly as above.
 
@@ -454,7 +512,8 @@ lines G0-G3, owner a, another agent b.
   an install and on each miss it serves. A capacity victim is dropped
   silently: a missing tag only sends misses down the normal path. Reset clears
   every table.
-- **Directory:** each dual region entry gains a 2-bit bypass state:
+- **Directory:** each dual region entry gains a 2-bit bypass state (1 bit
+  with the [resync](#resync-at-revocation), which never revokes):
   - **none:** every rule of [Dual-grain mode](#dual-grain-mode) holds
     unchanged.
   - **granted:** the owner may hold the tag and lines whose presence bits are
@@ -466,7 +525,8 @@ lines G0-G3, owner a, another agent b.
 When the "Neither" row allocates a region entry for a, the directory grants
 if bypass is on and no line entry tracks any of the region's R lines (R
 line-table searches, one per set, since consecutive lines map to consecutive
-sets). Otherwise the entry starts in none. Line entries outlive region
+sets), unless the [recently-split filter](#recently-split-filter) hits.
+Otherwise the entry starts in none. Line entries outlive region
 entries, so the check is needed: if a split left G1 at S, {b} and G's entry
 was later evicted, a grant at a's next "Neither" miss would let a bypass G1
 and install M beside b's copy.
@@ -519,8 +579,12 @@ An entry **lingers** when the owner's last line of G leaves without a release
 the region entry handles: silently, to a split's probe, or through a line
 entry (a line-entry demand's ProbeI, a line-rule release, or a line-table
 victim's probe). Ownership then cannot move: each line b touches is a split
-with an empty probe, until replacement sweeps the entry. There is no resync
-message ([0008](decisions/0008-owner-bypass.md)).
+with an empty probe, until replacement sweeps the entry. Without the
+[probe filters](#owner-bypass-probe-filters) there is no resync message
+([0008](decisions/0008-owner-bypass.md)). The [resync](#resync-at-revocation)
+frees a lingering entry at its first split, so ownership can move, and the
+[bypassed-line filter](#bypassed-line-filter) skips the split probes it can
+prove empty.
 
 ### Split revocation
 
@@ -535,6 +599,10 @@ target) changes [the split steps](#dual-grain-mode):
    carries a revoke bit; the owner drops the tag, processes the line, and sends
    ProbeDone. The entry is published as revoked at Commit.
 4. Never free the region entry.
+
+The [resync](#resync-at-revocation) changes what step 3 publishes, and the
+[bypassed-line filter](#bypassed-line-filter) can start a revoked entry's
+line entry in U at step 2.
 
 ### Region replacement sweep
 
@@ -564,7 +632,7 @@ probe ([Direct forwarding](#direct-forwarding)).
 | Feature | Effect |
 | --- | --- |
 | Silent evictions | A bypassed clean victim follows `clean_eviction`. Under `notify` its PutS is an accepted unseen release |
-| Exclusive grant | b's GetS of a line of a bypassed entry that a does not hold gets S, not E, after an empty ProbeS, because the split starts the line entry M, {a}; b's later write is a `sharer_present` miss |
+| Exclusive grant | b's GetS of a line of a bypassed entry that a does not hold gets S, not E, after an empty ProbeS, because the split starts the line entry M, {a}; b's later write is a `sharer_present` miss. The [probe filters](#filter-interactions) change this |
 | Forwarding | A split may find an unseen dirty target; it is forwarded as for any split. Bypass reads and sweeps never forward |
 | Upgrades, line precedence | Upgrades never bypass; a granted region has no line entries to take precedence |
 | `tree_plru` | Bypassed misses do not touch the region entry, so an actively used granted region looks idle and is evicted sooner, and its sweep invalidates every unmasked line the owner holds. `round_robin` does not depend on touches |
@@ -622,7 +690,7 @@ searches.
 ## Dual variant: lazy merge and shared pool
 
 Status: **accepted** in [0009](decisions/0009-mgd-dual-variant.md), dual
-mode, and implemented in the model only. Two independent options bring dual mode
+mode, and implemented in the model and the RTL. Two independent options bring dual mode
 closer to MGD's dual-grain directory: [`dual_merge`](configuration.md#fields)
 and the pool fields `dual_pool_entries` and `dual_pool_ways`. With
 `dual_merge: none` and `dual_pool_entries: 0` none of this applies and dual
@@ -640,7 +708,9 @@ victim, for line X of region G, the directory first checks that:
 
 If both hold it **merges**: it sets X's presence bit in G's entry and frees
 the line entry. It sends no probe and no other message, and o's cache does
-not change. Otherwise it sends ProbeI to every registered holder, as today.
+not change. Otherwise it sends ProbeI to every registered holder, as today
+(with the [non-inclusive](#non-inclusive-line-directory) filter, an S victim
+may be hidden instead).
 The merge is published at Commit with the rest of the transaction. It touches
 no replacement state, and the slot is then allocated as after any
 replacement.
@@ -649,7 +719,8 @@ replacement.
 It never scans for entries it could merge, and it never creates a region
 entry to merge into: a region entry that the same transaction is allocating
 is not published, so it does not count. The check is one region lookup during
-replacement. With two tables only a split replaces line entries; with the
+replacement. With two tables only a split (or a non-inclusive
+[hidden-line allocation](#non-inclusive-dual-rows)) replaces line entries; with the
 [pool](#shared-pool) any allocation can.
 
 A merge is correct because it moves one fact between two places. A line entry
@@ -671,7 +742,10 @@ merge: in M). The rules that follow from this:
   for an Upgrade), no probe, no state change. Memory is current because an S
   copy is clean. An Upgrade that finds no line entry and anything else (no
   region entry, another owner, or its own entry with the bit clear) is an
-  error: an S copy is always covered by a line entry or a set bit.
+  error: an S copy is always covered by a line entry or a set bit. With the
+  [non-inclusive](#non-inclusive-line-directory) filter it is instead a
+  hidden copy's Upgrade, which [searches](#search) if its counter is above 0
+  and is an error only if the counter is 0.
 - **A split of a set-bit line** is unchanged: the line entry starts as
   M, {owner} and the line transition probes the owner. If the owner's copy is
   S, a ProbeS leaves it as it is, with no ProbeData and no downgrade, and a
@@ -680,14 +754,16 @@ merge: in M). The rules that follow from this:
   one probe a line directory would not send (S, {a} plus a reader needs
   none), the same price as any split of a present line.
 - **Releases and region replacement** are unchanged: the owner's PutS or PutM
-  clears the bit, and a victim region entry sends one ProbeI per set bit.
+  clears the bit, and a victim region entry sends one ProbeI per set bit (one
+  masked REGION ProbeI with `region_victim_probe: region`), which invalidates
+  an S copy as it does an M one.
 - **A victim in the region being split.** Its bit is set in the same Commit
   that clears the target's bit, and split step 4 sees it: the region entry
   stays if the merged bit is the only one left.
 
 No merge happens for S, {a, b} (two sharers), for M, {b} when a owns G (the
 sharer is not the owner), or when G has no region entry. Those victims are
-probed.
+probed (an S one may be hidden instead, as above).
 
 MGD merges on the same condition, "a block entry with a single sharer" whose
 sharer "owns the region" (§3.3), with no test of state; what the owner's copy
@@ -704,15 +780,17 @@ holds a valid bit, a type bit (line or region), and one entry of that type in
 its usual format. Every slot is as wide as the larger entry, so any slot can
 hold either type; MGD's two entry types likewise "have the same size" (§3.1).
 
-- **Lookup.** A line entry goes in set (line number) mod S and a region entry
-  in set (region number) mod S. A demand reads the target line's set and its
+- **Lookup.** A line entry goes in the set its line number selects and a
+  region entry in the set its region number selects: (unit number) mod S, or
+  the [hashed index](#pool-index). A demand reads the target line's set and its
   region's set and matches type and tag in each. The four rows of the
   [dual lookup table](#dual-grain-mode) and line-entry precedence are
-  unchanged. The lines of one region fall in consecutive sets. Two entries of
+  unchanged. Under `modulo` the lines of one region fall in consecutive sets. Two entries of
   different types can have equal stored tags in one set; the type bit tells
   them apart. For example, with 64-byte lines and S = 4 the line entry of
   line 0x1000 (line number 64) and the region entry of region 0x4000 (region
-  number 64) both sit in set 0 with stored tag 16.
+  number 64) both have stored tag 16 and sit in set 0 under `modulo`, and both
+  in set 3 under `hash`.
 - **Touches.** A demand touches each entry it finds, the region entry first
   and then the line entry, so that the entry that served the request is the
   more recent when both are in one set. A split touches the region entry,
@@ -720,9 +798,11 @@ hold either type; MGD's two entry types likewise "have the same size" (§3.1).
   has one replacement state for both types.
 - **Victim.** The set's `replacement` state alone picks the victim among all
   W ways, whatever their types (MGD §3.2.2: "Block and region entries are
-  selected with equal preference"). A line victim is probed or
-  [merged](#lazy-merge). A region victim gets the per-present-line ProbeIs of
-  [Capacity and replacement](#capacity-and-replacement), or the bypass
+  selected with equal preference"). A line victim is probed,
+  [merged](#lazy-merge), or with the non-inclusive filter
+  [hidden](#hidden-copies-and-the-filter). A region victim gets the per-present-line ProbeIs of
+  [Capacity and replacement](#capacity-and-replacement), the masked REGION
+  ProbeI of the [region victim probe](#dual-region-victim-probe), or the bypass
   [sweep](#region-replacement-sweep).
 - **One exception: a split never evicts the region entry it is splitting.**
   Under `round_robin`, if every way is valid and the pointer is at that
@@ -732,7 +812,7 @@ hold either type; MGD's two entry types likewise "have the same size" (§3.1).
   it. The pool therefore needs at least 2 ways.
 - **Cause.** A victim's probes, writebacks and invalidations take the cause
   of the allocation that needed the slot: `split_replacement` for a split's
-  line entry, `directory_replacement` for a "Neither" row's region entry.
+  (or a [hidden-line allocation](#non-inclusive-dual-rows)'s) line entry, `directory_replacement` for a "Neither" row's region entry.
   Either allocation can now evict either type.
 
 Why the exception is needed: suppose a 4-slot, one-set pool holds G's region
@@ -747,6 +827,65 @@ with one operation at a time, the skip stands in for that lock.
 Any other victim is safe. A "Neither" allocation for G can evict a line entry
 of G itself (their sets can coincide): that entry is not the target's, since
 the target has none, so its probes never cover the target.
+
+### Pool index
+
+Status: **accepted** in [0015](decisions/0015-hashed-pool-index.md), dual
+mode with the pool; implemented; model only (the RTL rejects `hash`).
+With [`dual_pool_index`](configuration.md#fields) at `modulo`, a unit with
+number u goes in set u mod S, as above.
+
+With `dual_pool_index: hash`, S must be a power of two, S = 2^n. A unit with
+number u (the line number, address / B, for a line entry; the region number,
+address / (B × R), for a region entry) goes in set
+
+```text
+set = (u mod S) XOR (H(u >> n) mod S)
+```
+
+where H is hash 0 of the [filter hash](#filter-hash) (the Q[0] constants) and
+mod S keeps the low n bits. MGD indexes its DgD sets with H3 hashing (Zebchuk
+et al., MICRO 2013, §4). Under `hash`, the lines of aligned buffers no longer
+all start in set 0.
+
+- **Tags.** The stored tag is u >> n, as under `modulo`. Given the set and the
+  tag, u mod S = set XOR (H(tag) mod S), so no two units with one stored tag
+  share a set, the tag check stays exact, and tags keep their width.
+- **Types.** Line and region entries use the one function on their own unit
+  numbers; the type bit still tells equal stored tags apart.
+- **Scope.** Only the pool hashes. Caches, the line and region tables (line,
+  region and two-table dual mode), and the agents' bypass and buffer tables
+  keep modulo.
+- **Rules.** Every rule above that names an entry's set (lookup, touches,
+  victim choice, the split exception) and the
+  [variant invariant](#variant-invariants) use this index. No message,
+  permission or registration changes: the index decides only where an entry
+  lives.
+- **One set.** With S = 1, n = 0 and every unit goes in set 0, as under
+  `modulo`.
+
+Values of H(t) mod S for small t, from the bucket table of
+[0012](decisions/0012-probe-filters.md#h3-constants) (its m = 16 column, and
+its m = 8 column mod 4):
+
+| t | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| S = 4 | 0 | 3 | 0 | 3 | 3 | 0 | 3 | 0 |
+| S = 16 | 0 | 15 | 4 | 11 | 15 | 0 | 11 | 4 |
+
+H is linear, H(x XOR y) = H(x) XOR H(y), so a larger t is the XOR of its bits'
+rows: H(16) is Q[0][4] = 0x51a8749b, so H(16) mod 4 = 3 and H(16) mod 16 = 11.
+That gives the S = 4 example in [Shared pool](#shared-pool): u = 64 has
+u mod 4 = 0 and tag 16, so set 0 XOR 3 = 3.
+
+**Example**, S = 16 (n = 4), 64-byte lines:
+
+- Lines 0x0, 0x400, 0x800 and 0xC00 have line numbers 0, 16, 32 and 48: each
+  has u mod 16 = 0, with tags 0, 1, 2 and 3.
+- Under `modulo` all four go in set 0. Under `hash` they go in sets
+  0 XOR 0 = 0, 0 XOR 15 = 15, 0 XOR 4 = 4 and 0 XOR 11 = 11.
+- Line 0x440 (u = 17: u mod 16 = 1, tag 1) goes in set 1 XOR 15 = 14.
+- Reading back set 15 with tag 1: u mod 16 = 15 XOR 15 = 0, so u = 16.
 
 ### Variant and the owner bypass
 
@@ -781,16 +920,20 @@ With `dual_merge: lazy`:
 - A set presence bit means the owner alone may hold the line, in S or M. With
   `clean_eviction: notify` and no owner bypass it holds it.
 - An Upgrade may find no line entry; it then finds the requester's own region
-  entry with the target's bit set.
+  entry with the target's bit set, or, with the non-inclusive filter, its
+  copy is hidden and it [searches](#search).
 
 With the pool:
 
 - Each line is tracked by at most one line-type slot or one set presence bit,
   and each region has at most one region-type slot.
-- Every valid slot is in the set its type and unit number select.
+- Every valid slot is in the set its type and unit number select under the
+  configured [index](#pool-index).
 
 Unchanged: at most one dirty holder, M excludes any other copy, every copy is
-covered, a none region entry keeps a set bit, and the
+covered (or, with the non-inclusive filter, hidden:
+[its invariants](#non-inclusive-invariants)), a none region entry keeps a set
+bit, and the
 [bypass invariants](#invariants).
 
 Two equalities follow and are required tests
@@ -850,10 +993,289 @@ is published with owner a and K0 present. With merge on, had X been S, {a} in
 a region whose published entry a owns, X would merge instead and nothing
 would be sent for it.
 
+## Dual region victim probe
+
+Status: **accepted** in [0016](decisions/0016-region-victim-invalidate.md),
+dual mode with two tables or the [shared pool](#shared-pool); implemented;
+model only (the RTL rejects `region`). With
+[`region_victim_probe`](configuration.md#fields) at `per_line` none of it
+applies. It is rejected with the [owner bypass](#owner-bypass), whose
+[sweep](#region-replacement-sweep) already sends this message for granted and
+revoked victims. Examples use R = 4, region G = lines G0-G3, owner a, another
+agent b.
+
+When DgD evicts a region entry, MGD sends one invalidation per present line,
+which is our `per_line` rule; a single region invalidation carrying the
+present vector is an optimization it names but does not evaluate (Zebchuk et
+al., MICRO 2013, §3.2.3). With `region_victim_probe: region`, a dual region
+entry chosen as a replacement victim (by any allocation, in either table
+arrangement) gets that message instead:
+
+- **Message.** One REGION-scope ProbeI to the owner: source the directory,
+  address the region base, and an R-bit exclusion mask that is the complement
+  of the present vector (bit i set when line i's presence bit is clear). A
+  victim with no set bit gets nothing, as today; without the bypass a valid
+  region entry always has a set bit, so this does not arise.
+- **Owner.** As for the [sweep](#region-replacement-sweep): for each unmasked
+  line it holds, in address order, ProbeData if the line is dirty (the
+  directory writes it: MemWrite, MemAck), then invalidate; then one ProbeDone,
+  even if it held no unmasked line. Masked lines are untouched. There is no
+  tag to drop.
+- **Cause.** The victim's replacement cause: `directory_replacement` with two
+  tables; in the pool, the cause of the allocation that needed the slot
+  (`split_replacement` for a split or a hidden-line allocation). Like every
+  replacement probe it never forwards.
+- **Then** the slot is reused, as after any replacement.
+
+It is correct because the unmasked lines are exactly the present lines, the
+ones `per_line` probes, and the owner handles them in the same address order,
+so it invalidates the same copies and writes back the same dirty lines. A line
+with its own line entry has a clear bit, so it is masked and every copy of it,
+the owner's included, stays, as today. Under `silent` a set bit may be stale:
+the owner holds nothing there, as a `per_line` probe would find. With
+[lazy merge](#lazy-merge) a set bit may cover an S copy, which the ProbeI
+invalidates as a `per_line` probe would. A
+[hidden copy](#hidden-copies-and-the-filter) has a clear bit, so it is masked
+and stays. Lazy merge and the pool change which entries exist, not what a bit
+means, so both combine with it.
+
+**Message sequence.** G's entry, owner a, has G0, G1 and G3 present, G1 dirty;
+G2 has a line entry, S, {a, b}. A "Neither" allocation picks G as its victim:
+
+- `region`: ProbeI(REGION G, mask {G2}) to a. a invalidates G0, sends G1 as
+  ProbeData (MemWrite, MemAck) and invalidates it, invalidates G3, keeps G2,
+  and sends one ProbeDone. 1 ProbeI and 1 ProbeDone.
+- `per_line`: ProbeI(G0), ProbeI(G1) and ProbeI(G3) to a, each answered by one
+  ProbeDone, G1's after its ProbeData (MemWrite, MemAck). 3 ProbeI and 3
+  ProbeDone.
+
+Both leave the same caches and memory: a keeps only G2, memory holds G1, and
+G2's line entry is unchanged. The slot is then reused.
+
+## Owner-bypass probe filters
+
+Status: **accepted** in [0012](decisions/0012-probe-filters.md), dual mode
+with the owner bypass, and implemented in the model; the resync and the
+recently-split filter are implemented in the RTL too
+([0003](decisions/0003-line-rtl-interface.md) section 9). The RTL rejects the
+bypassed-line filter (model only). There are three options, each off by default, and
+they combine:
+
+- the [resync](#resync-at-revocation) (`bypass_resync`);
+- the [bypassed-line filter](#bypassed-line-filter) (`bypass_filter_bits`);
+- the [recently-split filter](#recently-split-filter) (`split_filter_bits`).
+
+They apply only in dual mode with `owner_bypass_entries` > 0; elsewhere their
+fields are inactive, including coarse region mode with the
+[region buffer](#region-buffer). With `bypass_resync: none`,
+`bypass_filter_bits: 0` and `split_filter_bits: 0` the owner bypass runs
+exactly as above. Examples use R = 4, region G = lines G0-G3 (line numbers
+0-3), H = lines 4-7, owner a, and another agent b.
+
+A revoked entry treats every clear-bit line as possibly held, so each line b
+touches is a split that probes a, often for nothing
+([lingering entries](#releases-and-lingering-entries)). The three options
+deal with this in different ways:
+
+- the resync makes presence exact at the revocation;
+- the bypassed-line filter skips a probe when it proves that a never bypassed
+  the line;
+- the recently-split filter avoids grants in regions that were recently
+  split.
+
+### Held mask
+
+A ProbeDone may carry a **held mask** of R bits for the region of the probe's
+address (base aligned to B × R). Bit i is set when the responder held a valid
+copy, S or M, of the line at base + i × B when it accepted the probe, before
+processing it. The cache computes the mask with the scan it already makes for
+the last-line bit. Only the ProbeDone that answers a probe with the
+[revoke bit](#split-revocation) carries it, and only with
+`bypass_resync: held_mask`.
+
+### Resync at revocation
+
+With `bypass_resync: held_mask`, a split of a granted entry follows
+[split revocation](#split-revocation) up to ProbeDone. The line entry starts
+M, {owner} and the probe carries the revoke bit, because the directory learns
+what the owner holds only from the probe's answer. At Commit:
+
+1. **Line entry.** If the mask's target bit is clear, the owner is removed
+   from the published line entry. The grant the line transition chose is
+   unchanged. b's GetS gets GrantS and is published S, {b}, or S, {a, b} if
+   a held the target. b's GetM is published M, {b} either way.
+2. **Region entry.** Its presence bits become the mask with the target's bit
+   cleared, and its state becomes none, not revoked. If no bit remains, the
+   entry is freed in the same Commit, as [split step 4](#dual-grain-mode)
+   frees an empty entry.
+
+From then on the entry follows plain dual rules:
+
+- it is never granted again;
+- a release frees it when its bits empty;
+- a split probes the owner only on a set bit.
+
+No entry is ever revoked, so the bypass state needs 1 bit (none or granted),
+and only granted victims are [swept](#region-replacement-sweep). A lingering
+entry is freed at its first split, so ownership can move.
+
+The mask is exact because operations are serialized: the owner has no
+operation of its own, and nothing but the probe changes its cache before
+Commit. A granted region has no line entries. So each held line other than
+the target is covered by its new bit alone, and no other agent holds a line
+of the region. The resync only removes registrations of lines the owner does
+not hold. A concurrent design would also have to report lines whose bypass
+reads are still in flight (HSC's MSHR race, Power et al. §2.2).
+
+### Bypassed-line filter
+
+With `bypass_filter_bits` m > 0, the directory keeps, per agent, a Bloom
+filter of m bits over line numbers (address / B), with `filter_hashes`
+[hashes](#filter-hash). A line is **absent** from a filter when at least one
+of its bits is clear, and **maybe present** otherwise.
+
+- **Insert.** Each bypass MemRead by agent a sets a's bits for its line.
+  Nothing waits for this.
+- **Skip.** A split of a revoked entry whose target's presence bit is clear
+  tests the owner's filter.
+  - If the line is absent, the line entry starts as the none rule starts it
+    (in U) and the owner is not probed. Only the line entry's start
+    changes: the revoked region entry is never freed by the split, as
+    [split revocation](#split-revocation) says.
+  - If the line is maybe present, [split revocation](#split-revocation)
+    applies.
+
+  A granted entry's split always sends its revoke probe. Sweeps, set-bit
+  splits and line-entry demands are never filtered.
+- **Clear.** When a Commit or ReleaseAck publishes a state in which agent a
+  owns no granted or revoked entry, and a owned at least one before it, a's
+  filter is cleared. Reset clears every filter.
+
+The skip is safe because the filter over-states the owner's unseen lines:
+
+- An owner's copy that no line entry tracks and no set bit covers comes only
+  from a bypass fill, which sets its bits.
+- A filter is cleared only when its agent owns no granted or revoked entry.
+  Then no unseen line can exist: a sweep invalidated them, a last-line release
+  proved there were none, or the resync turned them into bits.
+- So the owner does not hold an absent line. No other agent holds it either,
+  since it has no line entry.
+
+A false positive sends the probe the bypass sends today. A silent drop leaves
+its bits set, which can only cause a false positive. With the resync no entry
+is revoked, so the filter never skips.
+
+### Recently-split filter
+
+With `split_filter_bits` m > 0, the directory keeps one Bloom filter of m bits
+over region numbers (address / (B × R)), with the same hashes, and a count of
+demand Commits.
+
+- **Insert.** The Commit of a split that revokes a granted entry sets the
+  region's bits, with or without the resync.
+- **Refuse.** A "Neither" allocation whose [grant](#grant) check passes tests
+  its region. If it is maybe present, the entry starts in none and its GrantM
+  carries no grant bit; the allocation is otherwise unchanged. A failed check
+  refuses as before, whatever the filter says. Re-grants of a granted entry
+  are not tested.
+- **Age.** Each demand's Commit (GetS, GetM or Upgrade; a bypassed miss has
+  none) adds one to the count. When the count reaches
+  `split_filter_period`, the filter is cleared and the count reset to 0,
+  before that Commit's own insert. A demand's grant check comes before its
+  Commit, so it sees the filter as it was before the clear. Reset clears the
+  filter and the count.
+
+The filter only chooses between two legal starts, granted or none, for an
+allocation whose line-table check passed, and none is plain dual mode. A
+clear lets through only grants the check already allows.
+
+### Filter hash
+
+Both filters use H3 hashes:
+
+- Hash h, for 0 ≤ h < `filter_hashes`, of a line or region number x is the
+  XOR of the 32-bit constants Q[h][j] over every bit j set in x
+  (j = 0..31), taken mod m, which keeps its low log2(m) bits.
+- That is x times a 32 × 32 matrix over GF(2) whose row j is Q[h][j].
+- Q[h][j] is the low 32 bits of output number 32h + j + 1 of splitmix64
+  started at seed 0.
+
+[0012](decisions/0012-probe-filters.md) lists the constants and small bucket
+values. The model defines them once and the RTL configuration package uses
+the same values, so both hash alike.
+
+### Filter interactions
+
+| Feature | Effect |
+| --- | --- |
+| Combinations | The resync and the recently-split filter are independent. With the resync no entry is revoked, so the bypassed-line filter never skips; it still fills and clears |
+| Lazy merge | A merge targets a none or revoked entry, and only a none one with the resync. A merged line has a set bit, so the bypassed-line filter never tests it |
+| Shared pool | The resync's free releases a pool slot at Commit; with the resync a region body carries 1 bypass-state bit. A pool split's sweep of another region's entry can end its owner's last granted or revoked entry, and so clear that owner's filter |
+| Silent evictions | The held mask leaves out lines the owner dropped silently, so presence is exact at the revocation, and covering again after later silent drops. A silent drop leaves its bypassed-line filter bits set |
+| Forwarding | With the resync an unseen dirty target is forwarded as for any split, and its mask bit is set. Nobody holds a skipped line, so nothing forwards |
+| Exclusive grant | With the resync, b's GetS of a line a does not hold still gets S and is published S, {b}, so b's write is a permission miss that probes nobody. A bypassed-line filter skip starts the line entry in U, so b's GetS gets M, clean |
+| `tree_plru` | The filters touch no replacement state |
+
+### Filter invariants
+
+With the filters on, the [bypass invariants](#invariants) hold, and:
+
+- With the resync, no entry is revoked, and a held mask has no bit set for a
+  line a line entry tracks.
+- With the bypassed-line filter, every line that agent a holds, that no line
+  entry tracks and that no set presence bit covers is maybe present in a's
+  filter.
+- With the recently-split filter, the demand-Commit count is below
+  `split_filter_period`: the Commit that reaches it clears the filter and
+  resets the count.
+
+### Filter message sequences
+
+**Resync.** G is granted. a holds G0 (bit set), and G1 dirty and G2 clean
+(both unseen). b sends GetS for G1:
+
+1. G1's line entry starts M, {a}; ProbeS(G1, revoke) goes to a.
+2. a drops G's tag, sends G1 as ProbeData (MemWrite, MemAck), keeps S, and
+   sends ProbeDone with mask {G0, G1, G2}.
+3. MemRead, MemData, GrantS; b reads and sends Commit.
+4. The directory publishes G1 at S, {a, b} and G in none with G0 and G2
+   present, and sends CommitAck.
+
+b's GetM for G3 is then a plain split of a clear bit: G3 starts in U, with no
+probe; MemRead, GrantM; M, {b}. Without the resync it would send an empty
+ProbeI.
+
+Had a held only G1, G's bits would be empty at step 4 and G would be freed.
+b's next miss in G would then allocate G with owner b, refused a grant while
+G1's line entry lives.
+
+**Skip and false positive** (m = 8, 2 hashes). a bypassed G0 (line 0, buckets
+0 and 0) and H0 (line 4, buckets 7 and 7), so a's bits 0 and 7 are set, and G
+is revoked.
+
+- b's GetM for G2 (line 2, buckets 4 and 1) finds it absent: G2 starts in U,
+  with no probe.
+- b's GetM for G1 (line 1, buckets 7 and 0) finds it maybe present, although
+  a never bypassed G1. ProbeI(G1) goes to a, which answers only a ProbeDone.
+
+**Refused grant.**
+
+1. b's GetS for G1 revokes a's grant and sets G's bits in the recently-split
+   filter.
+2. Later, G's entry and G1's line entry are replaced.
+3. a's GetS for G0 takes "Neither". The line-table check passes and the
+   filter hits.
+4. G starts in none, the GrantM carries no grant bit, and a's later misses in
+   G go to the directory.
+
+Once `split_filter_period` demand Commits have cleared the filter, the same
+allocation is granted.
+
 ## Sectored region entries
 
 Status: **accepted** in [0010](decisions/0010-sectored-region.md), region
-mode, and implemented in the model only. With
+mode, and implemented in the model and the RTL (the RTL with its
+[subset](configuration.md#rtl-subset)'s options). With
 [`region_entry`](configuration.md#fields) at `coarse` none of it applies and
 region mode runs exactly as above.
 
@@ -915,8 +1337,10 @@ they already hold individual lines in I, S or M.
   because a demand probe's scope is the target alone. Under `silent` a line's
   mask may name an agent that dropped its clean copy; a probe to it gets only
   ProbeDone.
-- **Owner bypass.** None. The [bypass](#owner-bypass) hands out a dual
-  region's permission, and a sectored entry has no region permission.
+- **Owner bypass, region buffer and region fill.** None. The
+  [bypass](#owner-bypass) hands out a dual region's permission, and the
+  [buffer](#region-buffer) and the [fill](#region-fill) a coarse region's; a
+  sectored entry has no region permission.
 
 What changes from coarse region mode:
 
@@ -985,10 +1409,13 @@ options:
   bytes, slot and replacement state), the bytes read, and every counter are
   equal after every record. The only exceptions are the per-table peaks
   (`peak_line_entries_live`, `peak_region_entries_live`), since one table
-  counts lines and the other regions.
+  counts lines and the other regions, and the model-only
+  [table searches](metrics.md#table-searches), which line mode counts in
+  `directory_line_probes` and sectored entries in `directory_region_probes`.
 - With `region_lines: 1` and the region table given the line table's entries
   and ways, the whole run is equal, replacements included; line mode's
-  line-table peak and evictions appear under the region table's names.
+  line-table peak, evictions and table searches appear under the region
+  table's names.
 
 Any rule here that would break either statement is a mistake in the rule.
 
@@ -1028,6 +1455,340 @@ are still tracked.
 goes to a, then to b. Each sends its dirty line as ProbeData (MemWrite,
 MemAck), invalidates it, and sends one ProbeDone. Then the slot is reused.
 
+## Region buffer
+
+Status: **accepted** in [0011](decisions/0011-region-buffer.md), coarse region
+mode, implemented in the model and the RTL
+([0003 section 8](decisions/0003-line-rtl-interface.md#8-region-buffer)). With `owner_bypass_entries` at 0,
+or with [sectored entries](#sectored-region-entries), none of it applies and
+region mode runs exactly as above.
+
+A region-mode agent remembers the region permission each grant gives it, and
+serves its own data misses in such a region straight from memory, like the
+region buffer of HSC (Power et al., MICRO 2013, §4). The directory is
+unchanged: a coarse entry already names every agent with permission. Examples
+use R = 4, region G = lines G0-G3, agents a and b.
+
+### Buffer state
+
+Each agent has a table of `owner_bypass_entries` entries in
+`owner_bypass_ways` ways, with the [owner bypass](#state)'s table rules: set =
+region number mod sets, `replacement`, capacity victims dropped silently, and
+reset clears it. An entry ("the tag") is a valid bit, the region base and a
+permission bit, S or M. A tag is touched when it is installed or upgraded and
+on each miss it serves.
+
+### Buffer install
+
+- A GrantS installs an S tag. A coarse GrantS always publishes S with the
+  requester in the mask, and the requester holds no tag for the region, since
+  a tag would have served the read.
+- A GrantM, with or without data, installs an M tag, or upgrades the
+  requester's S tag to M in place, taking no new way. A coarse GrantM always
+  publishes M, {requester}.
+- With `dirty_transfer: forward`, a FwdData that takes a grant's place counts
+  as that grant: S for a GetS, M for a GetM.
+
+No message carries a grant bit: the grant type is the permission.
+
+### Buffer bypass path
+
+On a data miss (target I) the cache first releases any victim, then checks its
+table. On a tag hit:
+
+- an S tag serves a READ miss: MemRead, MemData, install S;
+- an M tag serves a READ or WRITE miss: MemRead, MemData, install M and clean,
+  as the M, a row would, then perform the access.
+
+The MemRead carries the requester and its next transaction ID. The operation
+completes there: no GetS or GetM, grant, Commit or CommitAck, and the
+directory, its replacement state included, sees nothing. A WRITE miss under an
+S tag, every permission miss and every tag miss go to the directory as usual.
+
+The release comes first because of the last-line bit: if the victim is a's
+last line of G, its release removes a from G's mask and drops the tag (below),
+and the miss must then go to the directory.
+
+### Losing buffer permission
+
+- A REGION-scope ProbeS downgrades the target's M tag to S.
+- A REGION-scope ProbeI, from a demand or a region replacement, drops the tag.
+- A region-mode release whose last-line bit is set drops the tag as it is
+  sent.
+- A release with the bit clear and a silent eviction keep the tag: the
+  registration stays, and so does the tag.
+
+### Buffer invariant
+
+Checked after every record, beside region mode's checks: a tag with
+permission P at agent a implies that its region's entry registers a with at
+least P. For M, a is the owner; for S, a is in the mask.
+
+The rules keep the tag's permission equal to a's region permission (an S tag
+only with the region S, an M tag only with M, {a}). A bypassed miss is
+therefore a lookup that the directory would answer with no probe and no state
+change: S, Q with a in Q gives GrantS and stays S, Q, and M, a gives GrantM.
+Memory is current for the target in both, because an S region has no M copy,
+and in M, {a} only a may hold lines and it lacks this one.
+
+### Buffer interactions
+
+| Feature | Effect |
+| --- | --- |
+| Silent evictions | The tag stays with the stale registration; a probe that finds nothing still drops or downgrades it |
+| Exclusive grant | A lone reader gets GrantM and an M tag, so its later misses in the region install M |
+| Forwarding | A forwarded grant installs the tag as above. Bypass reads never forward |
+| Upgrades | Upgrades never bypass; the GrantM upgrades the tag, and promotion applies as usual |
+| `tree_plru` | Bypassed misses do not touch the region entry, so an active region looks idle and is replaced sooner, which drops its tags |
+
+### Buffer message sequences
+
+**A read, then a bypassed read.** G has no entry. a reads G0: GetS, MemRead,
+MemData, GrantS; a installs G0 S and an S tag; Commit; G is published S, {a};
+CommitAck. a reads G1: tag hit, MemRead, MemData, install S.
+
+**A write under the S tag.** a writes G2: GetM; G is S, {a}, so no probe;
+MemRead, GrantM; a promotes G0 and G1, installs and writes G2, and upgrades its
+tag to M; Commit; G is published M, {a}. a's next miss in G, read or write, is
+served by the tag and installs M clean.
+
+**Another agent's read.** b reads G3: GetS; ProbeS(REGION G) to a; a writes
+back its dirty lines, makes them S, downgrades its tag, and sends ProbeDone;
+MemRead, GrantS; b installs an S tag; G is published S, {a, b}. Both now serve
+their read misses in G from memory; the next write by either goes to the
+directory, whose ProbeI(REGION G) drops the other's tag.
+
+## Region fill
+
+Status: **accepted** in [0014](decisions/0014-region-fill.md) for coarse
+region mode, implemented in the model only
+([RTL subset](configuration.md#rtl-subset)). With
+[`region_fill: none`](configuration.md#fields) none of it applies. Fill in
+dual mode is not specified yet: validation rejects `region_fill: region` in
+dual mode ([0014](decisions/0014-region-fill.md) row 6).
+
+With `region_fill: region`, a grant of region permission also brings the
+region's other lines into the requester's cache, so their first use hits.
+Examples use R = 4, region G = lines G0-G3, agents a and b.
+
+### Fill trigger and lines
+
+A fill follows every GrantS and GrantM to the requester, with or without
+data, and a FwdData that takes its place. A bypassed miss (no grant) and a hit
+never fill. The fill lines are the region's lines other than the target, in
+address order, that the requester does not hold in any state. They are
+installed S after an S grant (a GrantS, or a clean FwdData for a GetS) and M
+and clean after an M grant.
+
+Memory is current for each of them: the grant came after the demand's probes
+and writebacks, nothing else runs until the fill ends, an S region has no M
+copy, and in M, {a} only a may hold the line, and a lacks it.
+
+### Fill plan and victims
+
+The requester plans the fill when it installs the grant, before Commit, and
+carries it out after CommitAck: the directory accepts one request at a time,
+so a victim's release cannot go during the demand. For each fill line in
+address order:
+
+1. Choose a way by the cache's allocation rule, as for any install
+   ([Cache behavior](#cache-behavior): `round_robin` scans from its pointer
+   for an invalid way, `tree_plru` takes the first invalid way, and either
+   otherwise picks its replacement victim).
+2. If the chosen way holds a valid line of the region being filled, skip the
+   line; nothing changes.
+3. Otherwise the line is planned, and the set is updated as an install would
+   update it (`round_robin` advances past the way, `tree_plru` touches it), so
+   later lines see the choice.
+
+After CommitAck, for each planned line in order: release the victim as for any
+miss (PutS or PutM with the usual last-line bit, then ReleaseAck, or a silent
+drop), then MemRead and MemData with the requester's next transaction ID, then
+install. The operation completes after the last install.
+
+The plan is exact, because every victim lies outside the region and
+releasing it changes nothing the plan read. The skip protects the
+registration: in a cache of one slot holding G0, a fill of G1 would evict
+G0, a's last line of G, and that release (last-line bit set) would remove a
+from G's mask just before G1 arrived.
+
+### Fill message sequence
+
+**An S grant.** G has no entry. a reads G0: GetS, MemRead, MemData, GrantS; a
+installs G0 S, performs the read, and plans G1, G2 and G3 into free ways;
+Commit; G is published S, {a}; CommitAck. Then three times: MemRead, MemData,
+install S. a's reads of G1-G3 hit.
+
+## Non-inclusive line directory
+
+Status: **accepted** in [0013](decisions/0013-non-inclusive.md), line mode and
+dual mode's line entries; implemented in the model and the RTL
+([0003 section 10](decisions/0003-line-rtl-interface.md#10-non-inclusive-line-directory)). With
+[`hidden_filter_buckets`](configuration.md#fields) at 0 none of it applies.
+With it above 0, line and dual mode require `clean_eviction: notify`, and dual
+mode also requires `owner_bypass_entries: 0` and `region_fill: none`. Region
+mode (coarse or sectored, with or without the [region buffer](#region-buffer))
+and software mode ignore both filter fields, which are still validated, and
+check nothing else against them. Examples use agents a and b, lines X and Y.
+
+A replaced S line entry may leave its copies in the caches. The directory
+counts them in a small filter, and a later miss that finds no entry asks
+every other agent whether it holds the line, then rebuilds an exact entry.
+This is the approach of Flask (Menezo et al., HPCA 2015, §III.A-B) and Rainbow
+(Menezo et al., arXiv 2002.03944, §3.2-3.4), adapted to one operation at a
+time.
+
+### Hidden copies and the filter
+
+- **Filter.** H = `hidden_filter_buckets` counters of c =
+  `hidden_filter_counter_bits` bits, all 0 at reset. Line X's counter is
+  number (X / B) mod H.
+- **Hidden copy.** An agent's valid copy of a line that has no line entry
+  and is not covered by a set presence bit of a dual region entry that agent
+  owns. Each counter holds exactly the number of hidden copies of its lines.
+- **Hiding.** When line-table replacement (in the pool, any allocation)
+  picks a valid line entry as its victim: first [lazy merge](#lazy-merge),
+  if on and it applies; otherwise, if the entry is S and its counter plus the
+  number of agents in its mask is at most 2^c - 1, the entry is **hidden**:
+  no probe, the counter grows by that number, and the slot is reused.
+  Otherwise, an M entry or an S entry that would overflow its counter, the
+  victim gets ProbeI to every holder as in
+  [Capacity and replacement](#capacity-and-replacement). Dual region entries
+  are never hidden. The overflow check reads the counter as it stands when
+  the victim is chosen, before the transaction's decrements at Commit
+  ([search](#search) step 4).
+
+Only S entries hide, so a hidden copy is always clean S: memory is current
+for it, and its holder cannot write it without a request.
+
+### Search
+
+A demand that finds no line entry (in dual mode, and no set presence bit
+for its target) reads its target's counter at the lookup, before any victim
+of its own allocation is handled. If the counter is 0, nobody holds a hidden
+copy of the target and the "U / absent" rows of
+[Demand transitions](#demand-transitions) apply. If it is above 0, the
+demand **searches**:
+
+1. Allocate a line entry by ordinary replacement (its victim may be hidden,
+   merged or probed) and start it in U.
+2. Send a LINE-scope probe for the target to every agent except the
+   requester, in agent-ID order: ProbeS for a GetS, ProbeI for a GetM or an
+   Upgrade. Each ProbeDone carries **held**: the responder had the target
+   when the probe arrived. Let Q be the agents that answered held.
+3. Grant, and publish at Commit:
+
+| Request from a | Grant | State after commit |
+| --- | --- | --- |
+| GetS, Q not empty | Read target; GrantS | S, Q ∪ {a} |
+| GetS, Q empty | As the "U / absent" GetS rows for `read_grant` | S, {a} or M, {a} |
+| GetM | Read target; GrantM | M, {a} |
+| Upgrade | GrantM without data | M, {a} |
+
+4. At Commit the target's counter falls by the size of Q, plus 1 if the
+   requester's own copy was hidden: an Upgrade, or a GetM with its held bit
+   set (a write to an S copy under `upgrade_grant: data`).
+
+Every copy a search reaches is a hidden S copy, so it returns no ProbeData
+and never forwards. An Upgrade, or a GetM with held, that finds no line
+entry and whose counter is 0 is an error: its S copy has no coverage.
+
+Why the entry is exact: a search asks every other agent, so its mask names
+every holder. A line entry therefore never coexists with hidden copies of
+its line, and every rule that reads a mask (the S-to-M rows, the exclusive
+grant, lazy merge) stays correct. That is also why a GetS searches, though
+granting S beside S copies would be safe on its own.
+
+### Non-inclusive releases
+
+A PutS that finds no line entry, and in dual mode is not the owner's release
+of a line whose presence bit is set, is a **hidden release**: the releaser's
+copy was hidden. Its counter must be above 0, or the run stops with an
+error; it falls by 1, and the directory sends ReleaseAck. A PutM that finds
+no line entry and no set bit stays an error, since hidden copies are clean.
+
+Counters fall only on these confirmed removals: a hidden release, a search
+ProbeDone with held, and the requester's own hidden copy at a search. A
+silent drop would never be confirmed, which is why `silent` is rejected.
+
+### Non-inclusive dual rows
+
+With the filter on, dual mode's [lookup](#dual-grain-mode) becomes:
+
+| Found | Target bit | Counter | Action |
+| --- | --- | --- | --- |
+| Line entry | — | any | Line transition |
+| Region entry owned by a | set | any | As today |
+| Region entry owned by a | clear | 0 | As today |
+| Region entry owned by a | clear | > 0 | Hidden-line allocation |
+| Region entry owned by b != a | set | any | Split, as today |
+| Region entry owned by b != a | clear | 0 | Split, as today |
+| Region entry owned by b != a | clear | > 0 | Split whose line transition is the search |
+| Neither | — | 0 | As today |
+| Neither | — | > 0 | Hidden-line allocation |
+
+A **hidden-line allocation** is the search with a new line entry; it does
+not change or allocate a region entry and is not a split. Its victim's cause
+is `split_replacement`, as for every dual line-table victim. A split that
+searches keeps split steps 1, 2 and 4 (it starts U, since the bit is clear)
+and is counted as a split; it may now be an Upgrade, from a hidden copy.
+Rows with the target bit set need no search: a presence bit is set only by
+the region row or "Neither" with counter 0, or by a merge of an exact line
+entry, so no hidden copy of a set-bit line exists. In the pool a split keeps
+its exception; a hidden-line allocation may evict the requester's own region
+entry, whose victim probes (per present line, or one masked
+[region victim probe](#dual-region-victim-probe)) never cover the target, whose bit is
+clear.
+
+An Upgrade or a PutS that finds no line entry is handled by the region entry
+when that entry is the requester's own with the target's bit set (a merged
+line, or the owner's release); otherwise it is a hidden copy's.
+
+"As today" is for a requester that holds no copy of the target. An Upgrade,
+or a GetM with held, reports the requester's own S copy: it is legal in the
+"Line entry" row, in the row for a's own entry with the bit set, and in the
+three rows that search. In the other four rows (counter 0, or b's entry with
+the bit set) it is an error, since nothing covers that copy.
+
+### Non-inclusive invariants
+
+These replace the coverage line of
+[verification](#reset-errors-and-verification) when the filter is on:
+
+- Every cached copy is covered by its line entry's mask, by its owner's set
+  presence bit, or is a hidden copy.
+- Every hidden copy is S and clean.
+- Each counter equals the number of hidden copies of its lines and is at
+  most 2^c - 1.
+- No hidden copy exists of a line that has a line entry or a set presence
+  bit.
+
+Unchanged: line-entry registration is exact under `notify`, M excludes any
+other copy, at most one dirty holder.
+
+### Non-inclusive message sequences
+
+One line entry, 4 counters of 2 bits; X is in counter 0 and Y in counter 1.
+
+**Hide.** X is S, {a, b}. a reads Y, which has no entry and counter 0: the
+victim X fits (0 + 2 ≤ 3), so nothing is sent, counter 0 becomes 2, and Y's
+entry is allocated: MemRead, GrantS, Y at S, {a}. Both copies of X stay.
+
+**Search with the requester's copy** (`upgrade_grant: data`). b writes X,
+which it holds in S: GetM with held. No entry, counter 0 is 2: allocate (Y's
+entry is hidden, counter 1 becomes 1); ProbeI(X) to a; a invalidates and
+sends ProbeDone with held; MemRead, GrantM; b writes and sends Commit; X is
+published M, {b}, counter 0 falls by 2 (a, and b's own copy); CommitAck.
+Without the held bit counter 0 would stay at 1 for good. Under
+`permission` b sends Upgrade and gets GrantM without data; the counts are
+the same.
+
+**Hidden release.** a replaces Y: PutS, no line entry, counter 1 is 1: it
+becomes 0; ReleaseAck.
+
+**Overflow.** With 1-bit counters, the first hide of X, S, {a, b} would need
+2 > 1: the victim gets ProbeI at a and at b, as today.
+
 ## Software baseline and explicit handoff
 
 Software mode has no directory and no hardware coherence: software flushes and
@@ -1046,7 +1807,10 @@ fields, `read_grant`, `dirty_transfer`, `upgrade_grant`, and `clean_eviction`
 are inactive.
 
 HANDOFF names a producer, consumer, and line-aligned range. Hardware modes need
-only the trace ordering and perform no extra cache maintenance. Software mode:
+only the trace ordering and perform no extra cache maintenance, except that
+under `accel_coherence: self_invalidate` a HANDOFF to an accelerator drops its
+copies in the range ([untracked accelerators](#untracked-accelerators)).
+Software mode:
 
 1. Reject the handoff before mutation if the consumer has any dirty line in the
    range; conflicting writers are unsupported by this handoff contract.
@@ -1071,6 +1835,223 @@ software mode needs.
 The flushes and invalidations are counted as in
 [metrics](metrics.md#latency-and-software-maintenance).
 
+## Broadcast mode
+
+Status: **accepted** in [0018](decisions/0018-broadcast-mode.md); implemented
+in the model; model only (the RTL rejects it). `mode: broadcast` has no
+directory. Every request goes to an ordering point at memory, which probes
+every other cache and collects their answers: home-snoop broadcast, as in
+AMD's Opteron without a probe filter and HSC's Broadcast protocol (Power et
+al., MICRO 2013). This is standard practice, not a project simplification. A
+bus-based snooping system orders requests on the bus instead and combines the
+answers into one response, so these message counts are higher than a bus would
+send. It is the baseline CGCT and HSC measure against. Examples use agents a,
+b and c.
+
+The ordering point is the directory endpoint of
+[Logical interfaces](#logical-interfaces-and-backpressure) (A in the byte
+encoding), with every message and rule there, but it keeps no entries. Caches
+behave as in line mode.
+
+- **Probes.** A GetS sends ProbeS, and a GetM or Upgrade sends ProbeI, to all
+  A - 1 other agents in agent-ID order, whatever they hold. Each is a
+  LINE-scope demand probe for the target line that names the requester. Each
+  cache handles it as in line mode: ProbeS takes an M copy to S and returns a
+  dirty line, ProbeI returns a dirty line and invalidates, and with
+  `dirty_transfer: forward` a dirty target goes to the requester as FwdData
+  ([Direct forwarding](#direct-forwarding)). Each answers one ProbeDone with
+  the **held** bit set when it had a valid copy of the target when the probe
+  arrived. A cache without the target answers ProbeDone with held clear and
+  changes nothing. A ProbeDone with the forwarded bit set also means held,
+  since only a holder forwards.
+- **Grant.** After every ProbeDone and MemAck, the ordering point grants as
+  [Demand transitions](#demand-transitions) would, with the agents that
+  answered held as the holders:
+
+  | Request from a | Answers | Action | a installs |
+  | --- | --- | --- | --- |
+  | GetS | some held | Read target from memory; GrantS. If a holder forwarded the target, its FwdData (clean) takes the grant's place: no read, no grant | S |
+  | GetS | none held, `read_grant: shared` | Read target from memory; GrantS | S |
+  | GetS | none held, `read_grant: exclusive` | Read target from memory; GrantM | M, clean |
+  | GetM | any | Read target from memory; GrantM. If a holder forwarded the target, its FwdData (dirty) takes the grant's place: no read, no grant | M |
+  | Upgrade | any | GrantM without data | M |
+
+  The requester installs the grant (or FwdData), performs the access and sends Commit; the
+  ordering point sends CommitAck. Nothing is published: there is no state.
+  Holders end as line mode's probes leave them, S after ProbeS and I after
+  ProbeI.
+- **Releases.** A dirty victim sends PutM; the ordering point writes it
+  (MemWrite, MemAck) and sends ReleaseAck, as in line mode. A clean victim is
+  dropped without a message, whatever `clean_eviction` says, since there is no
+  entry to update.
+- **HANDOFF** does nothing, as in every hardware mode.
+
+`read_grant`, `dirty_transfer` and `upgrade_grant` stay active. The directory
+size and way fields, `region_lines`'s use for tracking and `clean_eviction` are
+inactive, and every directory option is an input error
+([configuration](configuration.md#fields)).
+
+**Correctness.** Every copy is covered trivially, since nothing is registered,
+and M excludes other copies because a GetM or Upgrade invalidates every other
+cache. Against line mode: line mode at a budget that evicts no entry probes
+the agents its entry names; broadcast probes those and every other agent, which
+holds nothing and answers without changing state. Under `notify` line mode's
+set is exact, so the held answers are its holders and every cache and memory
+state after each record is line mode's. Under `silent` with
+`read_grant: shared` that still holds, since a stale registration only adds an
+empty probe. Under `silent` with `exclusive` it does not: a GetS that finds
+only a stale registration gets S in line mode, but M in broadcast, where no
+cache answers held.
+
+**Message sequence** (A = 3, `read_grant: exclusive`, `dirty_transfer:
+memory`, `upgrade_grant: data`, line X):
+
+1. a reads X, which no cache holds: GetS; ProbeS(X) to b and to c, each
+   answering ProbeDone with held clear (2 empty probes); MemRead, MemData;
+   GrantM; a installs M, clean, reads, and sends Commit; CommitAck.
+2. b writes X: GetM; ProbeI(X) to a, which invalidates and answers held, and
+   to c, which answers held clear (1 empty probe); MemRead, MemData; GrantM; b
+   writes; Commit, CommitAck.
+3. b replaces X, dirty: PutM; MemWrite, MemAck; ReleaseAck. Had X been clean,
+   nothing would be sent.
+
+## Untracked accelerators
+
+Status: **accepted** in [0017](decisions/0017-accelerator-coherence.md); not
+yet implemented; model only (the RTL rejects every value but `tracked`). With
+[`accel_coherence: tracked`](configuration.md#fields) none of it applies and
+every agent's cache is tracked, as above. The other two values apply to the
+accelerator agents (`cpu_agents` .. A - 1), so they need at least one; CPUs
+keep tracked caches. They run in line mode and coarse region mode; in software
+mode `uncached` is non-coherent DMA (below) and `self_invalidate` is
+rejected; [configuration](configuration.md#fields) lists the other settings
+they are rejected with. Examples use CPUs a and b, accelerator g, line X.
+
+These are the usual alternatives to a tracked accelerator cache. `uncached` is
+Cohmeleon's coherent DMA: no cache, and the directory recalls CPU copies.
+`self_invalidate` is Spandex's GPU coherence: a write-through cache that
+drops its own copies at synchronization.
+
+### Accelerator requests
+
+- **Registration.** The directory never registers an accelerator: masks,
+  owners and presence bits name CPUs only. An accelerator request allocates no
+  entry, so it never causes a directory replacement.
+- **ReadNC.** The directory looks the target up as for a GetS and sends the
+  probes a GetS from an agent that holds nothing would send, by the mode's
+  scope: ProbeS to an M holder (LINE scope in line mode, REGION scope for a
+  coarse region entry), none to S holders or for an absent entry. The holder
+  returns a dirty line (ProbeData; the directory writes it, MemWrite, MemAck)
+  and ends S, as after that GetS, and its entry becomes what that GetS would
+  leave without the requester: M, {b} becomes S, {b}. Then MemRead, MemData,
+  and DataNC with the line.
+- **WriteNC.** The directory sends the probes a GetM from an agent that holds
+  nothing would send: ProbeI to every registered holder, in agent-ID order, by
+  the mode's scope. Each holder returns a dirty line (ProbeData, MemWrite,
+  MemAck) and invalidates. An entry whose mask empties is freed, as after any
+  invalidation. Then the directory merges the bytes into memory: MemRead,
+  MemData, MemWrite with the merged line, MemAck; then AckNC. A CPU's dirty
+  line is written first, so memory ends with the accelerator's bytes over the
+  CPU's, matching trace order.
+- **Completion.** There is no grant, Commit or CommitAck. The directory
+  publishes the changed entries when it sends DataNC or AckNC, and the
+  accelerator's record completes when it accepts that response.
+- **No forwarding.** A ReadNC's or WriteNC's probe names no requester, so
+  under `dirty_transfer: forward` too a dirty holder sends ProbeData, not
+  FwdData, and its ProbeDone's forwarded bit is clear: one data path, through
+  memory.
+- **Lookups.** Each ReadNC and WriteNC is a demand lookup: it searches the
+  tables a GetS or GetM of its mode searches and touches the entries it finds,
+  as any demand lookup does.
+- **Dual mode** is rejected for now: a ReadNC of a line whose presence bit is
+  set would leave the owner's copy S under that bit, which dual mode without
+  [lazy merge](#lazy-merge) does not allow, and no rule for it is accepted
+  yet.
+
+### `uncached`
+
+An accelerator has no cache. Every READ sends ReadNC and takes its bytes from
+the DataNC line; every WRITE sends WriteNC. Nothing is installed.
+`accel_cache_lines` is inactive but validated. HANDOFF does nothing in
+hardware modes: CPU copies stay coherent through the probes above.
+
+### `self_invalidate`
+
+An accelerator's cache has the configured geometry and `replacement` and holds
+valid lines with no permission state and no dirty bit, like a software cache.
+A hit and a fill touch the way.
+
+| Record | Accelerator's copy | Action |
+| --- | --- | --- |
+| READ | valid | Return local bytes; no request |
+| READ | absent | Drop the set's victim, if every way is valid, with no message (it is never dirty and nothing tracks it); ReadNC; install the DataNC line valid; read |
+| WRITE | valid | Update the copy's bytes in place and touch the way; WriteNC with the same bytes |
+| WRITE | absent | WriteNC; nothing is allocated (no-write-allocate) |
+
+A HANDOFF whose consumer is an accelerator invalidates every valid line of
+that accelerator in the range, in address order, with no message, before it
+completes. Any other HANDOFF does nothing in hardware modes. Every write
+reaches memory before its AckNC, so an accelerator never holds data that
+memory lacks.
+
+A copy can be stale: a CPU's later write does not reach it, since the
+directory does not know it exists. That is legal only under the handoff
+contract software mode relies on
+([software baseline](#software-baseline-and-explicit-handoff)). The HANDOFF
+that orders a producer's writes before the accelerator's reads drops the
+accelerator's copies of the range, so its next read misses and fetches current
+data with ReadNC, whose ProbeS first recalls a CPU's dirty line. A trace that
+breaks the contract fails on the byte scoreboard as a stale read. Only traces
+that satisfy software mode's two handoff rules may run `uncached` or
+`self_invalidate`.
+
+### Software mode with `uncached`
+
+Non-coherent DMA. Accelerators have no cache and read and write memory
+directly: a READ is MemRead and MemData; a WRITE is a read-modify-write,
+MemRead, MemData, MemWrite with the merged line, MemAck. CPUs keep their
+software caches. A HANDOFF applies the [software steps](#software-baseline-and-explicit-handoff)
+to its CPU agents only: a CPU producer flushes (step 2), and a CPU consumer is
+checked (step 1) and invalidates (step 3); an accelerator producer has nothing
+to flush and an accelerator consumer nothing to invalidate.
+
+### Accelerator invariants
+
+Checked after every record, with the other hardware-mode checks:
+
+- No directory entry registers an accelerator: no mask bit, owner or presence
+  bit names one.
+- Under `uncached`, every accelerator cache is empty.
+- Under `self_invalidate`, no accelerator line is dirty. Accelerator lines are
+  outside the coverage, M-exclusion and S-equals-memory checks, as software
+  caches are: a valid accelerator line may differ from memory and may sit
+  beside a CPU's M copy. The CPU caches keep every check, with "any other
+  valid copy" read as any other CPU's copy. The byte scoreboard checks every
+  accelerator read.
+
+### Accelerator message sequences
+
+Line mode, `dirty_transfer: memory`.
+
+1. **Read of a CPU-dirty line.** X is M, {a}, dirty at a. g reads X: ReadNC;
+   ProbeS(X) to a; a sends ProbeData (MemWrite, MemAck), keeps X in S, and
+   sends ProbeDone; MemRead, MemData; DataNC. X is published S, {a}. Under
+   `uncached` g keeps nothing; under `self_invalidate` g installs X valid.
+2. **Write to a line two CPUs share.** X is S, {a, b}. g writes 4 bytes of X:
+   WriteNC; ProbeI(X) to a, then to b, each invalidating and sending
+   ProbeDone; MemRead, MemData, MemWrite, MemAck; AckNC. X's entry is freed.
+3. **Write-through to a held line** (`self_invalidate`). g holds X valid and
+   no CPU holds X. g writes X: g updates its copy; WriteNC; no probe; MemRead,
+   MemData, MemWrite, MemAck; AckNC.
+4. **HANDOFF to the accelerator, then its read** (`self_invalidate`). g holds
+   X valid. a writes X: GetM, MemRead, MemData, GrantM, Commit, CommitAck; X
+   is M, {a}, dirty at a, and g is not probed. HANDOFF from a to g over X: g's
+   copy is invalidated, with no message. g reads X: a data miss with cause
+   `self_invalidation`; ReadNC; ProbeS(X) to a, which sends ProbeData
+   (MemWrite, MemAck), keeps S and sends ProbeDone; MemRead, MemData; DataNC;
+   g installs a's bytes. Without the HANDOFF, g's read would hit its stale
+   copy and fail on the scoreboard.
+
 ## Reset, errors, and verification
 
 Reset is a cold experiment reset: clear caches, directory, messages, IDs,
@@ -1092,9 +2073,16 @@ must have separate counters excluded from the workload measurement interval.
 
 Safety checks must cover:
 
-- Per line, in hardware modes, M excludes any other valid copy; S data equals
+- Per line, in hardware modes (broadcast included), M excludes any other valid copy; S data equals
   memory.
-- All cached copies are covered by directory permissions in hardware modes.
+- All cached copies are covered by directory permissions in hardware modes,
+  or with the non-inclusive filter counted as hidden copies
+  ([its invariants](#non-inclusive-invariants)). Broadcast mode has no
+  directory, so it has no coverage check. Accelerator copies under
+  `accel_coherence: self_invalidate` are exempt from this check and the one
+  above ([accelerator invariants](#accelerator-invariants)).
+- In broadcast mode no directory state exists to check; its checks are the
+  per-line ones above, the one dirty holder below, and the cache structure.
 - With `clean_eviction: notify`, in line and region modes, every agent in a
   valid entry's mask holds at least one line of that tracked unit. Sectored
   region entries replace the region-mode checks with
@@ -1102,8 +2090,12 @@ Safety checks must cover:
 - In dual mode, no line is tracked by both a line entry and a presence bit and
   every valid region entry has a set presence bit. With `notify`, registration
   is also exact: every registered agent holds the line. The owner bypass
-  replaces these with [its invariants](#invariants), and the dual variant
-  adds [its own](#variant-invariants).
+  replaces these with [its invariants](#invariants), the dual variant
+  adds [its own](#variant-invariants), the probe filters add
+  [theirs](#filter-invariants), and the non-inclusive filter
+  [its own](#non-inclusive-invariants).
+- With the [region buffer](#region-buffer), every tag also satisfies
+  [its invariant](#buffer-invariant).
 - At most one dirty holder exists, in every mode; no accepted dirty payload is
   discarded. In software mode two dirty copies of a line mean a missing
   handoff.

@@ -1,0 +1,13 @@
+# Hashed pool index: three regions that share one pool set under modulo.
+# Config: dual-default.yml plus dual_pool_entries: 8 and dual_pool_ways: 2
+# (S = 4 sets of two ways), round_robin. Region numbers 0, 4 and 8 (0x0000,
+# 0x0400, 0x0800) all have u mod 4 = 0, with tags 0, 1 and 2. Under modulo all
+# three index set 0; under hash they index sets 0, 3 and 0. The last read misses
+# under modulo and hits under hash.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x0000 8 0x1111111111111111 -
+1 0 WRITE 0x0400 8 0x2222222222222222 -
+2 0 WRITE 0x0800 8 0x3333333333333333 -
+3 0 READ 0x0000 8 0x1111111111111111 -

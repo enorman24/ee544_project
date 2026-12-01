@@ -14,6 +14,7 @@ include tb/sim/vcs.mk
 include workloads/workloads.mk
 include mk/verible.mk
 include mk/cacti.mk
+include mk/hammer.mk
 
 .PHONY: help setup venv check dirs clean compare plots estimate-test latency-estimate cacti-estimate quick viz viz-serve
 
@@ -91,6 +92,7 @@ help:
 	  'make setup'             'Set up a fresh checkout: venv, cacti, workload-fetch' \
 	  'make venv'              'Create .venv and install dependencies' \
 	  'make cacti'             'Clone and build CACTI 7 under build/tools/' \
+	  'make hammer-flow'       'Clone the ee477 Sky130 Hammer flow into third_party/' \
 	  'make check'             'Check Markdown links' \
 	  'make model-build'       'Build model tests and runner' \
 	  'make model-test'        'Run all model and workload tests' \

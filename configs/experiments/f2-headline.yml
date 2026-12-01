@@ -1,0 +1,20 @@
+# One region invalidation per dual region victim (decision 0016, F2): dual and the
+# shared pool with region_victim_probe region (modes dual_region_probe,
+# dual_pool_region_probe) against per_line (dual, dual_pool) on the headline at
+# x0.5 and x0.25, where region entries are replaced. Misses do not change; the
+# option shows in ProbeI and ProbeDone counts, messages and bytes. These are the
+# headline presets that choose addresses by seed; f2-headline-s1.yml runs the four
+# that do not, at seed 1. Full YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline.yml
+workloads:
+  - bulk_shared-headline
+  - sparse_gather-headline
+  - read_shared-headline
+  - random-headline
+seeds: [1, 2, 3]
+modes: [dual, dual_pool, dual_region_probe, dual_pool_region_probe]
+read_grants: [exclusive]
+budgets:
+  x0.5: 0.5
+  x0.25: 0.25
+full_check_every: 1000

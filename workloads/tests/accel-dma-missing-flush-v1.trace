@@ -1,0 +1,10 @@
+# Negative test, not a comparison trace: a CPU writes a line and the accelerator
+# reads it with no HANDOFF between. In software mode with accel_coherence
+# uncached the accelerator reads memory, which lacks the CPU's dirty bytes, and
+# the byte scoreboard fails the run. Hardware modes pass it.
+# Config: software-default.yml with accel_coherence uncached.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 1 READ 0x1000 8 0x1111111111111111 -

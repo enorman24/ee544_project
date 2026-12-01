@@ -1,0 +1,15 @@
+# Needs configs/workloads/workloads-mgd16.yml (16 CPUs, 4096-line caches, 16-line
+# regions). Each CPU owns 176 regions, 2816 lines (0.69 of its cache), reused over
+# 10 phases; the lines it reads in other CPUs' regions are invalidated by the
+# owner's reclaim, so they do not stay in its cache. accel_regions is unused.
+pattern: phase_reclaim
+max_records: 4000000
+buffer_align: 4096
+region_lines: 16
+cpu_regions: 176
+accel_regions: 640
+phases: 10
+passes: 2
+split_lines: 4
+structure_handoffs: 1
+access_bytes: 8

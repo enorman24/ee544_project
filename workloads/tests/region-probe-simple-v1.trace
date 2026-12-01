@@ -1,0 +1,14 @@
+# Region victim probe: a dual region victim with three present lines, one dirty.
+# Config: dual-small-e.yml (one region entry). The CPU makes region G (0x1000)
+# present at G0, G1 (dirty) and G2; its read of another region (0x1400) replaces
+# G's entry. Its read of G1 then replaces that region's entry and shows the dirty
+# line reached memory.
+# Region sizes of 4 and 8 lines both hold these addresses.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 WRITE 0x1040 8 0x1111111111111111 -
+2 0 READ 0x1080 8 0x0 -
+3 0 READ 0x1400 8 0x0 -
+4 0 READ 0x1040 8 0x1111111111111111 -

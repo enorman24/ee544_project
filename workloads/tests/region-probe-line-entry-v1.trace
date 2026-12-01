@@ -1,0 +1,21 @@
+# Region victim probe with a line entry inside the victim's region, in two
+# tables and in the shared pool. Config: dual-default.yml with
+# directory_region_entries: 2 and directory_region_ways: 2, or with
+# dual_pool_entries: 3 and dual_pool_ways: 3 (one set).
+# The CPU owns region G (0x1000) with G0, G1 (dirty), G2 and G3 present and
+# region K (0x1400) with K0. The accel's read of G2 splits it into a line entry
+# S{CPU, accel}. The CPU's read of H0 (0x1800) replaces G's entry: the probe must
+# leave G2. The accel's read of G1 replaces K's entry.
+# Region sizes of 4 and 8 lines both hold these addresses.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 WRITE 0x1040 8 0x1111111111111111 -
+2 0 READ 0x1080 8 0x0 -
+3 0 READ 0x10c0 8 0x0 -
+4 0 READ 0x1400 8 0x0 -
+5 1 READ 0x1080 8 0x0 -
+6 0 READ 0x1800 8 0x0 -
+7 1 READ 0x1040 8 0x1111111111111111 -
+8 0 READ 0x1080 8 0x0 -

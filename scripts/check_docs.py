@@ -10,7 +10,8 @@ from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 # .claude holds agent worktrees: other checkouts, not this tree's documents.
-SKIP = {".git", ".claude", ".venv", "venv", "__pycache__", "build", "runs"}
+# third_party holds external repositories cloned by make hammer-flow.
+SKIP = {".git", ".claude", ".venv", "venv", "__pycache__", "build", "runs", "third_party"}
 LINK = re.compile(r"!?\[[^\]\n]*\]\(([^)\n]+)\)")
 
 

@@ -30,7 +30,8 @@ const std::string config_text =
     "directory_region_entries: 4\ndirectory_region_ways: 4\nreplacement: round_robin\n"
     "read_grant: shared\ndirty_transfer: memory\nupgrade_grant: data\nclean_eviction: notify\n"
     "owner_bypass_entries: 0\nowner_bypass_ways: 1\nregion_entry: coarse\n"
-    "dual_merge: none\ndual_pool_entries: 0\ndual_pool_ways: 1\nregion_fill: none\n"
+    "dual_merge: none\ndual_pool_entries: 0\ndual_pool_ways: 1\ndual_pool_index: modulo\n"
+    "region_victim_probe: per_line\nregion_fill: none\n"
     "bypass_resync: none\nbypass_filter_bits: 0\nsplit_filter_bits: 0\nsplit_filter_period: 1\n"
     "filter_hashes: 2\nhidden_filter_buckets: 0\nhidden_filter_counter_bits: 4\nseed: 0\n";
 
@@ -342,6 +343,7 @@ void wide_values() {
 void rtl_subset() {
     const std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> cases{
         {"mode", {{"mode", "software"}}},
+        {"mode", {{"mode", "broadcast"}}},
         // The region fill, model only, in every mode that accepts it: active in
         // coarse region mode, inactive in line mode and with sectored entries.
         {"region_fill", {{"mode", "region"}, {"region_fill", "region"}}},
@@ -353,7 +355,23 @@ void rtl_subset() {
                                 {"bypass_filter_bits", "8"}}},
         {"bypass_filter_bits", {{"bypass_filter_bits", "8"}}},
         {"bypass_filter_bits", {{"mode", "region"}, {"bypass_filter_bits", "8"}}},
-        {"bypass_filter_bits", {{"mode", "dual"}, {"bypass_filter_bits", "16777216"}}}};
+        {"bypass_filter_bits", {{"mode", "dual"}, {"bypass_filter_bits", "16777216"}}},
+        // The hashed pool index, model only, in every mode, the rows the model
+        // accepts inactive included: an active pool, one set, the pool off, line mode.
+        {"dual_pool_index", {{"mode", "dual"}, {"dual_pool_entries", "8"}, {"dual_pool_ways", "2"},
+                             {"dual_pool_index", "hash"}}},
+        {"dual_pool_index", {{"mode", "dual"}, {"dual_pool_entries", "2"}, {"dual_pool_ways", "2"},
+                             {"dual_pool_index", "hash"}}},
+        {"dual_pool_index", {{"mode", "dual"}, {"dual_pool_index", "hash"}}},
+        {"dual_pool_index", {{"dual_pool_entries", "6"}, {"dual_pool_ways", "2"}, {"dual_pool_index", "hash"}}},
+        // The region victim probe, model only, in every mode: active in dual
+        // mode with two tables or the pool, inactive in line and region mode.
+        {"region_victim_probe", {{"mode", "dual"}, {"region_victim_probe", "region"}}},
+        {"region_victim_probe", {{"mode", "dual"}, {"dual_pool_entries", "4"}, {"dual_pool_ways", "2"},
+                                 {"region_victim_probe", "region"}}},
+        {"region_victim_probe", {{"region_victim_probe", "region"}}},
+        {"region_victim_probe", {{"mode", "region"}, {"owner_bypass_entries", "4"}, {"owner_bypass_ways", "4"},
+                                 {"region_victim_probe", "region"}}}};
     const auto rejected = [](const std::string& field, const dgc::Config& cfg) {
         std::ostringstream out;
         std::string message;

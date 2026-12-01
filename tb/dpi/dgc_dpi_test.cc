@@ -1673,6 +1673,9 @@ void errors() {
         unsupported.replace(unsupported.find("mode: line"), 10, "mode: software");
         const auto path = write_file("software.yml", unsupported);
         expect_fail(dgc_open(path.c_str(), handoff_trace.c_str(), &n), "mode: the RTL runs only");
+        unsupported.replace(unsupported.find("mode: software"), 14, "mode: broadcast");
+        const auto broadcast = write_file("broadcast.yml", unsupported);
+        expect_fail(dgc_open(broadcast.c_str(), handoff_trace.c_str(), &n), "mode: the RTL runs only");
     }
     {
         // The region fill is model only, rejected in every mode it is valid in.
