@@ -1,0 +1,22 @@
+# Software mode with a tracked accelerator beside non-coherent DMA, four agents (0
+# and 1 CPUs, 2 the tracked accelerator h with a software cache, 3 the untracked
+# accelerator g with none): h holds X clean when g writes it, so the HANDOFF from
+# g to h at seq 6 invalidates h's stale copy (software step 3 on a tracked
+# accelerator), and h's HANDOFF back to a flushes h's dirty X.
+# Config: accel-mixed-software.yml (accel_coherence uncached, tracked_accel_agents 1);
+# also accel_coherence tracked (every accelerator has a cache) and uncached with
+# tracked_accel_agents 0 (none has one). Valid in every mode.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 0 HANDOFF 0x1000 64 - 2
+2 2 READ 0x1000 8 0x1111111111111111 -
+3 0 HANDOFF 0x1000 64 - 3
+4 3 READ 0x1000 8 0x1111111111111111 -
+5 3 WRITE 0x1004 4 0xdeadbeef -
+6 3 HANDOFF 0x1000 64 - 2
+7 2 READ 0x1000 8 0xdeadbeef11111111 -
+8 2 WRITE 0x1000 8 0x5555555555555555 -
+9 2 HANDOFF 0x1000 64 - 0
+10 0 READ 0x1000 8 0x5555555555555555 -

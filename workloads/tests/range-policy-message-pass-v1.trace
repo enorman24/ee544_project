@@ -1,0 +1,18 @@
+# Range policies: a message-passing litmus test. The flag F (0x3000) is a
+# hardware line and the payload P (0x1000) a software-range line. g first caches
+# both; a writes P, then F, and hands over P only; g reads F, then P, and sees
+# a's bytes in both. Under range_policy trace only the payload needs a HANDOFF:
+# the flag is kept coherent by the directory.
+# Config: ranges-line.yml with range_policy trace and none: passes. Software
+# mode fails on the flag read (seq 5): g's stale F hits, since nothing hands
+# F over. The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+POLICY 0x1000 256 software
+# seq agent op address size value peer
+0 2 READ 0x3000 8 0x0 -
+1 2 READ 0x1000 8 0x0 -
+2 0 WRITE 0x1000 8 0x2a2a2a2a2a2a2a2a -
+3 0 WRITE 0x3000 8 0x1 -
+4 0 HANDOFF 0x1000 64 - 2
+5 2 READ 0x3000 8 0x1 -
+6 2 READ 0x1000 8 0x2a2a2a2a2a2a2a2a -

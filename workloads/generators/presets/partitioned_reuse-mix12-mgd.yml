@@ -1,0 +1,17 @@
+# partitioned_reuse-mix4-mgd at 12 present lines per region: the same 1416-line shard
+# per CPU and 1416 shared lines, each buffer using a seeded 12 lines of each 16-line
+# region. Needs configs/workloads/workloads-mgd16.yml.
+pattern: partitioned_reuse
+max_records: 4000000
+buffer_align: 4096
+cpu_shard_bytes: 90624
+accel_shard_bytes: 720896
+passes: 20
+chunk_lines: 64
+shared_lines: 1416
+shared_updates: 16
+shared_with_shards: 0
+structure_handoffs: 1
+access_bytes: 8
+region_lines: 16
+present_lines: 12

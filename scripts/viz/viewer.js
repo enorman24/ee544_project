@@ -166,7 +166,8 @@ class Viewer {
       showNote("tables-note", why + " The directory entries are rebuilt from the event log.");
     } else {
       document.getElementById("transaction").hidden = false;
-      if (Object.keys(data.tables).length === 0) showNote("tables-note", "Software mode has no directory tables.");
+      if (Object.keys(data.tables).length === 0)
+        showNote("tables-note", "Mode " + data.run.mode + " has no directory tables.");
     }
     if (this.rows) this.drawCharts();
     if (this.length === 0) return;

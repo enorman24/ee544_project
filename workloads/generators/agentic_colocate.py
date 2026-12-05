@@ -34,12 +34,25 @@ previous one ended, the first a seeded 0 to `buffer_align` / `line_bytes` - 1
 lines in, so the buffers cover the directory's sets evenly and no two share a
 region.
 
+`accel_stream_lines` above 0 adds a stream to every accelerator: that many
+distinct lines of its own, each read once and never again, spread evenly over
+the steps. A read-only stream keeps the cost to what the lines occupy: one
+cache fill and one directory entry each, with no writeback, ownership change
+or handoff to add to it, and nothing for software mode or a self-invalidating
+cache to maintain. The stream fills each accelerator's cache and the directory
+the way a bulk copy's source would, so it competes for entries with the lines
+the CPUs and the accelerator reuse. 0 adds nothing: the trace is the one
+without the knob. With it on, every other record is unchanged, in order, and
+the stream's buffers come after all the others.
+
 Seeds pick when tool calls happen and which request calls, the first buffer's
 offset, the scan's starting line, the order of the requests' reused lines in
-memory, and the elements written.
+memory, and the elements written. The stream's addresses are in order and take
+nothing from the seed.
 """
 
-from dgtrace import ACCESS_SIZES, GenerationError, require_accelerators, rng_stream
+from dgtrace import (ACCESS_SIZES, GenerationError, indexed_name, require_accelerators,
+                     rng_stream)
 
 VERSION = 2
 DESCRIPTION = ("Synthetic agentic serving: the accelerator decodes several requests over "
@@ -47,7 +60,7 @@ DESCRIPTION = ("Synthetic agentic serving: the accelerator decodes several reque
                "mask handoff and small per-tool-call handoffs.")
 PARAMS = ("requests", "kv_lines", "steps", "mask_lines", "tool_every", "tool_steps",
           "index_lines", "scan_lines_per_step", "result_lines", "prompt_lines",
-          "structure_handoffs", "access_bytes")
+          "structure_handoffs", "access_bytes", "accel_stream_lines")
 CHOICE_STREAM = 1  # random stream for placement and scan start, separate from write values
 
 
@@ -70,15 +83,21 @@ def generate(b, layout, p, seed):
     choose = rng_stream(seed, CHOICE_STREAM)
     requests = p["requests"]
     first_shift = choose.randrange(layout.align // line) * line
-    kv = layout.alloc("kv", requests * p["kv_lines"] * line, first_shift)
+    # Each KV line is one accelerator's.
+    kv = layout.alloc("kv", requests * p["kv_lines"] * line, first_shift, role="private")
     kv_line_of = choose.sample(range(requests * p["kv_lines"]), requests * p["kv_lines"])
-    outputs = layout.alloc("outputs", requests * line, layout.packed_shift(first_shift))
+    outputs = layout.alloc("outputs", requests * line, layout.packed_shift(first_shift), role="data")
     prompts = layout.alloc("prompts", requests * p["prompt_lines"] * line,
-                           layout.packed_shift(first_shift))
-    mask = layout.alloc("mask", p["mask_lines"] * line, layout.packed_shift(first_shift))
+                           layout.packed_shift(first_shift), role="data")
+    mask = layout.alloc("mask", p["mask_lines"] * line, layout.packed_shift(first_shift), role="control")
     indexes = [layout.alloc(f"index{cpu}" if len(cpus) > 1 else "index", p["index_lines"] * line,
-                            layout.packed_shift(first_shift)) for cpu in cpus]
+                            layout.packed_shift(first_shift), role="private") for cpu in cpus]
     scan_at = [choose.randrange(p["index_lines"]) for _ in cpus]
+    # Allocated last so that the knob leaves every other address where it was.
+    stream_lines = p["accel_stream_lines"]
+    streams = [layout.alloc(indexed_name("stream", i, len(accels)), stream_lines * line,
+                            layout.packed_shift(first_shift), role="private")
+               for i in range(len(accels))] if stream_lines else []
     server = [accels[r % len(accels)] for r in range(requests)]
     structure = p["structure_handoffs"]
 
@@ -120,6 +139,9 @@ def generate(b, layout, p, seed):
                 b.read(acc, kv_line(r, i), size)
             b.write(acc, element(kv_line(r, step % p["kv_lines"])), size)
             b.write(acc, element(outputs + r * line), size)
+        for acc, stream in zip(accels, streams):
+            for i in range(stream_lines * step // p["steps"], stream_lines * (step + 1) // p["steps"]):
+                b.read(acc, stream + i * line, size)
         if tool is not None:
             r, cpu, end = tool
             index = indexes[cpus.index(cpu)]

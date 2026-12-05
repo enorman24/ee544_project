@@ -1,0 +1,19 @@
+# Untracked accelerator in dual mode, three agents (0 and 1 CPUs, 2 an
+# accelerator): the owner replaces an S copy that a ReadNC left under its set
+# bit (dual_merge: none, clean_eviction: notify); its PutS must clear the bit
+# and free the region entry. X 0x1000, V 0x1100 and K 0x1200 share CPU cache
+# set 0 (two ways).
+# seq 3 evicts X from agent 0's cache with PutS. seq 4: X has no entry, so the
+# accelerator's write probes nobody.
+# Config: configs/accel/accel-dual.yml, with accel_coherence uncached and
+# self_invalidate. The accelerator's read at seq 1 has no HANDOFF, so the trace
+# does not meet software mode's handoff rules.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 2 READ 0x1000 8 0x1111111111111111 -
+2 0 READ 0x1100 8 0x0 -
+3 0 READ 0x1200 8 0x0 -
+4 2 WRITE 0x1000 8 0x3333333333333333 -
+5 0 READ 0x1000 8 0x3333333333333333 -

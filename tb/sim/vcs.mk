@@ -22,7 +22,19 @@ SIM_DEBUG ?= 1
 # per-set assertions, for headline-size runs only (README.md). Those simvs build
 # under a root of their own, so the regression never reuses one.
 SIM_SLOT_SVA ?= 1
-SIM_BUILD_ROOT := $(if $(filter 0,$(SIM_DEBUG)),build/vcs-nodebug,build/vcs)$(if $(filter 0,$(SIM_SLOT_SVA)),-no-slot-sva)
+# SIM_TABLES=sram stores the directory's tables in one-port memories, simulated
+# by rtl/directory/dgc_sram_1rw.sv (decision 0003 section 11; the define
+# DGC_SRAM_TABLES), under a build root of its own; flops (the default) keeps
+# flip-flop tables, the build of record. SIM_TABLES=fakeram, run once and not in
+# the regression, is sram with the synthesis memory (asic/table/dgc_sram_1rw.sv)
+# over fakeram's own models from an asic/dir_sram/dir_sram.mk build's SRAM
+# generator (SIM_FAKERAM_DIR), and without the per-record memory check, which
+# reads the behavioral model (DGC_FAKERAM_TABLES).
+SIM_TABLES ?= flops
+ifeq ($(filter flops sram fakeram,$(SIM_TABLES)),)
+$(error SIM_TABLES must be flops, sram or fakeram, not '$(SIM_TABLES)')
+endif
+SIM_BUILD_ROOT := $(if $(filter 0,$(SIM_DEBUG)),build/vcs-nodebug,build/vcs)$(if $(filter 0,$(SIM_SLOT_SVA)),-no-slot-sva)$(if $(filter-out flops,$(SIM_TABLES)),-$(SIM_TABLES))
 
 SIM_SRC_DIR := tb/sim/$(TEST)
 SIM_FILELIST := $(SIM_SRC_DIR)/$(TEST).f
@@ -76,6 +88,29 @@ $(SIM_CFG_PKG): $(SIM_CONFIG) $(MODEL_CFG_SV)
 	  else mv $@.tmp $@ && echo "dgc_cfg_sv: wrote $@ from $(SIM_CONFIG)"; fi
 endif
 
+# SIM_TABLES=fakeram: the test's file list without the behavioral memory, then
+# BaseJump's memory, the generator's swap to the macros and their models (whose
+# specify blocks need +notimingcheck).
+SIM_VCS_FILELIST := $(SIM_FILELIST)
+SIM_FAKERAM_FLAGS :=
+SIM_FAKERAM_SOURCES :=
+ifeq ($(SIM_TABLES),fakeram)
+SIM_FAKERAM_DIR ?= build/asic/dir_sram/line/sram_generator-rundir
+SIM_BSG_DIR := third_party/basejump_stl
+SIM_VCS_FILELIST := $(SIM_BUILD_DIR)/$(TEST)-fakeram.f
+SIM_FAKERAM_FLAGS := +define+DGC_FAKERAM_TABLES +notimingcheck \
+  +incdir+$(SIM_BSG_DIR)/bsg_misc +incdir+$(SIM_BSG_DIR)/hard/fakeram
+SIM_FAKERAM_SOURCES := asic/table/dgc_sram_1rw.sv \
+  $(addprefix $(SIM_BSG_DIR)/,bsg_misc/bsg_dff.v bsg_misc/bsg_dff_en.v bsg_misc/bsg_dff_en_bypass.v \
+    bsg_mem/bsg_mem_1rw_sync_synth.v) \
+  $(SIM_FAKERAM_DIR)/generated_v/bsg_mem_1rw_sync_all.v \
+  $(filter-out %.bb.v,$(wildcard $(SIM_FAKERAM_DIR)/results/*/fakeram_d*.v))
+SIM_EXTRA_DEPS += $(SIM_FAKERAM_SOURCES)
+$(SIM_VCS_FILELIST): $(SIM_FILELIST)
+	@mkdir -p $(@D)
+	grep -v '^rtl/directory/dgc_sram_1rw.sv$$' $< > $@
+endif
+
 # VCS compiles every DPI-C source into one csrc/ directory by file name.
 ifneq ($(words $(SIM_DPI_SRCS)),$(words $(sort $(notdir $(SIM_DPI_SRCS)))))
 $(error DPI-C sources for TEST=$(TEST) share a file name: $(SIM_DPI_SRCS))
@@ -99,6 +134,7 @@ endif
 VCS_DEBUG_FLAGS := $(if $(filter 0,$(SIM_DEBUG)),,-debug_access+all -kdb $(WAVE_DEFINE))
 VCS_FLAGS := -full64 -sverilog -assert svaext -timescale=1ns/1ps \
   $(VCS_DEBUG_FLAGS) $(if $(filter 0,$(SIM_SLOT_SVA)),+define+DGC_NO_SLOT_SVA) \
+  $(if $(filter-out flops,$(SIM_TABLES)),+define+DGC_SRAM_TABLES) $(SIM_FAKERAM_FLAGS) \
   $(addprefix -top ,$(SIM_TOP) $(SIM_EXTRA_TOPS)) \
   -CFLAGS "-std=c++17 -Wall -Wextra -I$(ROOT)/model/include"
 
@@ -120,14 +156,15 @@ sim-build: $(SIMV)
 # and then ignore later SV edits ("The design hasn't changed"). Make already
 # decided something changed, so the timestamp is removed and VCS re-checks
 # everything; unchanged objects are still reused.
-$(SIMV): $(SIM_FILELIST) $(SIM_SOURCES) $(SIM_DPI_SRCS) $(SIM_EXTRA_DEPS) \
+$(SIMV): $(SIM_VCS_FILELIST) $(SIM_SOURCES) $(SIM_DPI_SRCS) $(SIM_EXTRA_DEPS) \
   $(wildcard $(SIM_SRC_DIR)/extra-tops) tb/sim/vcs.mk mk/env.mk
 	@test -x "$(VCS)" || { echo "VCS not found at $(VCS); set VCS_HOME" >&2; exit 1; }
 	@mkdir -p $(SIM_BUILD_DIR)
 	$(if $(filter %.hpp,$?),rm -rf $(SIM_BUILD_DIR)/csrc $(SIM_BUILD_DIR)/simv.daidir $(SIMV))
 	@rm -f $(SIM_BUILD_DIR)/simv.daidir/.vcs.timestamp
 	$(VCS) $(VCS_FLAGS) -Mdir=$(SIM_BUILD_DIR)/csrc -o $(SIMV) \
-	  $(SIM_PRE_SOURCES) -f $(SIM_FILELIST) $(SIM_DPI_SRCS) -l $(SIM_BUILD_DIR)/compile.log
+	  $(SIM_PRE_SOURCES) -f $(SIM_VCS_FILELIST) $(SIM_FAKERAM_SOURCES) $(SIM_DPI_SRCS) \
+	  -l $(SIM_BUILD_DIR)/compile.log
 	$(if $(SIM_DPI_HDR_CHECK),$(SIM_DPI_HDR_CHECK) || { rm -f $(SIMV); exit 1; })
 	@touch $@
 
@@ -151,7 +188,7 @@ RTL_RUN_NAME ?=
 RTL_RUN_REPLACE ?= 0
 RTL_RUN_TRACE_MANIFEST ?=
 # Recorded in the run details.
-RTL_RUN_VARIABLES := SIM_CONFIG SIM_TRACE SEED SIM_SLOT_SVA RTL_RUN_ROOT RTL_RUN_NAME RTL_RUN_REPLACE \
+RTL_RUN_VARIABLES := SIM_CONFIG SIM_TRACE SEED SIM_SLOT_SVA SIM_TABLES RTL_RUN_ROOT RTL_RUN_NAME RTL_RUN_REPLACE \
   RTL_RUN_TRACE_MANIFEST
 # The $(SIMV) rule's prerequisites, hashed into the run details.
 SIM_BUILD_INPUTS = $(SIM_FILELIST) $(SIM_SOURCES) $(SIM_DPI_SRCS) $(SIM_EXTRA_DEPS) \
@@ -226,9 +263,12 @@ RTL_TEST_FILTER ?=
 RTL_TEST_JOBS ?= auto
 RTL_TEST_CASE_JOBS ?= 2
 RTL_TEST_OUT ?=
+# RTL_TEST_TABLES=sram: the SRAM-table build (SIM_TABLES above), into runs/rtl-test-sram/.
+RTL_TEST_TABLES ?= flops
 .PHONY: rtl-test
 rtl-test:
-	@$(PYTHON) scripts/rtl_test.py -j $(RTL_TEST_JOBS) --case-jobs $(RTL_TEST_CASE_JOBS) --tier $(RTL_TEST_TIER) \
+	@$(PYTHON) scripts/rtl_test.py --tables $(RTL_TEST_TABLES) -j $(RTL_TEST_JOBS) \
+	  --case-jobs $(RTL_TEST_CASE_JOBS) --tier $(RTL_TEST_TIER) \
 	  $(if $(RTL_TEST_MODE),--mode $(RTL_TEST_MODE)) $(if $(RTL_TEST_SEEDS),--seeds $(RTL_TEST_SEEDS)) \
 	  $(if $(RTL_TEST_FILTER),--filter '$(RTL_TEST_FILTER)') $(if $(RTL_TEST_OUT),--out '$(RTL_TEST_OUT)')
 
@@ -237,11 +277,13 @@ rtl-test:
 # rtl-test's pool and under its locks; latency.md and latency.csv go to RTL_LATENCY_OUT.
 RTL_LATENCY_EXPERIMENT ?= configs/experiments/rtl-latency-tiny.yml
 RTL_LATENCY_SEEDS ?= 1,2,3
-RTL_LATENCY_OUT ?= runs/rtl-latency
+# RTL_LATENCY_TABLES=sram: the SRAM-table build, skipping the modes it rejects.
+RTL_LATENCY_TABLES ?= flops
+RTL_LATENCY_OUT ?= runs/rtl-latency$(if $(filter sram,$(RTL_LATENCY_TABLES)),-sram)
 .PHONY: rtl-latency
 rtl-latency:
 	@$(PYTHON) scripts/rtl_latency.py --experiment '$(RTL_LATENCY_EXPERIMENT)' --seeds $(RTL_LATENCY_SEEDS) \
-	  --case-jobs $(RTL_TEST_CASE_JOBS) --out '$(RTL_LATENCY_OUT)'
+	  --case-jobs $(RTL_TEST_CASE_JOBS) --tables $(RTL_LATENCY_TABLES) --out '$(RTL_LATENCY_OUT)'
 
 view:
 	@test -f $(SIM_RUN_DIR)/$(WAVE_FILE) || { echo "No $(SIM_RUN_DIR)/$(WAVE_FILE); run make sim TEST=$(TEST) first" >&2; exit 1; }

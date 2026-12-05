@@ -1,0 +1,19 @@
+# Untracked accelerator in dual mode, three agents (0 and 1 CPUs, 2 an
+# accelerator): two WriteNCs to lines whose presence bits are set, each held
+# dirty by the region's owner. Each sends a LINE ProbeI to the owner and clears
+# the bit; the second clears the last bit and frees the region entry. No line
+# entry is made. The owner's re-reads find no entry, then its own new one.
+# X (0x1000) and Y (0x1040) are in one region of four lines.
+# Config: the dual accelerator config of the README, with accel_coherence
+# uncached and self_invalidate. Valid in every mode.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 0 WRITE 0x1040 8 0x2222222222222222 -
+2 0 HANDOFF 0x1000 128 - 2
+3 2 WRITE 0x1004 4 0xdeadbeef -
+4 2 WRITE 0x1048 8 0x6666666666666666 -
+5 2 HANDOFF 0x1000 128 - 0
+6 0 READ 0x1000 8 0xdeadbeef11111111 -
+7 0 READ 0x1048 8 0x6666666666666666 -

@@ -1,0 +1,33 @@
+# Mode switching (decision 0025 row 13) on the 12 real traces of final-workloads-options, windows
+# of 100,000 records: switch-real-n10k.yml at the longer window. Model only; real traces. No winner
+# rule.
+base_config: configs/workloads/workloads-headline.yml
+real_traces:
+  - hash_index-ycsbc-64k-s1
+  - hash_index-ycsbc-64k-s2
+  - hash_index-ycsbc-64k-s3
+  - hash_index-ycsbb-64k-s1
+  - hash_index-ycsbb-64k-s2
+  - hash_index-ycsbb-64k-s3
+  - hash_index-put1-64k-s1
+  - hash_index-ycsbc-128k-s1
+  - hash_index-ycsbb-128k-s1
+  - stencil_tiles-w32
+  - stencil_tiles-w32-unpadded
+  - stencil_tiles-w8
+profile_from:
+  hash_index-ycsbc-64k-s1: hash_index-ycsbc-64k-s2
+  hash_index-ycsbc-64k-s2: hash_index-ycsbc-64k-s3
+  hash_index-ycsbc-64k-s3: hash_index-ycsbc-64k-s1
+  hash_index-ycsbb-64k-s1: hash_index-ycsbb-64k-s2
+  hash_index-ycsbb-64k-s2: hash_index-ycsbb-64k-s3
+  hash_index-ycsbb-64k-s3: hash_index-ycsbb-64k-s1
+modes: [line, region, dual, switch_oracle, switch_profiled]
+read_grants: [exclusive]
+budgets:
+  x0.5: 0.5
+  x0.25: 0.25
+mode_switch_window: 100000
+timeseries_every: 100000
+sufficient_threshold: 0.05
+full_check_every: 1000

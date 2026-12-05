@@ -1,0 +1,15 @@
+# Broadcast mode, three agents: a GetS with no holders, a GetM with one holder,
+# a dirty victim's PutM, a GetS that reads the written-back data, and a clean
+# victim that sends nothing.
+# Agents 0, 1 and 2 are a, b and c; every cache holds one line. Lines X (0x0000)
+# and Y (0x0040) are in one region of four lines.
+# Config: the broadcast config of the README (A = 3, one-line caches), under
+# read_grant shared and exclusive.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x0000 8 0x0 -
+1 1 WRITE 0x0000 8 0x1111111111111111 -
+2 1 READ 0x0040 8 0x0 -
+3 2 READ 0x0000 8 0x1111111111111111 -
+4 2 READ 0x0040 8 0x0 -

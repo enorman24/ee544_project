@@ -55,11 +55,12 @@ def run(b, layout, csr, x0, iterations):
     n, nnz = len(row_ptr) - 1, len(col_idx)
     if nnz == 0:
         raise GenerationError("the matrix has no nonzeros")
-    rp = layout.alloc("row_ptr", b.round_to_lines(INDEX_BYTES * (n + 1)))
-    ci = layout.alloc("col_idx", b.round_to_lines(INDEX_BYTES * nnz))
-    va = layout.alloc("values", b.round_to_lines(REAL_BYTES * nnz))
-    xs = layout.alloc("x", b.round_to_lines(REAL_BYTES * n))
-    ys = layout.alloc("y", b.round_to_lines(REAL_BYTES * n))
+    rp = layout.alloc("row_ptr", b.round_to_lines(INDEX_BYTES * (n + 1)), role="data")
+    ci = layout.alloc("col_idx", b.round_to_lines(INDEX_BYTES * nnz), role="data")
+    va = layout.alloc("values", b.round_to_lines(REAL_BYTES * nnz), role="data")
+    # Bulk vectors: only the lines at block boundaries pass between writers.
+    xs = layout.alloc("x", b.round_to_lines(REAL_BYTES * n), role="data")
+    ys = layout.alloc("y", b.round_to_lines(REAL_BYTES * n), role="data")
 
     cpus, accels = b.cpus, b.accels
 

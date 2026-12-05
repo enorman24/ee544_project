@@ -1,0 +1,11 @@
+# Dual region fill under silent evictions: a dropped fill line's bit stays set
+# and is refilled later. Config: dual-silent.yml (2-line caches, one set), run
+# with region_fill: region and with none. The CPU is agent 0.
+# Regions G 0x1000 and H 0x1100 each use four lines from their base.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1100 8 0x0 -
+2 0 READ 0x1080 8 0x0 -
+3 0 READ 0x1000 8 0x0 -

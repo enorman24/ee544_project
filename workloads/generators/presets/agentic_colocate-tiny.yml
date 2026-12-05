@@ -15,3 +15,4 @@ result_lines: 1
 prompt_lines: 2
 structure_handoffs: 1
 access_bytes: 8
+accel_stream_lines: 0

@@ -41,7 +41,7 @@ def generate(b, layout, p, seed):
     for name, size in sizes.items():
         if size % b.line_bytes:
             raise GenerationError(f"matrix {name} ({size} B) must be a multiple of line_bytes")
-    base = {name: layout.alloc(name, size) for name, size in sizes.items()}
+    base = {name: layout.alloc(name, size, role="data") for name, size in sizes.items()}
     cpus, accels = b.cpus, b.accels
 
     def addr(name, row, col, cols):

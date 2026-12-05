@@ -1,0 +1,28 @@
+# MGD-shaped skewed pool (decision 0022): mgd16-hash.yml's system, presets, seeds and
+# three windows (x0.2575, x0.5153, x1.0313: P = 16384, 32768, 65536 with S a power of
+# two), with the skewed pool beside the modulo and hashed pools at the same P. The
+# skewed modes replace by exact least-recent touch where the others use tree_plru, so
+# a ratio between them changes policy and structure together (docs/metrics.md, Skewed
+# pool counters, for the labels). The one-set controls run beside it by hand:
+# configs/workloads/workloads-mgd16-oneset-*.yml and -oneset-skew-*.yml at the same
+# three P, and workloads-mgd16-dgd8way-skew-relocate.yml.
+# Full YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-mgd16.yml
+workloads:
+  - bulk_shared-mgd
+  - read_shared-mgd
+  - partitioned_reuse-mgd
+  - phase_reclaim-mgd
+  - random-mgd
+  - adversarial-region_false_sharing-mgd
+  - adversarial-split_storm-mgd
+  - adversarial-sparse_regions-mgd
+seeds: [1, 2, 3]
+modes: [line, dual_pool_merge, dual_pool_merge_hash, dual_pool_merge_skew, dual_pool_merge_skew_relocate]
+read_grants: [exclusive]
+budgets:
+  x0.2575: 0.2575
+  x0.5153: 0.5153
+  x1.0313: 1.0313
+sufficient_threshold: 0.05
+full_check_every: 1000

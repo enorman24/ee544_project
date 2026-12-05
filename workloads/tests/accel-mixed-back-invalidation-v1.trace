@@ -1,0 +1,15 @@
+# Tracked and untracked accelerators, four agents (0 and 1 CPUs, 2 the tracked
+# accelerator h, 3 the untracked accelerator g), a one-entry line directory: g's
+# ReadNC of Y allocates no entry; h's GetS of X allocates one; CPU a's GetS of V
+# replaces it with a ProbeI to h (a back-invalidation of a tracked accelerator,
+# counted in the cpu role); h's second read of X is a miss that replaces V's entry.
+# Config: accel-mixed-line-one-entry.yml, with accel_coherence uncached and
+# tracked_accel_agents 1; also every accelerator tracked or none tracked.
+# Valid in line mode with any value of accel_coherence.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 3 READ 0x1040 8 0x0000000000000000 -
+1 2 READ 0x1000 8 0x0000000000000000 -
+2 0 READ 0x1100 8 0x0000000000000000 -
+3 2 READ 0x1000 8 0x0000000000000000 -

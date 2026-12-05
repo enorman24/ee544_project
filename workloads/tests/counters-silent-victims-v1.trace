@@ -1,0 +1,13 @@
+# Occupancy and allocation counters: an empty region victim under silent clean
+# evictions, and none under notify. Agent 0 (the CPU) reads line 0 of five
+# regions, 0x1000, 0x1100, 0x1200, 0x1300 and 0x1400. Configs: region-silent.yml
+# (two-line cache dropping clean victims silently, four region entries) and
+# region-evict.yml (the same cache with notify, two region entries).
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1100 8 0x0 -
+2 0 READ 0x1200 8 0x0 -
+3 0 READ 0x1300 8 0x0 -
+4 0 READ 0x1400 8 0x0 -

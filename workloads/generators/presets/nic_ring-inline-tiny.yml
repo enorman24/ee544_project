@@ -1,0 +1,15 @@
+# nic_ring-tiny with the ready flag inside the descriptor (inline_flag 1): no head
+# or tail lines. Fits configs/default.yml.
+pattern: nic_ring
+max_records: 10000
+buffer_align: 256
+descriptors: 8
+descriptor_bytes: 16
+buffers: 2
+buffer_bytes: 256
+packet_bytes: 184
+packets: 12
+batch: 2
+inline_flag: 1
+tx: 1
+access_bytes: 8

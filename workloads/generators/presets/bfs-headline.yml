@@ -1,0 +1,10 @@
+# Needs configs/workloads/workloads-headline.yml (or -device, -gpu) and `make workload-fetch`.
+# All 4158 vertices the search from ca-GrQc's highest-degree vertex reaches (its
+# component); every frontier on the accelerator. The arrays are about 2700 lines, so
+# they fit every cache but the device accelerator's (2048 lines). The baseline for
+# bfs-frontier-headline.
+pattern: bfs
+max_records: 1000000
+buffer_align: 4096
+vertices: 4158
+cpu_frontier_max: 0

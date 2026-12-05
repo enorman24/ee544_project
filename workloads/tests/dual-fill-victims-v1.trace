@@ -1,0 +1,12 @@
+# Dual region fill into a full cache: each planned line releases a victim of
+# another region first. Config: dual-default.yml (8 ways in one set), run with
+# region_fill: region and with none. The dual twin of region-fill-victims-v1.
+# Regions G 0x1000, H 0x1100 and K 0x1200 each use four lines from their base.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1100 8 0x5555555555555555 -
+1 0 READ 0x1200 8 0x0 -
+2 0 WRITE 0x1000 8 0x1111111111111111 -
+3 0 READ 0x1140 8 0x0 -
+4 0 READ 0x1100 8 0x5555555555555555 -

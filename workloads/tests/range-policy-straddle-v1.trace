@@ -1,0 +1,16 @@
+# Range policies: a range boundary inside a region. The software range is
+# 0x1040-0x10ff (S1-S3), which does not start on a region boundary at R = 4.
+# Line mode with range_policy trace runs it, S0 hardware and S1-S3 software.
+# Region and dual mode with trace reject it before replay, naming the
+# declaration and region_lines; region mode with region_lines 1 runs it.
+# Config: ranges-line.yml, ranges-region.yml, ranges-dual.yml and
+# ranges-region-r1.yml with trace and none, and software mode. With none it is
+# valid in every mode. The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+POLICY 0x1040 192 software
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 0 WRITE 0x1040 8 0x2222222222222222 -
+2 0 HANDOFF 0x1000 256 - 2
+3 2 READ 0x1000 8 0x1111111111111111 -
+4 2 READ 0x1040 8 0x2222222222222222 -

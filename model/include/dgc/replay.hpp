@@ -33,14 +33,16 @@ struct ReplayOptions {
     std::ostream* timeseries{};
     std::ostream* event_log{}; // One JSON line per record, if set.
     bool cxl_traffic{};        // Count the modeled CXL.cache link traffic.
+    CxlHome cxl_home{};        // Its placement; Device only with cxl_traffic.
 };
 
 // The longest trace the event log accepts.
 constexpr std::size_t event_log_record_limit = 50000;
 
 // InputError if the warm-up is not below the record count or the event log is
-// asked for a longer trace than it accepts; replay() checks this too.
-void check_replay_options(std::uint64_t warmup_records, bool event_log, std::size_t records);
+// asked for a longer trace than it accepts or with mode switching; replay()
+// checks this too.
+void check_replay_options(const Config&, std::uint64_t warmup_records, bool event_log, std::size_t records);
 
 // Validates the configuration, supported mode, every record (including the
 // sequence order) and the options before executing anything, then runs a fresh
@@ -50,7 +52,8 @@ void check_replay_options(std::uint64_t warmup_records, bool event_log, std::siz
 // The scoreboard's full check (invariants plus all of memory) runs every
 // full_check_every records and on the last one; the records in between check only
 // the lines they touched. 1, the default, is the full check after every record.
+// policies are the trace's declarations (parse_trace), validated here too.
 ReplayResult replay(const Config&, const std::vector<TraceRecord>&, std::uint64_t full_check_every = 1,
-                    const ReplayOptions& options = {});
+                    const ReplayOptions& options = {}, const std::vector<PolicyDeclaration>& policies = {});
 
 } // namespace dgc

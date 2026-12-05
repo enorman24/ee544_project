@@ -126,7 +126,8 @@ void EventLog::write(const TraceRecord& record, const StepResult& step, const Mo
     if (record.op != Op::Handoff) {
         const auto first = step.events.front().kind;
         outcome = first == EventKind::DataMiss ? "data_miss"
-                : first == EventKind::PermissionMiss ? "permission_miss" : "hit";
+                : first == EventKind::PermissionMiss ? "permission_miss"
+                : first == EventKind::Uncached ? "uncached" : "hit";
     }
     std::string line = "{\"seq\":" + std::to_string(record.seq) + ",\"agent\":" + std::to_string(record.agent) +
                        ",\"op\":\"" + op + "\",\"address\":" + std::to_string(record.address) +
@@ -154,17 +155,24 @@ void EventLog::write(const TraceRecord& record, const StepResult& step, const Mo
     for (const auto& e : step.events) {
         const auto opcode = message_opcode(e.kind);
         if (!opcode) continue;
-        // Software mode has no directory, and a bypass fill and a region fill
-        // line read memory directly.
-        const bool direct = config_.mode == Mode::Software || same_transaction(e.transaction, bypass_fill) ||
+        // A software line (every line in software mode, or a software-range
+        // line) has no directory, so its messages, which all have cause
+        // software, go between the agent and memory; a bypass fill and a region
+        // fill line read memory directly too.
+        const bool direct = e.cause == Cause::Software || same_transaction(e.transaction, bypass_fill) ||
                             e.cause == Cause::Prefetch;
         std::uint32_t source = e.agent, destination = directory;
         std::vector<const char*> flags;
         switch (*opcode) {
         case Opcode::GrantS: case Opcode::GrantM: case Opcode::ReleaseAck: case Opcode::CommitAck:
+        case Opcode::DataNC: case Opcode::AckNC:
             source = directory;
             destination = e.agent;
             if (*opcode == Opcode::GrantM && same_transaction(e.transaction, grant)) flags.push_back("grant");
+            if (!e.region_mask.empty()) flags.push_back("exclusion_mask");
+            break;
+        case Opcode::Commit:
+            if (!e.region_mask.empty()) flags.push_back("fill_mask");
             break;
         case Opcode::ProbeS: case Opcode::ProbeI:
             source = directory;
@@ -202,16 +210,18 @@ void EventLog::write(const TraceRecord& record, const StepResult& step, const Mo
             source = memory;
             destination = direct ? e.agent : directory;
             break;
-        default: break; // GetS, Upgrade, ProbeData and Commit go from the agent to the directory, as GetM does.
+        default: break; // GetS, Upgrade, ProbeData, ReadNC and WriteNC go from the agent to the directory, as Commit does.
         }
         const bool region_scope = (*opcode == Opcode::ProbeS || *opcode == Opcode::ProbeI ||
                                    *opcode == Opcode::ProbeDone) && region_probe;
+        // A WriteNC's address field holds the write's byte address.
+        const auto address = *opcode == Opcode::WriteNC ? record.address : e.line;
         line += std::string(first_message ? "" : ",") + "{\"opcode\":\"" +
                 opcode_names[static_cast<std::size_t>(*opcode)] + "\",\"source\":" + std::to_string(source) +
-                ",\"destination\":" + std::to_string(destination) + ",\"address\":" + std::to_string(e.line) +
+                ",\"destination\":" + std::to_string(destination) + ",\"address\":" + std::to_string(address) +
                 ",\"scope\":\"" + (region_scope ? "region" : "line") + "\",\"cause\":\"" +
                 traffic_cause_names[static_cast<std::size_t>(e.cause)] + "\",\"payload_bytes\":" +
-                std::to_string(carries_line(*opcode, e) ? config_.line_bytes : 0) + ",\"transaction\":" +
+                std::to_string(payload_bytes(*opcode, e, config_.line_bytes)) + ",\"transaction\":" +
                 (e.transaction ? "[" + std::to_string(e.transaction->requester) + "," +
                                      std::to_string(e.transaction->id) + "]"
                                : std::string("null")) +

@@ -25,7 +25,7 @@ CONFIG = ROOT / "configs/default.yml"
 TRACE = ROOT / "workloads/tests/producer-consumer-v1.trace"
 OPCODES = ["GetS", "GetM", "Upgrade", "PutS", "PutM", "GrantS", "GrantM", "ReleaseAck", "ProbeS",
            "ProbeI", "ProbeData", "ProbeDone", "FwdData", "Commit", "CommitAck", "MemRead", "MemWrite",
-           "MemData", "MemAck"]
+           "MemData", "MemAck", "ReadNC", "WriteNC", "DataNC", "AckNC"]
 TRAFFIC_CAUSES = ["coherence", "cache_replacement", "directory_replacement", "split_replacement",
                   "software", "prefetch"]
 LINKS = ["cache_to_directory", "directory_to_cache", "cache_to_cache", "directory_to_memory",
@@ -76,7 +76,8 @@ REGION_COUNTERS = dict(HANDOFF_COUNTERS, peak_line_entries_live=0, peak_region_e
 # traces); the same in line and region mode.
 HANDOFF_MODEL_ONLY = {
     "data_miss_causes": {"cold": 2, "cache_replacement": 0, "coherence": 1, "false_invalidation": 0,
-                         "directory_replacement": 0, "split_replacement": 0, "software": 0},
+                         "directory_replacement": 0, "split_replacement": 0, "software": 0,
+                         "self_invalidation": 0, "mode_switch": 0},
     "permission_miss_causes": {"shared_grant": 1, "coherence": 0, "collateral_downgrade": 0,
                                "sharer_present": 0, "region_sharer": 0},
     "bypass_eligible_lookups": 0, "owner_region_lookups": 0,
@@ -95,11 +96,75 @@ HANDOFF_MODEL_ONLY = {
                       "hidden_releases": 0, "hidden_searches": 0, "hidden_search_holders": 0,
                       "hidden_requester_copies": 0, "hidden_empty_searches": 0, "hidden_line_allocations": 0,
                       "peak_hidden_copies": 0},
+    "uncached_reads": 0, "uncached_writes": 0, "self_invalidated_lines": 0,
+    # Only seq 0's write misses with no copy in the other cache.
+    "oracle_line_private_misses": 1,
+    "oracle_region_private_misses": 1,
+    # One line, cached and tracked by one entry after each of the 7 records.
+    "line_entries_live_sum": 7, "region_entries_live_sum": 0, "cached_lines_live_sum": 7,
+    "cached_regions_live_sum": 7, "line_entry_allocations": 1, "region_entry_allocations": 0,
+    "directory_victims_empty": {"line": 0, "region": 0},
+    "region_victim_cached_lines": {"zero": 0, "one": 0, "two": 0, "three_or_more": 0},
+    # The CPU writes (cold), reads (hit) and rereads (coherence); the accel reads (cold) and writes.
+    "demand_by_role": {
+        "cpu": {"read_ops": 2, "write_ops": 1, "cache_data_misses": 2, "cache_permission_misses": 0,
+                "directory_demand_lookups": 2,
+                "data_miss_causes": {"cold": 1, "cache_replacement": 0, "coherence": 1, "false_invalidation": 0,
+                                     "directory_replacement": 0, "split_replacement": 0, "software": 0,
+                                     "self_invalidation": 0, "mode_switch": 0},
+                "permission_miss_causes": {"shared_grant": 0, "coherence": 0, "collateral_downgrade": 0,
+                                           "sharer_present": 0, "region_sharer": 0}},
+        "accelerator": {"read_ops": 1, "write_ops": 1, "cache_data_misses": 1, "cache_permission_misses": 1,
+                        "directory_demand_lookups": 2,
+                        "data_miss_causes": {"cold": 1, "cache_replacement": 0, "coherence": 0,
+                                             "false_invalidation": 0, "directory_replacement": 0,
+                                             "split_replacement": 0, "software": 0, "self_invalidation": 0,
+                                             "mode_switch": 0},
+                        "permission_miss_causes": {"shared_grant": 1, "coherence": 0, "collateral_downgrade": 0,
+                                                   "sharer_present": 0, "region_sharer": 0}}},
+    # The accelerator's own GetS, GetM and Commits up and its grants and CommitAcks down; the
+    # CPU's reread probes the accelerator: ProbeS down, ProbeData and ProbeDone up.
+    "accelerator_link": {
+        role: {link: dict(zip(("messages", "payload_bytes", "logical_bytes"), counts.get(link, (0, 0, 0))))
+               for link in ("cache_to_directory", "directory_to_cache", "cache_to_cache", "directory_to_memory",
+                            "memory_to_directory")}
+        for role, counts in (("cpu", {"cache_to_directory": (2, 64, 84), "directory_to_cache": (1, 0, 10)}),
+                             ("accelerator", {"cache_to_directory": (4, 0, 40),
+                                              "directory_to_cache": (4, 128, 168)}))},
+    "accelerator_back_invalidations": {"cpu": 0, "accelerator": 0},
+    "region_entry_allocations_by_role": {"cpu": 0, "accelerator": 0},
+    "splits_by_role": {role: {"cpu_owner": 0, "accelerator_owner": 0} for role in ("cpu", "accelerator")},
+    "split_owner_transfers_by_role": {role: {"cpu_owner": 0, "accelerator_owner": 0}
+                                      for role in ("cpu", "accelerator")},
+    "region_victims_changed": 0,
+    # A trace with no declarations puts every count under hardware (docs/metrics.md,
+    # Range policy counters).
+    "by_declared_policy": {
+        "hardware": {"read_ops": 3, "write_ops": 2, "cache_data_misses": 3, "cache_permission_misses": 1,
+                     "directory_demand_lookups": 4, "messages": 36, "logical_bytes": 1128,
+                     "cached_lines_live_sum": 7},
+        "software": dict.fromkeys(("read_ops", "write_ops", "cache_data_misses", "cache_permission_misses",
+                                   "directory_demand_lookups", "messages", "logical_bytes",
+                                   "cached_lines_live_sum"), 0),
+        "uncached": dict.fromkeys(("read_ops", "write_ops", "cache_data_misses", "cache_permission_misses",
+                                   "directory_demand_lookups", "messages", "logical_bytes",
+                                   "cached_lines_live_sum"), 0),
+        "software_handoff_ops": 0},
+    "pool_walk": dict.fromkeys(("free_slot", "free_slot_after_move", "victim", "victim_after_move", "expansions"), 0),
+    "mode_switch": {"switches": 0, "recalled_entries": {"line": 0, "region": 0}, "invalidated_lines": 0,
+                    "dirty_writeback_lines": 0, "empty_probe_targets": 0,
+                    "traffic_by_link": {link: dict.fromkeys(("messages", "payload_bytes", "logical_bytes"), 0)
+                                        for link in ("cache_to_directory", "directory_to_cache", "cache_to_cache",
+                                                     "directory_to_memory", "memory_to_directory")}},
 }
-# Region mode searches only its region table.
+# Region mode searches only its region table, and its one entry is a region entry.
 REGION_MODEL_ONLY = dict(HANDOFF_MODEL_ONLY, directory_line_probes=HANDOFF_MODEL_ONLY["directory_region_probes"],
-                         directory_region_probes=HANDOFF_MODEL_ONLY["directory_line_probes"])
+                         directory_region_probes=HANDOFF_MODEL_ONLY["directory_line_probes"],
+                         line_entries_live_sum=0, region_entries_live_sum=7,
+                         line_entry_allocations=0, region_entry_allocations=1)
 NO_WARMUP = {"records": 0, "read_ops": 0, "write_ops": 0, "handoff_ops": 0}
+# The integer counts of each demand_by_role object, before its two cause objects.
+ROLE_KEYS = ("read_ops", "write_ops", "cache_data_misses", "cache_permission_misses", "directory_demand_lookups")
 
 
 def sha256(path):
@@ -173,6 +238,10 @@ class RunnerTest(unittest.TestCase):
             _, failure = self.reject(f"generated with {field}", trace=trace,
                                      manifest=self.write("agents.json", json.dumps(wrong)))
             self.assertEqual(failure["stage"], "trace_manifest")
+        # range_policies is optional; a value it cannot have is rejected.
+        _, failure = self.reject("range_policies must be", trace=trace, manifest=self.write(
+            "ranges.json", json.dumps(dict(data, range_policies="hardware"))))
+        self.assertEqual(failure["stage"], "trace_manifest")
         # Forged, incomplete or mistyped manifests never reach result.json.
         forged = [("schema_version", v) for v in (2, True, 1.0)]
         forged += [("synthetic", 1), ("synthetic", None), ("pattern", ""), ("seed", -1),
@@ -262,6 +331,44 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(nonzero, {(op, "coherence"): 1 for op in (
             "GetS", "GetM", "GrantS", "GrantM", "ProbeS", "ProbeDone", "ProbeData")})
 
+    def test_cxl_home_device_mirrors_the_count(self):
+        # Device-homed, the CPU's events cross: its GetM and GrantM (seq 0), the probe of it
+        # at seq 3 (ProbeS, ProbeData, ProbeDone) and seq 4 (ProbeI, ProbeDone), and its GetS
+        # and GrantS (seq 6). The accelerator's own requests and grants stay local.
+        _, result = self.succeed(cxl_traffic=True, extra=("--cxl-home", "device"))
+        self.assertEqual(result["counters"], HANDOFF_COUNTERS)
+        self.assertEqual(result["provenance"]["invocation"]["runner_argv"][-3:],
+                         ["--cxl-traffic", "--cxl-home", "device"])
+        link = result["cxl_traffic"]
+        self.assertEqual(list(link)[0], "home")
+        self.assertEqual(link["home"], "device")
+        self.assertEqual((link["host_to_device_payload_bytes"], link["device_to_host_payload_bytes"]), (64, 128))
+        self.assertEqual({op: sum(causes.values()) for op, causes in link["events_by_opcode"].items()
+                          if any(causes.values())},
+                         {"GetS": 1, "GetM": 1, "GrantS": 1, "GrantM": 1, "ProbeS": 1, "ProbeI": 1,
+                          "ProbeData": 1, "ProbeDone": 2})
+        _, result = self.succeed(cxl_traffic=True, extra=("--cxl-home", "host"))
+        self.assertEqual(result["cxl_traffic"]["home"], "host")
+        self.assertEqual((result["cxl_traffic"]["host_to_device_payload_bytes"],
+                          result["cxl_traffic"]["device_to_host_payload_bytes"]), (128, 64))
+
+    def test_cxl_home_needs_the_cxl_count(self):
+        for home in ("host", "device"):
+            process = self.run_model(extra=("--cxl-home", home))
+            self.assertEqual(process.returncode, 2)
+            self.assertIn("--cxl-home needs --cxl-traffic", process.stderr)
+        process = self.run_model(extra=("--cxl-home", "both"), cxl_traffic=True)
+        self.assertEqual(process.returncode, 2)
+        for args in (["--cxl-home", "device"], ["--cxl-traffic", "--cxl-home", "both"],
+                     ["--cxl-traffic", "--cxl-home"]):
+            process = subprocess.run([str(RUNNER), "--config", str(CONFIG), "--trace", str(TRACE), *args],
+                                     capture_output=True, text=True)
+            self.assertEqual(process.returncode, 2, args)
+            self.assertEqual(process.stdout, "")
+        region = self.write("region.yml", CONFIG.read_text().replace("mode: line", "mode: region"))
+        run, _ = self.reject("runner exited", config=region, cxl_traffic=True, extra=("--cxl-home", "device"))
+        self.assertIn("CXL traffic requires line or dual mode", (run / "stderr.log").read_text())
+
     def test_cxl_traffic_skips_the_warmup(self):
         # Records 0-4 are the warm-up; only record 6's snoop of the accelerator is counted.
         _, result = self.succeed(cxl_traffic=True, extra=("--warmup-records", 5))
@@ -305,6 +412,11 @@ class RunnerTest(unittest.TestCase):
         config = self.write("region.yml", CONFIG.read_text().replace("mode: line", "mode: region"))
         run, _ = self.reject("runner exited", config=config, cxl_traffic=True)
         self.assertIn("CXL traffic requires line or dual mode", (run / "stderr.log").read_text())
+        bypass = self.write("bypass.yml", (ROOT / "configs/dual/dual-default.yml").read_text()
+                            .replace("owner_bypass_entries: 0", "owner_bypass_entries: 4")
+                            .replace("owner_bypass_ways: 1", "owner_bypass_ways: 4"))
+        run, _ = self.reject("runner exited", config=bypass, cxl_traffic=True)
+        self.assertIn("without the owner bypass", (run / "stderr.log").read_text())
 
     def test_handoff_result_and_provenance(self):
         path, result = self.succeed()
@@ -317,7 +429,7 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(result["warmup"], NO_WARMUP)
         self.assertEqual(list(result)[:7], ["schema_version", "status", "backend", "mode", "measurement_scope",
                                             "completed_records", "warmup"])
-        self.assertEqual(len(result["configuration"]), 33)
+        self.assertEqual(len(result["configuration"]), 44)
         self.assertEqual(result["configuration"]["cpu_cache_lines"], 8)
         self.assertEqual(result["configuration"]["read_grant"], "shared")
         text = path.read_text()
@@ -362,6 +474,19 @@ class RunnerTest(unittest.TestCase):
                          BUILD_INFO, "--config", CONFIG, "--trace", TRACE, "--output-root", self.out)
         self.assertNotEqual(process.returncode, 0)
         self.assertIn("does not match", process.stderr)
+
+    def test_shared_trace_is_read_in_place(self):
+        shared = self.write("shared.trace", TRACE.read_bytes())
+        _, copied = self.succeed(trace=shared)
+        path, result = self.succeed(trace=shared, extra=("--shared-trace",))
+        trace = result["provenance"]["inputs"]["trace"]
+        self.assertFalse((path.parent / "input.trace").exists())
+        self.assertEqual(trace["captured_path"], str(shared.resolve()))
+        self.assertEqual(trace["sha256"], sha256(TRACE))
+        runner_argv = result["provenance"]["invocation"]["runner_argv"]
+        self.assertEqual(runner_argv[runner_argv.index("--trace") + 1], str(shared.resolve()))
+        self.assertEqual({k: v for k, v in result.items() if k != "provenance"},
+                         {k: v for k, v in copied.items() if k != "provenance"})
 
     def test_full_check_interval(self):
         _, default = self.succeed()
@@ -497,9 +622,48 @@ class RunnerTest(unittest.TestCase):
                              .replace("dual_pool_entries: 0", "dual_pool_entries: 8")
                              .replace("dual_pool_ways: 1", "dual_pool_ways: 8"))
         _, result = self.succeed(config=variant)
-        self.assertEqual([result["configuration"][k] for k in ("dual_merge", "dual_pool_entries", "dual_pool_ways")],
-                         ["lazy", 8, 8])
+        self.assertEqual([result["configuration"][k] for k in ("dual_merge", "dual_pool_entries", "dual_pool_ways",
+                                                               "dual_pool_index")],
+                         ["lazy", 8, 8, "modulo"])
         self.assertGreater(result["model_only_counters"]["dual_variant"]["pool_peak_entries_live"], 0)
+        # The hashed index follows dual_pool_ways in the echo (docs/metrics.md, Hashed pool index counters).
+        hashed = self.write("hashed.yml", variant.read_text().replace("dual_pool_index: modulo", "dual_pool_index: hash"))
+        _, result = self.succeed(config=hashed)
+        keys = list(result["configuration"])
+        self.assertEqual(keys[keys.index("dual_pool_ways") + 1], "dual_pool_index")
+        self.assertEqual(result["configuration"]["dual_pool_index"], "hash")
+        # The skewed pool is two more values (docs/metrics.md, Skewed pool counters); its walks
+        # count every allocation, here a one-set pool of 8 ways under tree_plru.
+        skewed = self.write("skewed.yml", hashed.read_text().replace("dual_pool_index: hash",
+                                                                     "dual_pool_index: skew_relocate")
+                            .replace("replacement: round_robin", "replacement: tree_plru"))
+        _, result = self.succeed(config=skewed)
+        self.assertEqual(result["configuration"]["dual_pool_index"], "skew_relocate")
+        walk = result["model_only_counters"]["pool_walk"]
+        model_only = result["model_only_counters"]
+        self.assertEqual(walk["free_slot"] + walk["free_slot_after_move"] + walk["victim"] + walk["victim_after_move"],
+                         model_only["line_entry_allocations"] + model_only["region_entry_allocations"])
+        self.assertGreater(walk["free_slot"], 0)
+        # The region victim probe follows dual_pool_index (docs/metrics.md, Region victim probe
+        # counters) and leaves the bypass object 0.
+        probe = self.write("probe.yml", variant.read_text().replace("region_victim_probe: per_line",
+                                                                    "region_victim_probe: region"))
+        _, result = self.succeed(config=probe)
+        keys = list(result["configuration"])
+        self.assertEqual(keys[keys.index("dual_region_owner") + 1], "region_victim_probe")
+        self.assertEqual(result["configuration"]["region_victim_probe"], "region")
+        self.assertEqual(result["model_only_counters"]["bypass"]["bypass_sweep_probes"], 0)
+        # The region victim choice follows region_victim_probe (docs/metrics.md, Region victim
+        # choice counters); region_victims_changed comes just before by_declared_policy, and
+        # pool_walk is the last model-only key (docs/metrics.md, Skewed pool counters).
+        choice = self.write("choice.yml", variant.read_text().replace("region_victim_choice: replacement",
+                                                                      "region_victim_choice: fewest_lines"))
+        _, result = self.succeed(config=choice)
+        keys = list(result["configuration"])
+        self.assertEqual(keys[keys.index("region_victim_probe") + 1], "region_victim_choice")
+        self.assertEqual(result["configuration"]["region_victim_choice"], "fewest_lines")
+        self.assertEqual(list(result["model_only_counters"])[-4:],
+                         ["region_victims_changed", "by_declared_policy", "pool_walk", "mode_switch"])
         resync = self.write("resync.yml", dual.read_text().replace("owner_bypass_entries: 0", "owner_bypass_entries: 4")
                             .replace("owner_bypass_ways: 1", "owner_bypass_ways: 4")
                             .replace("bypass_resync: none", "bypass_resync: held_mask"))
@@ -519,7 +683,15 @@ class RunnerTest(unittest.TestCase):
         _, result = self.succeed(config=hidden)
         self.assertEqual([result["configuration"][k] for k in ("hidden_filter_buckets", "hidden_filter_counter_bits")],
                          [4, 2])
-        self.assertEqual(list(result["model_only_counters"])[-1], "hidden_filter")
+        self.assertEqual(list(result["model_only_counters"])[-24:-1],
+                         ["hidden_filter", "uncached_reads", "uncached_writes", "self_invalidated_lines",
+                          "oracle_line_private_misses", "oracle_region_private_misses", "line_entries_live_sum",
+                          "region_entries_live_sum", "cached_lines_live_sum", "cached_regions_live_sum",
+                          "line_entry_allocations", "region_entry_allocations", "directory_victims_empty",
+                          "region_victim_cached_lines", "demand_by_role", "accelerator_link",
+                          "accelerator_back_invalidations", "region_entry_allocations_by_role", "splits_by_role",
+                          "split_owner_transfers_by_role", "region_victims_changed", "by_declared_policy",
+                          "pool_walk"])
         # The bypassed-line filter is model only; the bloom-skip hand count skips seq 3.
         bloom = self.write("bloom.yml", dual.read_text().replace("owner_bypass_entries: 0", "owner_bypass_entries: 4")
                            .replace("owner_bypass_ways: 1", "owner_bypass_ways: 4")
@@ -528,6 +700,31 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(result["configuration"]["bypass_filter_bits"], 8)
         bypass = result["model_only_counters"]["bypass"]
         self.assertEqual([bypass[k] for k in ("bypass_filter_skips", "bypass_filter_clears")], [1, 0])
+
+    def test_occupancy_and_role_counters(self):
+        # Hand counts from workloads/tests/README.md (Occupancy, allocation and requester-role
+        # counters): victims of three, two and one cached lines, then an empty victim under silent.
+        _, result = self.succeed(config=ROOT / "configs/region/region-one-entry.yml",
+                                 trace=ROOT / "workloads/tests/counters-region-victims-v1.trace")
+        model_only = result["model_only_counters"]
+        self.assertEqual([model_only[k] for k in ("region_entries_live_sum", "cached_lines_live_sum",
+                                                  "cached_regions_live_sum", "region_entry_allocations")],
+                         [7, 11, 7, 4])
+        self.assertEqual(model_only["directory_victims_empty"], {"line": 0, "region": 0})
+        self.assertEqual(model_only["region_victim_cached_lines"],
+                         {"zero": 0, "one": 1, "two": 1, "three_or_more": 1})
+        cpu, accelerator = model_only["demand_by_role"]["cpu"], model_only["demand_by_role"]["accelerator"]
+        self.assertEqual([cpu[k] for k in ROLE_KEYS], [3, 0, 3, 0, 3])
+        self.assertEqual([cpu["data_miss_causes"][k] for k in ("cold", "directory_replacement")], [2, 1])
+        self.assertEqual([accelerator[k] for k in ROLE_KEYS], [4, 0, 4, 0, 4])
+        self.assertEqual(accelerator["data_miss_causes"]["cold"], 4)
+        _, result = self.succeed(config=ROOT / "configs/region/region-silent.yml",
+                                 trace=ROOT / "workloads/tests/counters-silent-victims-v1.trace")
+        model_only = result["model_only_counters"]
+        self.assertEqual(model_only["directory_victims_empty"], {"line": 0, "region": 1})
+        self.assertEqual(model_only["region_victim_cached_lines"],
+                         {"zero": 1, "one": 0, "two": 0, "three_or_more": 0})
+        self.assertEqual([model_only["demand_by_role"]["accelerator"][k] for k in ROLE_KEYS], [0] * 5)
 
     def test_software_result(self):
         # Hand counts from workloads/tests/README.md (Software mode, producer/consumer).
@@ -539,12 +736,144 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(counters["directory_demand_lookups"], 0)
         self.assertEqual(counters["traffic_by_link"]["directory_to_memory"]["messages"], 5)
 
+    def test_broadcast_result(self):
+        # Hand counts from workloads/tests/README.md (Broadcast mode, basic on config I).
+        _, result = self.succeed(config=ROOT / "configs/broadcast/broadcast-default.yml",
+                                 trace=ROOT / "workloads/tests/broadcast-basic-v1.trace")
+        self.assertEqual((result["mode"], result["configuration"]["mode"]), ("broadcast", "broadcast"))
+        counters = result["counters"]
+        self.assertEqual([counters[k] for k in ("cache_data_misses", "directory_demand_lookups",
+                                                "directory_release_lookups", "empty_probe_targets")], [5, 0, 0, 8])
+        self.assertEqual(counters["traffic_by_opcode"]["ProbeS"]["coherence"]["messages"], 8)
+        # workloads/tests/README.md, Broadcast mode settings, row 13.
+        self.reject("CXL traffic requires line or dual mode", config=ROOT / "configs/broadcast/broadcast-default.yml",
+                    trace=ROOT / "workloads/tests/broadcast-basic-v1.trace", cxl_traffic=True)
+
+    def test_uncached_accelerator_result(self):
+        # Hand counts from workloads/tests/README.md (Untracked accelerators, a WriteNC to a
+        # CPU-dirty line, line mode) and its software DMA trace.
+        _, result = self.succeed(config=ROOT / "configs/accel/accel-line.yml",
+                                 trace=ROOT / "workloads/tests/accel-uncached-dirty-write-v1.trace")
+        self.assertEqual(result["configuration"]["accel_coherence"], "uncached")
+        model_only = result["model_only_counters"]
+        self.assertEqual([model_only[k] for k in ("uncached_reads", "uncached_writes")], [1, 1])
+        opcodes = result["counters"]["traffic_by_opcode"]
+        self.assertEqual([opcodes[op]["coherence"]["messages"] for op in ("ReadNC", "WriteNC", "DataNC", "AckNC")],
+                         [1, 1, 1, 1])
+        self.assertEqual(opcodes["WriteNC"]["coherence"]["payload_bytes"], 4)
+        _, result = self.succeed(config=ROOT / "configs/accel/accel-software.yml",
+                                 trace=ROOT / "workloads/tests/accel-dma-flush-v1.trace")
+        model_only = result["model_only_counters"]
+        self.assertEqual([model_only[k] for k in ("uncached_reads", "uncached_writes")], [2, 1])
+        # workloads/tests/README.md, Untracked accelerators settings, row 8.
+        uncached = self.write("uncached.yml", CONFIG.read_text().replace("accel_coherence: tracked",
+                                                                         "accel_coherence: uncached"))
+        self.reject("accel_coherence: CXL traffic requires tracked", config=uncached, cxl_traffic=True)
+
+    def test_mixed_accelerators_result(self):
+        # Hand counts from workloads/tests/README.md (Tracked and untracked accelerators): g's
+        # two ReadNCs probe the tracked h. The field reaches the result, and the CXL count's
+        # shape check rejects the four-agent config (decision 0023 test 8).
+        mixed = ROOT / "configs/accel/accel-mixed-line.yml"
+        _, result = self.succeed(config=mixed, trace=ROOT / "workloads/tests/accel-mixed-read-v1.trace")
+        self.assertEqual(result["configuration"]["tracked_accel_agents"], 1)
+        model_only = result["model_only_counters"]
+        self.assertEqual([model_only[k] for k in ("uncached_reads", "uncached_writes")], [2, 0])
+        self.assertEqual(result["counters"]["cache_data_misses"], 2)
+        self.reject("CXL traffic requires", config=mixed, cxl_traffic=True)
+        tracked = self.write("tracked.yml", mixed.read_text().replace("accel_coherence: uncached",
+                                                                      "accel_coherence: tracked"))
+        self.reject("tracked_accel_agents: a positive value requires", config=tracked)
+
+    def test_region_owner_result(self):
+        # Hand counts from workloads/tests/README.md (Accelerator-owned regions, A CPU reads an
+        # accelerator's line): the field follows dual_pool_index in the echo, the three objects
+        # follow accelerator_back_invalidations, and the CXL count rejects the rule (decision
+        # 0024 rows 7 and 9).
+        role = ROOT / "configs/role/role-dual.yml"
+        trace = ROOT / "workloads/tests/role-accel-then-cpu-v1.trace"
+        _, result = self.succeed(config=role, trace=trace)
+        keys = list(result["configuration"])
+        self.assertEqual(keys[keys.index("dual_pool_index") + 1], "dual_region_owner")
+        self.assertEqual(result["configuration"]["dual_region_owner"], "accelerator")
+        model_only = result["model_only_counters"]
+        keys = list(model_only)
+        self.assertEqual(keys[keys.index("accelerator_back_invalidations") + 1:][:3],
+                         ["region_entry_allocations_by_role", "splits_by_role", "split_owner_transfers_by_role"])
+        self.assertEqual(model_only["region_entry_allocations_by_role"], {"cpu": 0, "accelerator": 1})
+        moved = {"cpu": {"cpu_owner": 0, "accelerator_owner": 2}, "accelerator": {"cpu_owner": 0, "accelerator_owner": 0}}
+        self.assertEqual(model_only["splits_by_role"], moved)
+        self.assertEqual(model_only["split_owner_transfers_by_role"], moved)
+        self.reject("dual_region_owner: CXL traffic is rejected", config=role, trace=trace, cxl_traffic=True)
+        _, result = self.succeed(config=self.write("any.yml", role.read_text().replace(
+            "dual_region_owner: accelerator", "dual_region_owner: any")), trace=trace)
+        self.assertEqual(result["configuration"]["dual_region_owner"], "any")
+
+    def test_range_policy_result(self):
+        # Hand counts from workloads/tests/README.md (Range policies, Two disciplines in one
+        # cache): the trace's declarations reach the model through the runner.
+        ranges = ROOT / "configs/ranges/ranges-line.yml"
+        mixed = ROOT / "workloads/tests/range-policy-mixed-v1.trace"
+        _, result = self.succeed(config=ranges, trace=mixed)
+        keys = list(result["configuration"])
+        self.assertEqual(keys[keys.index("accel_coherence") + 1:keys.index("accel_coherence") + 3],
+                         ["tracked_accel_agents", "range_policy"])
+        self.assertEqual(result["configuration"]["range_policy"], "trace")
+        declared = result["model_only_counters"]["by_declared_policy"]
+        self.assertEqual(list(declared["software"].values()), [2, 2, 3, 0, 0, 10, 420, 9])
+        self.assertEqual(list(declared["hardware"].values()), [1, 1, 2, 0, 2, 17, 554, 8])
+        self.assertEqual(declared["software_handoff_ops"], 2)
+        # Under none the same declarations split the counts the same way, with every line tracked.
+        none = self.write("none.yml", ranges.read_text().replace("range_policy: trace", "range_policy: none"))
+        _, result = self.succeed(config=none, trace=mixed)
+        declared = result["model_only_counters"]["by_declared_policy"]
+        self.assertEqual(list(declared["software"].values()), [2, 2, 3, 1, 4, 36, 1128, 9])
+        # Region mode rejects a declaration off a region boundary; the runner's CXL count is
+        # rejected with trace (decision 0021 rows 4 and 10).
+        region = self.write("region.yml", ranges.read_text().replace("mode: line", "mode: region"))
+        self.reject("region_lines 4", config=region, trace=ROOT / "workloads/tests/range-policy-straddle-v1.trace")
+        two = self.write("two.yml", ranges.read_text().replace("agent_count: 3", "agent_count: 2")
+                         .replace("cpu_agents: 2", "cpu_agents: 1"))
+        self.reject("range_policy: CXL traffic", config=two, trace=TRACE, cxl_traffic=True)
+
     def test_exclusive_read_grant_result(self):
         exclusive = self.write("exclusive.yml",
                                CONFIG.read_text().replace("read_grant: shared", "read_grant: exclusive"))
         _, result = self.succeed(config=exclusive)
         self.assertEqual(result["configuration"]["read_grant"], "exclusive")
-        self.assertEqual(len(result["configuration"]), 33)
+        self.assertEqual(len(result["configuration"]), 44)
+
+    def test_mode_switch_result(self):
+        # Hand counts from workloads/tests/README.md (Mode switching, test 1): the four fields
+        # follow range_policy in the echo, the mode_switch object follows pool_walk, and the
+        # runner rejects the CXL count and the event log (decision 0025 row 9).
+        switch = ROOT / "configs/switch/switch-dirty.yml"
+        trace = ROOT / "workloads/tests/switch-dirty-v1.trace"
+        _, result = self.succeed(config=switch, trace=trace)
+        config = result["configuration"]
+        keys = list(config)
+        self.assertEqual(keys[keys.index("range_policy") + 1:keys.index("seed")],
+                         ["mode_switch_window", "mode_schedule", "switch_dual_line_entries",
+                          "switch_dual_region_entries"])
+        self.assertEqual((config["mode"], config["mode_switch_window"], config["mode_schedule"]), ("line", 2, "lr"))
+        model_only = result["model_only_counters"]
+        self.assertEqual(list(model_only)[-2:], ["pool_walk", "mode_switch"])
+        switched = model_only["mode_switch"]
+        self.assertEqual((switched["switches"], switched["recalled_entries"], switched["invalidated_lines"],
+                          switched["dirty_writeback_lines"]), (1, {"line": 2, "region": 0}, 2, 1))
+        self.assertEqual(switched["traffic_by_link"]["directory_to_cache"],
+                         {"messages": 2, "payload_bytes": 0, "logical_bytes": 20})
+        self.assertEqual(model_only["data_miss_causes"]["mode_switch"], 1)
+        # A run whose mode is line has dual windows: its one dual region entry is the accelerator's,
+        # beside the region window's coarse entry, which no dual owner holds.
+        _, result = self.succeed(config=ROOT / "configs/switch/switch-pairs-lrdl.yml",
+                                 trace=ROOT / "workloads/tests/switch-pairs-v1.trace")
+        model_only = result["model_only_counters"]
+        self.assertEqual((model_only["region_entry_allocations"], model_only["region_entry_allocations_by_role"]),
+                         (2, {"cpu": 0, "accelerator": 1}))
+        self.reject("mode_switch_window: CXL traffic is rejected", config=switch, trace=trace, cxl_traffic=True)
+        self.reject("event log: rejected with mode_switch_window above 0", config=switch, trace=trace,
+                    extra=("--event-log",))
 
     def test_rejected_runs_leave_no_result(self):
         rows = TRACE.read_text().splitlines()
@@ -662,6 +991,96 @@ class RunnerTest(unittest.TestCase):
         del result["model_only_counters"]["hidden_filter"]["peak_hidden_copies"]
         binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
         self.reject("model_only_counters.hidden_filter", binary=binary, build_info=info)
+        result = json.loads(good)
+        result["model_only_counters"]["oracle_region_private_misses"] = 2
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("model_only_counters.oracle_region_private_misses", binary=binary, build_info=info)
+        result = json.loads(good)
+        result["model_only_counters"]["oracle_line_private_misses"] = 5
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("model_only_counters.oracle_line_private_misses", binary=binary, build_info=info)
+        # The occupancy and role identities (docs/metrics.md).
+        result = json.loads(good)
+        result["model_only_counters"]["region_victim_cached_lines"]["one"] = 1
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("model_only_counters.region_victim_cached_lines", binary=binary, build_info=info)
+        result = json.loads(good)
+        result["model_only_counters"]["directory_victims_empty"]["line"] = 1
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("model_only_counters.directory_victims_empty.line", binary=binary, build_info=info)
+        result = json.loads(good)
+        result["model_only_counters"]["demand_by_role"]["cpu"]["read_ops"] += 1
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("model_only_counters.demand_by_role: read_ops", binary=binary, build_info=info)
+        result = json.loads(good)
+        result["model_only_counters"]["demand_by_role"]["accelerator"]["data_miss_causes"]["cold"] += 1
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("model_only_counters.demand_by_role.accelerator.data_miss_causes", binary=binary,
+                    build_info=info)
+        result = json.loads(good)
+        del result["model_only_counters"]["demand_by_role"]["cpu"]["write_ops"]
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("model_only_counters.demand_by_role.cpu", binary=binary, build_info=info)
+        # The accelerator link counters: their shape, and no more crossings than messages.
+        result = json.loads(good)
+        del result["model_only_counters"]["accelerator_link"]["accelerator"]["cache_to_cache"]
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("model_only_counters.accelerator_link.accelerator", binary=binary, build_info=info)
+        result = json.loads(good)
+        result["model_only_counters"]["accelerator_link"]["cpu"]["directory_to_memory"]["messages"] = 1000
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("model_only_counters.accelerator_link: directory_to_memory messages", binary=binary,
+                    build_info=info)
+        result = json.loads(good)
+        result["model_only_counters"]["accelerator_back_invalidations"]["accelerator"] = 1
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("model_only_counters.accelerator_back_invalidations", binary=binary, build_info=info)
+        # The region owner role counters: their shape, and their sums in dual mode.
+        result = json.loads(good)
+        del result["model_only_counters"]["splits_by_role"]["cpu"]["cpu_owner"]
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("model_only_counters.splits_by_role: expected integer counts", binary=binary, build_info=info)
+        result = json.loads(good)
+        result["model_only_counters"]["split_owner_transfers_by_role"]["accelerator"]["cpu_owner"] = 1
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("model_only_counters.split_owner_transfers_by_role: does not sum", binary=binary,
+                    build_info=info)
+        result = json.loads(good)
+        result["model_only_counters"]["region_entry_allocations_by_role"]["cpu"] = 1
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("model_only_counters.region_entry_allocations_by_role: does not sum", binary=binary,
+                    build_info=info)
+        result = json.loads(good)
+        result["model_only_counters"]["region_victims_changed"] = result["counters"]["region_directory_evictions"] + 1
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("model_only_counters.region_victims_changed", binary=binary, build_info=info)
+        result = json.loads(good)
+        result["model_only_counters"]["by_declared_policy"]["software"]["messages"] += 1
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("model_only_counters.by_declared_policy: messages does not sum", binary=binary, build_info=info)
+        result = json.loads(good)
+        result["model_only_counters"]["by_declared_policy"]["software_handoff_ops"] = result["counters"]["handoff_ops"] + 1
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("model_only_counters.by_declared_policy", binary=binary, build_info=info)
+        # A skewed pool's walks are every allocation or none, and each move follows an expansion.
+        result = json.loads(good)
+        model_only = result["model_only_counters"]
+        model_only["pool_walk"]["free_slot"] = (model_only["line_entry_allocations"]
+                                                + model_only["region_entry_allocations"] + 1)
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("model_only_counters.pool_walk: walks are neither 0 nor every allocation", binary=binary,
+                    build_info=info)
+        result = json.loads(good)
+        model_only = result["model_only_counters"]
+        model_only["pool_walk"]["free_slot_after_move"] = (model_only["line_entry_allocations"]
+                                                           + model_only["region_entry_allocations"])
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("model_only_counters.pool_walk: more moves than expansions", binary=binary, build_info=info)
+        result = json.loads(good)
+        del result["model_only_counters"]["pool_walk"]["expansions"]
+        binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")
+        self.reject("model_only_counters.pool_walk: expected the skewed pool counters", binary=binary,
+                    build_info=info)
         result = json.loads(good)
         result["configuration"]["region_fill"] = "line"
         binary, info = self.fake_runner(f"cat <<'EOF'\n{json.dumps(result)}\nEOF\n")

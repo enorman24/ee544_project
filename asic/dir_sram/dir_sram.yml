@@ -1,0 +1,12 @@
+# Hammer settings for the SRAM-table directory designs (asic/dir_sram/dir_sram.mk):
+# synthesis only, two threads, and constraints.tcl beside this file. Each design's
+# generated sram.yml lists its fakeram shapes.
+synthesis.inputs.top_module: "dgc_line_dir_sram_syn"
+synthesis.inputs.preserve_modules: []
+synthesis.clock_gating_mode: ""
+vlsi.core.max_threads: 2
+vlsi.inputs:
+  custom_sdc_constraints: []
+  custom_sdc_files:
+    - "constraints.tcl"
+  custom_sdc_files_meta: prependlocal

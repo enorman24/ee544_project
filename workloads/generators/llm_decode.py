@@ -46,12 +46,12 @@ def generate(b, layout, p, seed):
             raise GenerationError(f"{key} must be a positive multiple of line_bytes")
     cpus, accels = b.cpus, b.accels
     tokens = p["prompt_tokens"] + p["decode_steps"]
-    weights = layout.alloc("weights", p["weight_bytes"])
+    weights = layout.alloc("weights", p["weight_bytes"], role="data")
     kv_slice_bytes = [length for _, length in b.partition(0, p["kv_bytes_per_token"], len(accels))]
-    kv = [layout.alloc(indexed_name("kv_cache", j, len(accels)), tokens * length) if length else None
+    kv = [layout.alloc(indexed_name("kv_cache", j, len(accels)), tokens * length, role="private") if length else None
           for j, length in enumerate(kv_slice_bytes)]
-    io_in = layout.alloc("io_in", p["io_bytes"])
-    io_out = layout.alloc("io_out", p["io_bytes"])
+    io_in = layout.alloc("io_in", p["io_bytes"], role="data")
+    io_out = layout.alloc("io_out", p["io_bytes"], role="data")
     weights_written = b.partition(weights, p["weight_bytes"], len(cpus))
     weights_streamed = b.partition(weights, p["weight_bytes"], len(accels))
     io_out_written = b.partition(io_out, p["io_bytes"], len(accels))

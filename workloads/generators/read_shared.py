@@ -37,7 +37,7 @@ def generate(b, layout, p, seed):
     if p["update_every"] > 0 and not 1 <= p["updates"] <= data_lines:
         raise GenerationError("updates must be between 1 and the number of data lines "
                               "when update_every is above 0")
-    base = layout.alloc("data", p["data_bytes"])
+    base = layout.alloc("data", p["data_bytes"], role="data")
     choose = rng_stream(seed, CHOICE_STREAM)
 
     agents = range(b.agent_count)

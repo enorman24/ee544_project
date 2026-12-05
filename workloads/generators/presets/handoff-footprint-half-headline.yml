@@ -1,0 +1,15 @@
+# Needs configs/workloads/workloads-headline.yml (4 CPUs with 4096-line caches, 1
+# accelerator with 16384 lines). Cohmeleon's footprint axis: the accelerator's
+# footprint, input plus output with one buffer set, is 8192 lines, 0.5x its cache.
+# The 7168-line input is written in 1792-line slices by the four CPUs; the 1024-line
+# output is read by every CPU. handoff-footprint-{half,1x,2x,4x,8x}-headline keep
+# these proportions (input 7/8, output 1/8) and differ only in size.
+pattern: handoff
+max_records: 6000000
+buffer_align: 4096
+in_bytes: 458752
+out_bytes: 65536
+iterations: 2
+buffers: 1
+access_bytes: 8
+reuse_passes: 0

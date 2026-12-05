@@ -1,0 +1,18 @@
+# nic_ring-headline with a pool of 256 buffers per ring (8192 lines): each CPU's
+# rings and pools (about 12400 lines touched) are three times its 4096-line cache,
+# so a buffer's lines have left the CPU cache before the pool comes back to it, as
+# in leaky DMA. The ring stays 64 lines, so the pool, not the ring, sweeps the cache.
+# Needs configs/workloads/workloads-headline.yml or its -device and -gpu variants.
+pattern: nic_ring
+max_records: 4000000
+buffer_align: 4096
+descriptors: 256
+descriptor_bytes: 16
+buffers: 256
+buffer_bytes: 2048
+packet_bytes: 1500
+packets: 512
+batch: 16
+inline_flag: 0
+tx: 1
+access_bytes: 8

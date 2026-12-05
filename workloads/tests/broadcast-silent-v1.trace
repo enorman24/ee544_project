@@ -1,0 +1,14 @@
+# Broadcast mode where it differs from line mode: read_grant exclusive and a
+# stale registration. Agent 0 reads X, then reads Y, which drops its clean X;
+# agent 1 then reads X. Line mode under clean_eviction: silent still lists agent
+# 0 as X's owner, so agent 1's read gets S there and its write is a permission
+# miss. Broadcast finds no holder and gives M, so the write hits.
+# Config: the broadcast config of the README (A = 3, one-line caches) with
+# read_grant exclusive. The counts hold for clean_eviction notify and silent.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x0000 8 0x0 -
+1 0 READ 0x0040 8 0x0 -
+2 1 READ 0x0000 8 0x0 -
+3 1 WRITE 0x0000 8 0x1111111111111111 -

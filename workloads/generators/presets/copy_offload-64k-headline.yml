@@ -1,0 +1,14 @@
+# Needs configs/workloads/workloads-headline.yml, or its -device and -gpu variants
+# (the same geometry and roles). One queue per CPU (the engine serves all four).
+# 64 KB copies (1024 lines) in batches of 4 from a pool of 8 buffer pairs (16384
+# lines, four times a CPU cache); 16 copies per queue use the pool twice. The CPU
+# reads each result.
+pattern: copy_offload
+max_records: 4000000
+buffer_align: 4096
+copy_bytes: 65536
+buffers: 8
+copies: 16
+batch: 4
+read_result: 1
+access_bytes: 8

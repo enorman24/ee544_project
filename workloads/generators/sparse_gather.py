@@ -46,8 +46,8 @@ def generate(b, layout, p, seed):
     table_lines = p["table_bytes"] // line
     if p["updates"] > table_lines:
         raise GenerationError("updates must not exceed the number of table lines")
-    table = layout.alloc("table", p["table_bytes"])
-    out = layout.alloc("out", p["out_bytes"])
+    table = layout.alloc("table", p["table_bytes"], role="data")
+    out = layout.alloc("out", p["out_bytes"], role="data")
     choose = rng_stream(seed, CHOICE_STREAM)
 
     def element(line_index):

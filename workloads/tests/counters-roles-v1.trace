@@ -1,0 +1,14 @@
+# Requester-role counters with four agents: agents 0 and 1 are CPUs, 2 and 3
+# accelerators (line-a4.yml). X is 0x1000 and Y 0x1040, one region.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 2 READ 0x1000 8 0x0 -
+2 1 WRITE 0x1000 8 0x1111111111111111 -
+3 3 READ 0x1040 8 0x0 -
+4 3 WRITE 0x1040 8 0x2222222222222222 -
+5 2 READ 0x1000 8 0x1111111111111111 -
+6 0 WRITE 0x1000 8 0x3333333333333333 -
+7 1 READ 0x1040 8 0x2222222222222222 -
+8 1 READ 0x1040 8 0x2222222222222222 -

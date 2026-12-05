@@ -1,0 +1,11 @@
+# Needs configs/workloads/workloads-mgd16.yml (16 CPUs, 4096-line caches). One
+# 2880-line pool (0.70 of a cache) that all sixteen CPUs read and write at random,
+# half the accesses to 512 hot lines, 40% writes; each CPU touches most of the pool.
+pattern: random
+max_records: 4000000
+buffer_align: 4096
+lines: 2880
+hot_lines: 512
+hot_percent: 50
+write_percent: 40
+ops: 400000

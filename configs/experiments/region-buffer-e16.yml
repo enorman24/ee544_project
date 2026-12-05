@@ -1,0 +1,29 @@
+# Region buffer size sweep (decision 0011), one file per size: region mode against
+# region_buffer (tables outside the budget, as in HSC, where the buffer sits beside each
+# L2) and region_buffer_charged (tables out of the budget). A headline cache holds 256
+# (CPU) or 1024 (accelerator) whole 16-line regions; HSC sized its buffer to cover its
+# cache. Sizes per agent: 16 (filters-headline's), 64, 256, 1024 and 4096 entries.
+# This file: 16 entries in 4 ways, 1/16 of a CPU cache's regions and 1/64 of the
+# accelerator's. Synthetic workloads, model only. Full YAML, read only by
+# scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline.yml
+workloads:
+  - handoff-headline
+  - bulk_shared-headline
+  - gemm-headline
+  - llm_decode-headline
+  - sparse_gather-headline
+  - flag_queue-headline
+  - read_shared-headline
+  - random-headline
+seeds: [1, 2, 3]
+modes: [region, region_buffer, region_buffer_charged]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+owner_bypass_entries: 16
+owner_bypass_ways: 4
+sufficient_threshold: 0.05
+full_check_every: 1000

@@ -4,7 +4,8 @@
 Each run gets a new private directory under the output root holding captured
 copies of the configuration, trace, runner binary and its build manifest, plus
 stdout/stderr logs. The captured binary is run on the captured inputs; with
---shared-binary the binary is hashed and run in place, not copied. Only a
+--shared-binary the binary is hashed and run in place, not copied, and with
+--shared-trace the trace is hashed and read in place. Only a
 fully checked success writes result.json; any failure writes failure.json and
 exits nonzero. This script does not parse configuration or trace contents: the
 seed and effective configuration come from the runner's own result.
@@ -33,16 +34,23 @@ CONFIG_FIELDS = {
     "directory_region_entries": int, "directory_region_ways": int, "replacement": str,
     "read_grant": str, "dirty_transfer": str, "upgrade_grant": str, "clean_eviction": str,
     "owner_bypass_entries": int, "owner_bypass_ways": int, "region_entry": str,
-    "dual_merge": str, "dual_pool_entries": int, "dual_pool_ways": int, "region_fill": str,
+    "dual_merge": str, "dual_pool_entries": int, "dual_pool_ways": int, "dual_pool_index": str,
+    "dual_region_owner": str, "region_victim_probe": str, "region_victim_choice": str, "region_fill": str,
     "bypass_resync": str, "bypass_filter_bits": int, "split_filter_bits": int, "split_filter_period": int,
-    "filter_hashes": int, "hidden_filter_buckets": int, "hidden_filter_counter_bits": int, "seed": int,
+    "filter_hashes": int, "hidden_filter_buckets": int, "hidden_filter_counter_bits": int,
+    "accel_coherence": str, "tracked_accel_agents": int, "range_policy": str, "mode_switch_window": int,
+    "mode_schedule": str, "switch_dual_line_entries": int, "switch_dual_region_entries": int, "seed": int,
 }
 # Allowed values of the word fields other than mode.
 CONFIG_WORDS = {
     "replacement": ("round_robin", "tree_plru"), "read_grant": ("shared", "exclusive"),
     "dirty_transfer": ("memory", "forward"), "upgrade_grant": ("data", "permission"),
     "clean_eviction": ("notify", "silent"), "region_entry": ("coarse", "sectored"),
-    "dual_merge": ("none", "lazy"), "region_fill": ("none", "region"), "bypass_resync": ("none", "held_mask"),
+    "dual_merge": ("none", "lazy"), "dual_pool_index": ("modulo", "hash", "skew", "skew_relocate"),
+    "dual_region_owner": ("any", "accelerator"), "region_victim_probe": ("per_line", "region"), "region_victim_choice": ("replacement", "fewest_lines"),
+    "region_fill": ("none", "region"),
+    "bypass_resync": ("none", "held_mask"), "accel_coherence": ("tracked", "uncached", "self_invalidate"),
+    "range_policy": ("none", "trace"),
 }
 COUNTERS = [
     "read_ops", "write_ops", "handoff_ops", "cache_read_hits", "cache_write_hits",
@@ -59,6 +67,7 @@ COUNTERS = [
 OPCODES = [
     "GetS", "GetM", "Upgrade", "PutS", "PutM", "GrantS", "GrantM", "ReleaseAck", "ProbeS", "ProbeI",
     "ProbeData", "ProbeDone", "FwdData", "Commit", "CommitAck", "MemRead", "MemWrite", "MemData", "MemAck",
+    "ReadNC", "WriteNC", "DataNC", "AckNC",
 ]
 LINKS = ["cache_to_directory", "directory_to_cache", "cache_to_cache", "directory_to_memory",
          "memory_to_directory"]
@@ -66,7 +75,39 @@ TRAFFIC_COUNTS = ["messages", "control_bytes", "payload_bytes", "logical_bytes"]
 # The model_only_counters object, which RTL results do not have.
 MODEL_ONLY_COUNTERS = ["data_miss_causes", "permission_miss_causes", "bypass_eligible_lookups",
                        "owner_region_lookups", "bypass", "dual_variant", "directory_line_probes",
-                       "directory_region_probes", "unused_prefetched_lines", "hidden_filter"]
+                       "directory_region_probes", "unused_prefetched_lines", "hidden_filter",
+                       "uncached_reads", "uncached_writes", "self_invalidated_lines",
+                       "oracle_line_private_misses", "oracle_region_private_misses",
+                       "line_entries_live_sum", "region_entries_live_sum", "cached_lines_live_sum",
+                       "cached_regions_live_sum", "line_entry_allocations", "region_entry_allocations",
+                       "directory_victims_empty", "region_victim_cached_lines", "demand_by_role",
+                       "accelerator_link", "accelerator_back_invalidations", "region_entry_allocations_by_role",
+                       "splits_by_role", "split_owner_transfers_by_role", "region_victims_changed",
+                       "by_declared_policy", "pool_walk", "mode_switch"]
+# Each requester role's object in splits_by_role and split_owner_transfers_by_role
+# (docs/metrics.md, Region owner role counters).
+OWNER_ROLES = ["cpu_owner", "accelerator_owner"]
+# model_only_counters.pool_walk (docs/metrics.md, Skewed pool counters).
+POOL_WALK = ["free_slot", "free_slot_after_move", "victim", "victim_after_move", "expansions"]
+# model_only_counters.mode_switch (docs/metrics.md, Mode switch counters); traffic_by_link
+# has LINK_CROSSINGS for each link.
+MODE_SWITCH = ["switches", "recalled_entries", "invalidated_lines", "dirty_writeback_lines", "empty_probe_targets",
+               "traffic_by_link"]
+# model_only_counters.by_declared_policy: a count object per declared policy, then
+# software_handoff_ops (docs/metrics.md, Range policy counters).
+DECLARED_POLICIES = ["hardware", "software", "uncached"]
+POLICY_COUNTERS = ["read_ops", "write_ops", "cache_data_misses", "cache_permission_misses",
+                   "directory_demand_lookups", "messages", "logical_bytes", "cached_lines_live_sum"]
+# The occupancy and allocation counters' objects, and each requester role's object in
+# demand_by_role, its two cause objects last (docs/metrics.md, Occupancy, allocation and
+# requester-role counters).
+VICTIMS_EMPTY = ["line", "region"]
+REGION_VICTIM_CACHED_LINES = ["zero", "one", "two", "three_or_more"]
+ROLES = ["cpu", "accelerator"]
+ROLE_COUNTERS = ["read_ops", "write_ops", "cache_data_misses", "cache_permission_misses",
+                 "directory_demand_lookups", "data_miss_causes", "permission_miss_causes"]
+# Each link class of a role in accelerator_link (docs/metrics.md, Accelerator link counters).
+LINK_CROSSINGS = ["messages", "payload_bytes", "logical_bytes"]
 # The classes of each table-search object.
 TABLE_SEARCHES = ["demand", "release", "internal"]
 # The warm-up window's records and operations (the result's warmup object).
@@ -85,7 +126,7 @@ HIDDEN_FILTER_COUNTERS = ["hidden_victims", "hidden_victim_copies", "hidden_over
                           "hidden_searches", "hidden_search_holders", "hidden_requester_copies",
                           "hidden_empty_searches", "hidden_line_allocations", "peak_hidden_copies"]
 DATA_MISS_CAUSES = ["cold", "cache_replacement", "coherence", "false_invalidation", "directory_replacement",
-                    "split_replacement", "software"]
+                    "split_replacement", "software", "self_invalidation", "mode_switch"]
 PERMISSION_MISS_CAUSES = ["shared_grant", "coherence", "collateral_downgrade", "sharer_present", "region_sharer"]
 # The opcodes of the optional cxl_traffic object's events_by_opcode.
 CXL_OPCODES = ["GetS", "GetM", "PutS", "PutM", "GrantS", "GrantM", "ReleaseAck", "ProbeS",
@@ -151,7 +192,7 @@ def check_traffic(counters):
                              "control, payload and logical bytes")
 
 
-def check_model_only(model_only, counters):
+def check_model_only(model_only, counters, mode, switched=False):
     if not isinstance(model_only, dict) or list(model_only) != MODEL_ONLY_COUNTERS:
         raise RunFailure("result", "model_only_counters: unexpected fields")
     for key, causes, total in (("data_miss_causes", DATA_MISS_CAUSES, "cache_data_misses"),
@@ -161,9 +202,21 @@ def check_model_only(model_only, counters):
             raise RunFailure("result", f"model_only_counters.{key}: expected integer counts by cause")
         if sum(value.values()) != counters[total]:
             raise RunFailure("result", f"model_only_counters.{key}: causes do not sum to counters.{total}")
-    for key in ("bypass_eligible_lookups", "owner_region_lookups", "unused_prefetched_lines"):
+    for key in ("bypass_eligible_lookups", "owner_region_lookups", "unused_prefetched_lines", "uncached_reads",
+                "uncached_writes", "self_invalidated_lines", "oracle_line_private_misses",
+                "oracle_region_private_misses", "line_entries_live_sum", "region_entries_live_sum",
+                "cached_lines_live_sum", "cached_regions_live_sum", "line_entry_allocations",
+                "region_entry_allocations", "region_victims_changed"):
         if not count(model_only[key]):
             raise RunFailure("result", f"model_only_counters.{key}: expected a nonnegative integer")
+    # Each changed victim is a region entry evicted (docs/metrics.md, Region victim choice counters).
+    if model_only["region_victims_changed"] > counters["region_directory_evictions"]:
+        raise RunFailure("result", "model_only_counters.region_victims_changed: more than the region evictions")
+    # A region-private miss is line-private (docs/metrics.md, Oracle counters).
+    if model_only["oracle_region_private_misses"] > model_only["oracle_line_private_misses"]:
+        raise RunFailure("result", "model_only_counters.oracle_region_private_misses: more than line-private")
+    if model_only["oracle_line_private_misses"] > counters["cache_data_misses"] + counters["cache_permission_misses"]:
+        raise RunFailure("result", "model_only_counters.oracle_line_private_misses: more than the misses")
     bypass = model_only["bypass"]
     if (not isinstance(bypass, dict) or list(bypass) != BYPASS_COUNTERS
             or not isinstance(bypass["bypass_revocations"], dict)
@@ -181,12 +234,171 @@ def check_model_only(model_only, counters):
     hidden = model_only["hidden_filter"]
     if not isinstance(hidden, dict) or list(hidden) != HIDDEN_FILTER_COUNTERS or not all(map(count, hidden.values())):
         raise RunFailure("result", "model_only_counters.hidden_filter: expected the non-inclusive filter counters")
+    check_occupancy_and_roles(model_only, counters)
+    check_accelerator_link(model_only, counters)
+    check_region_owner_roles(model_only, counters, mode, switched)
+    check_declared_policy(model_only, counters)
+    check_pool_walk(model_only)
+    check_mode_switch(model_only, counters)
 
 
-def check_cxl_traffic(report):
+def check_mode_switch(model_only, counters):
+    """The mode_switch object: each count is the recalls' share of a directory_replacement
+    total (docs/metrics.md, Mode switch counters)."""
+    switched = model_only["mode_switch"]
+    shape = "model_only_counters.mode_switch: expected the mode switch counters"
+    if not isinstance(switched, dict) or list(switched) != MODE_SWITCH:
+        raise RunFailure("result", shape)
+    entries, links = switched["recalled_entries"], switched["traffic_by_link"]
+    if (not all(count(switched[k]) for k in MODE_SWITCH if k not in ("recalled_entries", "traffic_by_link"))
+            or not isinstance(entries, dict) or list(entries) != VICTIMS_EMPTY
+            or not all(map(count, entries.values()))
+            or not isinstance(links, dict) or list(links) != LINKS
+            or not all(isinstance(v, dict) and list(v) == LINK_CROSSINGS and all(map(count, v.values()))
+                       for v in links.values())):
+        raise RunFailure("result", shape)
+    for key, total in (("invalidated_lines", counters["invalidated_lines"]["directory_replacement"]),
+                       ("dirty_writeback_lines", counters["dirty_writeback_lines"]["directory_replacement"]),
+                       ("empty_probe_targets", counters["empty_probe_targets"])):
+        if switched[key] > total:
+            raise RunFailure("result", f"model_only_counters.mode_switch.{key}: more than its total")
+    for link, value in links.items():
+        if value["messages"] > counters["traffic_by_link"][link]["messages"]:
+            raise RunFailure("result", f"model_only_counters.mode_switch.traffic_by_link.{link}: more than "
+                             "the link's messages")
+
+
+def check_pool_walk(model_only):
+    """The pool_walk object: in a skewed pool every allocation takes its slot by one of the
+    four ways, and each move follows an expansion; with any other index all are 0."""
+    walk = model_only["pool_walk"]
+    if not isinstance(walk, dict) or list(walk) != POOL_WALK or not all(map(count, walk.values())):
+        raise RunFailure("result", "model_only_counters.pool_walk: expected the skewed pool counters")
+    walks = sum(walk[k] for k in POOL_WALK[:4])
+    if walks not in (0, model_only["line_entry_allocations"] + model_only["region_entry_allocations"]):
+        raise RunFailure("result", "model_only_counters.pool_walk: walks are neither 0 nor every allocation")
+    if walk["free_slot_after_move"] + walk["victim_after_move"] > walk["expansions"]:
+        raise RunFailure("result", "model_only_counters.pool_walk: more moves than expansions")
+
+
+def check_declared_policy(model_only, counters):
+    """The by_declared_policy object: each key summed over the three policies is its total."""
+    declared = model_only["by_declared_policy"]
+    if (not isinstance(declared, dict) or list(declared) != DECLARED_POLICIES + ["software_handoff_ops"]
+            or not count(declared["software_handoff_ops"])
+            or declared["software_handoff_ops"] > counters["handoff_ops"]):
+        raise RunFailure("result", "model_only_counters.by_declared_policy: expected the declared-policy counters")
+    for policy in DECLARED_POLICIES:
+        value = declared[policy]
+        if not isinstance(value, dict) or list(value) != POLICY_COUNTERS or not all(map(count, value.values())):
+            raise RunFailure("result", f"model_only_counters.by_declared_policy.{policy}: expected integer counts")
+    links = counters["traffic_by_link"].values()
+    totals = dict(counters, messages=sum(link["messages"] for link in links),
+                  logical_bytes=sum(link["logical_bytes"] for link in links),
+                  cached_lines_live_sum=model_only["cached_lines_live_sum"])
+    for key in POLICY_COUNTERS:
+        if sum(declared[policy][key] for policy in DECLARED_POLICIES) != totals[key]:
+            raise RunFailure("result", f"model_only_counters.by_declared_policy: {key} does not sum to its total")
+
+
+def check_accelerator_link(model_only, counters):
+    """The accelerator link counters' objects. A message crosses at most once per endpoint: once
+    on every link but cache_to_cache (FwdData), which has two."""
+    link = model_only["accelerator_link"]
+    if not isinstance(link, dict) or list(link) != ROLES:
+        raise RunFailure("result", "model_only_counters.accelerator_link: expected the cpu and accelerator roles")
+    for role, links in link.items():
+        if not isinstance(links, dict) or list(links) != LINKS or not all(
+                isinstance(v, dict) and list(v) == LINK_CROSSINGS and all(map(count, v.values()))
+                for v in links.values()):
+            raise RunFailure("result", f"model_only_counters.accelerator_link.{role}: expected integer crossings "
+                             "by link class")
+    for name in LINKS:
+        limit = 2 if name == "cache_to_cache" else 1
+        for key in ("messages", "payload_bytes"):
+            if sum(link[role][name][key] for role in ROLES) > limit * counters["traffic_by_link"][name][key]:
+                raise RunFailure("result", f"model_only_counters.accelerator_link: {name} {key} exceed the traffic")
+    back = model_only["accelerator_back_invalidations"]
+    if not isinstance(back, dict) or list(back) != ROLES or not all(map(count, back.values())):
+        raise RunFailure("result", "model_only_counters.accelerator_back_invalidations: expected integer counts "
+                         "by role")
+    probes = counters["traffic_by_opcode"]["ProbeI"]
+    if sum(back.values()) > probes["directory_replacement"]["messages"] + probes["split_replacement"]["messages"]:
+        raise RunFailure("result", "model_only_counters.accelerator_back_invalidations: more than the replacement "
+                         "ProbeI messages")
+
+
+def check_region_owner_roles(model_only, counters, mode, switched):
+    """The region owner role counters' objects and their sums, which hold in dual mode; every other
+    mode has no dual region entry or split, so they are 0 there. A mode switching run's region
+    windows allocate region entries that no dual owner holds, so its dual ones are at most the
+    region table's allocations."""
+    allocations = model_only["region_entry_allocations_by_role"]
+    if not isinstance(allocations, dict) or list(allocations) != ROLES or not all(map(count, allocations.values())):
+        raise RunFailure("result", "model_only_counters.region_entry_allocations_by_role: expected integer counts "
+                         "by role")
+    for key in ("splits_by_role", "split_owner_transfers_by_role"):
+        value = model_only[key]
+        if not isinstance(value, dict) or list(value) != ROLES or not all(
+                isinstance(v, dict) and list(v) == OWNER_ROLES and all(map(count, v.values())) for v in value.values()):
+            raise RunFailure("result", f"model_only_counters.{key}: expected integer counts by role and owner role")
+    allocated = model_only["region_entry_allocations"] if mode == "dual" or switched else 0
+    for key, total in (("region_entry_allocations_by_role", allocated),
+                       ("splits_by_role", counters["split_line_allocations"]),
+                       ("split_owner_transfers_by_role", counters["split_owner_transfers"])):
+        value = model_only[key]
+        found = sum(value.values()) if key == "region_entry_allocations_by_role" else sum(
+            sum(owners.values()) for owners in value.values())
+        if found != total and not (switched and key == "region_entry_allocations_by_role" and found < total):
+            raise RunFailure("result", f"model_only_counters.{key}: does not sum to its total")
+
+
+def check_occupancy_and_roles(model_only, counters):
+    """The objects of the occupancy, allocation and requester-role counters, and their identities."""
+    for key, keys in (("directory_victims_empty", VICTIMS_EMPTY),
+                      ("region_victim_cached_lines", REGION_VICTIM_CACHED_LINES)):
+        value = model_only[key]
+        if not isinstance(value, dict) or list(value) != keys or not all(map(count, value.values())):
+            raise RunFailure("result", f"model_only_counters.{key}: expected integer counts")
+    victims = model_only["region_victim_cached_lines"]
+    empty = model_only["directory_victims_empty"]
+    if sum(victims.values()) != counters["region_directory_evictions"] or victims["zero"] != empty["region"]:
+        raise RunFailure("result", "model_only_counters.region_victim_cached_lines: does not match the region "
+                         "table's evictions and empty victims")
+    if empty["line"] > counters["line_directory_evictions"]:
+        raise RunFailure("result", "model_only_counters.directory_victims_empty.line: more than the evictions")
+    roles = model_only["demand_by_role"]
+    if not isinstance(roles, dict) or list(roles) != ROLES:
+        raise RunFailure("result", "model_only_counters.demand_by_role: expected the cpu and accelerator roles")
+    for role, value in roles.items():
+        path = f"model_only_counters.demand_by_role.{role}"
+        if (not isinstance(value, dict) or list(value) != ROLE_COUNTERS
+                or not all(count(value[key]) for key in ROLE_COUNTERS[:5])):
+            raise RunFailure("result", f"{path}: expected integer counts")
+        for key, causes, total in (("data_miss_causes", DATA_MISS_CAUSES, "cache_data_misses"),
+                                   ("permission_miss_causes", PERMISSION_MISS_CAUSES, "cache_permission_misses")):
+            by_cause = value[key]
+            if not isinstance(by_cause, dict) or list(by_cause) != causes or not all(map(count, by_cause.values())):
+                raise RunFailure("result", f"{path}.{key}: expected integer counts by cause")
+            if sum(by_cause.values()) != value[total]:
+                raise RunFailure("result", f"{path}.{key}: causes do not sum to {total}")
+    # Each count summed over the two roles is its total.
+    for key in ROLE_COUNTERS[:5]:
+        if sum(roles[role][key] for role in ROLES) != counters[key]:
+            raise RunFailure("result", f"model_only_counters.demand_by_role: {key} does not sum to counters.{key}")
+    for key in ("data_miss_causes", "permission_miss_causes"):
+        for cause, total in model_only[key].items():
+            if sum(roles[role][key][cause] for role in ROLES) != total:
+                raise RunFailure("result", f"model_only_counters.demand_by_role: {key}.{cause} does not sum "
+                                 f"to its total")
+
+
+def check_cxl_traffic(report, home):
     byte_fields = {"host_to_device_payload_bytes", "device_to_host_payload_bytes"}
-    if not isinstance(report, dict) or set(report) != byte_fields | {"events_by_opcode"}:
+    if not isinstance(report, dict) or set(report) != byte_fields | {"home", "events_by_opcode"}:
         raise RunFailure("result", "cxl_traffic: unexpected fields")
+    if report["home"] != home:
+        raise RunFailure("result", f"cxl_traffic.home: expected {home}")
     if not all(count(report[key]) for key in byte_fields):
         raise RunFailure("result", "cxl_traffic: expected nonnegative payload byte counts")
     events = report["events_by_opcode"]
@@ -198,7 +410,7 @@ def check_cxl_traffic(report):
             raise RunFailure("result", f"cxl_traffic.events_by_opcode.{op}: expected counts by cause")
 
 
-def check_result(result, warmup_records=0, cxl_traffic=False):
+def check_result(result, warmup_records=0, cxl_traffic=False, cxl_home="host"):
     """Check that the JSON fields match the C++ result format."""
     expected_keys = set(RESULT_FIELDS) | {"mode", "completed_records", "warmup", "configuration", "counters",
                                           "model_only_counters"}
@@ -225,8 +437,13 @@ def check_result(result, warmup_records=0, cxl_traffic=False):
     for key, allowed in CONFIG_WORDS.items():
         if config[key] not in allowed:
             raise RunFailure("result", f"configuration.{key}: expected {' or '.join(allowed)}")
-    if result["mode"] not in ("line", "region", "dual", "software"):
-        raise RunFailure("result", "mode: expected line, region, dual, or software")
+    schedule = config["mode_schedule"]
+    if (schedule != "none") != (config["mode_switch_window"] > 0) or (
+            schedule != "none" and (not schedule or set(schedule) - set("lrd"))):
+        raise RunFailure("result", "configuration.mode_schedule: expected none, or a word of l, r and d with "
+                         "mode_switch_window above 0")
+    if result["mode"] not in ("line", "region", "dual", "software", "broadcast"):
+        raise RunFailure("result", "mode: expected line, region, dual, software, or broadcast")
     if config["mode"] != result["mode"]:
         raise RunFailure("result", "configuration.mode differs from result mode")
     counters = result["counters"]
@@ -241,9 +458,9 @@ def check_result(result, warmup_records=0, cxl_traffic=False):
                 raise RunFailure("result", f"counters.{key}: expected integer counts by cause")
         elif not count(value):
             raise RunFailure("result", f"counters.{key}: expected a nonnegative integer")
-    check_model_only(result["model_only_counters"], counters)
+    check_model_only(result["model_only_counters"], counters, result["mode"], config["mode_switch_window"] > 0)
     if cxl_traffic:
-        check_cxl_traffic(result["cxl_traffic"])
+        check_cxl_traffic(result["cxl_traffic"], cxl_home)
 
 
 def capture(run_dir, name, source, copy=True):
@@ -262,7 +479,7 @@ def capture(run_dir, name, source, copy=True):
 def execute(run_dir, args, provenance):
     inputs = provenance["inputs"]
     _, inputs["config"] = capture(run_dir, "config.yml", args.config)
-    trace, inputs["trace"] = capture(run_dir, "input.trace", args.trace)
+    trace, inputs["trace"] = capture(run_dir, "input.trace", args.trace, copy=not args.shared_trace)
     if args.trace_manifest is not None:
         manifest_data, inputs["trace_manifest"] = capture(run_dir, "trace.manifest.json",
                                                           args.trace_manifest)
@@ -287,7 +504,8 @@ def execute(run_dir, args, provenance):
     else:
         runner = run_dir / "model_runner"
         runner.chmod(0o700)
-    argv = [str(runner), "--config", str(run_dir / "config.yml"), "--trace", str(run_dir / "input.trace"),
+    trace_path = Path(args.trace).resolve() if args.shared_trace else run_dir / "input.trace"
+    argv = [str(runner), "--config", str(run_dir / "config.yml"), "--trace", str(trace_path),
             "--full-check-every", str(args.full_check_every)]
     # Added only when used, so a run without them keeps its runner command.
     if args.warmup_records:
@@ -298,6 +516,8 @@ def execute(run_dir, args, provenance):
         argv += ["--event-log", str(run_dir / "events.jsonl")]
     if args.cxl_traffic:
         argv.append("--cxl-traffic")
+    if args.cxl_home:
+        argv += ["--cxl-home", args.cxl_home]
     provenance["invocation"]["runner_argv"] = argv
     try:
         process = subprocess.run(argv, capture_output=True, cwd=run_dir)
@@ -312,7 +532,7 @@ def execute(run_dir, args, provenance):
         result = json.loads(process.stdout.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise RunFailure("result", f"runner output is not JSON: {error}") from error
-    check_result(result, args.warmup_records, args.cxl_traffic)
+    check_result(result, args.warmup_records, args.cxl_traffic, args.cxl_home or "host")
     for wanted, name in ((args.timeseries_every, "timeseries.csv"), (args.event_log, "events.jsonl")):
         if wanted and not (run_dir / name).is_file():
             raise RunFailure("result", f"the runner wrote no {name}")
@@ -395,6 +615,10 @@ def check_trace_manifest(data, trace):
     bad = sorted(k for k, ok in required.items() if k not in manifest or not ok(manifest[k]))
     if bad:
         raise RunFailure("trace_manifest", f"trace manifest: missing or invalid {', '.join(bad)}")
+    # Optional: real-trace manifests and those generated without a range map
+    # lack it, which reads as none.
+    if manifest.get("range_policies", "none") not in ("none", "software", "uncached"):
+        raise RunFailure("trace_manifest", "trace manifest: range_policies must be none, software or uncached")
     if manifest["trace"]["sha256"] != sha256(trace):
         raise RunFailure("trace_manifest", "trace does not match its manifest",
                          recorded_sha256=manifest["trace"]["sha256"], trace_sha256=sha256(trace))
@@ -410,10 +634,15 @@ def main(argv=None):
     parser.add_argument("--build-info", required=True)
     parser.add_argument("--config", required=True)
     parser.add_argument("--trace", required=True)
+    parser.add_argument("--shared-trace", action="store_true",
+                        help="read --trace in place, recording its hash, instead of copying it "
+                             "into the run directory (the caller keeps it unchanged)")
     parser.add_argument("--output-root", required=True)
     parser.add_argument("--trace-manifest", help="generator manifest.json for --trace")
     parser.add_argument("--cxl-traffic", action="store_true",
                         help="report modeled CXL.cache link traffic")
+    parser.add_argument("--cxl-home", choices=("host", "device"),
+                        help="with --cxl-traffic: the directory and memory on the host (default) or the device")
     parser.add_argument("--full-check-every", type=int, default=1, metavar="N",
                         help="full scoreboard check every N records (default 1: every record)")
     parser.add_argument("--warmup-records", type=int, default=0, metavar="N",
@@ -426,6 +655,8 @@ def main(argv=None):
         parser.error("--full-check-every must be at least 1")
     if args.warmup_records < 0 or args.timeseries_every < 0:
         parser.error("--warmup-records and --timeseries-every must be nonnegative")
+    if args.cxl_home and not args.cxl_traffic:
+        parser.error("--cxl-home needs --cxl-traffic")
 
     started = utc_now()
     try:

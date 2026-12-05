@@ -1,0 +1,24 @@
+# Self-invalidating accelerator, three agents (0 and 1 CPUs, 2 an accelerator
+# with a 4-line, 2-way cache): a write-through to a line the accelerator holds,
+# the HANDOFF back that software mode needs, a CPU write that leaves the
+# accelerator's copy stale, the HANDOFF that drops it, the re-fetch, and the
+# replacement of a valid line.
+# X (0x1000), Z (0x1080) and V (0x1100) map to the accelerator's set 0; Y
+# (0x1040) is in X's region and CPU 1 holds it from the start.
+# Config: the accelerator config of the README (line and region mode), with
+# accel_coherence self_invalidate. Valid in every mode.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 1 READ 0x1040 8 0x0 -
+1 2 READ 0x1000 8 0x0 -
+2 2 WRITE 0x1008 4 0x0a0b0c0d -
+3 2 READ 0x1008 4 0x0a0b0c0d -
+4 2 HANDOFF 0x1000 64 - 0
+5 0 WRITE 0x1000 8 0x1111111111111111 -
+6 0 HANDOFF 0x1000 64 - 2
+7 2 READ 0x1000 8 0x1111111111111111 -
+8 2 READ 0x1008 4 0x0a0b0c0d -
+9 2 READ 0x1080 8 0x0 -
+10 2 READ 0x1100 8 0x0 -
+11 1 READ 0x1040 8 0x0 -

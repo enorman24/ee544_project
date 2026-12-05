@@ -1,0 +1,28 @@
+# Run 31 phase D2: the table-policy options at equal bits against their off values and
+# line. F6 region_victim_choice: fewest_lines (decision 0019) on dual, the pool and the
+# sectored region; F13 dual region fill (0020) beside region mode's fill (0014). The
+# seed-varying headline and headline-v2 presets, seeds 1-3; d2-options-s1.yml runs the
+# seed-invariant ones and d2-options-real.yml the real traces. Synthetic, model only.
+# Full YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline.yml
+workloads:
+  - bulk_shared-headline
+  - sparse_gather-headline
+  - read_shared-headline
+  - random-headline
+  - partitioned_reuse-headline
+  - agentic_colocate-headline
+  - llm_serve_paged-headline
+  - taskq_steal-headline
+  - embed_zipf-headline
+seeds: [1, 2, 3]
+modes: [line, region, region_sectored, dual, dual_pool,
+        dual_fewest_lines, dual_pool_fewest_lines, region_sectored_fewest_lines,
+        region_fill, dual_fill]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+sufficient_threshold: 0.05
+full_check_every: 1000

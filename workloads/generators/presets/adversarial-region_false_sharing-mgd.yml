@@ -1,0 +1,14 @@
+# Needs configs/workloads/workloads-mgd16.yml (16 CPUs, 4096-line caches, 16-line
+# regions). Region false sharing (target 0): each CPU owns 176 regions and uses half
+# of each, and partners on half of other CPUs' regions, about 2816 lines (0.69 of its
+# cache). accel_regions is unused.
+pattern: adversarial
+max_records: 4000000
+buffer_align: 4096
+target: 0
+region_lines: 16
+cpu_regions: 176
+accel_regions: 768
+passes: 32
+structure_handoffs: 1
+access_bytes: 8

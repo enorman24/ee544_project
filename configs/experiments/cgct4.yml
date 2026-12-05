@@ -1,0 +1,25 @@
+# CGCT-shaped comparison (prior-work plan Tier 3, M14 and W7; Cantin et al., ISCA
+# 2005, Figs. 2, 7 and 8): 4 CPUs with 16384-line 2-way caches
+# (configs/workloads/workloads-cgct4.yml), regions of 4, 8 and 16 lines, line,
+# region and dual mode, and broadcast mode once per workload and seed. The oracle
+# counters (oracle_line_private_misses, oracle_region_private_misses) give CGCT's
+# per-request share of unnecessary broadcasts; a CGCT row reads them in line mode at
+# the conflict-free budget (x2 is there in case x1 evicts). The presets are the
+# headline ones that need no accelerator. Full YAML, read only by
+# scripts/compare_modes.py.
+base_config: configs/workloads/workloads-cgct4.yml
+workloads:
+  - bulk_shared-headline
+  - read_shared-headline
+  - partitioned_reuse-headline
+  - phase_reclaim-headline
+  - random-headline
+seeds: [1, 2, 3]
+modes: [line, region, dual, broadcast]
+region_sizes: [4, 8, 16]
+read_grants: [exclusive]
+budgets:
+  x2: 2
+  x1: 1
+sufficient_threshold: 0.05
+full_check_every: 1000

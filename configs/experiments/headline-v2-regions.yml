@@ -1,0 +1,22 @@
+# Region-size sweep on the headline-v2 presets (prior-work plan item 13, W5; CGCT
+# Figs. 7-8, MGD's R range): headline-regions.yml's modes and budgets for the five
+# reach and coherence presets, with R from 2 to 128 lines and 3 seeds. Line and
+# software run once per budget; every mode with regions runs once per R.
+# real-traces-regions.yml does the same for the real traces. Full YAML, read only by
+# scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline.yml
+workloads:
+  - partitioned_reuse-headline
+  - agentic_colocate-headline
+  - llm_serve_paged-headline
+  - taskq_steal-headline
+  - embed_zipf-headline
+seeds: [1, 2, 3]
+modes: [line, region, region_sectored, dual, dual_pool, software]
+region_sizes: [2, 4, 8, 16, 32, 64, 128]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+full_check_every: 1000

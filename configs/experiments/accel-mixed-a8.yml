@@ -1,0 +1,26 @@
+# Decision 0023 (run 31, R7): tracked and untracked accelerators in one run. On the
+# 4-CPU, 4-accelerator config, the first two accelerators keep tracked caches and the
+# other two are uncached (tracked_accel_agents: 2), against all four tracked and all
+# four uncached, in line, region and dual mode at x1, x0.5 and x0.25 and in software
+# mode. Tables and bits are the all-tracked run's at every budget. Misses cannot rank
+# these runs: read them by messages, memory accesses, link crossings and modeled cycles.
+# Every generator gives all four accelerators the same kind of job, so this varies the
+# policy across identical accelerators, not a GPU beside a DSA. nic_ring-headline exceeds
+# its record cap at 4 x 4 queues. The seed-invariant presets are in accel-mixed-a8-s1.yml.
+# Synthetic, model only. Full YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline-a8-accel.yml
+workloads:
+  - sparse_gather-headline
+  - agentic_colocate-headline
+seeds: [1, 2, 3]
+tracked_accel_agents: 2
+modes: [line, region, dual, line_uncached, region_uncached, dual_uncached,
+        line_mixed, region_mixed, dual_mixed,
+        software, software_uncached, software_mixed]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+sufficient_threshold: 0.05
+full_check_every: 1000

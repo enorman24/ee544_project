@@ -1,0 +1,21 @@
+# hsc-e4096-silent.yml for the four seed-invariant headline presets, at seed 1. Full
+# YAML, read only by scripts/compare_modes.py. region_buffer_charged runs in
+# hsc-e4096-silent-charged-s1.yml.
+base_config: configs/workloads/workloads-headline-silent.yml
+workloads:
+  - handoff-headline
+  - gemm-headline
+  - llm_decode-headline
+  - flag_queue-headline
+seeds: [1]
+modes: [line, region, region_buffer]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.75: 0.75
+  x0.5: 0.5
+  x0.25: 0.25
+owner_bypass_entries: 4096
+owner_bypass_ways: 8
+sufficient_threshold: 0.05
+full_check_every: 1000

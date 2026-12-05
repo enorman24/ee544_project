@@ -31,7 +31,8 @@ def generate(b, layout, p, seed):
     for key in ("hot_percent", "write_percent"):
         if p[key] > 100:
             raise GenerationError(f"{key} must be at most 100")
-    pool = layout.alloc("pool", p["lines"] * line)
+    # Every agent rewrites the pool's lines one at a time (range policies do not run on it).
+    pool = layout.alloc("pool", p["lines"] * line, role="control")
     choose = rng_stream(seed, CHOICE_STREAM)
     hot = choose.sample(range(p["lines"]), p["hot_lines"])
     cold = [i for i in range(p["lines"]) if i not in hot]

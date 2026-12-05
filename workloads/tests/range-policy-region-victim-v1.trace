@@ -1,0 +1,19 @@
+# Range policies: freed directory capacity. One region entry. With range_policy
+# trace S takes no entry, so K's entry replaces H's (a ProbeI invalidates a's
+# H0) and a's later reads of S0 and S1 hit. With none, S's entry replaces H's
+# at seq 1, K's replaces S's at seq 3, and S0 and S1 miss again.
+# S is 0x1000-0x10ff (software); H (0x3000) and K (0x3100) are hardware regions.
+# CPU sets: H0 and S0 set 0, S1 set 1, K2 set 2, so no cache victim frees an
+# entry first.
+# Config: ranges-region-one-entry.yml and ranges-dual-one-entry.yml with
+# range_policy trace and none, and software mode. Valid in every mode.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+POLICY 0x1000 256 software
+# seq agent op address size value peer
+0 0 READ 0x3000 8 0x0 -
+1 0 READ 0x1000 8 0x0 -
+2 0 WRITE 0x1040 8 0x1111111111111111 -
+3 0 READ 0x3180 8 0x0 -
+4 0 READ 0x1000 8 0x0 -
+5 0 READ 0x1040 8 0x1111111111111111 -

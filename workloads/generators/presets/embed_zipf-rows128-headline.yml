@@ -1,0 +1,16 @@
+# Zipf control for embed_zipf-dlrm-headline: the same row count (41618), 128-byte rows,
+# gathers, updates and steps, with Zipf 0.9 popularity (as embed_zipf-headline) in place
+# of the real lookups. Needs configs/workloads/workloads-headline.yml or its variants.
+pattern: embed_zipf
+max_records: 4000000
+buffer_align: 4096
+table_lines: 41618
+zipf_exponent_percent: 90
+gathers_per_step: 2048
+updates_per_step: 512
+steps: 20
+out_bytes: 8192
+structure_handoffs: 0
+access_bytes: 8
+row_bytes: 128
+dlrm_tables: 0

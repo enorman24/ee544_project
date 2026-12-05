@@ -1,0 +1,15 @@
+# Range policies: clean victims. a's cache is one set of two ways. Reading H1
+# evicts the clean software-range S0, which is dropped with no message whatever
+# clean_eviction says (not a silent eviction). Reading S1 evicts the clean
+# hardware H0: a PutS under notify, a silent drop under silent.
+# S is 0x1000-0x10ff (software), H the hardware region at 0x3000.
+# Config: ranges-line-two-lines.yml, with clean_eviction notify and silent,
+# range_policy trace and none, and software mode. Valid in every mode.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+POLICY 0x1000 256 software
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x3000 8 0x0 -
+2 0 READ 0x3040 8 0x0 -
+3 0 READ 0x1040 8 0x0 -

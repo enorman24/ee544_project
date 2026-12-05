@@ -1,0 +1,19 @@
+# Oracle counters: misses that no other cache could answer. Agent 0 is "a" and
+# agent 1 is "b". Regions of four lines: G is 0x1000 to 0x10c0, H is 0x1100 to
+# 0x11c0. Config: default.yml (line mode); the counts in the README are for
+# line mode, where only a demand's grant and probes change what a cache holds.
+# Seq 1 and 7 are line-private but region-shared, seq 0, 2 and 6 are
+# region-private, and seq 3, 4, 5 and 9 find another cache holding the line.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 1 READ 0x1040 8 0x0 -
+2 1 READ 0x1100 8 0x0 -
+3 1 READ 0x1000 8 0x0 -
+4 0 WRITE 0x1000 8 0x1111111111111111 -
+5 0 READ 0x1040 8 0x0 -
+6 1 WRITE 0x1100 8 0x2222222222222222 -
+7 0 READ 0x1140 8 0x0 -
+8 0 READ 0x1000 8 0x1111111111111111 -
+9 1 READ 0x1000 8 0x1111111111111111 -

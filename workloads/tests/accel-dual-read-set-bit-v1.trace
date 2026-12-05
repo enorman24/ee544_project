@@ -1,0 +1,25 @@
+# Untracked accelerator in dual mode, three agents (0 and 1 CPUs, 2 an
+# accelerator): ReadNCs to lines whose presence bits are set. The owner keeps
+# each line in S under its set bit: a dirty line is written back, a clean M line
+# is downgraded, and a second ReadNC probes an S copy that changes nothing. Then
+# the owner writes its S line through its own region entry, and the other CPU's
+# read and write split the owner's other two S lines out of the region.
+# X (0x1000), Y (0x1040) and Z (0x1080) are in one region of four lines.
+# Config: the dual accelerator config of the README, with accel_coherence
+# uncached and self_invalidate, each with dual_merge none and lazy. Valid in
+# every mode.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 0 WRITE 0x1040 8 0x2222222222222222 -
+2 0 READ 0x1080 8 0x0 -
+3 0 HANDOFF 0x1000 128 - 2
+4 2 READ 0x1000 8 0x1111111111111111 -
+5 2 READ 0x1040 8 0x2222222222222222 -
+6 2 READ 0x1080 8 0x0 -
+7 2 READ 0x1000 8 0x1111111111111111 -
+8 0 WRITE 0x1000 8 0x7777777777777777 -
+9 0 HANDOFF 0x1040 64 - 1
+10 1 READ 0x1040 8 0x2222222222222222 -
+11 1 WRITE 0x1080 8 0x8888888888888888 -

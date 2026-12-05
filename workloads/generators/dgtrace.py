@@ -51,28 +51,49 @@ def indexed_name(name, index, count):
     return name if count == 1 else f"{name}{index}"
 
 
-class Layout:
-    """Places named buffers one after another at `align`-byte boundaries."""
+# A buffer's role, which picks its range's coherence policy under a --range-policies map
+# (docs/decisions/0021-range-policy.md, Generator roles): no line of a private buffer is used
+# by two agents; a control buffer holds synchronization metadata or lines several agents
+# rewrite and hand back and forth (an allocation that mixes such lines with others is
+# control); every other shared buffer is data.
+ROLES = ("private", "data", "control")
 
-    def __init__(self, memory_bytes, align):
+
+class Layout:
+    """Places named buffers one after another at `align`-byte boundaries.
+
+    With `builder`, an allocation after the builder's first record is refused, so a
+    trace's policy declarations, which precede every record, can cover every buffer.
+    """
+
+    def __init__(self, memory_bytes, align, builder=None):
         if not is_pow2(align):
             raise GenerationError(f"buffer_align {align} is not a power of two")
         self.memory_bytes = memory_bytes
         self.align = align
+        self.builder = builder
         self.next = 0
         self.buffers = {}
+        # Kept beside buffers, whose {base, bytes} entries the manifest records unchanged.
+        self.roles = {}
 
-    def alloc(self, name, size, shift=0):
+    def alloc(self, name, size, shift=0, role=None):
         """Place `size` bytes `shift` bytes past the next aligned boundary. A seeded
         shift of whole lines moves a buffer relative to region boundaries."""
+        if self.builder is not None and self.builder.next_seq:
+            raise GenerationError(f"buffer {name} is allocated after the first record")
         if name in self.buffers:
             raise GenerationError(f"duplicate buffer {name}")
+        if role is not None and role not in ROLES:
+            raise GenerationError(f"buffer {name}: role {role} is not one of {ROLES}")
         base = -(-self.next // self.align) * self.align + shift
         if size <= 0 or base + size > self.memory_bytes:
             raise GenerationError(
                 f"buffer {name} ({size} B at 0x{base:x}) does not fit memory_bytes "
                 f"{self.memory_bytes}; use a larger configuration")
         self.buffers[name] = {"base": base, "bytes": size}
+        if role is not None:
+            self.roles[name] = role
         self.next = base + size
         return base
 
@@ -349,7 +370,11 @@ class TraceBuilder:
         """The bytes before the first record: comment lines, then `DGTRACE 1`."""
         return ("".join(f"# {c}\n" for c in comments) + "DGTRACE 1\n").encode("ascii")
 
-    def render(self, comments):
+    def render(self, comments, declarations=()):
+        """The trace bytes: the header, the (address, size, policy) policy declarations
+        (docs/trace-format.md, Policy declarations), then the records."""
         if self.out is not None:
             raise GenerationError("render() needs a builder without `out`; its records are in the file")
-        return self.header(comments) + "".join(r + "\n" for r in self.records).encode("ascii")
+        policies = "".join(f"POLICY 0x{address:x} {size} {policy}\n" for address, size, policy in declarations)
+        return (self.header(comments) + policies.encode("ascii")
+                + "".join(r + "\n" for r in self.records).encode("ascii"))

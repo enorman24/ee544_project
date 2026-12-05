@@ -1,0 +1,20 @@
+# hsc-e4096.yml's region_buffer_charged mode: a charged 4096-entry buffer does not fit
+# the x0.25 budget, so this file stops at x0.5. hsc-e4096-charged-s1.yml runs the
+# seed-invariant presets. Full YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline.yml
+workloads:
+  - bulk_shared-headline
+  - sparse_gather-headline
+  - read_shared-headline
+  - random-headline
+seeds: [1, 2, 3]
+modes: [region_buffer_charged]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.75: 0.75
+  x0.5: 0.5
+owner_bypass_entries: 4096
+owner_bypass_ways: 8
+sufficient_threshold: 0.05
+full_check_every: 1000

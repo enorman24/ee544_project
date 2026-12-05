@@ -1,0 +1,19 @@
+# Needs configs/workloads/workloads-headline.yml. agentic_colocate-pollution-off-headline
+# plus an accelerator stream of 65536 lines, 2x the 32768 line entries at that file's
+# x1 budget (4x the accelerator's 16384-line cache).
+pattern: agentic_colocate
+max_records: 4000000
+buffer_align: 4096
+requests: 16
+kv_lines: 640
+steps: 100
+mask_lines: 32
+tool_every: 4
+tool_steps: 6
+index_lines: 2048
+scan_lines_per_step: 512
+result_lines: 32
+prompt_lines: 64
+structure_handoffs: 1
+access_bytes: 8
+accel_stream_lines: 65536

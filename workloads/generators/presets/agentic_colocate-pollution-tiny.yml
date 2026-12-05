@@ -1,0 +1,19 @@
+# Fits configs/default.yml (64 KiB, 8 cache lines per agent, 16 line entries). As
+# agentic_colocate-tiny with a 4-line CPU index (half its cache, reused by the scan) and
+# an accelerator stream of 32 lines, 2x the line entries.
+pattern: agentic_colocate
+max_records: 10000
+buffer_align: 4096
+requests: 2
+kv_lines: 2
+steps: 12
+mask_lines: 1
+tool_every: 3
+tool_steps: 2
+index_lines: 4
+scan_lines_per_step: 2
+result_lines: 1
+prompt_lines: 2
+structure_handoffs: 1
+access_bytes: 8
+accel_stream_lines: 32

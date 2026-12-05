@@ -1,0 +1,17 @@
+# Negative test, not a comparison trace: range-policy-mixed-v1 without the
+# return HANDOFF from g to a over S (its seq 7). With range_policy trace, a's
+# read of S0 at seq 7 hits its stale clean copy and fails the byte scoreboard;
+# software mode fails the same way. With none (every line tracked) it passes.
+# Config: ranges-line.yml. The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+POLICY 0x1000 256 software
+POLICY 0x2000 256 uncached
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 0 WRITE 0x3000 8 0x2222222222222222 -
+2 0 HANDOFF 0x1000 256 - 2
+3 0 HANDOFF 0x3000 64 - 2
+4 2 READ 0x1000 8 0x1111111111111111 -
+5 2 READ 0x3000 8 0x2222222222222222 -
+6 2 WRITE 0x1000 8 0x3333333333333333 -
+7 0 READ 0x1000 8 0x3333333333333333 -

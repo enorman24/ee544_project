@@ -1,0 +1,18 @@
+# Needs configs/workloads/workloads-headline.yml (4 CPUs with 4096-line caches, 1
+# accelerator with 16384 lines). Cohmeleon's footprint axis: the accelerator's
+# footprint, A + B + C, is 8192 lines, 0.5x its cache. 128x128x192 float64 (m x n x
+# k): A and B 3072 lines each, C 2048. gemm-footprint-{half,1x,2x,4x,8x}-headline use
+# gemm-headline's 64x64x64 tiles (one A+B tile pair is 1024 lines) and alternate k
+# between 1.5x and 0.5x of m = n so each footprint is an exact power of two times the
+# cache; the shapes therefore differ in reuse per C tile, not only in size.
+pattern: gemm
+max_records: 9000000
+buffer_align: 4096
+m: 128
+n: 128
+k: 192
+elem_bytes: 8
+tile_m: 64
+tile_n: 64
+tile_k: 64
+iterations: 1

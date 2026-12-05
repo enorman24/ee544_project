@@ -17,6 +17,7 @@ import io
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -73,8 +74,8 @@ POOL_CASES = 27 + 16 + 6 + 7 + 1 + 30 + 4 + 1
 SILENT_CASES = 21 + 12 + 5 + 51 + 1
 # The lazy merge cases, all named merge/: thirteen hand-counted pairs at
 # seeds 1-3 (39), four model-checked directed pairs at seeds 1-3 (12), random on
-# eleven 2-agent and three 4-agent configs at seeds 1-3 (42), and pkg_check.
-MERGE_CASES = 39 + 12 + 42 + 1
+# eleven 2-agent and four 4-agent configs at seeds 1-3 (45), and pkg_check.
+MERGE_CASES = 39 + 12 + 45 + 1
 # The owner bypass cases, all named bypass/: 23 hand-counted pairs at seeds 1-3
 # (69), two presets on six twins at seed 1 (12), four more preset runs at seed
 # 1, four model-checked directed pairs at seeds 1-3 (12), and pkg_check on two
@@ -676,6 +677,21 @@ class RunCasesTest(unittest.TestCase):
         self.assertEqual(failures, 6)
         self.assertIn("not built: the first model-linked build", (self.temp / "out/model_b/1/make.log").read_text())
 
+    def test_rejected_build_passes_only_by_stopping_at_g_sram_check(self):
+        # model_r stops at the check; model_b builds; neither is the lone first build.
+        self.failing_builds = {"model_r"}
+        self.build_text = rt.SRAM_CHECK_MESSAGE
+        selected = [rt.Case("rejected/r", "model_r", "rejected"), rt.Case("model_a/1", "model_a", "flow"),
+                    rt.Case("rejected/b", "model_b", "rejected")]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            failures = rt.run_cases(selected, self.temp / "out", 8, 2, io.StringIO())
+        self.assertEqual([case.result["_status"] for case in selected], ["PASS", "PASS", "FAIL"])
+        self.assertEqual(failures, 1)
+        self.assertEqual(set(self.spans("sim")), {"model_a/1"})
+        builds = self.spans("build")
+        self.assertTrue(all(start >= builds["model_a"][1] for name, (start, _) in builds.items()
+                            if name != "model_a"))
+
     def test_license_stop_reports_every_case_not_run(self):
         self.failing_builds = set(self.TESTS)
         self.build_text = "Failed to obtain VCSRuntime_Net license"
@@ -873,6 +889,7 @@ class CasesTest(unittest.TestCase):
                          POOL_CASES + SILENT_CASES + MERGE_CASES + BYPASS_CASES + BUFFER_CASES + FILTER_CASES +
                          HIDDEN_CASES)
         self.assertLessEqual(set(NEWER_CASES), set(names))
+        self.assertLessEqual(set(rt.SRAM_STALL_CASES), set(names))
         base = [name for name in names if name not in NEWER_CASES and name not in newer_presets and
                 name not in sectored and name not in pool and name not in silent and name not in merge and
                 name not in bypass and name not in buffer and name not in filters and name not in hidden]
@@ -1090,6 +1107,198 @@ class QuickTest(unittest.TestCase):
         restricted = subprocess.run(["taskset", "-c", "0-3", sys.executable, "-c", code], cwd=ROOT,
                                     capture_output=True, text=True, check=True)
         self.assertEqual(restricted.stdout.split()[:2], ["4", "True"])
+
+
+class SramTest(unittest.TestCase):
+    """--tables sram: which configurations it runs, and how it reports the rest."""
+
+    @staticmethod
+    def fields(**changes):
+        fields = flat_config("configs/default.yml")
+        fields.update({key: str(value) for key, value in changes.items()})
+        return fields
+
+    def test_flags_and_message_are_g_sram_checks(self):
+        rtl = (ROOT / "rtl/directory/dgc_line_dir.sv").read_text()
+        check = re.search(r"if \(SramTables && \(([^)]*)\)\) begin : g_sram_check\s*\$fatal\(1, \"([^\"]*)\"",
+                          rtl)
+        self.assertIsNotNone(check)
+        self.assertEqual(sorted(re.findall(r"\w+", check.group(1))), sorted(rt.SRAM_CHECK_FLAGS))
+        self.assertEqual(check.group(2), rt.SRAM_CHECK_MESSAGE)
+
+    def test_rejection_follows_the_package_flags(self):
+        f = self.fields
+        expected = (
+            (f(), None),
+            (f(mode="region"), None),
+            (f(mode="dual"), None),
+            (f(mode="dual", dual_merge="lazy", dual_pool_entries=8, dual_pool_ways=2), None),
+            (f(mode="region", region_entry="sectored"), "sectored"),
+            # The region buffer is off in sectored mode, so the entries count as sectored.
+            (f(mode="region", region_entry="sectored", owner_bypass_entries=4), "sectored"),
+            (f(mode="region", owner_bypass_entries=4), "owner bypass or region buffer"),
+            (f(mode="dual", owner_bypass_entries=4), "owner bypass or region buffer"),
+            # The owner bypass and its filters are dual only, and their fields inert elsewhere.
+            (f(owner_bypass_entries=4), None),
+            (f(mode="dual", bypass_resync="held_mask"), None),
+            (f(mode="dual", owner_bypass_entries=4, bypass_resync="held_mask"), "filters"),
+            (f(mode="dual", owner_bypass_entries=4, split_filter_bits=16), "filters"),
+            (f(hidden_filter_buckets=4), "non-inclusive"),
+            (f(mode="dual", hidden_filter_buckets=4), "non-inclusive"),
+            (f(mode="region", hidden_filter_buckets=4), None))
+        for fields, option in expected:
+            with self.subTest(fields={k: v for k, v in fields.items() if v != self.fields()[k]}):
+                self.assertEqual(rt.sram_rejection(fields), option)
+
+    def test_kinds(self):
+        f = self.fields
+        self.assertEqual([rt.sram_kind(fields) for fields in (
+            f(), f(mode="region"), f(mode="dual"), f(mode="dual", dual_merge="lazy"),
+            f(mode="dual", dual_pool_entries=8), f(mode="dual", dual_pool_entries=8, dual_merge="lazy"))],
+            list(rt.SRAM_KINDS))
+
+    def test_sram_cases_runs_the_rest_and_builds_one_case_per_rejected_option(self):
+        (ROOT / "build").mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=ROOT / "build") as temp:
+            text = (ROOT / "configs/default.yml").read_text()
+            configs = {}
+            for name, edits in (("line", ()), ("sectored", (("mode: line", "mode: region"),
+                                                            ("region_entry: coarse", "region_entry: sectored"))),
+                                ("hidden", (("hidden_filter_buckets: 0", "hidden_filter_buckets: 4"),))):
+                edited = text
+                for old, new in edits:
+                    edited = edited.replace(old, new)
+                configs[name] = Path(temp) / f"{name}.yml"
+                configs[name].write_text(edited)
+            selected = [rt.Case("smoke", "smoke", "flow"),
+                        rt.Case("directed/a", "line_trace", "directed", 1, str(configs["line"]), "a.trace"),
+                        rt.Case("sectored/b", "line_trace", "directed", 1, str(configs["sectored"]), "b.trace"),
+                        rt.Case("sectored/c", "line_trace", "directed", 2, str(configs["sectored"]), "c.trace"),
+                        rt.Case("hidden/d", "line_trace", "synthetic", 1, str(configs["hidden"]), "d.trace"),
+                        rt.Case(rt.SRAM_STALL_CASES[0], "line_trace", "synthetic", 1, str(configs["line"]),
+                                "e.trace")]
+            cases, rejected, flow = rt.sram_cases(selected)
+            self.assertEqual(rt.build_dir(cases[0]).parent.parent, rt.SRAM_BUILD_ROOT)
+            self.assertFalse(any(arg.startswith("+sram_write_stall") for arg in rt.simv_command(cases[1])))
+            self.assertIn(f"+sram_write_stall={rt.SRAM_WRITE_STALL_PERCENT}", rt.simv_command(cases[2]))
+        self.assertEqual([(case.name, case.kind, case.tables, case.write_stall) for case in cases],
+                         [("sram/directed/a", "directed", "sram", 0),
+                          (f"sram/{rt.SRAM_STALL_CASES[0]}", "synthetic", "sram", 0),
+                          (f"sram/stall/{rt.SRAM_STALL_CASES[0]}", "synthetic", "sram",
+                           rt.SRAM_WRITE_STALL_PERCENT),
+                          ("sram/rejected/sectored/sectored/b", "rejected", "sram", 0),
+                          ("sram/rejected/non-inclusive/hidden/d", "rejected", "sram", 0)])
+        self.assertIsNot(cases[1].result, cases[2].result)
+        self.assertEqual(rejected, {"sectored": 2, "owner bypass or region buffer": 0, "filters": 0,
+                                    "non-inclusive": 1})
+        self.assertEqual(flow, 1)
+        self.assertIn("SIM_TABLES=sram", rt.build_command(cases[0]))
+        self.assertNotIn("SIM_TABLES=sram", rt.build_command(selected[0]))
+
+    def test_report_sums_counts_and_needs_every_kind_and_path(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            case = rt.Case("sram/directed/a", "line_trace", "directed", 1, "configs/default.yml", tables="sram")
+            case.result = {"_status": "PASS"}
+            (out / case.name).mkdir(parents=True)
+            (out / case.name / "sim.log").write_text(
+                "line_trace: SRAM tables: 4 lookup reads, 1 merge reads, 2 merge sets held; pool lookups: "
+                "3 of one set, 5 of two; 6 lookups waited 7 cycles for writeback\nDGC_RESULT: PASS\n")
+            stopped = rt.Case("sram/rejected/sectored/x", "line_trace", "rejected", tables="sram")
+            stopped.result = {"_status": "PASS"}
+            rejected = {"sectored": 3, "owner bypass or region buffer": 0, "filters": 0, "non-inclusive": 0}
+            report, ok = rt.sram_report([case, stopped], rejected, 2, 6, out, complete=False)
+            self.assertTrue(ok)
+            self.assertEqual(list(report["counts"]["line"].values()), [4, 1, 2, 3, 5, 6, 7])
+            self.assertEqual(report["kinds"]["line"], 1)
+            self.assertEqual(report["text"][0],
+                             "SRAM build: 1 of 6 make rtl-test cases run, and 0 again with +sram_write_stall="
+                             f"{rt.SRAM_WRITE_STALL_PERCENT}, all PASS; 3 not run, rejected by the "
+                             "parameter check (sectored 3, owner bypass or region buffer 0, filters 0, "
+                             "non-inclusive 0); 2 flow checks (smoke, pkg_check, dpi_check) run once, in the "
+                             "flip-flop build")
+            # A complete run needs every kind; a build that did not stop fails it.
+            self.assertFalse(rt.sram_report([case, stopped], rejected, 2, 6, out, complete=True)[1])
+            stopped.result = {"_status": "FAIL"}
+            self.assertFalse(rt.sram_report([case, stopped], rejected, 2, 6, out, complete=False)[1])
+
+    def test_complete_report_needs_coverage_per_kind_and_waits_in_stalled_runs(self):
+        (ROOT / "build").mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=ROOT / "build") as temp:
+            out = Path(temp)
+            text = (ROOT / "configs/default.yml").read_text()
+            kinds = {"line": (), "region": (("mode: line", "mode: region"),),
+                     "dual": (("mode: line", "mode: dual"),),
+                     "dual + merge": (("mode: line", "mode: dual"), ("dual_merge: none", "dual_merge: lazy")),
+                     "pool": (("mode: line", "mode: dual"), ("dual_pool_entries: 0", "dual_pool_entries: 8")),
+                     "pool + merge": (("mode: line", "mode: dual"), ("dual_pool_entries: 0", "dual_pool_entries: 8"),
+                                      ("dual_merge: none", "dual_merge: lazy"))}
+            cases = []
+            for number, (kind, edits) in enumerate(kinds.items()):
+                edited = text
+                for old, new in edits:
+                    edited = edited.replace(f"\n{old}\n", f"\n{new}\n")
+                config = out / f"{number}.yml"
+                config.write_text(edited)
+                for stall in (0, rt.SRAM_WRITE_STALL_PERCENT):
+                    case = rt.Case(f"sram/{number}/{stall}", "line_trace", "synthetic", 1, str(config),
+                                   tables="sram", write_stall=stall)
+                    case.result = {"_status": "PASS"}
+                    cases.append(case)
+            self.assertEqual([rt.sram_kind(rt.config_fields(Path(case.config))) for case in cases[::2]],
+                             list(rt.SRAM_KINDS))
+
+            def write_logs(dual_merge_reads):
+                for case in cases:
+                    kind = rt.sram_kind(rt.config_fields(Path(case.config)))
+                    merge = dual_merge_reads if kind == "dual + merge" else 1
+                    (out / case.name).mkdir(parents=True, exist_ok=True)
+                    (out / case.name / "sim.log").write_text(
+                        f"line_trace: SRAM tables: 4 lookup reads, {merge} merge reads, 2 merge sets held; pool "
+                        f"lookups: 3 of one set, 5 of two; {1 if case.write_stall else 0} lookups waited 7 cycles "
+                        "for writeback\n")
+
+            rejected = dict.fromkeys(rt.SRAM_REJECTIONS, 0)
+            stall_names = tuple(case.name for case in cases if case.write_stall)
+            with mock.patch.object(rt, "SRAM_STALL_CASES", stall_names):
+                write_logs(1)
+                report, ok = rt.sram_report(cases, rejected, 0, 6, out, complete=True)
+                self.assertTrue(ok, report["text"])
+                self.assertEqual(report["stalled"], 6)
+                self.assertEqual(report["stalled_counts"]["pool"]["lookups that waited"], 1)
+                self.assertEqual(report["counts"]["pool"]["lookups that waited"], 0)
+                # The pool's merge reads do not stand in for two tables'.
+                write_logs(0)
+                report, ok = rt.sram_report(cases, rejected, 0, 6, out, complete=True)
+                self.assertFalse(ok)
+                self.assertEqual(report["text"][-1], "SRAM build: none ran or counted: merge reads (dual + merge)")
+                # Unstalled waits do not count; each stalled run needs one.
+                write_logs(1)
+                (out / cases[-1].name / "sim.log").write_text(
+                    "line_trace: SRAM tables: 4 lookup reads, 1 merge reads, 2 merge sets held; pool lookups: "
+                    "3 of one set, 5 of two; 0 lookups waited 0 cycles for writeback\n")
+                report, ok = rt.sram_report(cases, rejected, 0, 6, out, complete=True)
+                self.assertEqual(report["text"][-1],
+                                 f"SRAM build: none ran or counted: lookups that waited ({cases[-1].name})")
+                # Every listed stall case must run.
+                write_logs(1)
+                report, ok = rt.sram_report(cases[:-1], rejected, 0, 6, out, complete=True)
+                self.assertIn("stalled runs (5 of 6)", report["text"][-1])
+
+    def test_outputs_apart_from_the_flip_flop_runs(self):
+        self.assertEqual(rt.output_dir(True, None, "sram"), rt.SRAM_OUT)
+        self.assertEqual(rt.output_dir(False, None, "sram"), rt.SRAM_SUBSET_OUT)
+        with self.assertRaises(ValueError):
+            rt.output_dir(False, rt.SRAM_OUT, "sram")
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp) / "out"
+            out.mkdir()
+            (out / rt.MARKER).write_text("")
+            (out / "summary.json").write_text('{"complete": true}\n')
+            with self.assertRaisesRegex(ValueError, "holds a complete run"):
+                rt.check_replaceable(out, rt.SRAM_OUT)
+            with mock.patch.object(rt, "SRAM_OUT", out):
+                rt.check_replaceable(out, rt.SRAM_OUT)
 
 
 if __name__ == "__main__":

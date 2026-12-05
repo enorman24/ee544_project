@@ -1,0 +1,22 @@
+# Region victim by fewest lines in the shared pool, under tree_plru: a split
+# never takes its own entry.
+# Config: dual-default.yml with dual_pool_entries: 4, dual_pool_ways: 4 and
+# replacement: tree_plru (one set), run with region_victim_choice replacement
+# and fewest_lines.
+# The CPU fills the pool's four ways with G (2 lines), K (1), H (2) and L (3).
+# The accel's read of K0 (seq 8) splits K, which has the fewest lines. After the
+# split touches K the tree points to L (way 3). Replacement evicts L; under
+# fewest_lines the candidates are G and H (K is never one), and the walk crosses
+# at node 2 to take H.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1400 8 0x0 -
+2 0 READ 0x1800 8 0x0 -
+3 0 READ 0x1c00 8 0x0 -
+4 0 READ 0x1040 8 0x0 -
+5 0 READ 0x1c40 8 0x0 -
+6 0 READ 0x1c80 8 0x0 -
+7 0 READ 0x1840 8 0x0 -
+8 1 READ 0x1400 8 0x0 -

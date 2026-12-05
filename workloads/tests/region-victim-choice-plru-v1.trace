@@ -1,0 +1,25 @@
+# Region victim by fewest lines: ties under tree_plru, W = 4.
+# Config: dual-default.yml with replacement tree_plru and 16-line caches
+# (cpu_cache_lines, accel_cache_lines and cache_ways 16), run with
+# region_victim_choice replacement and fewest_lines.
+# Seq 0-7 fill the region table's four ways with G (3 lines), K (2), H (1) and
+# L (2); each allocation and each owner row touches its region entry. Seq 8 (M0)
+# is a "Neither" whose fewest_lines candidates lie in the half the root does not
+# point to. Seq 10 (P0) is one whose root half holds a candidate but the node's
+# leaf does not. Seq 12 (N0) is a control: the base victim is a candidate.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1400 8 0x0 -
+2 0 READ 0x1800 8 0x0 -
+3 0 READ 0x1c00 8 0x0 -
+4 0 READ 0x1040 8 0x0 -
+5 0 READ 0x1080 8 0x0 -
+6 0 READ 0x1440 8 0x0 -
+7 0 READ 0x1c40 8 0x0 -
+8 0 READ 0x2000 8 0x0 -
+9 0 READ 0x2040 8 0x0 -
+10 0 READ 0x2800 8 0x0 -
+11 0 READ 0x2840 8 0x0 -
+12 0 READ 0x2400 8 0x0 -

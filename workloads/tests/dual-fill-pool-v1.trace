@@ -1,0 +1,13 @@
+# Dual region fill in the shared pool: a "Neither" allocation evicts a line
+# entry of its own region, and the exclusion mask is computed after the victim
+# is removed. Config: dual-default.yml with dual_pool_entries: 2 and
+# dual_pool_ways: 2 (one set of two slots), run with region_fill: region and
+# with none. CPU is agent 0, accelerator agent 1.
+# Regions G 0x1000 and H 0x1100 each use four lines from their base.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 1 READ 0x1040 8 0x0 -
+2 0 READ 0x1100 8 0x0 -
+3 0 READ 0x1080 8 0x0 -

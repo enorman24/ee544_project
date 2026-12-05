@@ -1,0 +1,15 @@
+# Occupancy and allocation counters: directory victims holding three, two and
+# one cached lines. Agent 0 is the CPU "a" and agent 1 the accel "b". Regions of
+# four lines: G is 0x1000 to 0x10c0, H is 0x1100 to 0x11c0. Configs:
+# region-one-entry.yml (one region entry, so every miss to the other region
+# replaces it) and line-evict.yml (two line entries, two-line caches).
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1040 8 0x0 -
+2 1 READ 0x1080 8 0x0 -
+3 1 READ 0x1100 8 0x0 -
+4 1 READ 0x1140 8 0x0 -
+5 0 READ 0x1000 8 0x0 -
+6 1 READ 0x1180 8 0x0 -

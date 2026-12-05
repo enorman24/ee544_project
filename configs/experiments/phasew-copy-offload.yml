@@ -1,0 +1,23 @@
+# Phase W (run 31, R3): the copy_offload presets (a DSA-like copy engine as the
+# accelerator: the CPU writes a source and a descriptor, the engine copies 4 KB or
+# 64 KB and writes a completion record; workloads/generators/README.md "Copy offload")
+# on the "GPU" accelerator config (a 16384-line tracked cache), with and without the
+# CPU reading the result. Line, region, dual, the pool and software mode at three
+# budgets; the accelerator link-cost columns come with every run. Addresses do not
+# depend on the seed, so seed 1 only. phasew-copy-offload-device.yml is the "device"
+# config. Synthetic, model only. Full YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline-gpu.yml
+workloads:
+  - copy_offload-4k-headline
+  - copy_offload-4k-noread-headline
+  - copy_offload-64k-headline
+  - copy_offload-64k-noread-headline
+seeds: [1]
+modes: [line, region, dual, dual_pool, software]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+sufficient_threshold: 0.05
+full_check_every: 1000

@@ -12,7 +12,9 @@
 // probe is LINE scope too; only a replacement probe covers the region.
 module dgc_line_top
   import dgc_pkg::*;
-(
+#(
+  parameter bit SramTables = 1'b0  // dgc_line_dir's tables in one-port memories
+) (
   input  logic                   clk_i,
   input  logic                   rst_ni,
   input  logic      [AGENTS-1:0] op_req_valid_i,
@@ -147,7 +149,9 @@ module dgc_line_top
     end
   end
 
-  dgc_line_dir u_dir (
+  dgc_line_dir #(
+    .SramTables(SramTables)
+  ) u_dir (
     .clk_i,
     .rst_ni,
     .req_valid_i     (req_valid),

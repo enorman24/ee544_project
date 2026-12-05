@@ -1,7 +1,8 @@
 # Coefficients for scripts/latency_estimate.py (docs/metrics.md, "Latency and
 # software maintenance"). Every value is an assumption chosen to be plausible
-# for an on-chip directory system; none is measured or taken from a
-# publication or from the RTL. The estimate is a sweep over the listed values,
+# for an on-chip directory system; none is measured or taken from the RTL. The
+# software sweeps' top points are published ratios from other platforms (their
+# notes say which); every other value is an assumption. The estimate is a sweep over the listed values,
 # not a prediction: the headline figure is the ratio between modes under the
 # same coefficients.
 #
@@ -61,13 +62,33 @@ coefficients:
     note: assumption; DRAM write time, charged although a controller could buffer it
   software_handoff_cycles:
     value: 100
-    sweep: [50, 100, 200]
-    note: assumption; one release/acquire synchronization between agents, with no cache scan beyond the per-line costs
+    sweep: [50, 100, 200, 1200]
+    note: assumption; one release/acquire synchronization between agents, with no cache scan beyond the per-line costs. Sweep point 1200 (12x memory_read_cycles) is a published upper end, cross-platform - PCIe DMA setup of about 2.5 us against a 158-211 ns DRAM access (Cohet, arXiv 2511.23011; CC-NIC); a DMA setup is not a release/acquire, so it bounds the cost, it does not estimate it
   software_flush_cycles:
     value: 10
-    sweep: [5, 10, 20]
-    note: assumption; issuing one cache-line clean instruction, without its memory write
+    sweep: [5, 10, 20, 35, 50]
+    note: assumption; issuing one cache-line clean instruction, without its memory write. Sweep points 35 and 50 (0.35-0.5x memory_read_cycles) are a published ratio, cross-platform - gem5-Aladdin (MICRO 2016) measured 84 ns per flushed line on a Cortex-A9 (whether that includes the write-back is not stated) against a 158-211 ns DRAM access on 2024 servers
   software_invalidate_cycles:
     value: 5
-    sweep: [2, 5, 10]
-    note: assumption; issuing one cache-line invalidate instruction
+    sweep: [2, 5, 10, 35, 50]
+    note: assumption; issuing one cache-line invalidate instruction. Sweep points 35 and 50 (0.35-0.5x memory_read_cycles) are a published ratio, cross-platform - gem5-Aladdin (MICRO 2016) measured 71 ns per invalidated line on a Cortex-A9 against a 158-211 ns DRAM access on 2024 servers
+
+# The accelerator link cost (docs/metrics.md, "Latency and software maintenance"),
+# from the model-only accelerator link counters. Outside `coefficients`, so the
+# one-at-a-time sweep never reads it and every column it gives stays at k = 1,
+# s = 0. latency_estimate.py --raw-csv adds one column per link_factor point
+# (with eviction_surcharge at its value) and one at k = 4 with the largest
+# eviction_surcharge point:
+#   link_factor        k: a message crossing the accelerator link costs k local
+#                      messages of its link class, and its payload k times
+#   eviction_surcharge s: each back-invalidation of an accelerator adds s messages
+#                      across the link, each costing k directory_to_cache messages
+accelerator_link:
+  link_factor:
+    value: 1
+    points: [3, 4, 5, 6]
+    note: published ratio, cross-platform (R6) - points 3-6 from CXL FPGA studies and the GH200 bandwidth ratio; an assumption, not measured here
+  eviction_surcharge:
+    value: 0
+    points: [0, 1, 2]
+    note: assumption; extra messages across the link for each back-invalidation of an accelerator (a recall handshake), not measured here

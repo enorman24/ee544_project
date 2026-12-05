@@ -1,0 +1,19 @@
+# Skewed pool: the merge's region entry is the entry that moves.
+# Config: dual-default.yml plus replacement: tree_plru, dual_merge: lazy,
+# dual_pool_entries: 8 and dual_pool_ways: 2 (S = 4 sets of two ways). The CPU writes
+# 0x0580 (region 5); the accelerator reads it (a split: line 22 in region 5's other
+# slot, region 5 freed); the CPU writes it (line 22 is M, {CPU}) and 0x0500 (region 5
+# again, owner CPU) and 0x0200 (region 2). Region 17 (0x1100) then finds both slots
+# valid. Under skew_relocate line 22, found by expanding region 5, is the oldest: it
+# merges into region 5, and region 5 moves into line 22's slot. The accelerator's last
+# read of 0x0580 finds region 5 at its new slot with the merged bit set.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x0580 8 0x1111111111111111 -
+1 1 READ 0x0580 8 0x1111111111111111 -
+2 0 WRITE 0x0580 8 0x2222222222222222 -
+3 0 WRITE 0x0500 8 0x3333333333333333 -
+4 0 WRITE 0x0200 8 0x4444444444444444 -
+5 0 WRITE 0x1100 8 0x5555555555555555 -
+6 1 READ 0x0580 8 0x2222222222222222 -

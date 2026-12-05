@@ -1,0 +1,13 @@
+# Skewed pool: three regions that all index set 0 under hash.
+# Config: dual-default.yml plus replacement: tree_plru, dual_pool_entries: 8 and
+# dual_pool_ways: 2 (S = 4 sets of two ways). Region numbers 0, 7 and 8 (0x0000,
+# 0x0700, 0x0800) have u mod 4 = 0, 3 and 0, with tags 0, 1 and 2, so under hash all
+# three index set 0 and the third evicts one. Under skew each takes a different
+# way's row and nothing is evicted; under modulo only 0 and 8 share a set.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x0000 8 0x1111111111111111 -
+1 0 WRITE 0x0700 8 0x2222222222222222 -
+2 0 WRITE 0x0800 8 0x3333333333333333 -
+3 0 READ 0x0000 8 0x1111111111111111 -

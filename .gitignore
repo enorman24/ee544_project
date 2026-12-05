@@ -2,8 +2,17 @@
 /build/
 /runs/
 
+# External tools cloned at pinned commits (make hammer-flow); make clean keeps them
+/third_party/
+# The Hammer flow's log and last-action output, written in each asic/ design folder
+/asic/*/hammer.log
+/asic/*/output.json
+
 # Downloaded input data for the spmv and bfs generators (make workload-fetch)
 /workloads/data/
+
+# Prior-work papers and their list, kept locally only
+/docs/papers/
 
 # Python environments and caches
 .venv/

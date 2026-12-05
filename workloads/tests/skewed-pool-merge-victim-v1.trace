@@ -1,0 +1,19 @@
+# Skewed pool: a line entry that merges is the victim found one move away.
+# Config: dual-default.yml plus replacement: tree_plru, dual_merge: lazy,
+# dual_pool_entries: 8 and dual_pool_ways: 2 (S = 4 sets of two ways). The CPU writes
+# 0x0100; the accelerator reads it (a split: line 4, S, {CPU, accel}); the CPU writes
+# it (line 4 is M, {CPU}); the CPU writes 0x0140 (region 1 is allocated again, owner
+# CPU). Regions 12 and 18 (0x0c00, 0x1200) then fill the pool's slots. Under
+# skew_relocate line 4 is the oldest candidate and merges into region 1 with no
+# message while region 12 moves; under skew region 1 is the victim. Also run with
+# dual_merge: none, where line 4 is probed instead and the last read misses.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x0100 8 0x1111111111111111 -
+1 1 READ 0x0100 8 0x1111111111111111 -
+2 0 WRITE 0x0100 8 0x2222222222222222 -
+3 0 WRITE 0x0140 8 0x3333333333333333 -
+4 0 WRITE 0x0c00 8 0x4444444444444444 -
+5 0 WRITE 0x1200 8 0x5555555555555555 -
+6 0 READ 0x0100 8 0x2222222222222222 -

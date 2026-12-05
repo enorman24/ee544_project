@@ -1,0 +1,17 @@
+# Range policies: a victim leaves by its own line's policy. a's cache is one set
+# of two ways. a writes S0 and H0; writing H1 evicts the dirty software-range S0
+# (MemWrite, MemAck, no directory message); writing S1 evicts the dirty hardware
+# H0 (PutM); reading S0 again evicts the dirty H1 (PutM) and misses with cause
+# cache_replacement.
+# S is 0x1000-0x10ff (software), H the hardware region at 0x3000.
+# Config: ranges-line-two-lines.yml and ranges-region-two-lines.yml with
+# range_policy trace and none, and software mode. Valid in every mode.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+POLICY 0x1000 256 software
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 0 WRITE 0x3000 8 0x2222222222222222 -
+2 0 WRITE 0x3040 8 0x3333333333333333 -
+3 0 WRITE 0x1040 8 0x4444444444444444 -
+4 0 READ 0x1000 8 0x1111111111111111 -

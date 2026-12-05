@@ -1,0 +1,27 @@
+# Region-size sweep on the twelve final-workloads real traces (prior-work plan item
+# 13, W5): final-workloads.yml's modes at x1, x0.5 and x0.25, with R from 2 to 128
+# lines. A real trace has one seed. Real results are labeled real, and model-only.
+# Full YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline.yml
+real_traces:
+  - hash_index-ycsbc-64k-s1
+  - hash_index-ycsbc-64k-s2
+  - hash_index-ycsbc-64k-s3
+  - hash_index-ycsbb-64k-s1
+  - hash_index-ycsbb-64k-s2
+  - hash_index-ycsbb-64k-s3
+  - hash_index-put1-64k-s1
+  - hash_index-ycsbc-128k-s1
+  - hash_index-ycsbb-128k-s1
+  - stencil_tiles-w32
+  - stencil_tiles-w32-unpadded
+  - stencil_tiles-w8
+modes: [line, region, region_sectored, dual, dual_pool]
+region_sizes: [2, 4, 8, 16, 32, 64, 128]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+sufficient_threshold: 0.05
+full_check_every: 1000

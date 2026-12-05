@@ -1,0 +1,23 @@
+# Phase W (run 31, R10): embed_zipf with real embedding lookups from Meta's dlrm_datasets
+# (the 8 tables with the most lookups; workloads/generators/README.md "Real DLRM
+# indices"), with 128-byte and 96-byte rows, and the Zipf 0.9 control at the same row
+# count and width, on the "GPU" accelerator config (a 16384-line tracked cache). Line,
+# region, dual, the pool and software mode at three budgets. The seed moves the table's
+# offset (and the control's hot rows), so three seeds. Needs the converted indices
+# (dlrm_indices.py). Real indices, synthetic layout and roles: synthetic, model only.
+# phasew-dlrm-device.yml is the "device" config. Full YAML, read only by
+# scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline-gpu.yml
+workloads:
+  - embed_zipf-dlrm-headline
+  - embed_zipf-dlrm96-headline
+  - embed_zipf-rows128-headline
+seeds: [1, 2, 3]
+modes: [line, region, dual, dual_pool, software]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+sufficient_threshold: 0.05
+full_check_every: 1000

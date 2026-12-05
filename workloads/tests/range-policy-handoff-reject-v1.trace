@@ -1,0 +1,19 @@
+# Negative test, not a comparison trace: range-policy-handoff-mixed-v1 with g
+# writing the software-range line S2 before the HANDOFF (seq 4). With
+# range_policy trace the consumer g holds a dirty software-range line in the
+# range, so the HANDOFF at seq 5 is rejected before any change: an input error.
+# With none it passes (nothing is software); software mode rejects it too.
+# Config: ranges-line.yml. The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+POLICY 0x1000 256 software
+POLICY 0x2000 256 uncached
+# seq agent op address size value peer
+0 0 WRITE 0x1040 8 0x1111111111111111 -
+1 0 WRITE 0x2000 8 0x2222222222222222 -
+2 0 WRITE 0x3000 8 0x3333333333333333 -
+3 2 WRITE 0x3040 8 0x4444444444444444 -
+4 2 WRITE 0x1080 8 0x5555555555555555 -
+5 0 HANDOFF 0x1000 8448 - 2
+6 2 READ 0x1040 8 0x1111111111111111 -
+7 2 READ 0x2000 8 0x2222222222222222 -
+8 2 READ 0x3000 8 0x3333333333333333 -

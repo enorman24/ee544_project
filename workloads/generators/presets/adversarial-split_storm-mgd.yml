@@ -1,0 +1,16 @@
+# Needs configs/workloads/workloads-mgd16.yml (16 CPUs, 4096-line caches, 16-line
+# regions). Split storm (target 1): each CPU owns 11 regions; the other fifteen read
+# one line of each per pass, so every CPU touches all 176 regions, 2816 lines (0.69
+# of its cache). At this size line mode's tables hold every line even at x0.25, so
+# the dual line table, not line mode, is what splits pressure. accel_regions is
+# unused.
+pattern: adversarial
+max_records: 4000000
+buffer_align: 4096
+target: 1
+region_lines: 16
+cpu_regions: 11
+accel_regions: 704
+passes: 20
+structure_handoffs: 1
+access_bytes: 8

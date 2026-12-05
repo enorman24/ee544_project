@@ -1,0 +1,21 @@
+# v1 test trace, mode switching (0025): every directed pair of modes. Four windows of 3
+# records (mode_switch_window 3); switch-pairs-lrdl.yml and switch-pairs-ldrl.yml give the
+# schedules lrdl and ldrl, so l->r, r->d, d->l and l->d, d->r, r->l each happen once.
+# Every window: b (agent 1, accelerator) reads G0 and G1, then a (agent 0, CPU) writes G0;
+# G = 0x1000-0x10ff (R = 4), G0 = 0x1000, G1 = 0x1040. Each window's first read of G0 checks
+# the write of the window before, which the recall wrote to memory.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 1 READ 0x1000 8 0x0 -
+1 1 READ 0x1040 8 0x0 -
+2 0 WRITE 0x1000 8 0x1111111111111111 -
+3 1 READ 0x1000 8 0x1111111111111111 -
+4 1 READ 0x1040 8 0x0 -
+5 0 WRITE 0x1000 8 0x2222222222222222 -
+6 1 READ 0x1000 8 0x2222222222222222 -
+7 1 READ 0x1040 8 0x0 -
+8 0 WRITE 0x1000 8 0x3333333333333333 -
+9 1 READ 0x1000 8 0x3333333333333333 -
+10 1 READ 0x1040 8 0x0 -
+11 0 WRITE 0x1000 8 0x4444444444444444 -

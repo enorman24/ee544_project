@@ -22,6 +22,16 @@ buffer. 1 places shared line i right after the shard of agent i mod (agents),
 in the same allocation, so a region can hold one agent's private lines and a
 line other agents write.
 
+`present_lines` sets how many lines of each region are used. 0 (with
+`region_lines` 0) uses every line of every buffer. P > 0 makes each buffer whole
+regions of `region_lines` lines, starting on a region boundary, and uses a seeded
+P lines of each region, chosen anew per region so that an agent's lines spread
+over all its cache sets (evenly on average; fixed positions would use only P of
+every `region_lines` sets). Every shard's and the shared buffer's line count must
+then be a multiple of P, and `shared_with_shards` must be 0. `region_lines` must
+equal the run configuration's for the regions to fall where described; the trace
+is valid with any.
+
 `structure_handoffs` sets the software handoffs. 0: before an agent touches a
 shared line another agent wrote last, that writer hands over that one line.
 1: before an agent's updates and before the reduction read, every agent with
@@ -41,14 +51,14 @@ buffer's offset, each pass's order, the shared lines updated, and the elements
 written.
 """
 
-from dgtrace import ACCESS_SIZES, GenerationError, rng_stream
+from dgtrace import ACCESS_SIZES, GenerationError, is_pow2, rng_stream
 
 VERSION = 2
 DESCRIPTION = ("Synthetic partitioned reuse: per-agent shards that fit the cache, "
                "read-modify-written over many passes, plus recurring updates to a few "
                "shared lines and a rotating reduction read.")
 PARAMS = ("cpu_shard_bytes", "accel_shard_bytes", "passes", "chunk_lines", "shared_lines", "shared_updates",
-          "shared_with_shards", "structure_handoffs", "access_bytes")
+          "shared_with_shards", "structure_handoffs", "access_bytes", "region_lines", "present_lines")
 CHOICE_STREAM = 1  # random stream for placement, order and targets, separate from write values
 
 
@@ -70,9 +80,33 @@ def generate(b, layout, p, seed):
     agents = range(b.agent_count)
     shard_bytes = [p["cpu_shard_bytes"] if a in b.cpus else p["accel_shard_bytes"] for a in agents]
     shard_lines = [nbytes // line for nbytes in shard_bytes]
+    present, region_lines = p["present_lines"], p["region_lines"]
+    if present:
+        if not is_pow2(region_lines) or region_lines < 2 or region_lines * line > layout.align:
+            raise GenerationError("region_lines must be a power of two from 2 to buffer_align / line_bytes")
+        if present > region_lines:
+            raise GenerationError("present_lines must not exceed region_lines")
+        if p["shared_with_shards"]:
+            raise GenerationError("present_lines needs shared_with_shards 0")
+        if any(n % present for n in shard_lines + [p["shared_lines"]]):
+            raise GenerationError("every shard's line count and shared_lines must be multiples of present_lines")
+    elif region_lines:
+        raise GenerationError("region_lines must be 0 when present_lines is 0")
     choose = rng_stream(seed, CHOICE_STREAM)
-    first_shift = choose.randrange(layout.align // line) * line
+    step = region_lines * line if present else line  # whole regions keep each region's present lines
+    first_shift = choose.randrange(layout.align // step) * step
 
+    def used_lines(count):
+        """Line offsets of a buffer's `count` used lines from its base."""
+        if not present:
+            return list(range(count))
+        return [r * region_lines + i for r in range(count // present)
+                for i in sorted(choose.sample(range(region_lines), present))]
+
+    def span(count):
+        return (count // present * region_lines if present else count) * line
+
+    offsets = [used_lines(n) for n in shard_lines]
     shared_of = [[i for i in range(p["shared_lines"]) if i % b.agent_count == a] for a in agents]
     if p["shared_with_shards"]:
         shards = []
@@ -80,18 +114,21 @@ def generate(b, layout, p, seed):
             shift = layout.packed_shift(first_shift)
             if (shift // line + shard_lines[a]) % 2 == 0:  # first shared line at an odd line
                 shift += line
+            # A shard that holds shared counters mixes them with its private lines: control.
             shards.append(layout.alloc(f"shard{a}", shard_bytes[a] + len(shared_of[a]) * line,
-                                       shift))
+                                       shift, role="control"))
         shared_addr = {i: shards[a] + shard_bytes[a] + j * line
                        for a in agents for j, i in enumerate(shared_of[a])}
         shared_ranges = [(shards[a] + shard_bytes[a], len(shared_of[a]) * line)
                          for a in agents if shared_of[a]]
     else:
-        shards = [layout.alloc(f"shard{a}", shard_bytes[a], layout.packed_shift(first_shift))
+        shards = [layout.alloc(f"shard{a}", span(shard_lines[a]), layout.packed_shift(first_shift), role="private")
                   for a in agents]
-        shared = layout.alloc("shared", p["shared_lines"] * line, layout.packed_shift(first_shift))
-        shared_addr = {i: shared + i * line for i in range(p["shared_lines"])}
-        shared_ranges = [(shared, p["shared_lines"] * line)]
+        # Counters every agent rewrites, even under whole-buffer handoffs.
+        shared = layout.alloc("shared", span(p["shared_lines"]), layout.packed_shift(first_shift),
+                              role="control")
+        shared_addr = {i: shared + offset * line for i, offset in enumerate(used_lines(p["shared_lines"]))}
+        shared_ranges = [(shared, span(p["shared_lines"]))]
 
     def element(line_addr):
         return line_addr + choose.randrange(line // size) * size
@@ -112,7 +149,7 @@ def generate(b, layout, p, seed):
         for first in range(0, max(shard_lines), p["chunk_lines"]):
             for agent in agents:
                 for index in orders[agent][first:first + p["chunk_lines"]]:
-                    b.rmw(agent, element(shards[agent] + index * line), size)
+                    b.rmw(agent, element(shards[agent] + offsets[agent][index] * line), size)
         for agent in agents:
             acquire_shared(agent)
             for i in sorted(choose.sample(range(p["shared_lines"]), p["shared_updates"])):

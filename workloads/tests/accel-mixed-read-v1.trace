@@ -1,0 +1,22 @@
+# Tracked and untracked accelerators, four agents (0 and 1 CPUs, 2 the tracked
+# accelerator h, 3 the untracked accelerator g): g's ReadNC recalls h's dirty line
+# (twice, with h's write between), and in coarse region mode the same probe also
+# downgrades h's Y. X (0x1000) and Y (0x1040) are in one region of four lines.
+# Config: accel-mixed-line.yml (line mode; accel-mixed-region.yml and
+# accel-mixed-dual.yml change only mode), with accel_coherence uncached and
+# self_invalidate and tracked_accel_agents 1; also with tracked_accel_agents 0 and
+# accel_coherence tracked (every accelerator tracked) or uncached (none tracked).
+# The HANDOFFs at seq 2 and 6 are the ones a self-invalidating g needs. Valid in
+# every mode.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 2 WRITE 0x1000 8 0x1111111111111111 -
+1 2 WRITE 0x1040 8 0x2222222222222222 -
+2 2 HANDOFF 0x1000 64 - 3
+3 3 READ 0x1000 8 0x1111111111111111 -
+4 2 READ 0x1000 8 0x1111111111111111 -
+5 2 WRITE 0x1000 8 0x3333333333333333 -
+6 2 HANDOFF 0x1000 64 - 3
+7 3 READ 0x1000 8 0x3333333333333333 -
+8 2 READ 0x1040 8 0x2222222222222222 -

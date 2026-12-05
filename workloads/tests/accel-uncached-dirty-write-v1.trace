@@ -1,0 +1,16 @@
+# Untracked accelerator, three agents (0 and 1 CPUs, 2 an accelerator): a
+# 4-byte WriteNC to a line that CPU 0 holds dirty, which must land over the
+# CPU's written-back bytes, then both agents read the merged line.
+# Z is 0x1080.
+# Config: the accelerator config of the README (line and region mode), with
+# accel_coherence uncached and self_invalidate, and with dirty_transfer forward
+# (a ReadNC or WriteNC probe never forwards). Valid in every mode.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1080 8 0x3333333333333333 -
+1 0 HANDOFF 0x1080 64 - 2
+2 2 WRITE 0x1084 4 0xdeadbeef -
+3 2 HANDOFF 0x1080 64 - 0
+4 0 READ 0x1080 8 0xdeadbeef33333333 -
+5 2 READ 0x1080 8 0xdeadbeef33333333 -

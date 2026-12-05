@@ -1,0 +1,22 @@
+# Tracked and untracked accelerators in dual mode, four agents (0 and 1 CPUs, 2 the
+# tracked accelerator h, 3 the untracked accelerator g): h owns region 0x1000 with
+# X and Y present; g's ReadNC of X leaves h's X S under its set bit, g's WriteNC
+# of Y clears Y's bit, h writes X under its bit with no probe, and CPU b's read of
+# X splits h's region. X (0x1000) and Y (0x1040) are one region of four lines.
+# Config: accel-mixed-dual.yml with accel_coherence uncached and
+# tracked_accel_agents 1 (also dual_merge lazy, and a shared pool of 8 entries and 4
+# ways; every count also in line and region mode); self_invalidate adds only g's
+# install of X; also every accelerator tracked or none tracked. Valid in every mode.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 2 WRITE 0x1000 8 0x1111111111111111 -
+1 2 WRITE 0x1040 8 0x2222222222222222 -
+2 2 HANDOFF 0x1000 128 - 3
+3 3 READ 0x1000 8 0x1111111111111111 -
+4 3 WRITE 0x1044 4 0xdeadbeef -
+5 3 HANDOFF 0x1040 64 - 2
+6 2 WRITE 0x1000 8 0x3333333333333333 -
+7 2 READ 0x1040 8 0xdeadbeef22222222 -
+8 2 HANDOFF 0x1000 64 - 1
+9 1 READ 0x1000 8 0x3333333333333333 -

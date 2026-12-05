@@ -1,0 +1,14 @@
+# accel-mixed-back-invalidation plus a fifth record in which the tracked h reads V:
+# its GetS replaces X's entry with a ProbeI to h itself, a back-invalidation in the
+# accelerator role while g is untracked. It pins the rule that
+# accelerator_back_invalidations is 0 only when no accelerator is tracked.
+# Config: accel-mixed-line-one-entry.yml, with accel_coherence uncached and
+# tracked_accel_agents 1; also every accelerator tracked or none tracked.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 3 READ 0x1040 8 0x0000000000000000 -
+1 2 READ 0x1000 8 0x0000000000000000 -
+2 0 READ 0x1100 8 0x0000000000000000 -
+3 2 READ 0x1000 8 0x0000000000000000 -
+4 2 READ 0x1100 8 0x0000000000000000 -

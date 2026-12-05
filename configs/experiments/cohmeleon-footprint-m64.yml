@@ -1,0 +1,17 @@
+# cohmeleon-footprint.yml at 16x and 32x the accelerator cache, on the 64 MiB copy of
+# the headline config. gemm-footprint-32x-headline is about 59M records; it runs
+# once per mode. Synthetic, model only. Full YAML, read only by
+# scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline-m64.yml
+workloads:
+  - handoff-footprint-16x-headline
+  - handoff-footprint-32x-headline
+  - gemm-footprint-16x-headline
+  - gemm-footprint-32x-headline
+seeds: [1]
+modes: [line, dual, line_uncached, line_self_invalidate, software, software_uncached]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+sufficient_threshold: 0.05
+full_check_every: 1000

@@ -11,6 +11,13 @@ input (`in_bytes` split into nearly equal runs of lines) and hands it to every
 accelerator. Each accelerator reads the whole input, writes its own output
 buffer (`out_bytes`) and hands it to every CPU. Each CPU reads every output.
 One CPU and one accelerator is the two-agent pattern.
+
+`reuse_passes` (0: off) re-hands the unchanged input after an accelerator's
+first read of it that many times: each CPU hands its slice to that accelerator
+again without rewriting it, and the accelerator reads the whole input again.
+This is Spandex's ReuseS case: a cache that drops its copies at every HANDOFF
+(`accel_coherence: self_invalidate`) misses on each re-read of data that did
+not change, while a tracked cache keeps them.
 """
 
 from dgtrace import ACCESS_SIZES, GenerationError, require_accelerators
@@ -18,7 +25,7 @@ from dgtrace import ACCESS_SIZES, GenerationError, require_accelerators
 VERSION = 3  # 3: Python's random instead of an in-repo splitmix64
 DESCRIPTION = ("Synthetic CPU-to-accelerator data passing: CPU writes input, handoff, "
                "accelerator reads input and writes output, handoff, CPU reads output.")
-PARAMS = ("in_bytes", "out_bytes", "iterations", "buffers", "access_bytes")
+PARAMS = ("in_bytes", "out_bytes", "iterations", "buffers", "access_bytes", "reuse_passes")
 
 
 def generate(b, layout, p, seed):
@@ -37,8 +44,8 @@ def generate(b, layout, p, seed):
     cpus, accels = b.cpus, b.accels
     sets = []
     for i in range(p["buffers"]):
-        inp = layout.alloc(f"in{i}", p["in_bytes"])
-        outs = [layout.alloc(f"out{i}" if len(accels) == 1 else f"out{i}_acc{j}", p["out_bytes"])
+        inp = layout.alloc(f"in{i}", p["in_bytes"], role="data")
+        outs = [layout.alloc(f"out{i}" if len(accels) == 1 else f"out{i}_acc{j}", p["out_bytes"], role="data")
                 for j in range(len(accels))]
         sets.append((inp, outs))
 
@@ -58,6 +65,12 @@ def generate(b, layout, p, seed):
         for acc, out in zip(accels, outs):
             for a in each(inp, p["in_bytes"]):
                 b.read(acc, a, size)
+            for _ in range(p["reuse_passes"]):
+                for cpu, (start, length) in zip(cpus, in_slices):
+                    if length:
+                        b.handoff(cpu, acc, start, length)
+                for a in each(inp, p["in_bytes"]):
+                    b.read(acc, a, size)
             for a in each(out, p["out_bytes"]):
                 b.write(acc, a, size)
             for cpu in cpus:

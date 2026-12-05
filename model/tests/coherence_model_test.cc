@@ -1309,6 +1309,139 @@ void software_caches() {
     rejects<ModelError>([&] { validate_snapshot(cfg, broken); }, "multiple dirty holders");
 }
 
+// docs/protocol.md, Range policies, invariants. No model path builds these
+// states, so only hand-built snapshots show each check works; every case names
+// the words it must fail with, or is accepted. Agents 0 and 1 are CPUs and 2 a
+// tracked accelerator with a 4-line cache.
+void range_policy_invariant_rejections() {
+    auto line = geometry(8, 16);
+    line.agent_count = 3;
+    line.cpu_agents = 2;
+    line.accel_cache_lines = 4;
+    line.cache_ways = 2;
+    line.range_policy = RangePolicy::Trace;
+    auto dual = line;
+    dual.mode = Mode::Dual;
+    const std::uint64_t software_line = 0x1000, uncached_line = 0x2000, hardware_line = 0x3000;
+    const std::vector<PolicyDeclaration> policies{{software_line, 256, LinePolicy::Software},
+                                                  {uncached_line, 256, LinePolicy::Uncached}};
+    const auto fresh = [&](const Config& c) { return CoherenceModel(c, policies).snapshot(); };
+    // A clean copy (zeros, as memory) or a dirty one, in the given way of its set.
+    const auto put = [](const Config& c, ModelSnapshot& s, unsigned agent, std::uint64_t at, CacheState state,
+                        bool dirty, std::size_t way = 0) {
+        auto& slots = s.caches.at(agent).slots;
+        const auto set = at / c.line_bytes % (slots.size() / c.cache_ways);
+        slots[set * c.cache_ways + way] = {state, dirty, at, Bytes(c.line_bytes, dirty ? 1 : 0)};
+    };
+    // text: the words the check must fail with, or "" for a snapshot it accepts.
+    // Every case runs, and the group fails at the end naming each wrong one.
+    std::string wrong;
+    const auto expect = [&](const std::string& name, const Config& c, const ModelSnapshot& s, const std::string& text) {
+        std::string outcome;
+        try {
+            validate_snapshot(c, s);
+        } catch (const ModelError& e) {
+            outcome = e.what();
+        }
+        ++checks;
+        if (text.empty() ? !outcome.empty() : outcome.find(text) == std::string::npos)
+            wrong += name + ": expected " + (text.empty() ? "accepted" : text) + ", got " +
+                     (outcome.empty() ? "accepted" : outcome) + "\n";
+    };
+    const auto line_entry = [](ModelSnapshot& s, std::uint64_t base, DirectoryState state, std::uint32_t mask) {
+        s.directory[0] = {true, base, state, mask, {}};
+    };
+    // A region entry with its first line present.
+    const auto region_entry = [](ModelSnapshot& s, std::uint64_t base, std::uint32_t owner) {
+        s.dual_regions[0].valid = true;
+        s.dual_regions[0].base = base;
+        s.dual_regions[0].owner = owner;
+        s.dual_regions[0].presence[0] = true;
+    };
+
+    auto s = fresh(line);
+    put(line, s, 0, software_line, CacheState::M, false);
+    expect("a software-range copy needs no entry", line, s, "");
+    put(line, s, 0, software_line, CacheState::M, true);
+    put(line, s, 1, software_line, CacheState::M, false);
+    expect("a stale clean software-range copy beside a dirty one", line, s, "");
+    put(line, s, 1, software_line, CacheState::M, true);
+    expect("two dirty software-range copies", line, s, "multiple dirty holders");
+    s = fresh(line);
+    put(line, s, 0, software_line, CacheState::S, false);
+    expect("a software-range copy in S", line, s, "software line is not valid M");
+    s = fresh(line);
+    put(line, s, 0, software_line, CacheState::M, false);
+    put(line, s, 0, software_line, CacheState::M, false, 1);
+    expect("one cache holding a software-range line twice", line, s, "duplicate cache tag");
+    s = fresh(line);
+    put(line, s, 0, software_line, CacheState::M, false);
+    line_entry(s, software_line, DirectoryState::M, 1);
+    expect("a line entry for a software-range line", line, s, "directory entry tracks a software range");
+    // Under silent, registration is only covering and a software-range copy
+    // skips coverage, so only the range-policy check rejects this entry.
+    auto silent = line;
+    silent.clean_eviction = CleanEviction::Silent;
+    s = fresh(silent);
+    put(silent, s, 0, software_line, CacheState::M, false);
+    line_entry(s, software_line, DirectoryState::M, 1);
+    expect("a line entry for a software-range line, silent", silent, s, "directory entry tracks a software range");
+
+    s = fresh(line);
+    put(line, s, 2, uncached_line, CacheState::S, false);
+    expect("an accelerator copy of an uncached-range line", line, s, "accelerator holds an uncached-range line");
+    s = fresh(line);
+    put(line, s, 0, uncached_line, CacheState::S, false);
+    line_entry(s, uncached_line, DirectoryState::S, 0b101);
+    expect("an entry that registers the accelerator for an uncached-range line", line, s,
+           "directory mask names an accelerator for an uncached range");
+    // The accelerator holds what it is registered for, so only the range-policy
+    // checks reject this.
+    put(line, s, 2, uncached_line, CacheState::S, false);
+    expect("an accelerator registered for the uncached-range line it holds", line, s,
+           "directory mask names an accelerator for an uncached range");
+    s = fresh(line);
+    put(line, s, 0, uncached_line, CacheState::M, false);
+    expect("a CPU copy of an uncached-range line with no entry", line, s, "cache line has no directory coverage");
+    put(line, s, 1, uncached_line, CacheState::M, false);
+    line_entry(s, uncached_line, DirectoryState::M, 1);
+    expect("two CPU copies of an uncached-range line, one M", line, s, "cached agent is not registered");
+    s = fresh(line);
+    put(line, s, 2, hardware_line, CacheState::S, false);
+    line_entry(s, hardware_line, DirectoryState::S, 0b100);
+    expect("an accelerator registered for a hardware line", line, s, "");
+
+    s = fresh(dual);
+    put(dual, s, 0, software_line, CacheState::M, false);
+    region_entry(s, software_line, 0);
+    expect("a region entry for a software region", dual, s, "region entry covers a software range");
+    s = fresh(dual);
+    region_entry(s, uncached_line, 2);
+    expect("an uncached region owned by the accelerator", dual, s,
+           "uncached range's region entry owned by an accelerator");
+    s = fresh(dual);
+    put(dual, s, 0, uncached_line, CacheState::S, false);
+    region_entry(s, uncached_line, 0);
+    expect("an S copy under a set bit of an uncached region", dual, s, "");
+    // With no accelerator there is no ReadNC, so the range is tracked exactly
+    // as hardware and the same S copy is wrong.
+    auto cpus_only = dual;
+    cpus_only.cpu_agents = 3;
+    s = fresh(cpus_only);
+    put(cpus_only, s, 0, uncached_line, CacheState::S, false);
+    region_entry(s, uncached_line, 0);
+    expect("an S copy under a set bit of an uncached region, no accelerator", cpus_only, s, "present line is not M");
+    s = fresh(dual);
+    put(dual, s, 0, hardware_line, CacheState::S, false);
+    region_entry(s, hardware_line, 0);
+    expect("an S copy under a set bit of a hardware region", dual, s, "present line is not M");
+    s = fresh(dual);
+    put(dual, s, 2, hardware_line, CacheState::M, false);
+    region_entry(s, hardware_line, 2);
+    expect("a hardware region owned by the accelerator", dual, s, "");
+    check(wrong.empty(), "range-policy invariant cases:\n" + wrong);
+}
+
 // The tree layout and touch rule in docs/protocol.md, on the bits alone.
 void tree_plru_order() {
     // W = 1 has no nodes and always chooses way 0.
@@ -1367,6 +1500,69 @@ void filter_hash() {
     CHECK(filter_bucket(1, 1, bits) == 0x63bab0 && filter_bucket(std::uint64_t{1} << 31, 1, bits) == 0xbb18fb);
     CHECK(filter_bucket(std::uint64_t{1} << 32, 0, bits) == 0); // Only bits 0..31 of x count.
     CHECK(filter_bucket(0x2a5, 1, 1024) == (filter_bucket(0x2a0, 1, 1024) ^ filter_bucket(0x5, 1, 1024)));
+}
+
+// The pool index (docs/protocol.md, Pool index) against the hand table of
+// workloads/tests/README.md (Hashed pool index, Index values): rows of S, u and
+// the hash set. modulo gives u mod S; for each tag the S units go to S different
+// sets; at S = 1 every unit is set 0.
+void pool_index() {
+    const std::uint64_t rows[][3] = {
+        {4, 0, 0}, {4, 4, 3}, {4, 5, 2}, {4, 8, 0}, {4, 12, 3}, {4, 64, 3}, {4, 65, 2}, {4, 256, 1}, {4, 257, 0},
+        {16, 0, 0}, {16, 16, 15}, {16, 17, 14}, {16, 20, 11}, {16, 32, 4}, {16, 48, 11}, {16, 64, 15},
+        {16, 80, 0}, {16, 256, 11}, {16, 257, 10}};
+    for (const auto& row : rows) {
+        check(table_set(PoolIndex::Hash, row[1], row[0]) == row[2],
+              "hash set of u " + std::to_string(row[1]) + " at S " + std::to_string(row[0]));
+        CHECK(table_set(PoolIndex::Modulo, row[1], row[0]) == row[1] % row[0]);
+    }
+    for (const std::uint64_t sets : {4, 16})
+        for (std::uint64_t tag = 0; tag < 40; ++tag) {
+            std::vector<bool> used(sets);
+            for (std::uint64_t low = 0; low < sets; ++low)
+                used.at(table_set(PoolIndex::Hash, tag * sets + low, sets)) = true;
+            CHECK(std::find(used.begin(), used.end(), false) == used.end());
+        }
+    for (const std::uint64_t u : {0, 1, 17, 1000})
+        CHECK(table_set(PoolIndex::Hash, u, 1) == 0 && table_set(PoolIndex::Modulo, u, 1) == 0);
+
+    // In a hashed 8-slot 2-way pool, region G (region number 16, tag 4) is in set
+    // 3, slots 6 and 7; in its modulo set 0 it breaks the invariant.
+    auto pool = dual_geometry();
+    pool.dual_pool_entries = 8;
+    pool.dual_pool_ways = 2;
+    pool.dual_pool_index = PoolIndex::Hash;
+    RegionRun hashed(pool);
+    hashed.apply(read(0, 0, 0x1000));
+    auto s = hashed.snapshot();
+    CHECK(s.dual_regions[6].valid && s.dual_regions[6].base == 0x1000);
+    std::swap(s.dual_regions[0], s.dual_regions[6]);
+    rejects<ModelError>([&] { validate_snapshot(pool, s); }, "region entry is in the wrong set");
+    pool.dual_pool_index = PoolIndex::Modulo;
+    validate_snapshot(pool, s);
+
+    // A skewed pool's way w uses hash w (docs/protocol.md, Skewed pool): 0022's
+    // Q[2] and Q[3] rows j = 0-7, and a hash past the looked-up rows from
+    // splitmix64 directly; way 0 is the hashed index.
+    const std::uint32_t q[2][8] = {
+        {0x6c6ad50e, 0x3e46f143, 0x99a4fc72, 0x8a8bb259, 0xaed5bdfc, 0x8d8553c0, 0x8c4064c0, 0x1d86a66f},
+        {0x897b2307, 0x6343e5c3, 0x9eba2304, 0x6bd1a506, 0x00a05f50, 0x0385cdbc, 0xd78101da, 0x6ca266ac}};
+    for (std::size_t hash = 2; hash < 4; ++hash)
+        for (std::size_t j = 0; j < 8; ++j)
+            CHECK(filter_bucket(std::uint64_t{1} << j, hash, std::uint64_t{1} << 32) == q[hash - 2][j]);
+    std::uint64_t state = 0, z = 0;
+    for (std::uint64_t n = 0; n < 32 * 40 + 6; ++n) state += 0x9E3779B97F4A7C15ULL; // Output 32 * 40 + 5 + 1.
+    z = (state ^ (state >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    CHECK(filter_bucket(std::uint64_t{1} << 5, 40, std::uint64_t{1} << 32) == static_cast<std::uint32_t>(z ^ (z >> 31)));
+    // workloads/tests/README.md, Way 2's hash: rows of R0, R19, R3 and R4 in ways 0-3 at S = 4.
+    const std::uint64_t skew_rows[][5] = {{0, 0, 0, 0, 0}, {19, 0, 0, 1, 3}, {3, 3, 3, 3, 3}, {4, 3, 0, 2, 3}};
+    for (const auto& row : skew_rows)
+        for (std::size_t way = 0; way < 4; ++way)
+            check(pool_row(row[0], 4, way) == row[way + 1],
+                  "row of u " + std::to_string(row[0]) + " in way " + std::to_string(way));
+    for (const std::uint64_t u : {0, 4, 17, 1000}) CHECK(pool_row(u, 4, 0) == table_set(PoolIndex::Hash, u, 4));
+    for (std::size_t way = 0; way < 64; ++way) CHECK(pool_row(1000, 1, way) == 0);
 }
 
 // Set placement, set-local victims and per-set state in the model.
@@ -1468,7 +1664,8 @@ int main(int argc, char** argv) {
         {"exclusive-line", exclusive_line_grants}, {"exclusive-region", exclusive_region_grants},
         {"exclusive-dual", exclusive_dual_grants},
         {"tree-plru", tree_plru_order}, {"sets", set_lookup}, {"software", software_caches},
-        {"filter-hash", filter_hash}};
+        {"range-policy-invariants", range_policy_invariant_rejections},
+        {"filter-hash", filter_hash}, {"pool-index", pool_index}};
     unsigned ran = 0;
     for (const auto& test : tests) {
         if (argc == 2 && test.first != argv[1]) continue;

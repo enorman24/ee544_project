@@ -1,0 +1,24 @@
+# Region entries for accelerators only (decision 0024, Experiment item 1): dual_role and
+# dual_pool_role beside line, dual and dual_pool at equal bits, R = 16 and 64, on the
+# headline base (one accelerator) with headline's seed-varying workloads and headline-v2's
+# five. The seed-invariant presets are in role-regions-s1.yml. Model only; synthetic workloads.
+base_config: configs/workloads/workloads-headline.yml
+workloads:
+  - bulk_shared-headline
+  - sparse_gather-headline
+  - read_shared-headline
+  - random-headline
+  - partitioned_reuse-headline
+  - agentic_colocate-headline
+  - llm_serve_paged-headline
+  - taskq_steal-headline
+  - embed_zipf-headline
+seeds: [1, 2, 3]
+modes: [line, dual, dual_pool, dual_role, dual_pool_role]
+region_sizes: [16, 64]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+full_check_every: 1000

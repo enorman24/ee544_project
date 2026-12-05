@@ -1,0 +1,14 @@
+# Needs configs/workloads/workloads-mgd16.yml (16 CPUs, 4096-line caches, 16-line
+# regions). Sparse regions (target 2): each CPU owns 2816 regions with one used line
+# each, 2816 lines (0.69 of its cache); 45056 used lines in all, fewer than line
+# mode's 65536 line entries at x1. accel_regions is unused.
+pattern: adversarial
+max_records: 4000000
+buffer_align: 4096
+target: 2
+region_lines: 16
+cpu_regions: 2816
+accel_regions: 6144
+passes: 40
+structure_handoffs: 1
+access_bytes: 8

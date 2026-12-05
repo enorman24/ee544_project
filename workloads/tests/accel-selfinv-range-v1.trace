@@ -1,0 +1,20 @@
+# Self-invalidating accelerator, three agents (0 and 1 CPUs, 2 an accelerator
+# with a 4-line, 2-way cache): a two-line HANDOFF drops only the lines in its
+# range, a HANDOFF from the accelerator drops nothing, and the two dropped lines
+# miss with cause self_invalidation. X (0x1000), Y (0x1040) and W (0x10c0) are
+# in one region of four lines; the accelerator holds all three.
+# Config: the accelerator config of the README (line and region mode), with
+# accel_coherence self_invalidate. Valid in every mode.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 2 READ 0x1000 8 0x0 -
+1 2 READ 0x1040 8 0x0 -
+2 2 READ 0x10c0 8 0x0 -
+3 0 WRITE 0x1000 8 0x1111111111111111 -
+4 0 WRITE 0x1040 8 0x2222222222222222 -
+5 0 HANDOFF 0x1000 128 - 2
+6 2 HANDOFF 0x10c0 64 - 0
+7 2 READ 0x10c0 8 0x0 -
+8 2 READ 0x1040 8 0x2222222222222222 -
+9 2 READ 0x1000 8 0x1111111111111111 -

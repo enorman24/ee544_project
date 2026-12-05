@@ -1,0 +1,21 @@
+# Region entries for accelerators only (decision 0024, Experiment item 2): phase W's
+# copy_offload and nic_ring presets at seed 1 on the GPU-like preset; see
+# role-regions-phasew.yml. Model only; synthetic workloads.
+base_config: configs/workloads/workloads-headline-gpu.yml
+workloads:
+  - copy_offload-4k-headline
+  - copy_offload-4k-noread-headline
+  - copy_offload-64k-headline
+  - copy_offload-64k-noread-headline
+  - nic_ring-headline
+  - nic_ring-inline-headline
+  - nic_ring-leaky-headline
+seeds: [1]
+modes: [line, dual, dual_pool, dual_role, dual_pool_role]
+region_sizes: [16, 64]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+full_check_every: 1000

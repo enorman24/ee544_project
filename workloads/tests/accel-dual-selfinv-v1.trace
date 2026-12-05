@@ -1,0 +1,21 @@
+# Self-invalidating accelerator in dual mode, three agents (0 and 1 CPUs, 2 an
+# accelerator with a 4-line, 2-way cache): the owner's writes, through a new
+# region entry and then through its own region entry, never probe the
+# accelerator, so each HANDOFF to it drops its stale copy and its next read
+# misses with cause self_invalidation. Its copy of another line of the region,
+# outside the HANDOFF's range, stays valid.
+# X (0x1000) and Y (0x1040) are in one region of four lines.
+# Config: the dual accelerator config of the README, with accel_coherence
+# self_invalidate (and uncached). Valid in every mode.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 2 READ 0x1000 8 0x0 -
+1 2 READ 0x1040 8 0x0 -
+2 0 WRITE 0x1000 8 0x1111111111111111 -
+3 0 HANDOFF 0x1000 64 - 2
+4 2 READ 0x1000 8 0x1111111111111111 -
+5 2 READ 0x1040 8 0x0 -
+6 0 WRITE 0x1000 8 0x2222222222222222 -
+7 0 HANDOFF 0x1000 64 - 2
+8 2 READ 0x1000 8 0x2222222222222222 -

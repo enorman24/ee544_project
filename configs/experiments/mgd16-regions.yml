@@ -1,0 +1,22 @@
+# Directory entries against region size on the MGD shape (prior-work plan item 8,
+# W3; MGD Figs. 2, 3 and 12): line, dual and the pool at a budget large enough that
+# no entry is evicted (x2: 131072 line entries' bits; check line_directory_evictions
+# and the dual table evictions are 0), with R from 2 to 1024 lines. Average live
+# entries come from each run's time series (line_entries_live,
+# region_entries_live), sampled every 10000 records. Full YAML, read only by
+# scripts/compare_modes.py.
+base_config: configs/workloads/workloads-mgd16.yml
+workloads:
+  - bulk_shared-mgd
+  - read_shared-mgd
+  - partitioned_reuse-mgd
+  - phase_reclaim-mgd
+  - random-mgd
+seeds: [1, 2, 3]
+modes: [line, dual, dual_pool]
+region_sizes: [2, 4, 8, 16, 32, 64, 128, 256, 512, 1024]
+read_grants: [exclusive]
+budgets:
+  x2: 2
+timeseries_every: 10000
+full_check_every: 1000

@@ -1,0 +1,20 @@
+# Negative test (labeled; not a comparison trace). Self-invalidating
+# accelerator in dual mode, three agents (0 and 1 CPUs, 2 an accelerator): the
+# self_invalidate trace of the README without its second HANDOFF to the
+# accelerator. The owner's write through its own region entry probes nobody, so
+# the accelerator's read hits its stale copy and fails on the byte scoreboard.
+# X (0x1000) and Y (0x1040) are in one region of four lines.
+# Config: the dual accelerator config of the README, with accel_coherence
+# self_invalidate (fails at seq 7); uncached and tracked pass. Fails in software
+# mode too (a missing handoff).
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 2 READ 0x1000 8 0x0 -
+1 2 READ 0x1040 8 0x0 -
+2 0 WRITE 0x1000 8 0x1111111111111111 -
+3 0 HANDOFF 0x1000 64 - 2
+4 2 READ 0x1000 8 0x1111111111111111 -
+5 2 READ 0x1040 8 0x0 -
+6 0 WRITE 0x1000 8 0x2222222222222222 -
+7 2 READ 0x1000 8 0x2222222222222222 -

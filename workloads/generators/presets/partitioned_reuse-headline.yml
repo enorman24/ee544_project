@@ -13,3 +13,5 @@ shared_updates: 16
 shared_with_shards: 0
 structure_handoffs: 1
 access_bytes: 8
+region_lines: 0
+present_lines: 0

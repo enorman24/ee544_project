@@ -1,0 +1,13 @@
+# Skewed pool: a split's line entry has the split's own region entry in one slot.
+# Config: dual-default.yml plus replacement: tree_plru, dual_pool_entries: 8 and
+# dual_pool_ways: 2 (S = 4 sets of two ways). The CPU owns regions 1 and 6 (0x0100,
+# 0x0600). The accelerator reads 0x0180 (line 6, in region 1): a split. Line 6's
+# slots are region 1's own slot and region 6's. Region 1 is locked, so region 6 is
+# the victim under skew and skew_relocate; under hash the tree picks it too; under
+# modulo the sets differ and nothing is evicted.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x0100 8 0x1111111111111111 -
+1 0 WRITE 0x0600 8 0x2222222222222222 -
+2 1 READ 0x0180 8 0x0000000000000000 -

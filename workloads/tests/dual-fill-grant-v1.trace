@@ -1,0 +1,12 @@
+# Dual region fill on a new region entry, then two splits of filled lines.
+# Config: dual-default.yml, run with region_fill: region and with none (the
+# off run is the dual-mode baseline). CPU is agent 0, accelerator agent 1.
+# Region G 0x1000 uses lines 0x1000, 0x1040, 0x1080 and 0x10c0.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1040 8 0x0 -
+2 0 WRITE 0x1080 8 0x2222222222222222 -
+3 1 READ 0x1080 8 0x2222222222222222 -
+4 1 WRITE 0x10c0 8 0x4444444444444444 -

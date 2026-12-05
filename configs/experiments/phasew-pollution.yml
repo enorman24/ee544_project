@@ -1,0 +1,25 @@
+# Phase W (run 31, R4): directory pollution by an accelerator stream. The
+# agentic_colocate-pollution presets (workloads/generators/README.md "Directory
+# pollution stream") add to agentic serving an accelerator stream of lines read once and
+# never reused, 0, 1, 2 and 4 times the 32768 line entries of this file's x1 budget, while
+# the CPUs rescan a 2048-line private index (half their cache) and the accelerator reuses
+# its 640-line KV per request. On the "GPU" accelerator config (a 16384-line tracked
+# cache). Line, region, dual, the pool and software mode at three budgets; the
+# accelerator link-cost columns come with every run. Tool-call timing depends on the
+# seed, the stream does not: seeds 1 to 3. phasew-pollution-device.yml is the "device"
+# config. Synthetic, model only. Full YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline-gpu.yml
+workloads:
+  - agentic_colocate-pollution-off-headline
+  - agentic_colocate-pollution-1x-headline
+  - agentic_colocate-pollution-2x-headline
+  - agentic_colocate-pollution-4x-headline
+seeds: [1, 2, 3]
+modes: [line, region, dual, dual_pool, software]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+sufficient_threshold: 0.05
+full_check_every: 1000

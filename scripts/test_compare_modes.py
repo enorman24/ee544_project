@@ -8,6 +8,7 @@ needed; `make compare` with the tiny experiment is the end-to-end check.
 import contextlib
 import csv
 import io
+import json
 from pathlib import Path
 import re
 import shutil
@@ -581,6 +582,26 @@ class ExpansionTest(unittest.TestCase):
             self.assertEqual(run["config"]["directory_region_ways"],
                              run["config"]["directory_region_entries"])
 
+    def test_one_broadcast_run_per_workload_seed_and_grant(self):
+        # Broadcast needs no handoffs, so random-tiny gets its runs too; with sectored entries
+        # in the base, broadcast still runs with every directory option off.
+        base = dict(DEFAULT, region_entry="sectored", owner_bypass_entries=4, owner_bypass_ways=4)
+        runs = cm.expand(self.experiment(workloads=["random-tiny"], modes=["line", "broadcast", "software"]), base)
+        broadcast = [r for r in runs if r["mode"] == "broadcast"]
+        # 2 seeds x (2 budgets x 2 grants x line + 2 broadcast runs); no software trace.
+        self.assertEqual((len(runs), len(broadcast)), (2 * 6, 4))
+        self.assertEqual([r["mode"] for r in runs[:6]], ["line"] * 4 + ["broadcast"] * 2)
+        for run in broadcast:
+            self.assertEqual(run["run_id"], f"random-tiny.s{run['seed']}.{run['read_grant']}.broadcast")
+            self.assertEqual((run["budget"], run["budget_factor"], run["budget_bits"]), ("", "", 0))
+            self.assertEqual(run["config"], dict(DEFAULT, mode="broadcast", read_grant=run["read_grant"],
+                                                 seed=run["seed"]))
+            self.assertEqual(cm.tracking_bits(run["config"]), 0)
+            self.assertIn("broadcast mode, no directory", cm.flat_config_text(run))
+        sized = cm.expand(self.experiment(modes=["broadcast"], region_sizes=[4, 8]), DEFAULT)
+        self.assertEqual({r["region_lines"] for r in sized}, {""})
+        self.assertEqual(len(sized), 2 * 2 * 2)
+
     def test_budgets_follow_line_mode(self):
         by_budget = {(r["budget"], r["mode"]): r for r in cm.expand(self.experiment(), DEFAULT)}
         self.assertEqual(by_budget["full", "line"]["config"]["directory_line_entries"], 16)
@@ -774,7 +795,8 @@ class ExpansionTest(unittest.TestCase):
     def test_only_the_variant_modes_run_the_variant(self):
         # A base with merge and the pool on changes no other mode: line, region, plain dual,
         # the fixed splits and the bypass modes run with both off.
-        base = dict(DEFAULT, dual_merge="lazy", dual_pool_entries=8, dual_pool_ways=4)
+        base = dict(DEFAULT, dual_merge="lazy", dual_pool_entries=8, dual_pool_ways=4, dual_pool_index="hash",
+                    region_victim_probe="region", region_victim_choice="fewest_lines", replacement="tree_plru")
         modes = list(cm.MODES) + list(cm.BYPASS_MODES) + list(cm.VARIANT_MODES)
         experiment = self.experiment(modes=modes, owner_bypass_entries=1, owner_bypass_ways=1, dual_line_shares=[25],
                                      split_filter_bits=8, split_filter_period=16)
@@ -782,12 +804,150 @@ class ExpansionTest(unittest.TestCase):
         self.assertIn("dual_line25", {r["mode"] for r in runs})
         for run in runs:
             config, mode = run["config"], run["mode"]
-            self.assertEqual(config["dual_merge"], "lazy" if mode in ("dual_merge", "dual_pool_merge") else "none",
-                             mode)
-            if mode in ("dual_pool", "dual_pool_merge"):
+            self.assertEqual(config["dual_merge"], "lazy" if mode in cm.MERGE_MODES else "none", mode)
+            self.assertEqual(config["dual_pool_index"],
+                             "hash" if mode in cm.HASH_MODES else cm.SKEW_MODES.get(mode, "modulo"), mode)
+            self.assertEqual(config["region_victim_probe"],
+                             "region" if mode in cm.REGION_PROBE_MODES else "per_line", mode)
+            self.assertEqual(config["region_victim_choice"], "replacement", mode)
+            if mode in cm.POOL_MODES:
                 self.assertGreater(config["dual_pool_entries"], 0, mode)
             else:
                 self.assertEqual((config["dual_pool_entries"], config["dual_pool_ways"]), (0, 1), mode)
+
+    def test_hash_modes(self):
+        # docs/metrics.md, Dual variant storage: dual_pool_hash and dual_pool_merge_hash are
+        # dual_pool and dual_pool_merge with dual_pool_index: hash at the same P. On a 4-way
+        # base, L = 20 gives 16 slots in 4 sets; L = 16 gives 12 slots in 3 sets, which hash
+        # cannot index.
+        base = dict(DEFAULT, directory_line_ways=4, directory_region_ways=2)
+        for line_entries, slots in ((20, 16), (16, 12)):
+            _, plain = cm.budget_capacities(base, "dual_pool", line_entries)
+            self.assertEqual((plain["dual_pool_entries"], plain["dual_pool_index"]), (slots, "modulo"))
+        for mode, merge in (("dual_pool_hash", "none"), ("dual_pool_merge_hash", "lazy")):
+            bits, config = cm.budget_capacities(base, mode, 20)
+            self.assertEqual((bits, config["dual_pool_entries"], config["dual_pool_ways"], config["dual_merge"],
+                              config["dual_pool_index"]), (580, 16, 4, merge, "hash"), mode)
+            self.assertEqual(cm.tracking_bits(config), cm.tracking_bits(cm.budget_capacities(base, "dual_pool", 20)[1]))
+            with self.assertRaisesRegex(ValueError, "3 sets are not a power of two"):
+                cm.budget_capacities(base, mode, 16)
+        # One set (the fully associative default) is a power of two.
+        self.assertEqual(cm.budget_capacities(DEFAULT, "dual_pool_hash", 16)[1]["dual_pool_ways"], 15)
+        # An experiment listing a hashed mode at a budget whose S is not a power of two stops
+        # before any run, naming the budget and the mode: on workloads-small-plru, x0.3 gives
+        # 8 sets and x0.5 14.
+        small = cm.read_flat_config(ROOT / "configs/workloads/workloads-small-plru.yml")
+        experiment = self.experiment(modes=["dual", "dual_pool_hash"], budgets={"x0.3": 0.3})
+        self.assertEqual({r["config"]["dual_pool_entries"] for r in cm.expand(experiment, small)
+                          if r["mode"] == "dual_pool_hash"}, {32})
+        with self.assertRaisesRegex(ValueError, "budget x0.5 in dual_pool_hash mode: the pool's 14 sets"):
+            cm.expand(dict(experiment, budgets={"x0.3": 0.3, "x0.5": 0.5}), small)
+
+    def test_skew_modes(self):
+        # docs/metrics.md, Skewed pool counters: dual_pool_merge_skew and _skew_relocate are
+        # dual_pool_merge with the value at the hashed pool's P, under its power-of-two rule,
+        # and need a tree_plru base.
+        base = dict(DEFAULT, directory_line_ways=4, directory_region_ways=2, replacement="tree_plru")
+        hashed = cm.budget_capacities(base, "dual_pool_merge_hash", 20)
+        for mode, index in cm.SKEW_MODES.items():
+            bits, config = cm.budget_capacities(base, mode, 20)
+            self.assertEqual((bits, config["dual_merge"], config["dual_pool_index"]), (hashed[0], "lazy", index), mode)
+            self.assertEqual(dict(config, dual_pool_index="hash"), hashed[1], mode)
+            with self.assertRaisesRegex(ValueError, f"3 sets are not a power of two, which dual_pool_index: {index}"):
+                cm.budget_capacities(base, mode, 16)
+            with self.assertRaisesRegex(ValueError, f"{mode} needs a tree_plru base"):
+                cm.budget_capacities(dict(base, replacement="round_robin"), mode, 20)
+        # The experiment stops before any run, naming the budget and the mode.
+        experiment = self.experiment(modes=["dual", "dual_pool_merge_skew"])
+        with self.assertRaisesRegex(ValueError, "budget full in dual_pool_merge_skew mode: dual_pool_merge_skew needs"):
+            cm.expand(experiment, DEFAULT)
+        # The checked-in experiment expands: every budget's S is a power of two.
+        mgd = cm.load_experiment(ROOT / "configs/experiments/mgd16-skew.yml")
+        runs = cm.expand(mgd, cm.read_flat_config(ROOT / mgd["base_config"]))
+        self.assertEqual({(r["mode"], r["config"]["dual_pool_entries"]) for r in runs if r["mode"] in cm.SKEW_MODES},
+                         {(m, p) for m in cm.SKEW_MODES for p in (16384, 32768, 65536)})
+
+    def test_skew_summary(self):
+        # summary.md's skewed-pool table puts each skewed mode beside dual_pool_merge_hash with
+        # the walk per 1,000 records and the labels; raw.csv carries pool_walk.
+        rows = []
+        for mode in ("dual_pool_merge_hash", "dual_pool_merge_skew_relocate"):
+            outcome = fake_outcome("dual", 1, 100)
+            outcome["run"]["mode"] = mode
+            walk = outcome["result"]["model_only_counters"]["pool_walk"]
+            if mode in cm.SKEW_MODES:
+                walk.update(free_slot=3, free_slot_after_move=1, expansions=2)
+            rows.append(cm.raw_row(outcome))
+        self.assertEqual(rows[1]["pool_walk.expansions"], 2)
+        entries = cm.summarize(rows)
+        summary = {s["mode"]: s for s in entries}
+        markdown = cm.summary_markdown("demo", "cmd", rows, entries, [], 0.05, [])
+        self.assertIn("Skewed pool: dual_pool_merge with a different hashed row in each way", markdown)
+        self.assertIn("relocation is free", markdown)
+        self.assertIn(" free slot after move ", markdown)
+        operations = rows[1]["read_ops"] + rows[1]["write_ops"]
+        self.assertAlmostEqual(summary["dual_pool_merge_skew_relocate"]["pool_walk.expansions_per_1k_median"],
+                               1000 * 2 / operations)
+        self.assertEqual(summary["dual_pool_merge_hash"]["pool_walk.expansions_per_1k_median"], 0)
+        # A raw.csv saved before the skewed pool reads 0 there.
+        self.assertIn("pool_walk.victim_after_move", cm.ZERO_IF_MISSING)
+
+    def test_region_probe_modes(self):
+        # docs/metrics.md, Region victim probe counters: each mode is its base mode with
+        # region_victim_probe: region at the same tables, so the same tracking bits.
+        base = dict(DEFAULT, directory_line_ways=4, directory_region_ways=2)
+        for mode, base_mode in (("dual_region_probe", "dual"), ("dual_pool_region_probe", "dual_pool"),
+                                ("dual_pool_merge_region_probe", "dual_pool_merge")):
+            bits, config = cm.budget_capacities(base, mode, 20)
+            base_bits, base_config = cm.budget_capacities(base, base_mode, 20)
+            self.assertEqual((bits, config["region_victim_probe"]), (base_bits, "region"), mode)
+            self.assertEqual(dict(config, region_victim_probe="per_line"), base_config, mode)
+        experiment = self.experiment(modes=["dual", "dual_region_probe"])
+        runs = {r["mode"]: r["config"] for r in cm.expand(experiment, DEFAULT) if r["budget"] == "full"}
+
+        def row(mode):
+            outcome = fake_outcome("dual", 1, 100)
+            outcome["run"]["mode"] = mode
+            outcome["result"]["configuration"] = runs[mode]
+            return cm.raw_row(outcome)
+
+        self.assertEqual([runs[m]["region_victim_probe"] for m in ("dual", "dual_region_probe")], ["per_line", "region"])
+        rows = [row("dual"), row("dual_region_probe")]
+        markdown = cm.summary_markdown("demo", "cmd", rows, cm.summarize(rows), [], 0.05, [])
+        self.assertIn("Region victim probe:", markdown)
+        self.assertNotIn("Dual variant:", markdown)
+
+    def test_fewest_lines_modes(self):
+        # docs/metrics.md, Region victim choice counters: each mode is its base mode with
+        # region_victim_choice: fewest_lines at the same tables, so the same tracking bits.
+        base = dict(DEFAULT, directory_line_ways=4, directory_region_ways=2)
+        for mode, base_mode in cm.FEWEST_LINES_MODES.items():
+            bits, config = cm.budget_capacities(base, mode, 20)
+            base_bits, base_config = cm.budget_capacities(base, base_mode, 20)
+            self.assertEqual((bits, config["region_victim_choice"]), (base_bits, "fewest_lines"), mode)
+            self.assertEqual(dict(config, region_victim_choice="replacement"), base_config, mode)
+        experiment = self.experiment(modes=["dual", "dual_fewest_lines"])
+        runs = {r["mode"]: r["config"] for r in cm.expand(experiment, DEFAULT) if r["budget"] == "full"}
+
+        def row(mode):
+            outcome = fake_outcome("dual", 1, 100)
+            outcome["run"]["mode"] = mode
+            outcome["result"]["configuration"] = runs[mode]
+            return cm.raw_row(outcome)
+
+        self.assertEqual([runs[m]["region_victim_choice"] for m in ("dual", "dual_fewest_lines")],
+                         ["replacement", "fewest_lines"])
+        rows = [row("dual"), row("dual_fewest_lines")]
+        self.assertIn("region_victims_changed", rows[0])
+        summary = cm.summarize(rows)
+        self.assertIn("region_victims_changed_per_1k_median", summary[0])
+        markdown = cm.summary_markdown("demo", "cmd", rows, summary, [], 0.05, [])
+        self.assertIn("Region victim choice:", markdown)
+        self.assertNotIn("Region victim probe:", markdown)
+        # A raw.csv saved before the counter reads 0 for it: every old victim was replacement's.
+        self.assertEqual(cm.missing_value("region_victims_changed", rows[0], DEFAULT), 0)
+        # The sectored mode is a region config, which the CXL traffic count does not support.
+        self.assertIn("region_sectored_fewest_lines", cm.NOT_LINE_OR_DUAL_MODES)
 
     def test_variant_summary(self):
         runs = {r["mode"]: r["config"] for r in cm.expand(
@@ -825,33 +985,45 @@ class ExpansionTest(unittest.TestCase):
         self.assertEqual(cm.raw_row(outcome)["lines_covered"], "")
 
     def test_region_fill_mode(self):
-        # region_fill is coarse region mode at region's tables with the fill on; a base with
-        # the fill on changes no other mode.
-        modes = list(cm.MODES) + ["region_buffer", "region_sectored", "region_fill", "software"]
+        # region_fill and dual_fill are coarse region and dual mode at their base mode's tables
+        # with the fill on (decision 0020 row 14); a base with the fill on changes no other mode.
+        modes = list(cm.MODES) + ["region_buffer", "region_sectored", "region_fill", "dual_fill", "software"]
         experiment = self.experiment(modes=modes, owner_bypass_entries=1, owner_bypass_ways=1)
         runs = cm.expand(experiment, dict(DEFAULT, region_fill="region"))
         by_budget = {(r["budget"], r["mode"]): r["config"] for r in runs if r["mode"] != "software"}
         for budget in ("full", "half"):
-            fill, region = by_budget[budget, "region_fill"], by_budget[budget, "region"]
-            self.assertEqual(fill, dict(region, region_fill="region"))
-            self.assertEqual((fill["mode"], fill["region_entry"], fill["owner_bypass_entries"]), ("region", "coarse", 0))
+            for fill_mode, base_mode in (("region_fill", "region"), ("dual_fill", "dual")):
+                fill, base = by_budget[budget, fill_mode], by_budget[budget, base_mode]
+                self.assertEqual(fill, dict(base, region_fill="region"))
+                self.assertEqual((fill["mode"], fill["region_entry"], fill["owner_bypass_entries"]),
+                                 (base_mode, "coarse", 0))
         for run in runs:
-            if run["mode"] not in ("region_fill", "software"):
+            if run["mode"] not in ("region_fill", "dual_fill", "software"):
                 self.assertEqual(run["config"]["region_fill"], "none", run["mode"])
+        # The region-size sweep runs dual_fill once per R, as dual.
+        sized = cm.expand(self.experiment(modes=["line", "dual_fill"], region_sizes=[4, 8]), DEFAULT)
+        self.assertEqual([(r["mode"], r["region_lines"]) for r in sized[:3]],
+                         [("line", ""), ("dual_fill", 4), ("dual_fill", 8)])
         # The summary sets the fill's prefetch reads and unused prefetches beside plain region.
         def row(mode, prefetch, unused):
             outcome = fake_outcome("region", 1, 100)
             outcome["run"]["mode"] = mode
             outcome["result"]["configuration"] = by_budget["full", mode]
-            outcome["result"]["counters"]["traffic_by_opcode"] = {"MemRead": {"prefetch": {
+            counters = outcome["result"]["counters"]
+            counters["traffic_by_opcode"] = dict(counters["traffic_by_opcode"], MemRead={"prefetch": {
                 "messages": prefetch, "control_bytes": 10 * prefetch, "payload_bytes": 0,
-                "logical_bytes": 10 * prefetch}}}
+                "logical_bytes": 10 * prefetch}})
             outcome["result"]["model_only_counters"]["unused_prefetched_lines"] = unused
             return cm.raw_row(outcome)
         rows = [row("region", 0, 0), row("region_fill", 300, 40)]
         markdown = cm.summary_markdown("demo", "cmd", rows, cm.summarize(rows), [], 0.05, [])
         self.assertIn("Region fill:", markdown)
         self.assertIn("| 300 | 40 |", markdown.split("Region fill:")[1])
+        rows = [row("dual", 0, 0), row("dual_fill", 200, 30)]
+        markdown = cm.summary_markdown("demo", "cmd", rows, cm.summarize(rows), [], 0.05, [])
+        section = markdown.split("Region fill:")[1]
+        self.assertIn("| 200 | 30 |", section)
+        self.assertIn("dual owner bypass with the fill is not run", section)
 
     def test_hidden_modes(self):
         # line_hidden and dual_hidden take the experiment's filter; every other mode, and the
@@ -955,7 +1127,7 @@ class ExpansionTest(unittest.TestCase):
         run = cm.expand(self.experiment(), DEFAULT)[1]
         lines = cm.flat_config_text(run).splitlines()
         self.assertTrue(all(FLAT_LINE.match(line) for line in lines), lines)
-        self.assertEqual(len([l for l in lines if not l.startswith("#")]), 33)
+        self.assertEqual(len([l for l in lines if not l.startswith("#")]), 44)
         self.assertEqual(cm.yaml.safe_load(cm.flat_config_text(run)), run["config"])
 
     def test_experiment_files_load(self):
@@ -968,7 +1140,21 @@ class ExpansionTest(unittest.TestCase):
         self.assertEqual(len(cm.expand(full, SMALL)), 324)
         cxl = cm.load_experiment(ROOT / "configs/experiments/cxl-cache.yml")
         self.assertTrue(cxl["cxl_traffic"])
+        self.assertEqual(cxl["cxl_home"], "host")  # the default
         self.assertEqual({r["mode"] for r in cm.expand(cxl, SMALL)}, {"line", "dual"})
+        directory = Path(tempfile.mkdtemp(prefix="dgc-compare-test-"))
+        self.addCleanup(shutil.rmtree, directory)
+        path = directory / "e.yml"
+        text = (ROOT / "configs/experiments/cxl-cache.yml").read_text()
+        path.write_text(text + "cxl_home: device\n")
+        self.assertEqual(cm.load_experiment(path)["cxl_home"], "device")
+        for bad, error in ((text + "cxl_home: both\n", "cxl_home must be host or device"),
+                           (text.replace("cxl_traffic: true", "cxl_home: host"), "cxl_home needs cxl_traffic"),
+                           (text.replace("cxl_traffic: true", "cxl_traffic: false\ncxl_home: device"),
+                            "cxl_home needs cxl_traffic")):
+            path.write_text(bad)
+            with self.assertRaisesRegex(ValueError, error):
+                cm.load_experiment(path)
 
     def test_new_experiment_files_load(self):
         # 9 workloads x 3 seeds x (5 budgets x 3 directory modes + 1 software run).
@@ -1007,6 +1193,14 @@ class ExpansionTest(unittest.TestCase):
         for name, text in (("unknown key", good + "extra: 1\n"),
                            ("bad CXL flag", good + "cxl_traffic: 1\n"),
                            ("CXL with region mode", good + "cxl_traffic: true\n"),
+                           ("CXL with broadcast mode", good.replace("[line, region, dual]", "[line, broadcast]")
+                            + "cxl_traffic: true\n"),
+                           ("CXL with owner bypass", good.replace("[line, region, dual]", "[line, dual_bypass]")
+                            + "owner_bypass_entries: 4\nowner_bypass_ways: 4\ncxl_traffic: true\n"),
+                           ("CXL with uncached accelerators",
+                            good.replace("[line, region, dual]", "[line, dual_uncached]") + "cxl_traffic: true\n"),
+                           ("CXL with the dual region fill",
+                            good.replace("[line, region, dual]", "[line, dual, dual_fill]") + "cxl_traffic: true\n"),
                            ("bad mode", good.replace("[line, region, dual]", "[line, bogus]")),
                            ("bad workload", good.replace("handoff-tiny", "nope-tiny")),
                            ("bad budget", good.replace("full: 1", "full: 0")),
@@ -1083,14 +1277,17 @@ COUNTERS = {
     "split_line_allocations": 0, "split_owner_transfers": 0, "empty_probe_targets": 0,
     # The traffic entries the summaries read: 30 messages and 500 logical bytes in all.
     "traffic_by_opcode": {"MemRead": {"prefetch": {"messages": 0, "control_bytes": 0, "payload_bytes": 0,
-                                                   "logical_bytes": 0}}},
+                                                   "logical_bytes": 0}},
+                          **{op: {"coherence": {"messages": messages, "control_bytes": 10 * messages,
+                                                "payload_bytes": 0, "logical_bytes": 10 * messages}}
+                             for op, messages in (("ProbeS", 12), ("ProbeI", 8))}},
     "traffic_by_link": {link: {"messages": messages, "control_bytes": 10 * messages,
                                "payload_bytes": payload, "logical_bytes": 10 * messages + payload}
                         for link, messages, payload in (("cache_to_directory", 20, 0), ("directory_to_cache", 10, 200),
                                                         ("cache_to_cache", 0, 0), ("directory_to_memory", 0, 0),
                                                         ("memory_to_directory", 0, 0))},
 }
-STATS = {"region_lines": 4, "lines_touched": 40, "lines_touched_by_agent": [30, 20],
+STATS = {"agent_count": 2, "region_lines": 4, "lines_touched": 40, "lines_touched_by_agent": [30, 20],
          "lines_touched_by_both": 10, "regions_touched": 12, "regions_touched_by_both": 6,
          "regions_touched_by_both_without_shared_line": 2, "mean_lines_per_region": 40 / 12,
          "max_lines_per_region": 4}
@@ -1118,7 +1315,8 @@ def fake_outcome(mode, seed, lookups, workload="w", grant="exclusive", budget="f
 def model_only_counters(**data_causes):
     """Coherence-caused: data 3 + 2 + 4 + 1 + 0, permission 1 + 2, so 13."""
     data = {"cold": 10, "cache_replacement": 5, "coherence": 3, "false_invalidation": 2,
-            "directory_replacement": 4, "split_replacement": 1, "software": 0} | data_causes
+            "directory_replacement": 4, "split_replacement": 1, "software": 0, "self_invalidation": 0,
+            "mode_switch": 0} | data_causes
     return {"data_miss_causes": data,
             "permission_miss_causes": {"shared_grant": 2, "coherence": 1, "collateral_downgrade": 2,
                                        "sharer_present": 0, "region_sharer": 0},
@@ -1136,7 +1334,30 @@ def model_only_counters(**data_causes):
             "hidden_filter": {"hidden_victims": 0, "hidden_victim_copies": 0, "hidden_overflow_victims": 0,
                               "hidden_releases": 0, "hidden_searches": 0, "hidden_search_holders": 0,
                               "hidden_requester_copies": 0, "hidden_empty_searches": 0,
-                              "hidden_line_allocations": 0, "peak_hidden_copies": 0}}
+                              "hidden_line_allocations": 0, "peak_hidden_copies": 0},
+            **dict.fromkeys(("line_entries_live_sum", "region_entries_live_sum", "cached_lines_live_sum",
+                             "cached_regions_live_sum", "line_entry_allocations", "region_entry_allocations"), 0),
+            "directory_victims_empty": {"line": 0, "region": 0},
+            "region_victim_cached_lines": dict.fromkeys(cm.VICTIM_BUCKETS, 0),
+            "demand_by_role": {role: {**dict.fromkeys(("read_ops", "write_ops", "cache_data_misses",
+                                                       "cache_permission_misses", "directory_demand_lookups"), 0),
+                                      "data_miss_causes": dict.fromkeys(data, 0),
+                                      "permission_miss_causes": dict.fromkeys(cm.PERMISSION_MISS_CAUSES, 0)}
+                               for role in cm.ROLES},
+            "accelerator_link": {role: {link: dict.fromkeys(("messages", "payload_bytes", "logical_bytes"), 0)
+                                        for link in cm.LINKS} for role in cm.ROLES},
+            "accelerator_back_invalidations": dict.fromkeys(cm.ROLES, 0),
+            "region_entry_allocations_by_role": dict.fromkeys(cm.ROLES, 0),
+            **{key: {role: {"cpu_owner": 0, "accelerator_owner": 0} for role in cm.ROLES}
+               for key in ("splits_by_role", "split_owner_transfers_by_role")},
+            "region_victims_changed": 0,
+            "by_declared_policy": {**{policy: dict.fromkeys(cm.POLICY_COUNTERS, 0) for policy in cm.DECLARED_POLICIES},
+                                   "software_handoff_ops": 0},
+            "pool_walk": {name.removeprefix("pool_walk."): 0 for name in cm.POOL_WALK},
+            "mode_switch": {"switches": 0, "recalled_entries": {"line": 0, "region": 0}, "invalidated_lines": 0,
+                            "dirty_writeback_lines": 0, "empty_probe_targets": 0,
+                            "traffic_by_link": {link: dict.fromkeys(("messages", "payload_bytes", "logical_bytes"), 0)
+                                                for link in cm.LINKS}}}
 
 
 class AggregationTest(unittest.TestCase):
@@ -1157,18 +1378,68 @@ class AggregationTest(unittest.TestCase):
             events["ProbeI"]["directory_replacement"] = replacement_snoops - 1
             events["ProbeI"]["split_replacement"] = 1
             outcome["result"]["cxl_traffic"] = {
-                "events_by_opcode": events, "host_to_device_payload_bytes": 640,
+                "home": "host", "events_by_opcode": events, "host_to_device_payload_bytes": 640,
                 "device_to_host_payload_bytes": 128,
             }
             rows.append(cm.raw_row(outcome))
+        self.assertEqual(rows[0]["cxl_home"], "host")
+        self.assertNotIn("cxl_traffic.home", rows[0])
 
         line, dual = cm.summarize(rows)
+        self.assertEqual(line["cxl_home"], "host")
         self.assertEqual(line["cxl_traffic.requests_per_1k_median"], 10)
         self.assertEqual(line["cxl_traffic.snoops_per_1k_median"], 7)
         self.assertEqual(dual["cxl_traffic.replacement_snoops_per_1k_median"], 2)
         self.assertAlmostEqual(dual["cxl_traffic.replacement_snoops_per_1k_ratio_to_line"], 1 / 3)
         self.assertEqual(dual["cxl_traffic.device_to_host_payload_bytes_per_1k_median"], 128)
         self.assertIn("replacement snoops", cm.summary_markdown("cxl", "cmd", rows, [line, dual], [], 0.05, []))
+        self.assertNotIn("device-homed", cm.summary_markdown("cxl", "cmd", rows, [line, dual], [], 0.05, []))
+
+        # The device placement is labeled, and saved files with both placements are not summarized together.
+        device_rows = [dict(row, cxl_home="device") for row in rows]
+        markdown = cm.summary_markdown("cxl", "cmd", device_rows, cm.summarize(device_rows), [], 0.05, [])
+        self.assertIn("device-homed (HDM-DB-like) placement", markdown)
+        directory = Path(tempfile.mkdtemp(prefix="dgc-compare-test-"))
+        self.addCleanup(shutil.rmtree, directory)
+        experiment = cm.load_experiment(ROOT / "configs/experiments/cxl-cache.yml")
+        base = cm.read_flat_config(ROOT / experiment["base_config"])
+        for row in rows + device_rows:
+            row["workload"] = "handoff-tiny"
+        host_csv, device_csv, old_csv = directory / "host.csv", directory / "device.csv", directory / "old.csv"
+        cm.write_csv(host_csv, rows)
+        cm.write_csv(device_csv, [dict(row, seed=2) for row in device_rows])
+        cm.write_csv(old_csv, [{k: v for k, v in dict(row, seed=3).items() if k != "cxl_home"} for row in rows])
+        with self.assertRaisesRegex(ValueError, "different cxl_home"):
+            cm.read_saved_rows([host_csv, device_csv], experiment, base)
+        merged = cm.read_saved_rows([host_csv, old_csv], experiment, base)
+        self.assertEqual({row["cxl_home"] for row in merged}, {"host"})
+
+    def test_broadcast_rows_and_summary(self):
+        # The fixture's 20 coherence probes per 1,000 records, 5 of them empty in broadcast mode.
+        outcome = fake_outcome("broadcast", 1, 0, budget="")
+        outcome["run"].update(budget_factor="", budget_bits=0, run_id="w.s1.exclusive.broadcast")
+        outcome["result"]["counters"]["empty_probe_targets"] = 5
+        outcome["result"]["model_only_counters"]["oracle_line_private_misses"] = 2
+        outcome["result"]["model_only_counters"]["oracle_region_private_misses"] = 1
+        row = cm.raw_row(outcome)
+        self.assertEqual((row["mode"], row["read_grant"], row["budget"], row["L"], row["E"], row["P"],
+                          row["tracking_bits"], row["budget_bits"]), ("broadcast", "exclusive", "", "", "", "", 0, 0))
+        rows = [cm.raw_row(fake_outcome("line", 1, 100)), row]
+        line, broadcast = cm.summarize(rows)
+        self.assertEqual(broadcast["coherence_probes_per_1k_median"], 20)
+        self.assertEqual(broadcast["unnecessary_probe_share_median"], 5 / 20)
+        self.assertEqual(broadcast["oracle_line_private_share_median"], 2 / 5)  # 5 permission misses
+        self.assertIsNone(line["unnecessary_probe_share_median"])  # only broadcast probes every agent
+        self.assertIsNone(broadcast["cache_misses.total_per_1k_ratio_to_line"])  # no budget, so no cell
+        self.assertEqual((broadcast["smallest_sufficient_budget"], broadcast["smallest_sufficient_incomplete"]),
+                         ("", ""))
+        text = cm.summary_markdown("b", "cmd", rows, [line, broadcast], [], 0.05, [])
+        self.assertIn("| exclusive | - | broadcast | - / - | 0 |", text)
+        self.assertIn("Broadcast baseline, exclusive (medians): probes 20, empty probes 5, unnecessary probe share "
+                      "0.25, per-request share 0.4.", text)
+        # Broadcast over line at line's (exclusive, full): the same counters, so every ratio is 1.
+        self.assertIn("| full | 1 | 1 | 1 | 1 | 1 | 1 |", text)
+        self.assertNotIn("derived from line mode", text)
 
     def test_raw_row_keeps_counters_and_details(self):
         row = self.rows[0]
@@ -1254,7 +1525,8 @@ class AggregationTest(unittest.TestCase):
             {"started": "2026-11-13T00:00:00+00:00", "wall": 1.234})
         self.assertEqual((completed, len(failures)), (6, 1))
         self.assertEqual(sorted(p.name for p in (directory / "demo").iterdir()),
-                         ["experiment.yml", "raw.csv", "run-details.json", "summary.csv", "summary.md"])
+                         ["deciders.csv", "deciders_by_cell.csv", "experiment.yml", "raw.csv", "run-details.json",
+                          "summary.csv", "summary.md"])
         with open(directory / "demo/raw.csv", newline="") as handle:
             raw = list(csv.DictReader(handle))
         self.assertEqual(len(raw), 6)  # the failed run is not in the table
@@ -1326,6 +1598,590 @@ class SoftwareColumnTest(unittest.TestCase):
         self.assertIn(f"| exclusive | full |  | {cm.fmt(12 / 13)} | {cm.fmt(45 / 36)} |", markdown)
         self.assertIn("| line grant | line budget | data misses only |", markdown)
         self.assertIn("Software has no permission misses", markdown)
+
+
+class UncachedModesTest(unittest.TestCase):
+    """The untracked-accelerator compare modes (docs/metrics.md, Untracked accelerator counters)."""
+
+    def runs(self, base=DEFAULT):
+        experiment = ExpansionTest.experiment(
+            self, workloads=["handoff-tiny", "random-tiny"],
+            modes=["line", "region", "dual", "line_uncached", "region_uncached", "dual_uncached",
+                   "line_self_invalidate", "region_self_invalidate", "dual_self_invalidate", "software_uncached"])
+        return cm.expand(experiment, base)
+
+    def test_base_mode_tables_with_uncached(self):
+        runs = self.runs()
+        # random-tiny has no handoffs, so only line, region and dual run on it.
+        self.assertEqual({r["mode"] for r in runs if r["workload"] == "random-tiny"}, {"line", "region", "dual"})
+        by_id = {r["run_id"]: r for r in runs}
+        accel_runs = [r for r in runs if r["mode"] in cm.ACCEL_MODES]
+        self.assertEqual(len(accel_runs), 6 * 2 * 2 * 2)  # modes, budgets, grants, seeds of handoff-tiny
+        for run in accel_runs:
+            base_mode = cm.ACCEL_MODES[run["mode"]]
+            tracked = by_id[run["run_id"].removesuffix(run["mode"]) + base_mode]
+            value = "uncached" if run["mode"] in cm.UNCACHED_MODES else "self_invalidate"
+            self.assertEqual(run["config"], dict(tracked["config"], accel_coherence=value))
+            self.assertEqual(run["budget_bits"], tracked["budget_bits"])
+            self.assertEqual(tracked["config"]["accel_coherence"], "tracked")
+        software = [r for r in runs if r["mode"] == "software_uncached"]
+        self.assertEqual(len(software), 2)  # one per seed of handoff-tiny
+        for run in software:
+            self.assertEqual(run["config"], dict(DEFAULT, mode="software", seed=run["seed"],
+                                                 accel_coherence="uncached"))
+            self.assertEqual((run["budget"], run["read_grant"]), ("", ""))
+        with self.assertRaisesRegex(ValueError, "need an accelerator"):
+            self.runs(dict(DEFAULT, cpu_agents=2, agent_count=2))
+
+    def test_tracked_cache_lines(self):
+        # Every agent's cache with tracked accelerators, the CPUs' alone otherwise, none without a directory.
+        line = fake_outcome("line", 1, 100)
+        uncached = fake_outcome("line", 1, 100)
+        uncached["run"]["mode"] = "line_uncached"
+        uncached["result"]["configuration"]["accel_coherence"] = "uncached"
+        software = fake_outcome("software", 1, 0, budget="", grant="")
+        rows = [cm.raw_row(o) for o in (line, uncached, software)]
+        self.assertEqual([r["tracked_cache_lines"] for r in rows], [16, 8, 0])
+        summary = {e["mode"]: e for e in cm.summarize(rows)}
+        self.assertEqual(summary["line_uncached"]["tracked_cache_lines"], 8)
+        markdown = cm.summary_markdown("demo", "cmd", rows, list(summary.values()), [], 0.05, [])
+        self.assertIn("The `_uncached` modes give the accelerators no cache", markdown)
+        self.assertNotIn("The `_self_invalidate` modes", markdown)
+        self_invalidate = fake_outcome("line", 1, 100)
+        self_invalidate["run"]["mode"] = "line_self_invalidate"
+        self_invalidate["result"]["configuration"]["accel_coherence"] = "self_invalidate"
+        row = cm.raw_row(self_invalidate)
+        self.assertEqual(row["tracked_cache_lines"], 8)
+        markdown = cm.summary_markdown("demo", "cmd", [row], cm.summarize([row]), [], 0.05, [])
+        self.assertIn("The `_self_invalidate` modes give the accelerators write-through", markdown)
+
+
+class MixedModesTest(unittest.TestCase):
+    """The tracked-and-untracked accelerator compare modes (decision 0023 row 11 and test 11)."""
+
+    BASE = dict(DEFAULT, agent_count=4, cpu_agents=2)  # two accelerators: one tracked, one untracked
+
+    def experiment(self, **override):
+        return ExpansionTest.experiment(
+            self, workloads=["handoff-tiny", "random-tiny"], tracked_accel_agents=1,
+            modes=["line", "region", "dual", "line_uncached", "line_mixed", "region_mixed", "dual_mixed",
+                   "software", "software_uncached", "software_mixed"]) | override
+
+    def test_base_mode_tables_with_k(self):
+        runs = cm.expand(self.experiment(), self.BASE)
+        # random-tiny has no handoffs, so only line, region and dual run on it.
+        self.assertEqual({r["mode"] for r in runs if r["workload"] == "random-tiny"}, {"line", "region", "dual"})
+        by_id = {r["run_id"]: r for r in runs}
+        mixed = [r for r in runs if r["mode"] in cm.MIXED_MODES]
+        self.assertEqual(len(mixed), 3 * 2 * 2 * 2)  # modes, budgets, grants, seeds of handoff-tiny
+        for run in mixed:
+            tracked = by_id[run["run_id"].removesuffix(run["mode"]) + cm.MIXED_MODES[run["mode"]]]
+            self.assertEqual(run["config"], dict(tracked["config"], accel_coherence="uncached", tracked_accel_agents=1))
+            self.assertEqual(run["budget_bits"], tracked["budget_bits"])
+            self.assertEqual(cm.tracking_bits(run["config"]), cm.tracking_bits(tracked["config"]))
+            # The CPUs' caches and the one tracked accelerator's.
+            self.assertEqual(cm.tracked_cache_lines(run["config"]), 2 * 8 + 1 * self.BASE["accel_cache_lines"])
+        self.assertTrue(all(r["config"]["tracked_accel_agents"] == 0 for r in runs
+                            if r["mode"] not in (*cm.MIXED_MODES, cm.SOFTWARE_MIXED)))
+        software = {r["mode"]: r for r in runs if r["mode"].startswith("software") and r["seed"] == 1}
+        self.assertEqual(software["software_mixed"]["config"],
+                         dict(self.BASE, mode="software", seed=1, accel_coherence="uncached", tracked_accel_agents=1))
+        self.assertEqual(software["software_uncached"]["config"]["tracked_accel_agents"], 0)
+        self.assertEqual(len([r for r in runs if r["mode"] == "software_mixed"]), 2)  # one per seed of handoff-tiny
+        # With region_sizes line_mixed runs once, like line, and software_mixed has a blank R.
+        sized = cm.expand(self.experiment(region_sizes=[4, 8]), self.BASE)
+        self.assertEqual({r["region_lines"] for r in sized if r["mode"] in ("line_mixed", "software_mixed")}, {""})
+        self.assertEqual({r["region_lines"] for r in sized if r["mode"] == "region_mixed"}, {4, 8})
+
+    def test_rejected_experiments(self):
+        directory = Path(tempfile.mkdtemp(prefix="dgc-mixed-test-"))
+        self.addCleanup(shutil.rmtree, directory)
+        path = directory / "experiment.yml"
+        without_key = self.experiment()
+        del without_key["tracked_accel_agents"]
+        cases = {"need tracked_accel_agents, a positive integer": [without_key, self.experiment(tracked_accel_agents=0),
+                                                                   self.experiment(tracked_accel_agents="1")],
+                 "tracked_accel_agents needs a _mixed mode": [self.experiment(modes=["line", "line_uncached"])],
+                 "cxl_traffic is rejected with the untracked": [
+                     self.experiment(cxl_traffic=True, modes=["line", "line_mixed"])]}
+        for message, experiments in cases.items():
+            for experiment in experiments:
+                with self.subTest(message):
+                    path.write_text(cm.yaml.safe_dump(experiment))
+                    with self.assertRaisesRegex(ValueError, message):
+                        cm.load_experiment(path)
+        path.write_text(cm.yaml.safe_dump(self.experiment()))
+        self.assertEqual(cm.load_experiment(path)["tracked_accel_agents"], 1)
+        # K must leave an untracked accelerator of the base config: an input error before any run.
+        for base, k in ((self.BASE, 2), (DEFAULT, 1), (dict(self.BASE, cpu_agents=4), 1)):
+            with self.subTest(k=k, cpu_agents=base["cpu_agents"]):
+                with self.assertRaisesRegex(ValueError, "must be at least 1 and below"):
+                    cm.expand(self.experiment(tracked_accel_agents=k, modes=["line", "line_mixed"]), base)
+
+    def test_rows_summary_and_label(self):
+        outcomes = []
+        for mode, config_mode in (("line", "line"), ("line_uncached", "line"), ("line_mixed", "line"),
+                                  ("software", "software"), ("software_uncached", "software"),
+                                  ("software_mixed", "software")):
+            software = config_mode == "software"
+            outcome = fake_outcome(config_mode, 1, 0 if software else 100,
+                                   budget="" if software else "full", grant="" if software else "exclusive")
+            outcome["run"]["mode"] = mode
+            configuration = outcome["result"]["configuration"]
+            configuration.update(self.BASE, mode=config_mode, seed=1)
+            if mode != "line" and mode != "software":
+                configuration["accel_coherence"] = "uncached"
+            if mode.endswith("_mixed"):
+                configuration["tracked_accel_agents"] = 1
+            outcomes.append(outcome)
+        rows = [cm.raw_row(o) for o in outcomes]
+        self.assertEqual([r["tracked_accel_agents"] for r in rows], [0, 0, 1, 0, 0, 1])
+        self.assertEqual([r["tracked_cache_lines"] for r in rows], [32, 16, 24, 0, 0, 0])
+        summary = cm.summarize(rows)
+        markdown = cm.summary_markdown("demo", "cmd", rows, summary, [], 0.05, [], mixed_agents=(1, 2))
+        label = cm.MIXED_LABEL.format(k=1, x=2)
+        self.assertIn("1 of 2 accelerators tracked, the first 1 by agent number", label)
+        self.assertIn("The `_mixed` modes keep the first accelerators' caches tracked", markdown)
+        self.assertEqual(markdown.count(label), 2)  # the paragraph and the table
+        self.assertIn("`software_mixed` (non-coherent DMA beside the tracked accelerators' software caches)",
+                      markdown)
+        no_mixed = cm.summary_markdown("demo", "cmd", rows[:2], cm.summarize(rows[:2]), [], 0.05, [])
+        self.assertNotIn("`_mixed`", no_mixed)
+        # An older raw.csv without the column reads it as 0.
+        self.assertTrue(cm.added_column("tracked_accel_agents"))
+        self.assertEqual(cm.missing_value("tracked_accel_agents", rows[0], self.BASE), 0)
+
+
+class RoleModesTest(unittest.TestCase):
+    """Region entries for accelerators only (decision 0024, Tests item 12)."""
+
+    HEADLINE = cm.read_flat_config(ROOT / "configs/workloads/workloads-headline.yml")
+
+    def experiment(self, **override):
+        return {"workloads": ["handoff-tiny"], "seeds": [1], "modes": ["line", "dual", "dual_pool", "dual_role",
+                                                                      "dual_pool_role", "broadcast", "software"],
+                "read_grants": ["exclusive"], "budgets": {"full": 1, "half": 0.5}, "region_sizes": [4, 8],
+                "full_check_every": 1000, "base_config": "configs/default.yml"} | override
+
+    def test_base_mode_tables_and_bits(self):
+        for factor in (1, 0.25):
+            line_entries = cm.budget_line_entries(self.HEADLINE, factor)
+            for size in (16, 64):
+                base = dict(self.HEADLINE, region_lines=size)
+                for mode, base_mode in cm.ROLE_MODES.items():
+                    with self.subTest(factor=factor, R=size, mode=mode):
+                        bits, config = cm.budget_capacities(base, mode, line_entries)
+                        base_bits, base_config = cm.budget_capacities(base, base_mode, line_entries)
+                        self.assertEqual((bits, config["dual_region_owner"]), (base_bits, "accelerator"))
+                        self.assertEqual(dict(config, dual_region_owner="any"), base_config)
+                        self.assertEqual(cm.tracking_bits(config), cm.tracking_bits(base_config))
+        # Every other mode runs with any, whatever the base config says.
+        base = dict(DEFAULT, dual_region_owner="accelerator")
+        for mode in ("line", "region", "dual", "dual_pool", "dual_fewest_lines", "dual_uncached", cm.SECTORED):
+            self.assertEqual(cm.budget_capacities(base, mode, 16)[1]["dual_region_owner"], "any", mode)
+        self.assertNotIn("dual_role", cm.REGIONLESS + cm.VARIANT_MODES)
+
+    def test_expansion(self):
+        base = dict(DEFAULT, dual_region_owner="accelerator")
+        runs = cm.expand(self.experiment(), base)
+        owners = {(r["mode"], r.get("region_lines", "")): r["config"]["dual_region_owner"]
+                  for r in runs if r["budget"] in ("full", "")}
+        # The role modes run once per R, beside dual and dual_pool; broadcast and software run with any.
+        self.assertEqual(owners, {("line", ""): "any", ("dual", 4): "any", ("dual", 8): "any",
+                                  ("dual_pool", 4): "any", ("dual_pool", 8): "any",
+                                  ("dual_role", 4): "accelerator", ("dual_role", 8): "accelerator",
+                                  ("dual_pool_role", 4): "accelerator", ("dual_pool_role", 8): "accelerator",
+                                  ("broadcast", ""): "any", ("software", ""): "any"})
+        self.assertIn("dual_region_owner: accelerator",
+                      cm.flat_config_text(next(r for r in runs if r["mode"] == "dual_role")))
+
+    def test_input_errors_before_any_run(self):
+        with self.assertRaisesRegex(ValueError, "dual_role, dual_pool_role need an accelerator"):
+            cm.expand(self.experiment(), dict(DEFAULT, cpu_agents=2))
+        self.assertTrue(cm.expand(self.experiment(modes=["line", "dual"]), dict(DEFAULT, cpu_agents=2)))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "experiment.yml"
+            path.write_text(cm.yaml.safe_dump(self.experiment(modes=["line", "dual", "dual_role"], cxl_traffic=True)))
+            with self.assertRaisesRegex(ValueError, "cxl_traffic is rejected with dual_role"):
+                cm.load_experiment(path)
+            path.write_text(cm.yaml.safe_dump(self.experiment(modes=["line", "dual", "dual_role"])))
+            self.assertEqual(cm.load_experiment(path)["modes"], ["line", "dual", "dual_role"])
+
+    def rows(self):
+        """Fake runs of the base and role modes at headline x1, R = 16 and 64."""
+        rows = []
+        for size in (16, 64):
+            for mode in ("dual", "dual_pool", "dual_role", "dual_pool_role"):
+                _, config = cm.budget_capacities(dict(self.HEADLINE, region_lines=size), mode, 32768)
+                outcome = fake_outcome("dual", 1, 100, budget="x1")
+                outcome["run"].update(mode=mode, region_lines=size)
+                outcome["result"]["configuration"] = dict(config, read_grant="exclusive", seed=1)
+                model_only = outcome["result"]["model_only_counters"]
+                model_only["line_entry_allocations"] = 30
+                model_only["split_owner_transfers_by_role"]["cpu"]["accelerator_owner"] = 2
+                cpu = model_only["demand_by_role"]["cpu"]
+                cpu.update(read_ops=200, write_ops=50)
+                cpu["data_miss_causes"]["directory_replacement"] = 5
+                rows.append(cm.raw_row(outcome))
+        return rows
+
+    def test_summary(self):
+        rows = self.rows()
+        self.assertEqual([r["dual_region_owner"] for r in rows[:4]], ["any", "any", "accelerator", "accelerator"])
+        self.assertEqual(rows[0]["splits_by_role.accelerator.cpu_owner"], 0)
+        summary = cm.summarize(rows)
+        role = next(e for e in summary if e["mode"] == "dual_role")
+        # 1,000 READ and WRITE records; 30 line entries, none by a split.
+        self.assertEqual(role["split_owner_transfers_by_role.cpu.accelerator_owner_per_1k_median"], 2)
+        self.assertEqual(role["line_entry_allocations_not_split_per_1k_median"], 30)
+        self.assertEqual(role["accelerator_back_invalidations.cpu_per_1k_median"], 0)
+        # The CPUs' replaced-entry misses per 1,000 of all records, beside the per-CPU-record column.
+        self.assertEqual(role["cpu_directory_replacement_misses_per_1k_median"], 5)
+        self.assertEqual(role["cpu_split_replacement_misses_per_1k_median"], 0)
+        self.assertEqual(role["demand_by_role.cpu.data_miss_causes.directory_replacement_per_1k_median"], 20)
+        capacities = cm.role_capacities(self.HEADLINE, {"x1": 1}, [16, 64], ["dual_role", "dual_pool_role"])
+        markdown = cm.summary_markdown("demo", "cmd", rows, summary, [], 0.05, [], capacities=capacities)
+        # The label verbatim from docs/metrics.md, once before the results and once with the table.
+        metrics = " ".join((ROOT / "docs/metrics.md").read_text(encoding="utf-8").split())
+        self.assertIn(f'Every such table carries: "{cm.ROLE_LABEL}"', metrics)
+        self.assertEqual(markdown.count(cm.ROLE_LABEL), 2)
+        self.assertEqual(markdown.count("Read grant: exclusive."), 2)
+        # The capacity table from the configs: short where L or P is below 4 x 4,096 CPU lines.
+        self.assertLess(markdown.index("| dual, dual_role | x1 | 16 |"), markdown.index("## w"))
+        for line in ("| dual, dual_role | x1 | 16 | 15072 / 11408 | 16384 | short |",
+                     "| dual, dual_role | x1 | 64 | 15072 / 4704 | 16384 | short |",
+                     "| dual_pool, dual_pool_role | x1 | 16 | P 22832 (33-bit slots) | 16384 |  |",
+                     "| dual_pool, dual_pool_role | x1 | 64 | P 9408 (80-bit slots) | 16384 | short |"):
+            self.assertIn(line, markdown.splitlines())
+        for head in ("region entries (cpu / accelerator owner)", "transfers by cpu (cpu / accelerator owner)",
+                     "line allocations without a split", "CPU dir.-repl. misses", "CPU split-repl. misses",
+                     "accelerator back-invalidations (by cpu / accelerator)"):
+            self.assertIn(head, markdown)
+        # Each role row follows its base mode at the same budget and R.
+        role_table = markdown.split("Region entries for accelerators only, each role mode")[1].split("\n\n")[1]
+        heads = role_table.splitlines()[0].split(" | ")
+        self.assertEqual(role_table.splitlines()[2].split(" | ")[heads.index("CPU dir.-repl. misses")], "5")
+        self.assertEqual([line.split(" | ")[2:4] for line in role_table.splitlines()[2:]],
+                         [[size, mode] for size in ("16", "64")
+                          for mode in ("dual", "dual_role", "dual_pool", "dual_pool_role")])
+        plain = cm.summary_markdown("demo", "cmd", rows[:2], cm.summarize(rows[:2]), [], 0.05, [])
+        self.assertNotIn(cm.ROLE_LABEL, plain)
+
+    def test_older_runs(self):
+        # A raw.csv saved before the field and the counters reads the field as any and the
+        # counters blank, and a group with such a run gets none of their cells.
+        self.assertEqual(cm.missing_value("dual_region_owner", {"mode": "dual"}, DEFAULT), "any")
+        for column in cm.OWNER_ROLE_COUNTERS:
+            self.assertTrue(cm.added_column(column))
+            self.assertEqual(cm.missing_value(column, {"mode": "dual"}, DEFAULT), "")
+        self.assertEqual(len(cm.OWNER_ROLE_COUNTERS), 10)
+        rows = self.rows()[:2]
+        old = dict(rows[0], **dict.fromkeys(cm.OWNER_ROLE_COUNTERS, ""), seed=2,
+                   **{name: "" for name in rows[0] if name.startswith(cm.ROLE_PREFIX)}, line_entry_allocations="")
+        summary = {e["mode"]: e for e in cm.summarize(rows + [old])}
+        self.assertIsNone(summary["dual"]["split_owner_transfers_by_role.cpu.accelerator_owner_per_1k_median"])
+        self.assertIsNone(summary["dual"]["cpu_directory_replacement_misses_per_1k_median"])
+        self.assertEqual(summary["dual_pool"]["cpu_directory_replacement_misses_per_1k_median"], 5)
+        self.assertEqual(summary["dual_pool"]["split_owner_transfers_by_role.cpu.accelerator_owner_per_1k_median"], 2)
+
+
+class RangeModesTest(unittest.TestCase):
+    """The range-policy compare modes (decision 0021 row 15; docs/metrics.md, Range policy counters)."""
+
+    def experiment(self, **override):
+        return ExpansionTest.experiment(
+            self, workloads=["handoff-tiny", "random-tiny"], range_policies="software",
+            modes=["line", "region", "dual", "line_ranges", "region_ranges", "dual_ranges", "software"]) | override
+
+    def test_base_mode_tables_with_trace(self):
+        runs = cm.expand(self.experiment(), DEFAULT)
+        # random-tiny has no handoffs, so only line, region and dual run on it.
+        self.assertEqual({r["mode"] for r in runs if r["workload"] == "random-tiny"}, {"line", "region", "dual"})
+        by_id = {r["run_id"]: r for r in runs}
+        ranges = [r for r in runs if r["mode"] in cm.RANGE_MODES]
+        self.assertEqual(len(ranges), 3 * 2 * 2 * 2)  # modes, budgets, grants, seeds of handoff-tiny
+        for run in ranges:
+            base = by_id[run["run_id"].removesuffix(run["mode"]) + cm.RANGE_MODES[run["mode"]]]
+            self.assertEqual(run["config"], dict(base["config"], range_policy="trace"))
+            self.assertEqual(run["budget_bits"], base["budget_bits"])
+            self.assertEqual(base["config"]["range_policy"], "none")
+        self.assertTrue(all(r["config"]["range_policy"] == "none" for r in runs if r["mode"] not in cm.RANGE_MODES))
+
+    def test_rejected_experiments(self):
+        directory = Path(tempfile.mkdtemp(prefix="dgc-ranges-test-"))
+        self.addCleanup(shutil.rmtree, directory)
+        path = directory / "experiment.yml"
+        cases = {"range_policies must be": {"range_policies": "hardware"},
+                 "need range_policies software or uncached": {"range_policies": "none"},
+                 "rejected with region_sizes": {"region_sizes": [4]},
+                 "cxl_traffic is rejected with": {"cxl_traffic": True, "modes": ["line", "line_ranges"]}}
+        for message, override in cases.items():
+            with self.subTest(message):
+                path.write_text(cm.yaml.safe_dump(self.experiment(**override)))
+                with self.assertRaisesRegex(ValueError, message):
+                    cm.load_experiment(path)
+        path.write_text(cm.yaml.safe_dump(self.experiment()))
+        self.assertEqual(cm.load_experiment(path)["range_policies"], "software")
+        # A region that does not divide a preset's buffer_align stops the experiment before any run.
+        with self.assertRaisesRegex(ValueError, "buffer_align"):
+            cm.expand(self.experiment(), dict(DEFAULT, region_lines=1024))
+        cm.expand(self.experiment(modes=["line", "line_ranges"]), dict(DEFAULT, region_lines=1024))
+
+    def outcome(self, mode, seed, software_ops, hardware_ops, live=(6, 2, 0)):
+        outcome = fake_outcome(cm.RANGE_MODES.get(mode, mode), seed, 100)
+        if mode in cm.RANGE_MODES:
+            outcome["run"]["mode"] = mode
+            outcome["run"]["run_id"] += "_ranges"
+            outcome["result"]["configuration"]["range_policy"] = "trace"
+        declared = outcome["result"]["model_only_counters"]["by_declared_policy"]
+        for policy, ops, cached in (("hardware", hardware_ops, live[0]), ("software", software_ops, live[1]),
+                                    ("uncached", 0, live[2])):
+            declared[policy].update(read_ops=ops, write_ops=0, cache_data_misses=ops // 10, messages=3 * ops,
+                                    cached_lines_live_sum=cached)
+        return outcome
+
+    def test_summary_marks_single_policy_cells(self):
+        rows = [cm.raw_row(o) for o in (
+            self.outcome("line", 1, 400, 600), self.outcome("line_ranges", 1, 400, 600),
+            self.outcome("dual", 1, 1000, 0), self.outcome("dual_ranges", 1, 1000, 0),
+            self.outcome("software", 1, 400, 600))]
+        summary = {e["mode"]: e for e in cm.summarize(rows)}
+        self.assertEqual(summary["line_ranges"]["ranges_single_policy"], "")
+        self.assertEqual(summary["dual_ranges"]["ranges_single_policy"], "software")
+        self.assertEqual(summary["line"]["ranges_single_policy"], "")
+        # Per 1,000 of the policy's own records: 40 misses of 400 software records.
+        self.assertEqual(summary["line_ranges"]["by_declared_policy.software.cache_data_misses_per_1k_median"], 100)
+        self.assertEqual(summary["line_ranges"]["by_declared_policy.software.messages_per_1k_median"], 3000)
+        self.assertIsNone(summary["line"]["by_declared_policy.uncached.messages_per_1k_median"])
+        # Hardware plus uncached cached lines over all of them, for range-policy rows only.
+        self.assertEqual(summary["line_ranges"]["tracked_line_share_median"], 6 / 8)
+        self.assertIsNone(summary["line"]["tracked_line_share_median"])
+        markdown = cm.summary_markdown("demo", "cmd", rows, list(summary.values()), [], 0.05, [])
+        self.assertIn("dual_ranges (equal to software)", markdown)
+        self.assertIn("Equal directory bits: the range map (page attributes, 2 bits for each of the N declared "
+                      "pages) is not in `tracking_bits`.", markdown)
+        self.assertIn("no row is read as hardware beating software", markdown)
+        # The marked cell stays out of every number across workloads.
+        _, aggregates = cm.decider_tables(list(summary.values()), rows, [DEFAULT_COEFFICIENTS])
+        modes = {a["mode"] for a in aggregates}
+        self.assertIn("line_ranges", modes)
+        self.assertNotIn("dual_ranges", modes)
+
+    def test_saved_rows_before_the_counters(self):
+        # A raw.csv saved before by_declared_policy reads blank there, and its cells blank.
+        row = cm.raw_row(self.outcome("line", 1, 400, 600))
+        for column in [c for c in row if c.startswith(cm.POLICY_PREFIX)]:
+            self.assertTrue(cm.added_column(column))
+            self.assertEqual(cm.missing_value(column, row, DEFAULT), "")
+            row[column] = ""
+        entry = cm.summarize([row])[0]
+        self.assertIsNone(entry["by_declared_policy.software.messages_per_1k_median"])
+
+
+PLRU = cm.read_flat_config(ROOT / "configs/workloads/workloads-small-plru.yml")
+
+
+class ModeSwitchTest(unittest.TestCase):
+    """Mode switching (decision 0025 tests 10 and 11): the oracle schedule and bound, the profile
+    pairing, the switched configuration, the input errors, the raw.csv and summary columns,
+    and the switch modes' absence from every cell."""
+
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp(prefix="dgc-switch-test-"))
+        self.addCleanup(shutil.rmtree, self.directory)
+
+    def experiment(self, drop=(), **override):
+        experiment = {"workloads": ["handoff-tiny"], "seeds": [1, 2],
+                      "modes": ["line", "region", "dual", "switch_oracle", "switch_profiled"],
+                      "read_grants": ["exclusive"], "budgets": {"full": 1}, "full_check_every": 1000,
+                      "base_config": "configs/workloads/workloads-small-plru.yml", "mode_switch_window": 2,
+                      "timeseries_every": 2} | override
+        path = self.directory / "experiment.yml"
+        path.write_text(json.dumps({k: v for k, v in experiment.items() if k not in drop}))  # JSON is YAML
+        return path
+
+    def test_oracle_schedule_and_bound(self):
+        # Window 0 ties line and region: line, first. Window 1 ties region and dual, and line is
+        # not tied: region. Window 3 ties all three: dual, the previous window's mode, stays.
+        self.assertEqual(cm.oracle_schedule({"line": [3, 2, 2, 1], "region": [3, 1, 2, 1], "dual": [4, 1, 1, 1]}),
+                         ("lrdd", 6))
+        self.assertEqual(cm.oracle_schedule({"line": [1], "region": [1], "dual": [1]}), ("l", 1))
+        with self.assertRaisesRegex(ValueError, "different windows"):
+            cm.oracle_schedule({"line": [1, 2], "region": [1], "dual": [1]})
+        self.assertEqual(cm.letter_agreement("lrdd", "lrll"), 0.5)
+        self.assertEqual(cm.letter_agreement("lr", "lrrr"), 1)  # past its end the profile keeps its last letter
+
+    def test_input_errors(self):
+        self.assertEqual(cm.load_experiment(self.experiment())["mode_switch_window"], 2)
+        for override, drop, message in (
+                ({"modes": ["line", "region", "switch_oracle"]}, (), "need line, region and dual"),
+                ({}, ("mode_switch_window",), "need mode_switch_window"),
+                ({"timeseries_every": 4}, (), "timeseries_every equal to mode_switch_window"),
+                ({"warmup_records": 5}, (), "warmup_records is rejected with switch_oracle"),
+                ({"cxl_traffic": True}, (), "cxl_traffic is rejected"),
+                ({"modes": ["line", "region", "dual"]}, (), "mode_switch_window needs switch_oracle"),
+                ({"modes": ["line", "region", "dual", "switch_oracle"], "real_traces": ["a", "b"],
+                  "profile_from": {"a": "b"}}, (), "profile_from needs switch_profiled"),
+                ({"real_traces": ["a"], "profile_from": {"a": "c"}}, (), "profile_from must map")):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                cm.load_experiment(self.experiment(drop, **override))
+        experiment = cm.load_experiment(self.experiment())
+        # The fixed runs come first; switch_runs makes the switched ones from their time series.
+        self.assertEqual({r["mode"] for r in cm.expand(experiment, PLRU)}, {"line", "region", "dual"})
+        with self.assertRaisesRegex(ValueError, "not fully associative"):
+            cm.expand(experiment, DEFAULT)
+
+    def fixed(self, workload, seed, mode, misses):
+        _, config = cm.budget_capacities(PLRU, mode, cm.budget_line_entries(PLRU, 1))
+        config.update(read_grant="exclusive", seed=seed)
+        run_dir = self.directory / f"{workload}.{seed}.{mode}" / "run"
+        run_dir.mkdir(parents=True)
+        (run_dir / "timeseries.csv").write_text(
+            "window,cache_data_misses,cache_permission_misses\n"
+            + "".join(f"{i},{m - m // 2},{m // 2}\n" for i, m in enumerate(misses)))
+        run = {"run_id": f"{workload}.s{seed}.full.exclusive.{mode}", "workload": workload, "seed": seed,
+               "mode": mode, "read_grant": "exclusive", "budget": "full", "budget_factor": 1, "budget_bits": 0,
+               "config": {field: config[field] for field in cm.CONFIG_FIELDS}}
+        return {"run": run, "result_path": run_dir / "result.json", "result": {}}
+
+    def trace(self, name, base):
+        path = self.directory / f"{name}.trace"
+        path.write_text(f"DGTRACE 1\n0 0 WRITE {base} 8 0x{len(name)} -\n1 1 READ {base} 8 - -\n")
+        return path
+
+    def test_switch_runs_and_profiles(self):
+        misses = {1: {"line": [3, 2, 2, 1], "region": [3, 1, 2, 1], "dual": [4, 1, 1, 1]},
+                  2: {"line": [1, 1, 1, 1], "region": [0, 2, 2, 2], "dual": [2, 0, 2, 2]}}
+        outcomes = [self.fixed("handoff-tiny", seed, mode, counts) for seed, by_mode in misses.items()
+                    for mode, counts in by_mode.items()]
+        traces = {("handoff-tiny", 1): {"trace": self.trace("s1", "0x0"), "manifest": {"seed": 1}},
+                  ("handoff-tiny", 2): {"trace": self.trace("s2", "0x40"), "manifest": {"seed": 2}}}
+        experiment = cm.load_experiment(self.experiment())
+        runs, invariant = cm.switch_runs(experiment, outcomes, traces)
+        self.assertEqual(invariant, [])
+        by_id = {r["run_id"]: r for r in runs}
+        self.assertEqual(sorted(by_id), ["handoff-tiny.s1.full.exclusive.switch_oracle",
+                                         "handoff-tiny.s1.full.exclusive.switch_profiled",
+                                         "handoff-tiny.s2.full.exclusive.switch_oracle",
+                                         "handoff-tiny.s2.full.exclusive.switch_profiled"])
+        oracle = by_id["handoff-tiny.s1.full.exclusive.switch_oracle"]
+        profiled = by_id["handoff-tiny.s1.full.exclusive.switch_profiled"]
+        # Seed 1's own schedule; seed 2's, rdll, is its profile, the next seed cyclically.
+        self.assertEqual((oracle["mode_schedule"], oracle["oracle_bound_misses"], oracle["profile_source"]),
+                         ("lrdd", 6, ""))
+        self.assertEqual((profiled["mode_schedule"], profiled["profile_source"]), ("rdll", "handoff-tiny.s2"))
+        self.assertEqual(by_id["handoff-tiny.s2.full.exclusive.switch_profiled"]["profile_source"], "handoff-tiny.s1")
+        # The tables: line mode's L, region mode's E, dual's L and E; mode the first letter.
+        tables = {o["run"]["mode"]: o["run"]["config"] for o in outcomes[:3]}
+        config = oracle["config"]
+        self.assertEqual((config["mode"], profiled["config"]["mode"]), ("line", "region"))
+        self.assertEqual((config["directory_line_entries"], config["directory_region_entries"],
+                          config["switch_dual_line_entries"], config["switch_dual_region_entries"],
+                          config["mode_switch_window"]),
+                         (tables["line"]["directory_line_entries"], tables["region"]["directory_region_entries"],
+                          tables["dual"]["directory_line_entries"], tables["dual"]["directory_region_entries"], 2))
+        self.assertEqual(oracle["tracking_bits"], max(cm.tracking_bits(c) for c in tables.values()))
+        self.assertIn("mode_schedule: lrdd", cm.flat_config_text(oracle))
+        # A source with the run's own records, values left out, gives no profiled run.
+        same = {key: dict(trace, trace=traces[("handoff-tiny", 1)]["trace"]) for key, trace in traces.items()}
+        runs, invariant = cm.switch_runs(experiment, outcomes, same)
+        self.assertEqual((invariant, {r["mode"] for r in runs}), (["handoff-tiny"], {"switch_oracle"}))
+        # One seed: no source.
+        one = cm.load_experiment(self.experiment(seeds=[1]))
+        self.assertEqual({r["mode"] for r in cm.switch_runs(one, outcomes[:3], traces)[0]}, {"switch_oracle"})
+        # A real trace takes the trace profile_from maps it to; one without a source has none.
+        real = cm.load_experiment(self.experiment(("seeds",), workloads=[], real_traces=["a", "b"],
+                                                  profile_from={"a": "b"}))
+        renamed = [dict(o, run=dict(o["run"], workload=name, seed=seed)) for name, seed in (("a", 7), ("b", 9))
+                   for o in outcomes if o["run"]["seed"] == (1 if name == "a" else 2)]
+        real_traces = {("a", 7): {"trace": traces[("handoff-tiny", 1)]["trace"], "manifest": {"seed": 7}},
+                       ("b", 9): {"trace": traces[("handoff-tiny", 2)]["trace"], "manifest": {"seed": 9}}}
+        runs = {(r["workload"], r["mode"]): r for r in cm.switch_runs(real, renamed, real_traces)[0]}
+        self.assertEqual(sorted(runs), [("a", "switch_oracle"), ("a", "switch_profiled"), ("b", "switch_oracle")])
+        self.assertEqual((runs[("a", "switch_profiled")]["profile_source"],
+                          runs[("a", "switch_profiled")]["mode_schedule"]), ("b", "rdll"))
+
+    def switched_outcome(self, mode, seed, data_misses, schedule, bound, source=""):
+        outcome = fake_outcome(mode, seed, 100)
+        config = dict(outcome["result"]["configuration"], mode="line", mode_switch_window=2, mode_schedule=schedule,
+                      switch_dual_line_entries=8, switch_dual_region_entries=2)
+        outcome["result"]["configuration"] = config
+        outcome["result"]["counters"]["cache_data_misses"] = data_misses
+        outcome["result"]["model_only_counters"]["mode_switch"]["switches"] = 3
+        outcome["result"]["model_only_counters"]["mode_switch"]["traffic_by_link"]["directory_to_cache"][
+            "messages"] = 4
+        outcome["run"].update(tracking_bits=999, mode_schedule=schedule, profile_source=source,
+                              oracle_bound_misses=bound)
+        return outcome
+
+    def test_rows_summary_and_cells(self):
+        outcomes = []
+        for seed, oracle in ((1, 25), (2, 40)):
+            for mode, data in (("line", 10), ("region", 20), ("dual", 30)):
+                outcome = fake_outcome(mode, seed, 100)
+                outcome["result"]["counters"]["cache_data_misses"] = data
+                outcomes.append(outcome)
+            outcomes.append(self.switched_outcome("switch_oracle", seed, oracle - 5, "lrll", 12))
+            outcomes.append(self.switched_outcome("switch_profiled", seed, 25, "lrdd", 12, f"w.s{3 - seed}"))
+        rows = [cm.raw_row(o) for o in outcomes]
+        oracle_row = next(r for r in rows if r["mode"] == "switch_oracle")
+        self.assertEqual({c: oracle_row[c] for c in cm.SWITCH_COLUMNS},
+                         {"mode_schedule": "lrll", "profile_source": "", "oracle_bound_misses": 12,
+                          "switch_dual_line_entries": 8, "switch_dual_region_entries": 2})
+        self.assertEqual((oracle_row["L"], oracle_row["E"], oracle_row["tracking_bits"]),
+                         (DEFAULT["directory_line_entries"], DEFAULT["directory_region_entries"], 999))
+        self.assertEqual({rows[0][c] for c in cm.SWITCH_COLUMNS}, {""})
+        summary = cm.summarize(rows)
+        keyed = {e["mode"]: e for e in summary}
+        for mode in cm.SWITCH_MODES:
+            entry = keyed[mode]
+            self.assertEqual((entry["directory_entries"], entry["entries_per_cached_line"],
+                              entry["smallest_sufficient_budget"], entry["conflict_free_budget"]),
+                             (None, None, "", ""))
+            self.assertTrue(all(entry[f"{name}_median"] is None for name in cm.OCCUPANCY_RATIOS + cm.PEAKS[:2]))
+        self.assertEqual(keyed["line"]["directory_entries"], DEFAULT["directory_line_entries"])
+        settings = cm.latency_estimate.sweep_settings(cm.latency_estimate.load_coefficients(
+            cm.latency_estimate.COEFFICIENTS_FILE))
+        by_cell, aggregates = cm.decider_tables(summary, rows, settings)
+        self.assertFalse({r["mode"] for r in by_cell} & set(cm.SWITCH_MODES))
+        self.assertFalse({r["best_other_mode"] for r in by_cell} & set(cm.SWITCH_MODES))
+        self.assertFalse({r["mode"] for r in aggregates} & set(cm.SWITCH_MODES))
+        markdown = cm.summary_markdown("switch", "cmd", rows, summary, [], 0.05, [], switch_profiled=True)
+        section = markdown[markdown.index("### Mode switching"):]
+        for label in cm.SWITCH_LABELS:
+            self.assertIn(label, section)
+        # Seed 1: best single mode line, 15 misses; bound 12, switch_oracle 25, switch_profiled 30.
+        # Seed 2: switch_oracle 40. Ratios per seed, then median [min, max].
+        self.assertIn("| oracle bound | 12 | 0.8 [0.8, 0.8] |", section)
+        self.assertIn("| `switch_oracle` | 32.5 | 2.16667 [1.66667, 2.66667] | 3 |", section)
+        self.assertIn("| 0.5 | w.s2, w.s1 |", section)  # lrdd against the run's own lrll
+        before = markdown[:markdown.index("### Mode switching")]
+        self.assertNotIn("switch_oracle", before.split("## w", 1)[1])
+        self.assertNotIn("switch_profiled", before.split("## w", 1)[1])
+
+    def test_modeled_cycles_without_recall(self):
+        # Test 11, workloads/tests/README.md (Modeled cycles without the recall): switch-dirty-v1 on
+        # switch-dirty.yml, 930 cycles in all and 744 without the recall's 7 messages, 128 payload
+        # bytes and one memory write.
+        links = {"cache_to_directory": (11, 64), "directory_to_cache": (10, 256), "cache_to_cache": (0, 0),
+                 "directory_to_memory": (5, 64), "memory_to_directory": (5, 256)}
+        recall = {"cache_to_directory": (3, 64), "directory_to_cache": (2, 0), "directory_to_memory": (1, 64),
+                  "memory_to_directory": (1, 0)}
+        row = {"mode": "switch_oracle", "read_ops": 3, "write_ops": 1, "cache_read_hits": 0, "cache_write_hits": 0,
+               "directory_demand_lookups": 4, "directory_release_lookups": 0, "memory_line_reads": 4,
+               "memory_line_writes": 1, "mode_switch.dirty_writeback_lines": 1}
+        for link, (messages, payload) in links.items():
+            row |= {f"traffic_by_link.{link}.messages": messages, f"traffic_by_link.{link}.payload_bytes": payload}
+            got = recall.get(link, (0, 0))
+            row |= {f"mode_switch.traffic_by_link.{link}.messages": got[0],
+                    f"mode_switch.traffic_by_link.{link}.payload_bytes": got[1]}
+        settings = [DEFAULT_COEFFICIENTS]
+        self.assertEqual(cm.latency_estimate.row_estimate(row, settings)["modeled_cycles"], 930)
+        self.assertEqual(cm.latency_estimate.row_estimate(cm.without_recall(row), settings)["modeled_cycles"], 744)
+        self.assertEqual(cm.latency_estimate.row_estimate(cm.without_recall(row), settings)["per_op"], [186])
+        # With no switch the two totals are equal.
+        still = {k: 0 if k.startswith("mode_switch.") else v for k, v in row.items()}
+        self.assertEqual(cm.without_recall(still), still)
 
 
 class SmallestSufficientTest(unittest.TestCase):
@@ -1594,6 +2450,7 @@ class RealTraceTest(unittest.TestCase):
         build_info = self.root / "build.json"
         build_info.write_text("{}")
         experiment = cm.OPTIONAL_EXPERIMENT_KEYS | {
+            "base_config": "configs/default.yml",
             "workloads": ["w"], "real_traces": ["r", "k"], "seeds": [1, 2, 3], "modes": ["line", "region"],
             "read_grants": ["exclusive"], "budgets": {"full": 1}, "full_check_every": 1000}
         args = type("Args", (), {"build_info": str(build_info), "original_binary": "model_runner", "jobs": 1})()
@@ -1676,6 +2533,304 @@ class IntervalTest(unittest.TestCase):
                                                             [], 0.05, []))
 
 
+def prior_row(mode, seed=1, budget="x1", factor=1, grant="exclusive", misses=20, cold=5, lookups=100, release=0,
+              evictions=0, workload="w", pattern="p", **fields):
+    """A raw.csv row with 1,000 READ and WRITE records, so per-1,000 values are the counts: `misses`
+    data misses, `cold` of them cold, and no permission misses. A region buffer run is a region
+    configuration."""
+    outcome = fake_outcome("region" if mode == "region_buffer" else mode, seed, lookups, workload=workload,
+                           grant=grant, budget=budget)
+    outcome["trace"]["manifest"] = dict(outcome["trace"]["manifest"], pattern=pattern)
+    row = cm.raw_row(outcome)
+    row.update({"mode": mode, "budget_factor": factor, "cache_data_misses": misses, "cache_permission_misses": 0,
+                "data_miss_causes.cold": cold, "directory_release_lookups": release,
+                "line_directory_evictions": evictions}, **fields)
+    return row
+
+
+class PriorWorkColumnsTest(unittest.TestCase):
+    """The comparison-summary columns that line results up with prior work (docs/metrics.md)."""
+
+    def summary(self, rows, **kwargs):
+        return {(e["mode"], e["read_grant"], e["budget"], e.get("region_lines", "")): e
+                for e in cm.summarize(rows, base=DEFAULT, **kwargs)}
+
+    def test_derived_counts_and_storage(self):
+        rows = [prior_row("line", lookups=100, release=40), prior_row("region", lookups=50, release=10, misses=30),
+                prior_row("dual"), prior_row("software", budget="", grant="", factor="")]
+        summary = self.summary(rows)
+        line, region = summary[("line", "exclusive", "x1", "")], summary[("region", "exclusive", "x1", "")]
+        self.assertEqual((line["directory_lookups.total_per_1k_median"], line["cache_misses.non_cold_per_1k_median"]),
+                         (140, 15))
+        self.assertEqual(region["cache_misses.non_cold_per_1k_ratio_to_line"], 25 / 15)
+        self.assertEqual(region["directory_lookups.total_per_1k_ratio_to_line"], 60 / 140)
+        # L = 16, E = 4, L + E = 20, none in software; 16 cached lines of 64 bytes.
+        self.assertEqual([summary[k]["directory_entries"] for k in summary], [16, 4, 20, 0])
+        self.assertEqual((line["entries_per_cached_line"], line["tracking_kib"], line["tracking_percent_of_cache_data"]),
+                         (1, 496 / 8192, 100 * 496 / (16 * 64 * 8)))
+        self.assertEqual(summary[("software", "", "", "")]["tracking_percent_of_cache_data"], 0)
+        # Without the base configuration the two cached-line columns are blank.
+        self.assertIsNone(cm.summarize(rows)[0]["entries_per_cached_line"])
+        # Lookups removed, from the medians, against line and region mode in the same cell.
+        self.assertEqual((region["lookups_removed_vs_line_demand"], region["lookups_removed_vs_line_demand_release"]),
+                         (0.5, 1 - 60 / 140))
+        self.assertEqual(region["lookups_removed_vs_region_demand"], 0)
+        dual = summary[("dual", "exclusive", "x1", "")]
+        self.assertEqual(dual["lookups_removed_vs_region_demand"], 1 - 100 / 50)
+        self.assertIsNone(summary[("software", "", "", "")]["lookups_removed_vs_line_demand"])
+        self.assertIsNone(cm.summarize(rows[:1])[0]["lookups_removed_vs_region_demand"])  # no region run
+
+    def test_conflict_free_reference(self):
+        # Line mode evicts at x0.5 in one seed, at no larger budget: x1 is the reference.
+        rows = [prior_row("line", seed, budget, factor, misses=misses, evictions=evictions)
+                for seed in (1, 2)
+                for budget, factor, misses, evictions in (("x0.5", 0.5, 40, 3 if seed == 1 else 0),
+                                                         ("x1", 1, 20, 0), ("x2", 2, 10, 0))]
+        rows += [prior_row("region", seed, "x0.5", 0.5, misses=30) for seed in (1, 2)]
+        rows += [prior_row("software", seed, "", "", grant="", misses=50) for seed in (1, 2)]
+        summary = self.summary(rows)
+        region = summary[("region", "exclusive", "x0.5", "")]
+        self.assertEqual(region["conflict_free_budget"], "x1")
+        self.assertEqual(region["cache_misses.total_per_1k_ratio_to_conflict_free_line"], 30 / 20)
+        self.assertEqual(region["cache_misses.non_cold_per_1k_ratio_to_conflict_free_line"], 25 / 15)
+        software = summary[("software", "", "", "")]
+        self.assertEqual(software["conflict_free_budget"], "")  # no grant; summary.md gives it per grant
+        markdown = cm.summary_markdown("demo", "cmd", rows, list(summary.values()), [], 0.05, [])
+        self.assertIn("exclusive: x1 (misses 20, non-cold 15 per 1,000 records); software over it 2.5, non-cold 3",
+                      markdown)
+        # A line eviction at x1 leaves x2; one at x2, the largest, leaves none.
+        rows[1]["line_directory_evictions"] = 1
+        self.assertEqual(self.summary(rows)[("region", "exclusive", "x0.5", "")]["conflict_free_budget"], "x2")
+        rows[2]["line_directory_evictions"] = 1
+        summary = self.summary(rows)
+        self.assertIsNone(summary[("region", "exclusive", "x0.5", "")]["cache_misses.total_per_1k_ratio_to_conflict_free_line"])
+        self.assertIn("exclusive: no budget qualifies", cm.summary_markdown("demo", "cmd", rows, list(summary.values()),
+                                                                            [], 0.05, []))
+
+    def test_paired_intervals(self):
+        # Per-seed ratios 30/10, 30/20 and 30/30 against line; their median's interval, not the
+        # ratio of medians' (30 / 20).
+        rows = [prior_row("line", seed, misses=10 * seed, cold=0) for seed in (1, 2, 3)]
+        rows += [prior_row("region", seed, misses=30, cold=0) for seed in (1, 2, 3)]
+        region = self.summary(rows)[("region", "exclusive", "x1", "")]
+        expected = cm.median_interval([3, 1.5, 1])
+        self.assertEqual((region["cache_misses.total_per_1k_ratio_to_line_ci95_low"],
+                          region["cache_misses.total_per_1k_ratio_to_line_ci95_high"]), expected)
+        self.assertEqual((region["cache_misses.non_cold_per_1k_ratio_to_conflict_free_line_ci95_low"],
+                          region["cache_misses.non_cold_per_1k_ratio_to_conflict_free_line_ci95_high"]), expected)
+        # None where a reference seed counts 0, or one seed is all there is.
+        rows[0]["cache_data_misses"] = 0
+        self.assertIsNone(self.summary(rows)[("region", "exclusive", "x1", "")][
+            "cache_misses.total_per_1k_ratio_to_line_ci95_low"])
+        self.assertIsNone(self.summary(rows[1:2] + rows[4:5])[("region", "exclusive", "x1", "")][
+            "cache_misses.total_per_1k_ratio_to_line_ci95_low"])
+
+    def test_modeled_cycles_and_busy_share(self):
+        # COUNTERS at the base coefficients: 100 lookups * 10, 30 messages * 10, 200 payload
+        # bytes * 0.125, 50 reads and 20 writes * 100, no hits: 8325 cycles.
+        rows = [prior_row("line"), prior_row("region", lookups=50),
+                prior_row("software", budget="", grant="", factor="", lookups=0)]
+        summary = self.summary(rows)
+        line, region = summary[("line", "exclusive", "x1", "")], summary[("region", "exclusive", "x1", "")]
+        self.assertEqual(line["modeled_cycles_per_op_median"], 8.325)
+        self.assertEqual(line["directory_busy_share_median"], 1000 / 8325)
+        self.assertAlmostEqual(region["modeled_cycles_per_op_ratio_to_line"], 7825 / 8325)
+        self.assertLess(line["modeled_cycles_per_op_sweep_min"], 8.325)
+        self.assertGreater(line["directory_busy_share_sweep_max"], 1000 / 8325)
+        software = summary[("software", "", "", "")]
+        self.assertEqual((software["directory_busy_share_median"], software["directory_busy_share_sweep_max"]), (0, 0))
+        # Software pays C: 7 handoffs * 100.
+        self.assertEqual(software["modeled_cycles_per_op_median"], (8325 - 1000 + 700) / 1000)
+        self.assertIn("latency-coefficients.yml", cm.summary_markdown("demo", "cmd", rows, list(summary.values()),
+                                                                      [], 0.05, []))
+
+    def test_oracle_shares(self):
+        rows = [prior_row("line", seed, oracle_line_private_misses=10, oracle_region_private_misses=5 * seed)
+                for seed in (1, 2)]
+        line = cm.summarize(rows)[0]
+        self.assertEqual((line["oracle_line_private_misses_per_1k_median"], line["oracle_line_private_share_median"]),
+                         (10, 0.5))
+        self.assertEqual((line["oracle_region_private_share_min"], line["oracle_region_private_share_max"]),
+                         (0.25, 0.5))
+        # A run from before the counters leaves every cell computed from them blank.
+        old = dict(rows[1])
+        for name in cm.BLANK_IF_MISSING:
+            del old[name]
+        for line in (cm.summarize([old])[0], cm.summarize([rows[0], dict(old, **dict.fromkeys(cm.BLANK_IF_MISSING, ""))])[0]):
+            self.assertIsNone(line["oracle_line_private_share_median"])
+            self.assertIsNone(line["oracle_region_private_misses_per_1k_median"])
+            self.assertIsNone(line["oracle_line_private_misses_per_1k_ratio_to_line"])
+
+    def test_occupancy_allocation_and_role_columns(self):
+        # 1,007 measured records (600 READ, 400 WRITE, 7 HANDOFF); line mode has L = 16, region E = 4.
+        line = prior_row("line", evictions=10, line_entries_live_sum=8 * 1007, cached_lines_live_sum=16 * 1007,
+                         cached_regions_live_sum=4 * 1007, line_entry_allocations=40,
+                         **{"directory_victims_empty.line": 2,
+                            "demand_by_role.cpu.read_ops": 300, "demand_by_role.cpu.write_ops": 200,
+                            "demand_by_role.cpu.cache_data_misses": 5,
+                            "demand_by_role.accelerator.read_ops": 300, "demand_by_role.accelerator.write_ops": 200,
+                            "demand_by_role.accelerator.cache_data_misses": 15,
+                            "demand_by_role.accelerator.cache_permission_misses": 5})
+        region = prior_row("region", region_entries_live_sum=2 * 1007, region_entry_allocations=10,
+                           **{"directory_victims_empty.region": 1, "region_victim_cached_lines.zero": 1,
+                              "region_victim_cached_lines.one": 2, "region_victim_cached_lines.two": 1,
+                              "region_victim_cached_lines.three_or_more": 1,
+                              "demand_by_role.cpu.read_ops": 500, "demand_by_role.cpu.cache_data_misses": 10})
+        dual = prior_row("dual", line_entries_live_sum=1007, region_entries_live_sum=3 * 1007)
+        line_row = line
+        summary = self.summary([line, region, dual])
+        line, region = summary[("line", "exclusive", "x1", "")], summary[("region", "exclusive", "x1", "")]
+        dual = summary[("dual", "exclusive", "x1", "")]
+        self.assertEqual((line["line_table_average_occupancy_median"], line["live_entries_per_cached_line_median"],
+                          line["region_density_median"], line["line_invalidation_rate_median"]), (0.5, 0.5, 4, 0.2))
+        self.assertIsNone(line["region_table_average_occupancy_median"])
+        self.assertIsNone(line["region_entry_share_median"])  # only dual has both entry types
+        self.assertIsNone(line["region_victim_cached_lines.zero_share_median"])  # no region victim
+        self.assertEqual(line["line_entry_allocations_per_1k_median"], 40)
+        self.assertEqual(region["region_table_average_occupancy_median"], 0.5)
+        self.assertEqual(region["region_invalidation_rate_median"], (5 - 1) / 10)  # 5 region evictions
+        self.assertEqual([region[f"region_victim_cached_lines.{b}_share_median"] for b in cm.VICTIM_BUCKETS],
+                         [0.2, 0.4, 0.2, 0.2])
+        self.assertEqual(dual["region_entry_share_median"], 0.75)
+        # Per 1,000 of each role's own READ and WRITE records.
+        self.assertEqual(line["demand_by_role.cpu.cache_data_misses_per_1k_median"], 10)
+        self.assertEqual(line["demand_by_role.accelerator.cache_misses.total_per_1k_median"], 40)
+        self.assertEqual(region["demand_by_role.cpu.cache_data_misses_per_1k_ratio_to_line"], 2)
+        self.assertIsNone(region["demand_by_role.accelerator.cache_data_misses_per_1k_median"])  # no records
+        # A run from before the counters leaves every cell computed from them blank.
+        old = {k: v for k, v in prior_row("line").items()
+               if k not in cm.OCCUPANCY_COUNTERS and not k.startswith(cm.ROLE_PREFIX)}
+        old_line = self.summary([old])[("line", "exclusive", "x1", "")]
+        # So does a group mixing such a run (seed 2) with a newer one (seed 1).
+        mixed = dict(line_row, **dict.fromkeys(cm.OCCUPANCY_COUNTERS, ""), seed=2,
+                     **{k: "" for k in line_row if k.startswith(cm.ROLE_PREFIX)})
+        mixed_line = self.summary([line_row, mixed])[("line", "exclusive", "x1", "")]
+        for summary_line in (old_line, mixed_line):
+            for column in ("line_table_average_occupancy_median", "line_entry_allocations_per_1k_median",
+                           "demand_by_role.cpu.cache_data_misses_per_1k_median", "region_density_median"):
+                self.assertIsNone(summary_line[column], column)
+        self.assertEqual(old_line["cache_misses.total_per_1k_median"], 20)
+        self.assertEqual(mixed_line["seeds"], 2)
+
+    def test_accelerator_link_columns(self):
+        # 500 READ and WRITE records per role. The cpu role's records cross the link 10 times with
+        # 640 payload bytes, the accelerator's 40 times with 1,280, all on cache_to_directory.
+        def link_fields(cpu, accelerator):
+            fields = {"demand_by_role.cpu.read_ops": 300, "demand_by_role.cpu.write_ops": 200,
+                      "demand_by_role.accelerator.read_ops": 300, "demand_by_role.accelerator.write_ops": 200,
+                      "accelerator_back_invalidations.cpu": 0, "accelerator_back_invalidations.accelerator": 0}
+            for role, (messages, payload) in (("cpu", cpu), ("accelerator", accelerator)):
+                for link in cm.LINKS:
+                    crossed = (messages, payload) if link == "cache_to_directory" else (0, 0)
+                    fields |= {f"accelerator_link.{role}.{link}.messages": crossed[0],
+                               f"accelerator_link.{role}.{link}.payload_bytes": crossed[1],
+                               f"accelerator_link.{role}.{link}.logical_bytes": 10 * crossed[0] + crossed[1]}
+            return fields
+
+        line_row = prior_row("line", **link_fields((10, 640), (40, 1280)))
+        region_row = prior_row("region", **link_fields((20, 640), (40, 1280)))
+        summary = self.summary([line_row, region_row])
+        line, region = summary[("line", "exclusive", "x1", "")], summary[("region", "exclusive", "x1", "")]
+        self.assertEqual((line["accelerator_link.cpu.messages.total_per_1k_median"],
+                          line["accelerator_link.cpu.payload_bytes.total_per_1k_median"],
+                          line["accelerator_link.accelerator.messages.total_per_1k_median"],
+                          line["accelerator_link.accelerator.payload_bytes.total_per_1k_median"]), (20, 1280, 80, 2560))
+        self.assertEqual(region["accelerator_link.cpu.messages.total_per_1k_ratio_to_line"], 2)
+        # At k = 4 each of the 50 crossings adds 3 x 10 cycles and each payload byte 3 x 0.125, over
+        # 1,000 READ and WRITE records.
+        self.assertAlmostEqual(line[f"{cm.LINK_DECIDER}_median"],
+                               line["modeled_cycles_per_op_median"] + (3 * 10 * 50 + 3 * 0.125 * 1920) / 1000)
+        by_cell, _ = cm.decider_tables(list(summary.values()), [line_row, region_row],
+                                       cm.latency_estimate.sweep_settings(cm.latency_estimate.load_coefficients(
+                                           cm.latency_estimate.COEFFICIENTS_FILE)))
+        row = next(r for r in by_cell if r["mode"] == "line" and r["decider"] == cm.LINK_DECIDER)
+        self.assertEqual((row["median"], row["best_other_mode"], row["ratio_sweep_min"]),
+                         (line[f"{cm.LINK_DECIDER}_median"], "region", None))
+        # A run from before the counters, alone or beside a newer seed, leaves every link cell blank.
+        old = {k: v for k, v in line_row.items() if not k.startswith(cm.LINK_PREFIXES)}
+        mixed = dict(line_row, seed=2, **{k: "" for k in line_row if k.startswith(cm.LINK_PREFIXES)})
+        for rows in ([old], [line_row, mixed]):
+            entry = self.summary(rows)[("line", "exclusive", "x1", "")]
+            for column in ("accelerator_link.cpu.messages.total_per_1k_median", f"{cm.LINK_DECIDER}_median"):
+                self.assertIsNone(entry[column], column)
+            self.assertIsNotNone(entry["modeled_cycles_per_op_median"])
+        column = "accelerator_link.cpu.cache_to_directory.messages"
+        self.assertTrue(cm.added_column(column))
+        self.assertTrue(cm.added_column("accelerator_back_invalidations.cpu"))
+        self.assertEqual(cm.missing_value(column, line_row, DEFAULT), "")
+
+    def test_decider_ratio(self):
+        self.assertEqual(cm.decider_ratio(3, 2), 1.5)
+        self.assertEqual(cm.decider_ratio(0, 0), 1)
+        self.assertIsNone(cm.decider_ratio(3, 0))
+        self.assertIsNone(cm.decider_ratio(3, None))
+
+    def test_decider_table(self):
+        # Total misses: line 20, region 10, dual 30, region_buffer 8, software 40, broadcast 20.
+        rows = [prior_row(mode, misses=misses) for mode, misses in
+                (("line", 20), ("region", 10), ("dual", 30), ("region_buffer", 8))]
+        rows += [prior_row("software", budget="", grant="", factor="", misses=40),
+                 prior_row("broadcast", budget="", factor="", misses=20)]
+        summary = cm.summarize(rows, base=DEFAULT)
+        by_cell, aggregates = cm.decider_tables(summary, rows, cm.latency_estimate.sweep_settings(
+            cm.latency_estimate.load_coefficients(cm.latency_estimate.COEFFICIENTS_FILE)))
+        cell = {(r["mode"], r["decider"]): r for r in by_cell}
+        self.assertEqual(len(by_cell), 6 * len(cm.DECIDERS))
+        for mode, best, ratio in (("line", "region", 2), ("region", "line", 0.5), ("dual", "region", 3),
+                                  ("region_buffer", "region", 0.8), ("software", "region", 4),
+                                  ("broadcast", "region", 2)):
+            row = cell[(mode, "cache_misses.total")]
+            self.assertEqual((row["best_other_mode"], row["ratio"]), (best, ratio), mode)
+            self.assertEqual((row["read_grant"], row["budget"]), ("exclusive", "x1"))
+        self.assertEqual(list(cell[("line", "cache_misses.total")]),
+                         ["workload", "synthetic", "mode", "read_grant", "budget", "region_lines", "decider", "median",
+                          "best_other_mode", "best_other_median", "ratio", "ratio_sweep_min", "ratio_sweep_max"])
+        cycles = cell[("region", "modeled_cycles_per_op")]
+        self.assertLessEqual(cycles["ratio_sweep_min"], cycles["ratio"])
+        self.assertGreaterEqual(cycles["ratio_sweep_max"], cycles["ratio"])
+        self.assertIsNone(cell[("region", "cache_misses.total")]["ratio_sweep_min"])
+        self.assertEqual(len(aggregates), len(by_cell))  # one workload, so one row each
+        self.assertIn("## Deciders", cm.summary_markdown("demo", "cmd", rows, summary, [], 0.05, [], aggregates=aggregates))
+
+    def test_line_stands_at_every_region_size(self):
+        rows = [prior_row("line", region_lines="", misses=20)]
+        rows += [prior_row("region", region_lines=r, misses=10 * r // 4) for r in (4, 8)]
+        summary = cm.summarize(rows)
+        by_cell, _ = cm.decider_tables(summary, rows, [DEFAULT_COEFFICIENTS])
+        line = {r["region_lines"]: r for r in by_cell if r["mode"] == "line" and r["decider"] == "cache_misses.total"}
+        self.assertEqual({r: (row["best_other_mode"], row["ratio"]) for r, row in line.items()},
+                         {4: ("region", 2), 8: ("region", 1)})
+
+    def test_decider_aggregates(self):
+        # Region over line: 0.5 on a, 2 on b, 0.97 on c; the adversarial workload is left out,
+        # and a real trace is its own class.
+        rows = []
+        for workload, pattern, ratio in (("a", "p", 0.5), ("b", "p", 2), ("c", "p", 0.97), ("evil", "adversarial", 9)):
+            rows += [prior_row("line", workload=workload, pattern=pattern, misses=10),
+                     prior_row("region", workload=workload, pattern=pattern, misses=10 * ratio)]
+        rows += [prior_row("line", workload="r", misses=10, synthetic=False),
+                 prior_row("region", workload="r", misses=0, synthetic=False)]
+        _, aggregates = cm.decider_tables(cm.summarize(rows), rows, [DEFAULT_COEFFICIENTS])
+        region = next(a for a in aggregates if a["mode"] == "region" and a["decider"] == "cache_misses.total"
+                      and a["synthetic"])
+        self.assertEqual(region["workloads"], 3)
+        self.assertAlmostEqual(region["geometric_mean_ratio"], 0.97 ** (1 / 3))
+        self.assertAlmostEqual(region["arithmetic_mean_ratio"], 3.47 / 3)
+        self.assertAlmostEqual(region["harmonic_mean_ratio"], 3 / (2 + 0.5 + 1 / 0.97))
+        self.assertEqual((region["worst_ratio"], region["worst_workload"], region["best_ratio"],
+                          region["best_workload"]), (2, "b", 0.5, "a"))
+        self.assertEqual((region["wins_below_1"], region["wins_below_0_95"]), (2, 1))
+        real = next(a for a in aggregates if a["mode"] == "region" and a["decider"] == "cache_misses.total"
+                    and not a["synthetic"])
+        self.assertEqual((real["workloads"], real["arithmetic_mean_ratio"]), (1, 0))
+        self.assertIsNone(real["geometric_mean_ratio"])  # a ratio of 0
+        self.assertIsNone(real["harmonic_mean_ratio"])
+
+
+DEFAULT_COEFFICIENTS = {name: entry["value"] for name, entry in cm.latency_estimate.load_coefficients(
+    cm.latency_estimate.COEFFICIENTS_FILE).items()}
+
+
 class SavedResultsTest(unittest.TestCase):
     """--summarize-from: the summaries rebuilt from saved raw.csv files."""
 
@@ -1714,8 +2869,17 @@ class SavedResultsTest(unittest.TestCase):
         raw = self.run_and_save("ran/split", outcomes)  # the same experiment name as the rebuild's
         results_dir, count, invariant = cm.summarize_saved([raw], self.experiment_path, self.directory / "re", "cmd")
         self.assertEqual((results_dir, count, invariant), (self.directory / "re/split", 24, []))
-        for name in ("raw.csv", "summary.csv", "summary.md"):
+        self.assert_same_raw(results_dir / "raw.csv", raw)
+        for name in ("summary.csv", "summary.md"):
             self.assertEqual((results_dir / name).read_text(), (raw.parent / name).read_text(), name)
+
+    def assert_same_raw(self, rebuilt, original):
+        """A rebuilt raw.csv holds the original's cells, plus each added column the original
+        lacks, filled as missing_value fills it."""
+        with open(rebuilt, newline="") as a, open(original, newline="") as b:
+            new, old = list(csv.DictReader(a)), list(csv.DictReader(b))
+        self.assertEqual([{k: r[k] for k in old[0]} for r in new], old)
+        self.assertTrue(all(cm.added_column(c) for c in set(new[0]) - set(old[0])))
 
     def test_split_seeds_merge(self):
         # handoff-tiny ran one seed and gemm-tiny all three, in two result directories,
@@ -1761,7 +2925,7 @@ class SavedResultsTest(unittest.TestCase):
             writer.writeheader()
             writer.writerows([{k: v for k, v in r.items() if k != "warmup_records"} for r in rows])
         results_dir, count, _ = cm.summarize_saved([old], self.experiment_path, self.directory / "re", "cmd")
-        self.assertEqual((results_dir / "raw.csv").read_text(), raw.read_text())
+        self.assert_same_raw(results_dir / "raw.csv", raw)
         warm = self.outcomes("gemm-tiny", (1, 2, 3))
         for outcome in warm:
             outcome["result"]["warmup"]["records"] = 100
@@ -1792,6 +2956,102 @@ class SavedResultsTest(unittest.TestCase):
                                         float(s["bypass.bypass_filter_clears_per_1k_median"]) == 0
                                         for s in summary))
 
+    def test_raw_csv_with_and_without_added_columns(self):
+        # A newer file has the oracle counters, uncached_reads and tracked_cache_lines; an older one
+        # lacks them. Together, the older rows read uncached_reads 0, tracked_cache_lines the 16
+        # cached lines, and blank oracle counters, which leave its oracle cells blank.
+        old = self.run_and_save("old", self.outcomes("handoff-tiny", (1, 2, 3)))
+        ran = self.run_and_save("ran", self.outcomes("gemm-tiny", (1, 2, 3)))
+        added = {"oracle_line_private_misses": 3, "oracle_region_private_misses": 1, "uncached_reads": 2,
+                 "tracked_cache_lines": 16}
+        with open(ran, newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        new = self.directory / "new.csv"
+        with open(new, "w", newline="") as handle:
+            writer = csv.DictWriter(handle, list(rows[0]) + list(added))
+            writer.writeheader()
+            writer.writerows(r | added for r in rows)
+        results_dir, count, _ = cm.summarize_saved([old, new], self.experiment_path, self.directory / "re", "cmd")
+        self.assertEqual(count, 24)
+        with open(results_dir / "raw.csv", newline="") as handle:
+            merged = {r["workload"]: r for r in csv.DictReader(handle)}
+        self.assertEqual({k: merged["handoff-tiny"][k] for k in added},
+                         {"oracle_line_private_misses": "", "oracle_region_private_misses": "", "uncached_reads": "0",
+                          "tracked_cache_lines": "16"})
+        with open(results_dir / "summary.csv", newline="") as handle:
+            summary = {r["workload"]: r for r in csv.DictReader(handle)}
+        self.assertEqual(summary["handoff-tiny"]["oracle_line_private_share_median"], "")
+        self.assertEqual(summary["gemm-tiny"]["oracle_line_private_share_median"], "0.6")  # 3 of 5 misses
+        # Any other difference in columns still stops the rebuild.
+        with open(new, "w", newline="") as handle:
+            writer = csv.DictWriter(handle, list(rows[0]) + ["surprise"])
+            writer.writeheader()
+            writer.writerows(r | {"surprise": 1} for r in rows)
+        with self.assertRaisesRegex(ValueError, "surprise"):
+            cm.summarize_saved([old, new], self.experiment_path, self.directory / "again", "cmd")
+
+    def test_raw_csv_lacking_every_added_column(self):
+        # One file saved before every added column, summarized alone: each reads as its off value
+        # (0, or the tracked cached lines) or blank, so the summary still builds.
+        ran = self.run_and_save("ran", self.outcomes("handoff-tiny", (1, 2, 3)) + self.outcomes("gemm-tiny", (1, 2, 3)))
+        with open(ran, newline="") as handle:
+            rows = [{k: v for k, v in r.items() if not cm.added_column(k)} for r in csv.DictReader(handle)]
+        self.assertNotIn("data_miss_causes.self_invalidation", rows[0])
+        old = self.directory / "old.csv"
+        with open(old, "w", newline="") as handle:
+            writer = csv.DictWriter(handle, list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+        results_dir, count, _ = cm.summarize_saved([old], self.experiment_path, self.directory / "re", "cmd")
+        self.assertEqual(count, 24)
+        with open(results_dir / "raw.csv", newline="") as handle:
+            merged = next(csv.DictReader(handle))
+        self.assertEqual({k: merged[k] for k in ("uncached_reads", "data_miss_causes.self_invalidation",
+                                                 "traffic_by_opcode.ReadNC.coherence.messages",
+                                                 "tracked_cache_lines", "oracle_line_private_misses",
+                                                 "demand_by_role.cpu.read_ops",
+                                                 "accelerator_link.cpu.cache_to_directory.messages",
+                                                 "dual_region_owner", "splits_by_role.accelerator.cpu_owner")},
+                         {"uncached_reads": "0", "data_miss_causes.self_invalidation": "0",
+                          "traffic_by_opcode.ReadNC.coherence.messages": "0", "tracked_cache_lines": "16",
+                          "oracle_line_private_misses": "", "demand_by_role.cpu.read_ops": "",
+                          "accelerator_link.cpu.cache_to_directory.messages": "", "dual_region_owner": "any",
+                          "splits_by_role.accelerator.cpu_owner": ""})
+        with open(results_dir / "summary.csv", newline="") as handle:
+            self.assertEqual(next(csv.DictReader(handle))["splits_by_role.accelerator.cpu_owner_per_1k_median"], "")
+        self.assertEqual(set(cm.added_columns()) - set(merged), set())
+
+    def test_raw_csv_from_before_the_occupancy_counters(self):
+        # An older file lacks the occupancy, allocation and role columns: together with a newer
+        # one its rows read them blank, and its cells computed from them are blank.
+        def without_counters(row):
+            return {k: v for k, v in row.items()
+                    if k not in cm.OCCUPANCY_COUNTERS and not k.startswith(cm.ROLE_PREFIX)}
+
+        ran = self.run_and_save("ran", self.outcomes("handoff-tiny", (1, 2, 3)))
+        with open(ran, newline="") as handle:
+            rows = [without_counters(r) for r in csv.DictReader(handle)]
+        old = self.directory / "old.csv"
+        with open(old, "w", newline="") as handle:
+            writer = csv.DictWriter(handle, list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+        outcomes = self.outcomes("gemm-tiny", (1, 2, 3))
+        for outcome in outcomes:
+            outcome["result"]["model_only_counters"]["line_entry_allocations"] = 4
+        new = self.run_and_save("new", outcomes)
+        results_dir, count, _ = cm.summarize_saved([old, new], self.experiment_path, self.directory / "re", "cmd")
+        self.assertEqual(count, 24)
+        with open(results_dir / "raw.csv", newline="") as handle:
+            merged = {r["workload"]: r for r in csv.DictReader(handle)}
+        self.assertEqual((merged["handoff-tiny"]["line_entry_allocations"],
+                          merged["handoff-tiny"]["demand_by_role.cpu.read_ops"]), ("", ""))
+        self.assertEqual(merged["gemm-tiny"]["line_entry_allocations"], "4")
+        with open(results_dir / "summary.csv", newline="") as handle:
+            summary = {(r["workload"], r["mode"]): r for r in csv.DictReader(handle)}
+        self.assertEqual(summary[("handoff-tiny", "line")]["line_entry_allocations_per_1k_median"], "")
+        self.assertAlmostEqual(float(summary[("gemm-tiny", "line")]["line_entry_allocations_per_1k_median"]), 4)
+
     def test_run_passes_warmup_and_timeseries(self):
         calls = []
         experiment = cm.load_experiment(self.experiment_path) | {"warmup_records": 5, "timeseries_every": 10}
@@ -1807,6 +3067,16 @@ class SavedResultsTest(unittest.TestCase):
         finally:
             cm.subprocess.run = original
         self.assertEqual(calls[0][-3:], ["1000", "--warmup-records=5", "--timeseries-every=10"])
+        # The CXL count passes its placement only when it is the device.
+        for home, tail in (("host", ["1000", "--cxl-traffic"]), ("device", ["--cxl-traffic", "--cxl-home=device"])):
+            calls.clear()
+            cm.subprocess.run = lambda argv, **kwargs: calls.append(argv) or failed
+            try:
+                cm.run_one(run, {"trace": "t", "manifest_path": "m"}, args,
+                           cm.load_experiment(self.experiment_path) | {"cxl_traffic": True, "cxl_home": home}, work)
+            finally:
+                cm.subprocess.run = original
+            self.assertEqual(calls[0][-2:], tail)
 
     def test_old_raw_csv_takes_the_base_region_size(self):
         raw = self.run_and_save("ran", self.outcomes("handoff-tiny", (1, 2, 3)))

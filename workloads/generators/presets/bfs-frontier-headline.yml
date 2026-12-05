@@ -1,0 +1,9 @@
+# Needs configs/workloads/workloads-headline.yml (or -device, -gpu) and `make workload-fetch`.
+# bfs-headline with the CPU expanding frontiers of up to 128 vertices (8 lines of ids).
+# The graph's 11 frontiers are 1, 81, 274, 722, 1323, 1175, 423,
+# 108, 41, 9 and 1 vertices, so the CPU takes the first two and the last four.
+pattern: bfs
+max_records: 1000000
+buffer_align: 4096
+vertices: 4158
+cpu_frontier_max: 128

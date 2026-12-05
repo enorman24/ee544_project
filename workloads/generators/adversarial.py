@@ -81,7 +81,9 @@ def generate(b, layout, p, seed):
     regions = {}  # owner -> base address of each of its regions (target 2: of each used line)
     for a in agents:
         count = p["cpu_regions"] if a in b.cpus else p["accel_regions"]
-        base = layout.alloc(f"regions{a}", count * stride, layout.packed_shift(first_shift))
+        # Only the split storm shares lines; the other targets' regions are each one agent's.
+        base = layout.alloc(f"regions{a}", count * stride, layout.packed_shift(first_shift),
+                            role="data" if target == SPLIT_STORM else "private")
         regions[a] = [base + j * stride for j in range(count)]
 
     def element(line_addr):
