@@ -1,10 +1,58 @@
 #include "dgc/trace.hpp"
 #include "input.hpp"
 
+#include <algorithm>
+#include <cstdio>
 #include <limits>
 #include <string_view>
 
 namespace dgc {
+namespace {
+
+std::string declaration_text(const PolicyDeclaration& p) {
+    char address[24];
+    std::snprintf(address, sizeof address, "0x%llx", static_cast<unsigned long long>(p.address));
+    return std::string("POLICY ") + address + " " + std::to_string(p.size) + " " +
+           (p.policy == LinePolicy::Uncached ? "uncached" : "software");
+}
+
+// One declaration against the configuration and the declaration before it.
+void validate_policy(const PolicyDeclaration& p, const PolicyDeclaration* previous, const Config& c) {
+    if (p.policy != LinePolicy::Software && p.policy != LinePolicy::Uncached)
+        throw InputError("POLICY: policy must be software or uncached");
+    // Subtraction avoids endpoint overflow, as for HANDOFF.
+    if (p.size == 0 || p.address >= c.memory_bytes || p.size > c.memory_bytes - p.address)
+        throw InputError("POLICY: nonempty range must fit memory_bytes");
+    if (p.address % c.line_bytes != 0 || p.size % c.line_bytes != 0)
+        throw InputError("POLICY: address and size must be line aligned");
+    if (previous && p.address < previous->address)
+        throw InputError("POLICY: declarations must be in ascending address order");
+    if (previous && p.address < previous->address + previous->size)
+        throw InputError("POLICY: declarations must not overlap");
+    // A region of two policies would need rules the protocol does not have
+    // (decision 0021 row 4).
+    const auto region_bytes = c.line_bytes * c.region_lines;
+    if (c.range_policy == RangePolicy::Trace && (c.mode == Mode::Region || c.mode == Mode::Dual) &&
+        (p.address % region_bytes != 0 || p.size % region_bytes != 0))
+        throw InputError(declaration_text(p) + ": range_policy trace in region and dual mode needs ranges on "
+                         "region boundaries (region_lines " + std::to_string(c.region_lines) + ")");
+}
+
+} // namespace
+
+void validate_policies(const std::vector<PolicyDeclaration>& policies, const Config& c) {
+    for (std::size_t i = 0; i < policies.size(); ++i)
+        validate_policy(policies[i], i == 0 ? nullptr : &policies[i - 1], c);
+}
+
+LinePolicy declared_policy(const std::vector<PolicyDeclaration>& policies, std::uint64_t address) {
+    // The last declaration starting at or below address is the only one that can hold it.
+    const auto after = std::upper_bound(policies.begin(), policies.end(), address,
+        [](std::uint64_t a, const PolicyDeclaration& p) { return a < p.address; });
+    if (after == policies.begin()) return LinePolicy::Hardware;
+    const auto& p = *(after - 1);
+    return address - p.address < p.size ? p.policy : LinePolicy::Hardware;
+}
 
 void validate_record(const TraceRecord& r, const Config& c) {
     if (r.agent >= c.agent_count) throw InputError("agent: must be below agent_count");
@@ -30,9 +78,11 @@ void validate_record(const TraceRecord& r, const Config& c) {
         throw InputError("value: does not fit access size");
 }
 
-std::vector<TraceRecord> parse_trace(std::istream& input, const Config& config) {
+std::vector<TraceRecord> parse_trace(std::istream& input, const Config& config,
+                                     std::vector<PolicyDeclaration>* policies) {
     using namespace input_detail;
     std::vector<TraceRecord> records;
+    std::vector<PolicyDeclaration> declarations;
     bool header = false;
     std::uint64_t expected_seq = 0;
     std::size_t line_no = 0;
@@ -54,6 +104,20 @@ std::vector<TraceRecord> parse_trace(std::istream& input, const Config& config) 
                 const auto start = pos;
                 while (pos < line.size() && !space(line[pos])) ++pos;
                 tokens.emplace_back(line.data() + start, pos - start);
+            }
+            if (tokens[0] == "POLICY") {
+                // Declarations precede every record, so a line's policy is fixed for the run.
+                if (expected_seq != 0) throw InputError("POLICY: a declaration after the first record");
+                if (tokens.size() != 4) throw InputError("POLICY: expected four fields");
+                PolicyDeclaration p;
+                p.address = number(tokens[1], 16, "POLICY address");
+                p.size = number(tokens[2], 10, "POLICY size");
+                if (tokens[3] == "software") p.policy = LinePolicy::Software;
+                else if (tokens[3] == "uncached") p.policy = LinePolicy::Uncached;
+                else throw InputError("POLICY: expected software or uncached");
+                validate_policy(p, declarations.empty() ? nullptr : &declarations.back(), config);
+                declarations.push_back(p);
+                continue;
             }
             if (tokens.size() != 7) throw InputError("record: expected seven fields");
             constexpr auto u32max = std::numeric_limits<std::uint32_t>::max();
@@ -78,6 +142,7 @@ std::vector<TraceRecord> parse_trace(std::istream& input, const Config& config) 
         }
     }
     if (!header) throw InputError("trace header: missing DGTRACE 1");
+    if (policies) *policies = std::move(declarations);
     return records;
 }
 

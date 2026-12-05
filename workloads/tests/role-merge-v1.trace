@@ -1,0 +1,13 @@
+# Accelerator-owned regions with lazy merge: a CPU's line allocation replaces the
+# line entry of an accelerator line, which merges back into the accelerator's
+# region. Use configs/role/role-dual-merge.yml, and with dual_merge: none for the
+# probed form. Region H 0x1100: H0 0x1100, H1 0x1140; X 0x1000 (region G).
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 1 WRITE 0x1100 8 0x2222222222222222 -
+1 1 WRITE 0x1140 8 0x3333333333333333 -
+2 0 READ 0x1100 8 0x2222222222222222 -
+3 0 READ 0x1000 8 0x0 -
+4 1 READ 0x1100 8 0x2222222222222222 -
+5 1 WRITE 0x1100 8 0x4444444444444444 -

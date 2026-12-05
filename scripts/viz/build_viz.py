@@ -35,11 +35,11 @@ MESSAGE_KEYS = ("opcode", "source", "destination", "address", "scope", "cause",
                 "payload_bytes", "transaction", "flags")
 OPCODES = ("GetS", "GetM", "Upgrade", "PutS", "PutM", "GrantS", "GrantM", "ReleaseAck",
            "ProbeS", "ProbeI", "ProbeData", "ProbeDone", "FwdData", "Commit", "CommitAck",
-           "MemRead", "MemWrite", "MemData", "MemAck")
+           "MemRead", "MemWrite", "MemData", "MemAck", "ReadNC", "WriteNC", "DataNC", "AckNC")
 CAUSES = ("coherence", "cache_replacement", "directory_replacement", "split_replacement",
           "software", "prefetch")
 OPS = ("READ", "WRITE", "HANDOFF")
-OUTCOMES = ("hit", "data_miss", "permission_miss", "none")
+OUTCOMES = ("hit", "data_miss", "permission_miss", "none", "uncached")
 STATES = ("U", "S", "M")
 BYPASS_STATES = ("none", "granted", "revoked")
 CONFIG_FIELDS = ("mode", "agent_count", "cpu_agents", "line_bytes", "region_lines",
@@ -175,8 +175,10 @@ def read_events(path, config, tables):
                 for end in ("source", "destination"):
                     require(is_int(message[end]) and 0 <= message[end] < node_count, where, f"{end} out of range")
                 require(is_int(message["address"]), where, "message address is not an integer")
-                require(message["payload_bytes"] in (0, config["line_bytes"]), where,
-                        f"payload_bytes {message['payload_bytes']!r} is not 0 or the line size")
+                # A WriteNC carries its record's 1 to 8 bytes.
+                allowed = (1, 2, 4, 8) if message["opcode"] == "WriteNC" else (0, config["line_bytes"])
+                require(message["payload_bytes"] in allowed, where,
+                        f"payload_bytes {message['payload_bytes']!r} is not {' or '.join(map(str, allowed))}")
                 transaction = message["transaction"]
                 require(transaction is None or (isinstance(transaction, list) and len(transaction) == 2
                                                 and all(is_int(v) for v in transaction)), where,

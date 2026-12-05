@@ -1,0 +1,20 @@
+# Untracked accelerator in dual mode with a 2-entry line table, three agents (0
+# and 1 CPUs, 2 an accelerator): a ReadNC to a line that a line entry tracks
+# touches that entry, so under tree_plru the next split evicts the other line
+# entry; under round_robin it evicts the touched one.
+# X (0x1000), Y (0x1040) and Z (0x1080) are in one region of four lines.
+# Config: the dual accelerator config of the README with directory_line_entries
+# 2, directory_line_ways 2 and replacement tree_plru (and round_robin), with
+# accel_coherence uncached and self_invalidate. Valid in every mode.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 0 WRITE 0x1040 8 0x2222222222222222 -
+2 0 WRITE 0x1080 8 0x3333333333333333 -
+3 0 HANDOFF 0x1000 192 - 1
+4 1 READ 0x1000 8 0x1111111111111111 -
+5 1 WRITE 0x1040 8 0x4444444444444444 -
+6 0 HANDOFF 0x1000 64 - 2
+7 2 READ 0x1000 8 0x1111111111111111 -
+8 1 READ 0x1080 8 0x3333333333333333 -

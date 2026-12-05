@@ -1,0 +1,13 @@
+# Dual region fill: the exclusion mask keeps a line entry's line out of the
+# fill. Config: dual-small-e.yml (one region entry), run with region_fill:
+# region and with none; the on run is repeated with region_victim_probe:
+# region. CPU is agent 0, accelerator agent 1.
+# Regions G 0x1000 and K 0x1200 each use four lines from their base.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 1 WRITE 0x1040 8 0x1111111111111111 -
+2 0 READ 0x1200 8 0x0 -
+3 0 READ 0x1080 8 0x0 -
+4 0 READ 0x1040 8 0x1111111111111111 -

@@ -2,6 +2,8 @@
 """Tests for cacti_estimate.py. A stand-in `cacti` program runs everywhere; one test
 uses the real CACTI 7 from `make cacti` and is skipped when it is not built."""
 
+import contextlib
+import io
 import json
 from pathlib import Path
 import shutil
@@ -194,6 +196,18 @@ class CactiTest(unittest.TestCase):
         path = self.directory / "rtl/result.json"
         path.write_text(json.dumps(rtl))
         self.assertEqual(ce.main(["--cacti-dir", str(self.fake), str(path)]), 1)
+
+    def test_mode_switching_result_refused(self):
+        # Decision 0025 row 8: one array in three layouts has no table for CACTI to model.
+        switched = result("line", mode_switch_window=2, mode_schedule="lr", switch_dual_line_entries=32,
+                          switch_dual_region_entries=32)
+        (self.directory / "switched").mkdir()
+        path = self.directory / "switched/result.json"
+        path.write_text(json.dumps(switched))
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            self.assertEqual(ce.main(["--cacti-dir", str(self.fake), str(path)]), 1)
+        self.assertIn("mode_switch_window above 0", errors.getvalue())
 
     def test_software_has_no_tables(self):
         code, text = self.run_main("software", "line")

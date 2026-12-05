@@ -1,0 +1,21 @@
+# Needs configs/workloads/workloads-mgd16.yml (16 CPUs, 4096-line caches, 16-line
+# regions). Private-to-shared mix at 4 present lines per region: a 1416-line shard
+# per CPU and 1416 shared lines that every CPU updates in part and reads whole as the
+# rotating reducer, so half the lines each CPU touches are its own; 2832 lines, 0.69
+# of its cache. Every buffer uses a seeded 4 lines of each region. Settings fixed by
+# that property before any run (Mix presets in the README). accel_shard_bytes is
+# unused (no accelerator) but required.
+pattern: partitioned_reuse
+max_records: 4000000
+buffer_align: 4096
+cpu_shard_bytes: 90624
+accel_shard_bytes: 720896
+passes: 20
+chunk_lines: 64
+shared_lines: 1416
+shared_updates: 16
+shared_with_shards: 0
+structure_handoffs: 1
+access_bytes: 8
+region_lines: 16
+present_lines: 4

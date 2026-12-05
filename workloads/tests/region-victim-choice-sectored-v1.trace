@@ -1,0 +1,20 @@
+# Region victim by fewest lines, sectored region entries: lines, not copies.
+# Config: region-default.yml with region_entry: sectored,
+# directory_region_entries: 2 and directory_region_ways: 2 (one set,
+# round_robin), run with region_victim_choice replacement and fewest_lines; run
+# again with region_lines: 1, where every entry counts one line.
+# The CPU (a) writes K0 and K1 (0x1400, 0x1440), then a and the accel (b) read
+# G0 (0x1000): K has two lines, both dirty, and G has one line with two
+# sharers. The read of H0 (0x1800) needs a victim with the pointer at K's way:
+# replacement evicts K (two dirty lines), fewest_lines evicts G (one line, two
+# copies). The reads of K0 and G0 after it show which choice missed.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1400 8 0x1111111111111111 -
+1 0 WRITE 0x1440 8 0x2222222222222222 -
+2 0 READ 0x1000 8 0x0 -
+3 1 READ 0x1000 8 0x0 -
+4 0 READ 0x1800 8 0x0 -
+5 0 READ 0x1400 8 0x1111111111111111 -
+6 0 READ 0x1000 8 0x0 -

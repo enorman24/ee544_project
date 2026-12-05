@@ -165,17 +165,19 @@ class PlotResultsTest(unittest.TestCase):
 
     def test_every_compare_mode_is_drawn(self):
         rows = fake_rows()
-        added = ["region_buffer", "region_buffer_charged", "region_fill", "line_hidden", "dual_hidden"]
+        added = ["region_buffer", "region_buffer_charged", "region_fill", "dual_fill", "line_hidden", "dual_hidden"]
         added += [f"dual_bypass{kind}{charged}" for kind in ("", "_resync", "_split", "_resync_split")
                   for charged in ("", "_charged")]
         added += [f"dual_bypass_bloom{m}{charged}" for m in (1024, 65536) for charged in ("", "_charged")]
         added += ["dual_pool", "dual_pool_merge", "dual_pool_hash", "dual_pool_merge_hash", "dual_region_probe",
                   "dual_pool_region_probe", "dual_pool_merge_region_probe"]
+        added += ["dual_fewest_lines", "dual_pool_fewest_lines", "region_sectored_fewest_lines"]
+        added += ["dual_role", "dual_pool_role"]
         rows +=[dict(row, mode=mode, bypass_table_bits=7) for mode in added for row in fake_rows()
                  if row["mode"] == ("line" if mode == "line_hidden" else "region" if mode.startswith("region") else "dual")]
         pr.check_modes(rows)
         names = {"misses-vs-budget-region-buffer": ["region", "region_buffer_charged", "region_buffer"],
-                 "misses-vs-budget-region-fill": ["region", "region_fill"],
+                 "misses-vs-budget-region-fill": ["region", "dual", "region_fill", "dual_fill"],
                  "misses-vs-budget-probe-filters-charged":
                      ["dual", "dual_bypass_charged", "dual_bypass_resync_charged", "dual_bypass_split_charged",
                       "dual_bypass_resync_split_charged", "dual_bypass_bloom1024_charged",
@@ -188,7 +190,11 @@ class PlotResultsTest(unittest.TestCase):
                      ["dual", "dual_pool", "dual_pool_merge", "dual_pool_hash", "dual_pool_merge_hash"],
                  "misses-vs-budget-region-probe":
                      ["dual", "dual_pool", "dual_pool_merge", "dual_region_probe", "dual_pool_region_probe",
-                      "dual_pool_merge_region_probe"]}
+                      "dual_pool_merge_region_probe"],
+                 "misses-vs-budget-fewest-lines":
+                     ["dual", "dual_pool", "dual_fewest_lines", "dual_pool_fewest_lines",
+                      "region_sectored_fewest_lines"],
+                 "misses-vs-budget-role": ["dual", "dual_pool", "dual_role", "dual_pool_role"]}
         for family in pr.FAMILIES:
             if family[0] in names:
                 self.assertEqual(pr.family_modes(family, rows), (names[family[0]], True))
@@ -213,6 +219,21 @@ class PlotResultsTest(unittest.TestCase):
         rows = fake_rows() + [dict(fake_rows()[0], mode="dual_mystery")]
         with self.assertRaisesRegex(ValueError, "dual_mystery"):
             pr.check_modes(rows)
+
+    def test_switch_modes_are_in_no_figure(self):
+        # Decision 0025 row 12: both mode switching modes are known and drawn nowhere.
+        rows = fake_rows() + [dict(fake_rows()[0], mode=m) for m in pr.SWITCH_MODES]
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            write_summary(folder, rows=rows)
+            run_main(folder)
+            plain = Path(tmp) / "plain"
+            plain.mkdir()
+            write_summary(plain)
+            run_main(plain)
+            for name in FIGURES:
+                self.assertEqual((folder / "plots" / f"{name}.png").read_bytes(),
+                                 (plain / "plots" / f"{name}.png").read_bytes(), name)
 
     def test_region_sizes_need_a_choice(self):
         rows = as_text(sized_rows())

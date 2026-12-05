@@ -1,0 +1,17 @@
+# Region victim by fewest lines: invalidations and misses fall.
+# Config: dual-default.yml with directory_region_entries: 2 and
+# directory_region_ways: 2 (one set, round_robin), run with
+# region_victim_choice replacement and fewest_lines.
+# The CPU (a) owns G (0x1000) with G0, G1, G2 and K (0x1400) with K0. Its read of
+# H0 (0x1800) needs a slot with the pointer at G's way: replacement evicts G
+# (three lines), fewest_lines evicts K (one line). The last read of G1 then
+# hits under fewest_lines and misses under replacement.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1040 8 0x0 -
+2 0 READ 0x1080 8 0x0 -
+3 0 READ 0x1400 8 0x0 -
+4 0 READ 0x1800 8 0x0 -
+5 0 READ 0x1040 8 0x0 -

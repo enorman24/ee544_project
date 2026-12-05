@@ -6,7 +6,9 @@
 # hsc-e1024-silent.yml is the same under silent, where buffer tags can outlive the
 # last line (HSC's mechanism). These are the headline presets that choose addresses
 # by seed; hsc-e1024-s1.yml runs the four that do not, at seed 1, and the two
-# raw.csv files are summarized together (compare_modes.py --summarize-from). Full
+# raw.csv files are summarized together (compare_modes.py --summarize-from). Two
+# HSC rows: at HSC's storage ratio (region_buffer_charged at x0.25 against line x1)
+# and at HSC's provisioning (about 0.78 of a one-to-one line directory: x0.75). Full
 # YAML, read only by scripts/compare_modes.py.
 base_config: configs/workloads/workloads-headline.yml
 workloads:
@@ -19,6 +21,7 @@ modes: [line, region, region_buffer, region_buffer_charged, broadcast]
 read_grants: [exclusive]
 budgets:
   x1: 1
+  x0.75: 0.75
   x0.5: 0.5
   x0.25: 0.25
 owner_bypass_entries: 1024

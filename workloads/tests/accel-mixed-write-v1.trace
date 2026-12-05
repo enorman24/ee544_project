@@ -1,0 +1,17 @@
+# Tracked and untracked accelerators, four agents (0 and 1 CPUs, 2 the tracked
+# accelerator h, 3 the untracked accelerator g): g's 4-byte WriteNC to X, which h
+# holds dirty, then both read the merged line. h's dirty bytes reach memory before
+# the merge, and g's four bytes land over them.
+# Config: accel-mixed-line.yml (also region and dual mode, also dirty_transfer
+# forward), with accel_coherence uncached and self_invalidate and
+# tracked_accel_agents 1; also every accelerator tracked or none tracked. Valid in
+# every mode.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 2 WRITE 0x1000 8 0x1111111111111111 -
+1 2 HANDOFF 0x1000 64 - 3
+2 3 WRITE 0x1004 4 0xdeadbeef -
+3 3 HANDOFF 0x1000 64 - 2
+4 2 READ 0x1000 8 0xdeadbeef11111111 -
+5 3 READ 0x1000 8 0xdeadbeef11111111 -

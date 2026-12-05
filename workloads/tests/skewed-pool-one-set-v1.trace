@@ -1,0 +1,17 @@
+# Skewed pool: least-recent touch against the tree in one set of four ways.
+# Config: dual-default.yml plus replacement: tree_plru, dual_pool_entries: 4 and
+# dual_pool_ways: 4 (S = 1: one fully associative set). The CPU writes regions 0 to 3
+# (0x0000, 0x0100, 0x0200, 0x0300), then 0x0040 (region 0 again, a touch), then
+# region 4 (0x0400). The tree under hash and modulo evicts region 2; skew evicts
+# region 1, the least recently touched, so the last read of 0x0100 hits under hash and
+# modulo and misses under skew.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x0000 8 0x1111111111111111 -
+1 0 WRITE 0x0100 8 0x2222222222222222 -
+2 0 WRITE 0x0200 8 0x3333333333333333 -
+3 0 WRITE 0x0300 8 0x4444444444444444 -
+4 0 WRITE 0x0040 8 0x5555555555555555 -
+5 0 WRITE 0x0400 8 0x6666666666666666 -
+6 0 READ 0x0100 8 0x2222222222222222 -

@@ -1,0 +1,19 @@
+# Untracked accelerator in dual mode with a 2-slot shared pool, three agents
+# (0 and 1 CPUs, 2 an accelerator): a ReadNC to a set presence bit touches the
+# owner's region entry, so under tree_plru the next region allocation evicts the
+# other region's entry; under round_robin, which a touch does not move, it
+# evicts the touched one. The owner's S copy left by the ReadNC is invalidated
+# when its region entry is replaced.
+# X (0x1000), V (0x1100) and K0 (0x1200) are in three regions of four lines.
+# Config: the dual accelerator config of the README with dual_pool_entries 2,
+# dual_pool_ways 2 and replacement tree_plru (and round_robin), with
+# accel_coherence uncached and self_invalidate. Valid in every mode.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 1 WRITE 0x1100 8 0x5555555555555555 -
+2 0 HANDOFF 0x1000 64 - 2
+3 2 READ 0x1000 8 0x1111111111111111 -
+4 0 READ 0x1200 8 0x0 -
+5 1 READ 0x1100 8 0x5555555555555555 -

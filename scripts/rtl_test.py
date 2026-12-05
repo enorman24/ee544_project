@@ -132,8 +132,9 @@ Cases:
   dual-small-l.yml (also with every option, with silent, with a 1-line accel
   cache and permission, and with a 2-line CPU cache), of 2- and 4-way pools
   (both policies, every option, permission, silent), and the 4-agent random
-  preset on twins of dual-sets-a4-evict.yml and of dual-sets-a4.yml's 16-entry
-  pool (also with every option); and pkg_check on dual-small-l.yml's twin;
+  preset on twins of dual-sets-a4-evict.yml, of dual-sets-a4.yml's 16-entry
+  pool (also with every option) and of dual-sets-a4.yml with 2 line sets and 4
+  region sets of 2 ways; and pkg_check on dual-small-l.yml's twin;
 - the owner bypass (decision 0008), in cases named bypass/, on bypass twins
   (owner_bypass_entries and owner_bypass_ways changed to 4, plus the sizes,
   options or variant fields a trace needs, generated as <config>-<suffix>.yml):
@@ -185,7 +186,7 @@ Cases:
   random on two more line twins and four more dual twins, checked against the
   model alone, at one seed; and pkg_check on a line twin, a dual twin and an
   inactive twin.
-  1671 cases in all.
+  1674 cases in all.
 
 Every result is diagnostics_v4. Hand values are checked by counter name: the 28
 diagnostics_v3 counters of each tuple below, and for four directed traces, the
@@ -202,6 +203,18 @@ failed. A failure at a named seq also saves repro.trace (the trace through that
 record) and prints the command that replays it. Every number is from a
 synthetic workload or a hand-written test trace, on the RTL backend checked
 against the model.
+
+--tables sram runs the selection on the SRAM-table build (decision 0003
+section 11; tb/sim/vcs.mk SIM_TABLES=sram) into runs/rtl-test-sram/ (a subset
+into runs/rtl-test-sram-subset/), with case names under sram/: every case whose
+configuration it takes, and twelve of them again as sram/stall/<name> with
++sram_write_stall=75, which holds the directory's writebacks off at random so
+lookups wait for them (SRAM_STALL_CASES). The rest are counted per rejected
+option, one build per option must stop at g_sram_check, and the flow checks
+run only in the flip-flop build. The run ends with those counts, and the runs
+and the SRAM-only counts from sim.log per kind, the stalled runs apart; a
+complete run needs SRAM_COVERAGE's counts in their kinds and a lookup that
+waited in each stalled run.
 
 --tier, --mode, --seeds and --filter select a subset. A subset run writes to
 runs/rtl-test-subset/ (or --out), never to runs/rtl-test/, and its summary says
@@ -233,7 +246,7 @@ import signal
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -248,6 +261,59 @@ TWIN_ROOT = ROOT / "build" / "rtl-test" / "configs"
 MARKER = ".rtl-test-output"
 # Regression simvs: built with SIM_DEBUG=0 (tb/sim/vcs.mk), apart from make sim's.
 BUILD_ROOT = ROOT / "build" / "vcs-nodebug"
+# --tables sram: the directory's tables in one-port memories (decision 0003
+# section 11, tb/sim/vcs.mk SIM_TABLES=sram), with their own simvs, outputs and
+# presets, so a flip-flop run's results stay.
+SRAM_BUILD_ROOT = ROOT / "build" / "vcs-nodebug-sram"
+SRAM_OUT = ROOT / "runs" / "rtl-test-sram"
+SRAM_SUBSET_OUT = ROOT / "runs" / "rtl-test-sram-subset"
+SRAM_TRACE_ROOT = ROOT / "build" / "rtl-test" / "sram-traces"
+# The SRAM build stops at dgc_line_dir's g_sram_check, with this message, for a
+# configuration with any of these dgc_pkg flags. sram_rejection mirrors them, and
+# a test pins both to the RTL.
+SRAM_CHECK_FLAGS = ("SECTORED", "BYPASS_TABLE", "BYPASS_RESYNC", "SPLIT_FILTER", "NON_INCLUSIVE")
+SRAM_CHECK_MESSAGE = "SRAM tables: no sectored entries, owner bypass, region buffer or filter"
+# The rejected options as reported. A configuration with several counts once,
+# under its filters before the owner bypass they need (sram_rejection).
+SRAM_REJECTIONS = ("sectored", "owner bypass or region buffer", "filters", "non-inclusive")
+# The configurations the SRAM build runs, as counted in its report.
+SRAM_KINDS = ("line", "region", "dual", "dual + merge", "pool", "pool + merge")
+# line_trace_tb's SRAM counts in sim.log, summed over the cases.
+SRAM_COUNTS = ("lookup reads", "merge reads", "merge sets held", "pool lookups of one set",
+               "pool lookups of two sets", "lookups that waited", "cycles waited")
+SRAM_COUNTS_LINE = re.compile(
+    r"^line_trace: SRAM tables: (\d+) lookup reads, (\d+) merge reads, (\d+) merge sets held; "
+    r"pool lookups: (\d+) of one set, (\d+) of two; (\d+) lookups waited (\d+) cycles", re.MULTILINE)
+# Paths only the SRAM build has, per kind; a complete run fails if one stays at 0
+# in its kind. Summed over kinds, the pool's merge reads would hide two tables'.
+SRAM_COVERAGE = {
+    "dual + merge": ("merge reads", "merge sets held"),
+    "pool": ("pool lookups of one set", "pool lookups of two sets"),
+    "pool + merge": ("merge reads", "merge sets held", "pool lookups of one set", "pool lookups of two sets"),
+}
+# Lookups never wait for writeback on their own: the testbench's caches send
+# their next request at least a cycle after the last writeback could finish (a
+# release dirties one window, written in its ReleaseAck cycle, and the next
+# record starts cycles after a pool Commit's three writebacks). So these cases
+# run again as sram/stall/<name> with +sram_write_stall (dgc_line_dir's
+# g_windows), which holds writebacks off at random; a complete run fails if one
+# of them has no lookup that waited. Seed 1 random-tiny runs, two per kind, the
+# first of each pair with several sets in each table.
+SRAM_WRITE_STALL_PERCENT = 75
+SRAM_STALL_CASES = (
+    "sets/preset/random-tiny/line-sets-a4/seed1",
+    "preset/random-tiny/line-evict/seed1",
+    "sets/preset/random-tiny/region-sets-a4/seed1",
+    "preset/random-tiny/region-evict/seed1",
+    "sets/preset/random-tiny/dual-sets-a4/seed1",
+    "preset/random-tiny/dual-small-l/seed1",
+    "merge/preset/random-tiny/dual-sets-a4-line4w2-region8w2-merge/seed1",
+    "merge/preset/random-tiny/dual-sets-a4-evict-merge/seed1",
+    "pool/preset/random-tiny/dual-sets-a4-pool16w4/seed1",
+    "pool/preset/random-tiny/dual-default-pool6w2/seed1",
+    "merge/preset/random-tiny/dual-sets-a4-options-pool16w4-merge/seed1",
+    "merge/preset/random-tiny/dual-silent-pool4w2-merge/seed1",
+)
 # vcs.mk's SIM_CONFIG and SIM_TRACE defaults, for model-linked cases that name neither.
 SIM_DEFAULT_CONFIG = "configs/default.yml"
 SIM_DEFAULT_TRACE = "workloads/tests/producer-consumer-v1.trace"
@@ -1002,8 +1068,13 @@ MERGE_MODEL_TRACES = (
 # a 2-line CPU cache, a GetM); pools of 2 and 4 ways under both policies, with
 # every option, with permission (the owner's Upgrade of a merged line) and with
 # silent; and at 4 agents, the evicting tables and 16-entry pools of
-# dual-sets-a4.yml. Entries: (base config, edits before the merge edit and
-# their suffix, pool or None).
+# dual-sets-a4.yml, and its two tables cut to 2 line sets and 4 region sets of
+# 2 ways: two lines in one line set (an even number of lines apart) can be in
+# different region sets (lines 0 and 4: regions 0 and 1), so with SRAM tables
+# a merge reads the victim's region set
+# into the region memory's second window, which no other two-table twin does.
+# Entries: (base config, edits before the merge edit and their suffix, pool or
+# None).
 MERGE_RANDOM_RUNS = (
     ("configs/dual/dual-small-l.yml", (), None),
     ("configs/dual/dual-small-l.yml", (OPTION_EDITS, "options"), None),
@@ -1021,6 +1092,10 @@ MERGE_A4_RANDOM_RUNS = (
     ("configs/dual/dual-sets-a4-evict.yml", (), None),
     ("configs/dual/dual-sets-a4.yml", (), (16, 4, False)),
     ("configs/dual/dual-sets-a4.yml", (OPTION_EDITS, "options"), (16, 4, False)),
+    ("configs/dual/dual-sets-a4.yml", ((("directory_line_entries: 16", "directory_line_entries: 4"),
+                                        ("directory_line_ways: 4", "directory_line_ways: 2"),
+                                        ("directory_region_ways: 4", "directory_region_ways: 2")),
+                                       "line4w2-region8w2"), None),
 )
 # The owner bypass (docs/protocol.md, Owner bypass), in cases named bypass/, on
 # bypass twins (owner_bypass_entries and owner_bypass_ways 4, plus the sizes,
@@ -2186,7 +2261,9 @@ SMOKE_CASES = ("smoke", "pkg_check/default", "dpi_check", "directed/producer-con
 class Case:
     name: str
     test: str
-    kind: str  # "flow", "directed" (hand-written) or "synthetic" (generated preset)
+    # "flow", "directed" (hand-written), "synthetic" (generated preset), or
+    # "rejected": an SRAM build that must stop at g_sram_check, never run
+    kind: str
     seed: int = 1
     config: str | None = None
     trace: str | None = None
@@ -2194,6 +2271,8 @@ class Case:
     expected: tuple[int, ...] | None = None  # hand-calculated V3_COUNTERS values
     traffic: dict | None = None  # hand-calculated traffic, as in TRAFFIC_TEST_TRACES, and scalars
     result: dict = field(default_factory=dict)
+    tables: str = "flops"  # or "sram" (SIM_TABLES)
+    write_stall: int = 0  # +sram_write_stall percent, SRAM tables only
 
 
 def generate(presets, config: str, root: Path) -> dict[str, Path]:
@@ -2817,22 +2896,142 @@ def model_linked(test: str) -> bool:
 
 def build_dir(case: Case) -> Path:
     """The case's simv directory, as tb/sim/vcs.mk names it with SIM_DEBUG=0."""
+    root = SRAM_BUILD_ROOT if case.tables == "sram" else BUILD_ROOT
     if not model_linked(case.test):
-        return BUILD_ROOT / case.test
+        return root / case.test
     config = ROOT / (case.config or SIM_DEFAULT_CONFIG)
-    return BUILD_ROOT / case.test / f"{config.stem}-{hashlib.sha256(config.read_bytes()).hexdigest()[:8]}"
+    return root / case.test / f"{config.stem}-{hashlib.sha256(config.read_bytes()).hexdigest()[:8]}"
 
 
 def build_command(case: Case) -> list[str]:
     command = ["make", "--no-print-directory", "sim-build", f"TEST={case.test}", "SIM_DEBUG=0"]
+    if case.tables == "sram":
+        command.append("SIM_TABLES=sram")
     if model_linked(case.test):
         command.append(f"SIM_CONFIG={case.config or SIM_DEFAULT_CONFIG}")
     return command
 
 
+def config_fields(config: Path) -> dict[str, str]:
+    """A flat-subset YAML configuration's fields, as text."""
+    return dict(re.findall(r"^(\w+): *(\S+)", config.read_text(), re.MULTILINE))
+
+
+def sram_rejection(fields: dict) -> str | None:
+    """The SRAM_REJECTIONS option that stops a configuration at g_sram_check, or
+    None if the SRAM build takes it. The flags are dgc_pkg's (SRAM_CHECK_FLAGS):
+    an option counts only where the package turns it on."""
+    mode = fields["mode"]
+    sectored = mode == "region" and fields["region_entry"] == "sectored"
+    owner_bypass = mode == "dual" and int(fields["owner_bypass_entries"]) != 0
+    region_buffer = mode == "region" and not sectored and int(fields["owner_bypass_entries"]) != 0
+    filters = owner_bypass and (fields["bypass_resync"] == "held_mask" or int(fields["split_filter_bits"]) != 0)
+    non_inclusive = mode != "region" and int(fields["hidden_filter_buckets"]) != 0
+    if sectored:
+        return "sectored"
+    if filters:
+        return "filters"
+    if owner_bypass or region_buffer:
+        return "owner bypass or region buffer"
+    return "non-inclusive" if non_inclusive else None
+
+
+def sram_kind(fields: dict) -> str:
+    """The SRAM_KINDS entry of a configuration the SRAM build takes."""
+    if fields["mode"] != "dual":
+        return fields["mode"]
+    layout = "pool" if int(fields["dual_pool_entries"]) != 0 else "dual"
+    return layout + (" + merge" if fields["dual_merge"] == "lazy" else "")
+
+
+def sram_cases(selected: list[Case]) -> tuple[list[Case], dict[str, int], int]:
+    """An SRAM run's cases: each selected case whose configuration the SRAM build
+    takes, renamed sram/<name>, then for each rejected option one build of the
+    first case that has it, which must stop at g_sram_check, then each selected
+    SRAM_STALL_CASES case again with the write stall, as sram/stall/<name>. Also
+    returns the cases not run per rejected option, and the flow checks, which
+    run once, in the flip-flop build."""
+    run, builds, stalled = [], [], []
+    rejected = dict.fromkeys(SRAM_REJECTIONS, 0)
+    flow = 0
+    for case in selected:
+        if case.kind == "flow":
+            flow += 1
+            continue
+        option = sram_rejection(config_fields(ROOT / (case.config or SIM_DEFAULT_CONFIG)))
+        case.tables = "sram"
+        if option is None:
+            if case.name in SRAM_STALL_CASES:
+                stalled.append(replace(case, name=f"sram/stall/{case.name}", result={},
+                                       write_stall=SRAM_WRITE_STALL_PERCENT))
+            case.name = f"sram/{case.name}"
+            run.append(case)
+            continue
+        if rejected[option] == 0:
+            builds.append(Case(f"sram/rejected/{option.replace(' ', '-')}/{case.name}", case.test, "rejected",
+                               case.seed, case.config, case.trace, tables="sram"))
+        rejected[option] += 1
+    return run + stalled + builds, rejected, flow
+
+
+def sram_report(cases: list[Case], rejected: dict[str, int], flow: int, total: int, out: Path,
+                complete: bool) -> tuple[dict, bool]:
+    """An SRAM run's counts per kind, apart for the stalled runs, and whether it
+    meets its bar: every case run passed, each rejected option's build stopped
+    at g_sram_check, and in a complete run every SRAM_KINDS kind ran, every
+    SRAM_COVERAGE count is above 0 in its kind, and every SRAM_STALL_CASES case
+    ran stalled with a lookup that waited."""
+    kinds = {stall: dict.fromkeys(SRAM_KINDS, 0) for stall in (False, True)}
+    counts = {stall: {kind: dict.fromkeys(SRAM_COUNTS, 0) for kind in SRAM_KINDS} for stall in (False, True)}
+    no_wait = []
+    run = [case for case in cases if case.kind != "rejected"]
+    for case in run:
+        kind = sram_kind(config_fields(ROOT / case.config))
+        stall = case.write_stall != 0
+        kinds[stall][kind] += 1
+        log = out / case.name / "sim.log"
+        match = SRAM_COUNTS_LINE.search(log.read_text(errors="replace")) if log.exists() else None
+        case_counts = dict(zip(SRAM_COUNTS, map(int, match.groups()))) if match else {}
+        for name, value in case_counts.items():
+            counts[stall][kind][name] += value
+        if stall and not case_counts.get("lookups that waited"):
+            no_wait.append(case.name)
+    passed = all(case.result["_status"] == "PASS" for case in run)
+    stopped = {case.name: case.result["_status"] == "PASS" for case in cases if case.kind == "rejected"}
+    not_run = sum(rejected.values())
+    stalled = sum(kinds[True].values())
+    text = [f"SRAM build: {len(run) - stalled} of {total} make rtl-test cases run, and {stalled} again with "
+            f"+sram_write_stall={SRAM_WRITE_STALL_PERCENT}, {'all PASS' if passed else 'not all PASS'}; "
+            f"{not_run} not run, rejected by the parameter check ("
+            + ", ".join(f"{option} {count}" for option, count in rejected.items()) + f"); {flow} flow checks "
+            "(smoke, pkg_check, dpi_check) run once, in the flip-flop build"]
+    for stall, label in ((False, ""), (True, ", stalled")):
+        text.append(f"SRAM build: runs per kind{label}: "
+                    + ", ".join(f"{kind} {count}" for kind, count in kinds[stall].items()))
+        text += [f"SRAM build: counts, {kind}{label}: " + ", ".join(f"{name} {count}" for name, count in
+                                                                   counts[stall][kind].items())
+                 for kind in SRAM_KINDS]
+    text.append("SRAM build: g_sram_check stopped " + ", ".join(
+        f"{name} ({'yes' if ok else 'NO'})" for name, ok in stopped.items()))
+    short = [kind for kind in SRAM_KINDS if kinds[False][kind] == 0]
+    short += [f"{name} ({kind})" for kind, names in SRAM_COVERAGE.items() for name in names
+              if counts[False][kind][name] == 0]
+    if stalled != len(SRAM_STALL_CASES):
+        short.append(f"stalled runs ({stalled} of {len(SRAM_STALL_CASES)})")
+    short += [f"lookups that waited ({name})" for name in no_wait]
+    if complete and short:
+        text.append("SRAM build: none ran or counted: " + ", ".join(short))
+    ok = passed and all(stopped.values()) and not (complete and short)
+    return {"text": text, "run": len(run) - stalled, "of": total, "stalled": stalled, "not_run": rejected,
+            "flow_checks": flow, "kinds": kinds[False], "stalled_kinds": kinds[True], "counts": counts[False],
+            "stalled_counts": counts[True], "rejected_builds_stopped": stopped}, ok
+
+
 def simv_command(case: Case) -> list[str]:
     """What make sim WAVES=0 runs, in the case's own directory."""
     command = [str(build_dir(case) / "simv"), f"+ntb_random_seed={case.seed}"]
+    if case.write_stall:
+        command.append(f"+sram_write_stall={case.write_stall}")
     if model_linked(case.test):
         command += [f"+config={ROOT / (case.config or SIM_DEFAULT_CONFIG)}",
                     f"+trace={ROOT / (case.trace or SIM_DEFAULT_TRACE)}"]
@@ -3297,7 +3496,9 @@ def write_repro(case: Case, out: Path) -> None:
     repro = out / "repro.trace"
     repro.write_text("\n".join(kept) + "\n")
     case.result["_repro"] = (f"make sim TEST={case.test} SEED={case.seed} SIM_CONFIG={case.config} "
-                             f"SIM_TRACE={repro.relative_to(ROOT) if ROOT in repro.parents else repro}")
+                             f"SIM_TRACE={repro.relative_to(ROOT) if ROOT in repro.parents else repro}"
+                             + (" SIM_TABLES=sram" if case.tables == "sram" else "")
+                             + (f" SIM_ARGS=+sram_write_stall={case.write_stall}" if case.write_stall else ""))
 
 
 def all_cases(preset_dirs: dict[str, Path], a4_dirs: dict[str, Path],
@@ -3347,21 +3548,25 @@ def select(all_of: list[Case], tier: str = "full", mode: str | None = None, seed
             and (not seeds or case.seed in seeds) and text in case.name]
 
 
-def output_dir(complete: bool, out: Path | None) -> Path:
-    """Where a run writes: runs/rtl-test/ only for a complete run."""
+def output_dir(complete: bool, out: Path | None, tables: str = "flops") -> Path:
+    """Where a run writes: runs/rtl-test/ (runs/rtl-test-sram/ with SRAM tables)
+    only for a complete run."""
+    home, subset = (SRAM_OUT, SRAM_SUBSET_OUT) if tables == "sram" else (OUT, SUBSET_OUT)
     if out is None:
-        return OUT if complete else SUBSET_OUT
+        return home if complete else subset
     out = out.resolve()
-    if out in OUT.parents:
-        raise ValueError(f"--out {out} would hold {OUT}")
-    if out == OUT and not complete or OUT in out.parents:
-        raise ValueError(f"only a complete run writes {OUT}; give a subset run another --out")
+    if out in home.parents:
+        raise ValueError(f"--out {out} would hold {home}")
+    if out == home and not complete or home in out.parents:
+        raise ValueError(f"only a complete run writes {home}; give a subset run another --out")
     return out
 
 
-def check_replaceable(out: Path) -> None:
+def check_replaceable(out: Path, home: Path | None = None) -> None:
     """Refuse to clear a directory rtl-test did not write, or a complete run
-    anywhere but runs/rtl-test/ (such as a saved copy)."""
+    anywhere but home: runs/rtl-test/ (the default), or runs/rtl-test-sram/ for
+    an SRAM run (not a saved copy)."""
+    home = home or OUT
     if not out.exists():
         return
     if not out.is_dir():
@@ -3373,8 +3578,8 @@ def check_replaceable(out: Path) -> None:
         complete = json.loads(summary.read_text()).get("complete") if summary.exists() else None
     except (ValueError, AttributeError):
         complete = None
-    if complete is True and out != OUT:
-        raise ValueError(f"{out} holds a complete run; only {OUT} is replaced by one. Not clearing it")
+    if complete is True and out != home:
+        raise ValueError(f"{out} holds a complete run; only {home} is replaced by one. Not clearing it")
     if (out / MARKER).exists():
         return
     # The two default directories, as written before the marker existed.
@@ -3414,7 +3619,8 @@ def run_cases(selected: list[Case], out: Path, max_jobs: int, case_jobs: int, ru
     # Every model-linked build first brings build/model/ (dgc_cfg_sv) up to date.
     # One such build alone first means parallel makes never build it at once, and
     # if it fails, every model-linked build would fail the same way.
-    first = next((directory for directory, case in builds.items() if model_linked(case.test)), None)
+    first = next((directory for directory, case in builds.items()
+                  if model_linked(case.test) and case.kind != "rejected"), None)
     pool.run([build_jobs[first]] if first else [], lambda job: finished_builds.add(job.name))
     skipped = {}  # build directory -> why it was not built
     if first and build_jobs[first].name in finished_builds and not (
@@ -3467,6 +3673,17 @@ def run_cases(selected: list[Case], out: Path, max_jobs: int, case_jobs: int, ru
         if directory not in first_use and "Nothing to be done" not in build_log[directory]:
             header = build_log[directory]
         first_use.add(directory)
+        if case.kind == "rejected":
+            if directory not in skipped and build_jobs[directory].name not in finished_builds:
+                continue  # never built: the license stop below reports it
+            # It passes only by stopping at g_sram_check.
+            (case_out / "make.log").write_text(build_log[directory])
+            stopped = not built[directory] and SRAM_CHECK_MESSAGE in build_log[directory]
+            case.result = {"_status": "PASS" if stopped else "FAIL"}
+            if not stopped:
+                case.result["_error"] = "the SRAM build did not stop at g_sram_check"
+            done[i] = True
+            continue
         if not built[directory]:
             if directory not in skipped and build_jobs[directory].name not in finished_builds:
                 continue  # never built: the license stop below reports it
@@ -3508,12 +3725,17 @@ def main() -> int:
     parser.add_argument("--case-jobs", type=parse_case_jobs, default=CASE_JOBS,
                         help=f"most simulations at once, 1 to {MAX_JOBS} (default {CASE_JOBS}), at most -j")
     parser.add_argument("--out", type=Path, help=f"output directory (default {OUT.relative_to(ROOT)} for "
-                        f"a complete run, else {SUBSET_OUT.relative_to(ROOT)})")
+                        f"a complete run, else {SUBSET_OUT.relative_to(ROOT)}; with --tables sram "
+                        f"{SRAM_OUT.relative_to(ROOT)} or {SRAM_SUBSET_OUT.relative_to(ROOT)})")
+    parser.add_argument("--tables", choices=("flops", "sram"), default="flops",
+                        help="the directory's tables: flops (default, the build of record) or sram, "
+                        "which runs every case whose configuration the SRAM build takes")
     args = parser.parse_args()
     complete = args.tier == "full" and not (args.filter or args.mode or args.seeds)
+    sram = args.tables == "sram"
     try:
-        out = output_dir(complete, args.out)
-        check_replaceable(out)
+        out = output_dir(complete, args.out, args.tables)
+        check_replaceable(out, SRAM_OUT if sram else OUT)
     except (ValueError, OSError) as error:
         print(f"rtl-test: {error}", file=sys.stderr)
         return 2
@@ -3540,12 +3762,16 @@ def main() -> int:
     catch_signals(stop_on_signal, (signal.SIGTERM, signal.SIGHUP))
 
     try:
-        preset_dirs, a4_dirs, wide_dirs = generate_presets(TRACE_ROOT if out == OUT else SUBSET_TRACE_ROOT)
+        trace_root = SRAM_TRACE_ROOT if sram else TRACE_ROOT if out == OUT else SUBSET_TRACE_ROOT
+        preset_dirs, a4_dirs, wide_dirs = generate_presets(trace_root)
         selected = select(all_cases(preset_dirs, a4_dirs, wide_dirs), args.tier, args.mode, args.seeds,
                           args.filter)
         if not selected:
             print("rtl-test: no case matches the selection", file=sys.stderr)
             return 1
+        total = len(selected)
+        if sram:
+            selected, rejected, flow = sram_cases(selected)
         shutil.rmtree(out, ignore_errors=True)
         out.mkdir(parents=True)
         (out / MARKER).write_text("Written by scripts/rtl_test.py, which clears this directory on its next run.\n")
@@ -3583,8 +3809,16 @@ def main() -> int:
                 "completed_records": c.result.get("completed_records"),
                 "error": c.result.get("_error"),
                 "repro": c.result.get("_repro"),
+                "tables": c.tables,
+                "write_stall_percent": c.write_stall,
             } for c in selected],
         }
+        if sram:
+            report, sram_ok = sram_report(selected, rejected, flow, total, out, complete)
+            summary["tables"] = "sram"
+            summary["sram"] = report
+            with open(out / "run.log", "a") as run_log:
+                run_log.write("".join(line + "\n" for line in report["text"]))
         (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     except KeyboardInterrupt:
         print("rtl-test: interrupted; every job stopped", file=sys.stderr)
@@ -3600,6 +3834,10 @@ def main() -> int:
           f"summary {out / 'summary.json'}")
     if not complete:
         print("rtl-test: a subset, not the full regression (complete: false)")
+    if sram:
+        for line in report["text"]:
+            print(f"rtl-test: {line}")
+        return 1 if failures or not sram_ok else 0
     return 1 if failures else 0
 
 

@@ -1,0 +1,16 @@
+# Negative test, not a comparison trace: range-policy-message-pass-v1 without
+# the HANDOFF of the payload (its seq 4). With range_policy trace, g's read of
+# the flag at seq 4 is coherent (a's GetM invalidated g's F) and g's read of the
+# payload at seq 5 hits its stale copy and fails the byte scoreboard: it fails
+# on the payload, never on the flag. With none it passes. Software mode fails
+# on the flag read at seq 4.
+# Config: ranges-line.yml. The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+POLICY 0x1000 256 software
+# seq agent op address size value peer
+0 2 READ 0x3000 8 0x0 -
+1 2 READ 0x1000 8 0x0 -
+2 0 WRITE 0x1000 8 0x2a2a2a2a2a2a2a2a -
+3 0 WRITE 0x3000 8 0x1 -
+4 2 READ 0x3000 8 0x1 -
+5 2 READ 0x1000 8 0x2a2a2a2a2a2a2a2a -

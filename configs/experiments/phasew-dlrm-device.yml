@@ -1,0 +1,21 @@
+# phasew-dlrm.yml on the "device" accelerator config (a 2048-line cache), with
+# embed_zipf-dlrm-device (sized for that cache) beside its three presets, plus
+# the no-cache device (the _uncached modes) and the self-invalidating one. Real
+# indices, synthetic layout and roles: synthetic, model only. Full YAML, read only by
+# scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline-device.yml
+workloads:
+  - embed_zipf-dlrm-device
+  - embed_zipf-dlrm-headline
+  - embed_zipf-dlrm96-headline
+  - embed_zipf-rows128-headline
+seeds: [1, 2, 3]
+modes: [line, region, dual, dual_pool, software, line_uncached, region_uncached,
+        dual_uncached, line_self_invalidate, dual_self_invalidate, software_uncached]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+sufficient_threshold: 0.05
+full_check_every: 1000

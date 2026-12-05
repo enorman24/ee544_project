@@ -1,0 +1,11 @@
+# Accelerator-owned regions: a CPU's private lines. Use configs/role/role-dual.yml
+# and role-dual-exclusive.yml. Plain dual gives the CPU a region entry; under the
+# rule each line gets a line entry (the CPU "Neither" row). Region G 0x1000:
+# X 0x1000, Y 0x1040.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1040 8 0x0 -
+2 0 WRITE 0x1000 8 0x1111111111111111 -
+3 0 READ 0x1000 8 0x1111111111111111 -

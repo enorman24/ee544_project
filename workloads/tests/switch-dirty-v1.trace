@@ -1,0 +1,17 @@
+# v1 test trace, mode switching (0025). a (agent 0, CPU) writes G0 and reads G1, then b
+# (agent 1, accelerator) and a read G0; G = 0x1000-0x10ff, G0 = 0x1000, G1 = 0x1040.
+# Configs in configs/switch/, each default.yml sizes with the four switching fields:
+#   switch-dirty.yml     mode_switch_window 2, mode_schedule lr: the recall of a dirty
+#                        line (G0) and a clean one (G1); a's seq 3 read hits in every
+#                        fixed mode and is a data miss of cause mode_switch here.
+#                        Also with --warmup-records 3 (the recall is in the warm-up).
+#   switch-dirty-n3.yml  window 3, lr: the recall of an entry naming two agents.
+#   switch-dirty-dr.yml  mode dual, window 2, dr: the recall of a dual region entry with
+#                        a dirty present line.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1122334455667788 -
+1 0 READ 0x1040 8 0x0 -
+2 1 READ 0x1000 8 0x1122334455667788 -
+3 0 READ 0x1000 8 0x1122334455667788 -

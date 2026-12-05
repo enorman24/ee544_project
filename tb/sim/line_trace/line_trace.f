@@ -3,6 +3,7 @@
 rtl/common/dgc_pkg.sv
 tb/dpi/dgc_dpi_pkg.sv
 rtl/cache/dgc_line_cache.sv
+rtl/directory/dgc_sram_1rw.sv
 rtl/directory/dgc_line_dir.sv
 rtl/common/dgc_line_counters.sv
 rtl/common/dgc_line_top.sv

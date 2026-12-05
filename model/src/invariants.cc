@@ -16,10 +16,11 @@ void check_line(const Config& c, std::uint64_t line) {
     require(line < c.memory_bytes && line % c.line_bytes == 0, "invalid aligned line address");
 }
 
-// The configured policy's per-set state is sized and in range; the other is empty.
+// The configured policy's per-set state is sized and in range; the others are empty.
 void check_replacement(const Config& c, const ReplacementState& state, std::size_t slots, std::uint64_t ways,
                        const char* size_message, const char* pointer_message) {
     const auto sets = slots / ways;
+    require(state.stamps.empty() && state.touch_counter == 0, size_message);
     if (c.replacement == Replacement::RoundRobin) {
         require(state.next_way.size() == sets && state.tree.empty(), size_message);
         for (const auto way : state.next_way) require(way < ways, pointer_message);
@@ -49,15 +50,34 @@ void validate_snapshot(const Config& c, const ModelSnapshot& s) {
     const auto region_ways = pool ? c.dual_pool_ways : c.directory_region_ways;
     const auto region_sets = region_entries / region_ways;
     require(s.directory.size() == capacity, "directory capacity mismatch");
-    check_replacement(c, s.directory_replacement, s.directory.size(), directory_ways,
-                      "directory replacement state size mismatch", "directory pointer out of bounds");
+    // A skewed pool's valid slot is in its unit's row of its way, and its
+    // replacement state is a stamp per slot (docs/protocol.md, Variant invariants).
+    const bool skewed = skewed_pool(c);
+    const auto in_place = [&](std::size_t index, std::uint64_t u, std::uint64_t ways, std::uint64_t sets) {
+        return index / ways == (skewed ? pool_row(u, sets, index % ways) : table_set(directory_index(c), u, sets));
+    };
+    if (skewed)
+        require(s.directory_replacement.next_way.empty() && s.directory_replacement.tree.empty() &&
+                s.directory_replacement.stamps.size() == capacity, "skewed pool replacement state size mismatch");
+    else
+        check_replacement(c, s.directory_replacement, s.directory.size(), directory_ways,
+                          "directory replacement state size mismatch", "directory pointer out of bounds");
     if (c.mode == Mode::Dual) {
         require(s.dual_regions.size() == region_entries, "region table capacity mismatch");
         if (pool) {
-            require(s.dual_region_replacement.next_way.empty() && s.dual_region_replacement.tree.empty(),
-                    "region table replacement state with the pool");
+            require(s.dual_region_replacement.next_way.empty() && s.dual_region_replacement.tree.empty() &&
+                    s.dual_region_replacement.stamps.empty(), "region table replacement state with the pool");
             for (std::size_t index = 0; index < s.directory.size(); ++index)
                 require(!(s.directory[index].valid && s.dual_regions[index].valid), "pool slot holds two entries");
+            // Distinct stamps make the victim unique.
+            std::vector<std::uint64_t> stamps;
+            for (std::size_t index = 0; skewed && index < capacity; ++index)
+                if (s.directory[index].valid || s.dual_regions[index].valid)
+                    stamps.push_back(s.directory_replacement.stamps[index]);
+            std::sort(stamps.begin(), stamps.end());
+            require(std::adjacent_find(stamps.begin(), stamps.end()) == stamps.end() &&
+                    (stamps.empty() || stamps.back() < s.directory_replacement.touch_counter),
+                    "skewed pool stamps are not distinct and below the counter");
         } else {
             check_replacement(c, s.dual_region_replacement, s.dual_regions.size(), c.directory_region_ways,
                               "region table replacement state size mismatch", "region table pointer out of bounds");
@@ -69,6 +89,18 @@ void validate_snapshot(const Config& c, const ModelSnapshot& s) {
     require(s.caches.size() == c.agent_count && s.next_transaction_id.size() == c.agent_count,
             "agent count mismatch");
     const auto valid_mask = (std::uint32_t{1} << c.agent_count) - 1;
+    // Accelerator invariants: no mask bit, owner or presence bit names an
+    // untracked accelerator, and under uncached its cache stays empty.
+    const auto accelerator_mask = valid_mask & ~((std::uint32_t{1} << c.cpu_agents) - 1);
+    const auto tracked_agents = std::uint64_t{c.cpu_agents} + c.tracked_accel_agents;
+    const auto untracked_mask = c.accel_coherence == AccelCoherence::Tracked || tracked_agents >= c.agent_count
+                                    ? 0 : valid_mask & ~((std::uint32_t{1} << tracked_agents) - 1);
+    // Range policy invariants (docs/protocol.md): no entry tracks a software
+    // range, and none registers an accelerator for an uncached range's line.
+    const auto policy = [&](std::uint64_t line) { return line_policy(c, s.policies, line); };
+    const auto unregistered = [&](std::uint64_t line) {
+        return untracked_mask | (policy(line) == LinePolicy::Uncached ? accelerator_mask : 0);
+    };
     const bool bypass = owner_bypass(c);
     std::unordered_map<std::uint64_t, const RegionEntry*> regions(s.dual_regions.size());
     for (std::size_t index = 0; index < s.dual_regions.size(); ++index) {
@@ -83,10 +115,15 @@ void validate_snapshot(const Config& c, const ModelSnapshot& s) {
         require(!bypass_resync(c) || entry.bypass != BypassState::Revoked, "revoked region entry with the resync");
         check_line(c, entry.base);
         require(entry.base % region_bytes == 0, "invalid aligned region address");
-        require(index / region_ways == table_set(directory_index(c), entry.base / region_bytes, region_sets),
+        require(in_place(index, entry.base / region_bytes, region_ways, region_sets),
                 "region entry is in the wrong set");
         require(regions.emplace(entry.base, &entry).second, "duplicate region tag");
         require(entry.owner < c.agent_count, "region owner names nonexistent agent");
+        require(!untracked(c, entry.owner), "region entry owned by an untracked accelerator");
+        require(!accelerator_regions(c) || entry.owner >= c.cpu_agents, "region entry owned by a CPU");
+        require(policy(entry.base) != LinePolicy::Software, "region entry covers a software range");
+        require(((unregistered(entry.base) >> entry.owner) & 1) == 0,
+                "uncached range's region entry owned by an accelerator");
         // A granted or revoked entry may cover only unseen lines.
         require(any_present || entry.bypass != BypassState::None, "region entry has no present lines");
     }
@@ -162,10 +199,15 @@ void validate_snapshot(const Config& c, const ModelSnapshot& s) {
         }
         check_line(c, entry.base);
         require(entry.base % unit_bytes == 0, "invalid aligned unit address");
-        require(index / directory_ways == table_set(directory_index(c), entry.base / unit_bytes, directory_sets),
+        require(in_place(index, entry.base / unit_bytes, directory_ways, directory_sets),
                 "directory entry is in the wrong set");
         require(directory.emplace(entry.base, &entry).second, "duplicate directory tag");
         require((entry.mask & ~valid_mask) == 0, "directory mask names nonexistent agent");
+        require((entry.mask & untracked_mask) == 0, "directory mask names an untracked accelerator");
+        // Every region is wholly one policy, so its base gives a region entry's.
+        require(policy(entry.base) != LinePolicy::Software, "directory entry tracks a software range");
+        require((entry.mask & unregistered(entry.base)) == 0,
+                "directory mask names an accelerator for an uncached range");
         if (sectored) {
             require(entry.state == DirectoryState::U && entry.mask == 0 && entry.lines.size() == c.region_lines,
                     "sectored entry is not one mask and M bit per line");
@@ -214,6 +256,10 @@ void validate_snapshot(const Config& c, const ModelSnapshot& s) {
     std::unordered_map<std::uint64_t, std::uint32_t> unit_residents(cached_lines);
     std::unordered_set<std::uint64_t> exclusive(cached_lines);
     std::unordered_set<std::uint64_t> dirty(cached_lines);
+    // Copies outside coverage, kept apart for the duplicate-tag check only: a
+    // self-invalidating accelerator's, and software lines'. The checks that use
+    // residents read "any other valid copy" as any other covered copy.
+    std::unordered_map<std::uint64_t, std::uint32_t> uncovered_residents;
     for (std::uint32_t agent = 0; agent < c.agent_count; ++agent) {
         const auto& cache = s.caches[agent];
         require(cache.slots.size() == cache_lines(c, agent), "cache capacity mismatch");
@@ -226,16 +272,31 @@ void validate_snapshot(const Config& c, const ModelSnapshot& s) {
                 require(!line.dirty, "invalid cache line is dirty");
                 continue;
             }
+            require(c.accel_coherence != AccelCoherence::Uncached || !untracked(c, agent),
+                    "uncached accelerator holds a line");
             require(line.state == CacheState::S || line.state == CacheState::M, "invalid cache state");
             check_line(c, line.line);
+            require(agent < c.cpu_agents || policy(line.line) != LinePolicy::Uncached,
+                    "accelerator holds an uncached-range line");
             require(index / c.cache_ways == line.line / c.line_bytes % cache_sets, "cache line is in the wrong set");
             require(line.data.size() == c.line_bytes, "cache payload is not one line");
             const auto bit = std::uint32_t{1} << agent;
-            require((residents[line.line] & bit) == 0, "duplicate cache tag");
-            residents[line.line] |= bit;
-            if (software) {
+            const bool software_line = software || policy(line.line) == LinePolicy::Software;
+            auto& holders = (untracked(c, agent) || software_line ? uncovered_residents : residents)[line.line];
+            require((holders & bit) == 0, "duplicate cache tag");
+            holders |= bit;
+            if (untracked(c, agent)) {
+                // Outside coverage, M exclusion and S equals memory, as a
+                // software cache is: a valid copy may be stale, and may sit
+                // beside a CPU's M copy. It is never dirty, so memory holds
+                // every write it saw.
+                require(line.state == CacheState::S && !line.dirty, "self-invalidating accelerator line is not clean S");
+                continue;
+            }
+            if (software_line) {
                 // No permissions or coverage, and a retained clean copy may be
-                // stale; two dirty copies mean the trace lacks a handoff.
+                // stale; two dirty copies mean the trace lacks a handoff. A
+                // software-range line never meets a hardware copy of itself.
                 require(line.state == CacheState::M, "software line is not valid M");
                 if (line.dirty) require(dirty.insert(line.line).second, "multiple dirty holders");
                 continue;
@@ -276,9 +337,11 @@ void validate_snapshot(const Config& c, const ModelSnapshot& s) {
                     require(region != regions.end() && region->second->owner == agent &&
                             (present || region->second->bypass != BypassState::None),
                             "cache line has no directory coverage");
-                    // With lazy merge a set bit may cover the owner's S copy, clean
-                    // as under a line entry; an unseen line is always M.
-                    require(line.state == CacheState::M || (present && lazy_merge(c)), "present line is not M");
+                    // With lazy merge or after a ReadNC a set bit may cover the
+                    // owner's S copy, clean as under a line entry; an unseen line
+                    // is always M.
+                    require(line.state == CacheState::M || (present && shared_presence(c, s.policies, line.line)),
+                            "present line is not M");
                     require(line.state == CacheState::M || !line.dirty, "S copy under a presence bit is dirty");
                     // The skip relies on this (docs/protocol.md, Filter invariants).
                     require(present || !line_filter ||

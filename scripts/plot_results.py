@@ -30,7 +30,10 @@ from matplotlib.patches import Patch  # noqa: E402
 DIRECTORY_MODES = ("line", "region", "dual")
 # Modes without a directory, so without a budget: each is a dashed horizontal line, software
 # at every read grant and broadcast at its own.
-NO_BUDGET_MODES = ("software", "broadcast")
+NO_BUDGET_MODES = ("software", "broadcast", "software_uncached", "software_mixed")
+# The mode switching modes are in no figure: they are in no cell, and their labels print
+# only with summary.md's Mode switching section (decision 0025 row 12).
+SWITCH_MODES = ("switch_oracle", "switch_profiled")
 # Okabe-Ito colors (distinguishable with common color blindness); the markers keep
 # the modes apart in grayscale too. One style per mode in every figure.
 MODE_STYLE = {
@@ -49,14 +52,25 @@ MODE_STYLE = {
     # mode's color and marker.
     "dual_pool_hash": {"color": "#56B4E9", "marker": "P", "linestyle": "-."},
     "dual_pool_merge_hash": {"color": "#CC79A7", "marker": "D", "linestyle": "-."},
+    # The skewed pool (dotted, and loosely dashed with relocation) shares dual_pool_merge's color.
+    "dual_pool_merge_skew": {"color": "#CC79A7", "marker": "d", "linestyle": ":"},
+    "dual_pool_merge_skew_relocate": {"color": "#CC79A7", "marker": "d", "linestyle": (0, (5, 5))},
     "dual_region_probe": {"color": "#009E73", "marker": "^", "linestyle": "--"},
     "dual_pool_region_probe": {"color": "#56B4E9", "marker": "P", "linestyle": "--"},
     "dual_pool_merge_region_probe": {"color": "#CC79A7", "marker": "D", "linestyle": "--"},
+    # The region victim choice (dash-dot-dot) shares its base mode's color and marker.
+    "dual_fewest_lines": {"color": "#009E73", "marker": "^", "linestyle": (0, (3, 1, 1, 1, 1, 1))},
+    "dual_pool_fewest_lines": {"color": "#56B4E9", "marker": "P", "linestyle": (0, (3, 1, 1, 1, 1, 1))},
+    "region_sectored_fewest_lines": {"color": "#D55E00", "marker": "D", "linestyle": (0, (3, 1, 1, 1, 1, 1))},
+    # Region entries for accelerators only (densely dashed) share their base mode's color and marker.
+    "dual_role": {"color": "#009E73", "marker": "^", "linestyle": (0, (5, 1))},
+    "dual_pool_role": {"color": "#56B4E9", "marker": "P", "linestyle": (0, (5, 1))},
     # Region buffer, region fill and the non-inclusive modes. A _charged mode is solid and its
     # twin that keeps its tables outside the budget is dotted, in the same color and marker.
     "region_buffer_charged": {"color": "#7B3294", "marker": "<"},
     "region_buffer": {"color": "#7B3294", "marker": "<", "linestyle": ":"},
     "region_fill": {"color": "#D55E00", "marker": "X"},
+    "dual_fill": {"color": "#009E73", "marker": "X"},
     "line_hidden": {"color": "#56B4E9", "marker": "H", "linestyle": "--"},
     "dual_hidden": {"color": "#CC79A7", "marker": "h", "linestyle": "--"},
     # The probe filters on dual_bypass (dual_bypass and dual_bypass_charged are above).
@@ -66,6 +80,28 @@ MODE_STYLE = {
     "dual_bypass_split": {"color": "#0072B2", "marker": "<", "linestyle": ":"},
     "dual_bypass_resync_split_charged": {"color": "#7B3294", "marker": "X"},
     "dual_bypass_resync_split": {"color": "#7B3294", "marker": "X", "linestyle": ":"},
+    # Untracked accelerators: the tracked mode's color, a tri marker for uncached and a caret
+    # (matplotlib's integer caret markers) for self_invalidate. No misses figure has them,
+    # since their accelerator writes are not misses (docs/metrics.md, Untracked accelerator
+    # counters); the storage figure plots them like every mode.
+    "line_uncached": {"color": "#0072B2", "marker": "1"},
+    "region_uncached": {"color": "#E69F00", "marker": "2"},
+    "dual_uncached": {"color": "#009E73", "marker": "3"},
+    "software_uncached": {"color": "#555555", "marker": "4"},
+    "line_self_invalidate": {"color": "#0072B2", "marker": 4},
+    "region_self_invalidate": {"color": "#E69F00", "marker": 5},
+    "dual_self_invalidate": {"color": "#009E73", "marker": 6},
+    # Tracked and untracked accelerators together: the _uncached style, densely dotted.
+    "line_mixed": {"color": "#0072B2", "marker": "1", "linestyle": (0, (1, 1))},
+    "region_mixed": {"color": "#E69F00", "marker": "2", "linestyle": (0, (1, 1))},
+    "dual_mixed": {"color": "#009E73", "marker": "3", "linestyle": (0, (1, 1))},
+    "software_mixed": {"color": "#555555", "marker": "4", "linestyle": (0, (1, 1))},
+    # Range policies: the base mode's color, dash-dotted. Like the untracked accelerator modes they
+    # have no misses figure, since an uncached range's accelerator accesses are not misses
+    # (docs/metrics.md, Range policy counters); the storage figure plots them like every mode.
+    "line_ranges": {"color": "#0072B2", "marker": "o", "linestyle": "-."},
+    "region_ranges": {"color": "#E69F00", "marker": "s", "linestyle": "-."},
+    "dual_ranges": {"color": "#009E73", "marker": "^", "linestyle": "-."},
 }
 # Generated modes, one per value in the experiment, get a style in check_modes by value order:
 # the fixed splits dual_line<p> (dashed, so the controls stand apart from the variants they are
@@ -109,19 +145,29 @@ FAMILIES = [
      "dual_bypass: tables kept outside the budget."),
     ("misses-vs-budget-variants", "Dual variants vs. dual",
      ("dual",), ("dual_merge", "dual_pool", "dual_pool_merge", "dual_pool_hash", "dual_pool_merge_hash",
-                 "dual_line<p>"),
-     "dual_line<p>: fixed split with p% of the budget on lines; _hash: hashed pool index."),
+                 "dual_pool_merge_skew", "dual_pool_merge_skew_relocate", "dual_line<p>"),
+     "dual_line<p>: fixed split with p% of the budget on lines; _hash: hashed pool index; _skew: skewed "
+     "pool with least-recent touch (_relocate: one-move walk), labels in summary.md."),
     ("misses-vs-budget-region-probe", "Region victim probe vs. its base dual modes",
      ("dual", "dual_pool", "dual_pool_merge"),
      ("dual_region_probe", "dual_pool_region_probe", "dual_pool_merge_region_probe"),
      "dashed: one masked region probe per region victim; misses equal the base mode's, "
      "messages and bytes are in summary.md."),
+    ("misses-vs-budget-fewest-lines", "Region victim choice vs. its base modes",
+     ("dual", "dual_pool", "region_sectored"),
+     ("dual_fewest_lines", "dual_pool_fewest_lines", "region_sectored_fewest_lines"),
+     "dash-dot-dot: a region victim is the set's region entry with the fewest lines; victims "
+     "and invalidations are in summary.md."),
+    ("misses-vs-budget-role", "Region entries for accelerators only vs. their base modes",
+     ("dual", "dual_pool"), ("dual_role", "dual_pool_role"),
+     "densely dashed: only accelerators own region entries, at the same tables; the capacity table "
+     "and the role counters are in summary.md."),
     ("misses-vs-budget-region-buffer", "Region buffer vs. region",
      ("region",), ("region_buffer_charged", "region_buffer"),
      "region_buffer_charged: buffer tables charged to the budget, the equal-storage comparison; "
      "region_buffer: tables kept outside the budget."),
-    ("misses-vs-budget-region-fill", "Region fill vs. region",
-     ("region",), ("region_fill",), ""),
+    ("misses-vs-budget-region-fill", "Region fill vs. its base modes",
+     ("region", "dual"), ("region_fill", "dual_fill"), ""),
     ("misses-vs-budget-probe-filters-charged", "Probe filters vs. dual_bypass, equal storage",
      ("dual", "dual_bypass_charged"),
      ("dual_bypass_resync_charged", "dual_bypass_split_charged", "dual_bypass_resync_split_charged",
@@ -192,7 +238,8 @@ def number(row, column):
 
 
 def choose_read_grant(rows, requested):
-    grants = sorted({row["read_grant"] for row in rows if row["mode"] != "software"})
+    grants = sorted({row["read_grant"] for row in rows
+                     if row["mode"] not in ("software", "software_uncached", "software_mixed")})
     if requested is None and len(grants) == 1:
         return grants[0]
     if requested not in grants:
@@ -626,6 +673,7 @@ def main():
     global LABEL
     try:
         all_rows, columns = read_summary(args.results / "summary.csv")
+        all_rows = [r for r in all_rows if r["mode"] not in SWITCH_MODES]
         LABEL = data_label(all_rows)
         grant = choose_read_grant(all_rows, args.read_grant)
         rows = at_region_lines(all_rows, choose_region_lines(all_rows, args.region_lines))

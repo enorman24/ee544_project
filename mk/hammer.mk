@@ -55,3 +55,14 @@ $(HAMMER_FLOW_DIR)/.pyyaml_touch:
 	# Builds the CACTI copy bsg_fakeram uses to size its SRAM blocks.
 	$(MAKE) -C $(HAMMER_FLOW_DIR)/bsg_fakeram tools
 	touch $@
+
+# Sky130 synthesis of the RTL as it is (flip-flop tables), one asic/ folder per
+# design; see asic/design.mk. TOP_DIR is set in each design's Makefile.
+ASIC_DESIGNS ?= $(patsubst asic/%/Makefile,%,$(wildcard asic/dir_*/Makefile asic/cache_*/Makefile))
+
+.PHONY: asic-syn
+asic-syn: $(HAMMER_FLOW_DIR)/.pyyaml_touch $(MODEL_CFG_SV)
+	@failed=; for d in $(ASIC_DESIGNS); do \
+	  PATH=$(CURDIR)/.venv/bin:$$PATH PYTHONPATH= $(MAKE) -C asic/$$d syn && \
+	  PATH=$(CURDIR)/.venv/bin:$$PATH PYTHONPATH= $(MAKE) -C asic/$$d timing || failed="$$failed $$d"; \
+	done; test -z "$$failed" || { echo "asic-syn failed:$$failed"; exit 1; }

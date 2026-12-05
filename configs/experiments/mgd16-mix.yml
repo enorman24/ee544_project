@@ -1,0 +1,20 @@
+# MGD-shaped private-to-shared mix: mgd16-hash.yml's modes, budgets and seeds on the
+# three partitioned_reuse mix presets (4, 8 and 12 present lines of each 16-line region;
+# half of each CPU's lines private, half shared by all sixteen). The presets were added
+# after the first mgd16 results showed half the -mgd presets never fill the tables; their
+# settings follow from that stated property, not from any result (generators README, Mix
+# presets). Synthetic. Full YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-mgd16.yml
+workloads:
+  - partitioned_reuse-mix4-mgd
+  - partitioned_reuse-mix8-mgd
+  - partitioned_reuse-mix12-mgd
+seeds: [1, 2, 3]
+modes: [line, dual_pool, dual_pool_merge, dual_pool_hash, dual_pool_merge_hash]
+read_grants: [exclusive]
+budgets:
+  x0.2575: 0.2575
+  x0.5153: 0.5153
+  x1.0313: 1.0313
+sufficient_threshold: 0.05
+full_check_every: 1000

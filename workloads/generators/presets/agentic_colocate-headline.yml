@@ -17,3 +17,4 @@ result_lines: 32
 prompt_lines: 64
 structure_handoffs: 1
 access_bytes: 8
+accel_stream_lines: 0

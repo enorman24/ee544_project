@@ -14,6 +14,7 @@ modes: [line, region, region_buffer, region_buffer_charged]
 read_grants: [exclusive]
 budgets:
   x1: 1
+  x0.75: 0.75
   x0.5: 0.5
   x0.25: 0.25
 owner_bypass_entries: 1024

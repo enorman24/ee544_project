@@ -28,7 +28,9 @@ dual_merge: none
 dual_pool_entries: 0
 dual_pool_ways: 1
 dual_pool_index: modulo
+dual_region_owner: any
 region_victim_probe: per_line
+region_victim_choice: replacement
 region_fill: none
 bypass_resync: none
 bypass_filter_bits: 0
@@ -37,4 +39,11 @@ split_filter_period: 1
 filter_hashes: 2
 hidden_filter_buckets: 0
 hidden_filter_counter_bits: 4
+accel_coherence: tracked
+tracked_accel_agents: 0
+range_policy: none
+mode_switch_window: 0
+mode_schedule: none
+switch_dual_line_entries: 0
+switch_dual_region_entries: 0
 seed: 0

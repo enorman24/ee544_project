@@ -1,0 +1,16 @@
+# Needs configs/workloads/workloads-headline.yml, or its -device and -gpu variants
+# (the same geometry and roles). Sized by the caches, so that each
+# CPU's lines fit its cache and the accelerator's fit the GPU accelerator cache but
+# not the device's: a 512 KB image (8192 lines) in 4 KB chunks, half of them the
+# accelerator's (4096 lines: a quarter of the GPU cache, twice the device cache); each
+# CPU writes a quarter of the image and counts an eighth (2048 lines with its bins,
+# half its cache). 256 bins of 4 bytes (16 lines). 3 frames, so two of them start
+# with the bins and the image used.
+pattern: histogram_merge
+max_records: 2000000
+buffer_align: 4096
+image_bytes: 524288
+chunk_bytes: 4096
+bins: 256
+accel_percent: 50
+frames: 3

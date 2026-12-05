@@ -1,0 +1,15 @@
+# embed_zipf-dlrm-headline with 96-byte rows (24 floats, 1.5 lines): every other row
+# shares a line with its neighbour.
+pattern: embed_zipf
+max_records: 4000000
+buffer_align: 4096
+table_lines: 0
+zipf_exponent_percent: 0
+gathers_per_step: 2048
+updates_per_step: 512
+steps: 20
+out_bytes: 8192
+structure_handoffs: 0
+access_bytes: 8
+row_bytes: 96
+dlrm_tables: 8

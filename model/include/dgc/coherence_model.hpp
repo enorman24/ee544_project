@@ -16,8 +16,9 @@ public:
 enum class CacheState { I, S, M };
 enum class DirectoryState { U, S, M };
 // A directory victim takes its allocation's cause: SplitReplacement for a dual
-// split's line entry (in the shared pool its victim may be a region entry),
-// DirectoryReplacement for every other allocation. Software is software mode's
+// split's or hidden-line allocation's line entry (in the shared pool its victim
+// may be a region entry), DirectoryReplacement for every other allocation, a
+// CPU's "Neither" line entry under accelerator-owned regions included. Software is software mode's
 // memory traffic and its HANDOFF flushes and invalidations. Prefetch is the
 // region fill's memory reads, and no line counter's cause: a fill's victims are
 // CacheReplacement.
@@ -79,7 +80,14 @@ enum class EventKind {
     // Commit of a demand that searched (holders: the agents that answered held;
     // held: the requester's own copy was hidden). HiddenLineAllocation: at the
     // same Commit, a dual search that is not a split.
-    HiddenVictim, HiddenOverflow, HiddenRelease, HiddenSearch, HiddenLineAllocation
+    HiddenVictim, HiddenOverflow, HiddenRelease, HiddenSearch, HiddenLineAllocation,
+    // Untracked accelerators (docs/protocol.md, Untracked accelerators). Uncached
+    // is a local outcome, like ReadHit: an accelerator READ or WRITE that is
+    // neither a hit nor a miss. ReadNC and WriteNC are its requests to the
+    // directory, DataNC and AckNC their responses. SelfInvalidation, not a
+    // message: a HANDOFF to a self-invalidating accelerator dropped its line
+    // (agent: the accelerator).
+    Uncached, ReadNC, WriteNC, DataNC, AckNC, SelfInvalidation
 };
 
 struct TransactionKey {
@@ -151,6 +159,24 @@ struct Event {
     bool held{};
     // HiddenVictim, HiddenOverflow and HiddenSearch: a mask of agents, bit a for agent a.
     std::uint32_t holders{};
+    // WriteNC: the record's size in bytes, its payload.
+    std::uint64_t write_size{};
+    // DirectoryEvict: the lines the victim tracked of which an agent it
+    // registered held a valid copy when its replacement began (docs/metrics.md,
+    // Occupancy, allocation and requester-role counters).
+    std::uint64_t cached_lines{};
+    // DirectoryEvict: a dual region entry's allocation removed the victim. A
+    // victim's cause cannot tell, since a CPU's line allocation under
+    // accelerator-owned regions has the region allocation's cause.
+    bool region_allocation_victim{};
+    // With the dual region fill: a region row's GrantM carries its exclusion
+    // mask (bit i: a line entry tracks line i of the region), and that
+    // transaction's Commit its fill mask (the lines planned). R bits, even all
+    // clear; empty on every other event.
+    std::vector<bool> region_mask{};
+    // Part of a mode switch's recall (docs/protocol.md, Mode switching), whose
+    // events have no transaction key and come before the record's own.
+    bool recall{};
 };
 
 // Tag searches of one directory table by the work they serve (docs/metrics.md,
@@ -158,6 +184,13 @@ struct Event {
 // table's and searches for a region entry as the region table's.
 struct TableSearches {
     std::uint64_t demand{}, release{}, internal{};
+};
+
+// A skewed pool's allocations by how they took their slot, and the candidates
+// their walks expanded (docs/metrics.md, Skewed pool counters). A record makes
+// at most one pool allocation.
+struct PoolWalk {
+    std::uint64_t free_slot{}, free_slot_after_move{}, victim{}, victim_after_move{}, expansions{};
 };
 
 struct StepResult {
@@ -169,10 +202,20 @@ struct StepResult {
     // Region mode's one table is the region table.
     TableSearches line_searches{};
     TableSearches region_searches{};
+    // The region victim choice evicted another region entry than the one the
+    // replacement policy named (docs/metrics.md, Region victim choice counters).
+    bool region_victim_changed{};
+    PoolWalk pool_walk{};
+    // The record's byte range, which the range policy counters classify.
+    std::uint64_t address{};
+    std::uint64_t size{};
+    // The record opened a window of a new mode, so a recall ran first.
+    bool mode_switch{};
 };
 
 // Software caches have only valid and dirty bits, and any valid line may be
-// written, so every valid software line is M.
+// written, so every valid software line is M. A self-invalidating accelerator's
+// line is valid with no permission and never dirty; it is held as clean S.
 struct CacheLine {
     CacheState state{CacheState::I};
     bool dirty{};
@@ -182,19 +225,32 @@ struct CacheLine {
 
 // Victim-choice state of one cache or directory table, kept per set. Slot
 // set * ways + way holds a way of set set. Only the configured policy's vector
-// is sized; the other is empty.
+// is sized; the others are empty.
 struct ReplacementState {
     std::vector<std::size_t> next_way; // round_robin: each set's next way.
     // tree_plru: W - 1 node bits per set of W ways; set s's node n is
     // tree[s * (W - 1) + n]. Node 0 is the root, and node n's children are
     // 2n + 1 (the lower-numbered half of its ways) and 2n + 2.
     std::vector<bool> tree;
+    // tree_plru in a skewed pool, least-recent touch (docs/protocol.md, Skewed
+    // pool): each slot's stamp, the counter's value at its last touch, and the
+    // counter. The tree is then empty.
+    std::vector<std::uint64_t> stamps;
+    std::uint64_t touch_counter{};
 };
 
 // tree_plru on one set's node bits: the way they point to, and the update that
 // makes every node on way's path point away from it. W is a power of two.
 std::size_t plru_victim(const std::vector<bool>& tree, std::size_t set, std::size_t ways);
 void plru_touch(std::vector<bool>& tree, std::size_t set, std::size_t ways, std::size_t way);
+
+// The way of set the policy names if only the ways eligible marks (at least
+// one) may be victims (docs/protocol.md, Region victim choice): round_robin's
+// first eligible way at or after the set's pointer, cyclically; tree_plru's
+// walk that follows each node's bit unless that half holds no eligible way.
+// With every way eligible, both give the unrestricted victim.
+std::size_t victim_among(const ReplacementState& state, Replacement policy, std::size_t set, std::size_t ways,
+                         const std::vector<bool>& eligible);
 
 struct CacheSnapshot {
     std::vector<CacheLine> slots; // Slot set * cache_ways + way.
@@ -209,8 +265,8 @@ struct CacheSnapshot {
 enum class BypassState { None, Granted, Revoked };
 
 // Dual mode: a set presence bit means the owner holds that line in M (with
-// lazy merge, in S or M) and no line entry tracks it, so the entry needs no
-// state or sharer mask.
+// lazy merge, untracked accelerators or in an uncached range, in S or M) and no line entry tracks it,
+// so the entry needs no state or sharer mask.
 struct RegionEntry {
     bool valid{};
     std::uint64_t base{};
@@ -234,10 +290,11 @@ struct BypassTable {
 
 // Tables index sets by unit number mod sets: the line number in caches and the
 // line table, the region number in the region table; the dual pool may hash
-// instead (table_set). With the dual shared pool,
+// instead (table_set), or be skewed (pool_row). With the dual shared pool,
 // directory and dual_regions are the pool's two entry types: each has the
 // pool's P slots, slot i holds a valid entry in at most one of them, and
-// directory_replacement is the pool's one state per set.
+// directory_replacement is the pool's one state per set (a skewed pool's
+// stamps).
 struct ModelSnapshot {
     std::vector<CacheSnapshot> caches; // One per agent.
     std::vector<DirectoryEntry> directory; // The line table in dual mode.
@@ -260,6 +317,9 @@ struct ModelSnapshot {
     // The non-inclusive filter's hidden_filter_buckets counters, line X's being
     // number (X / B) mod H; empty with the filter off.
     std::vector<std::uint32_t> hidden_counters;
+    // The trace's policy declarations, fixed for the run; they apply only with
+    // range_policy: trace.
+    std::vector<PolicyDeclaration> policies;
 };
 
 // The non-inclusive filter counter of line, a line address (filter on).
@@ -267,16 +327,20 @@ inline std::size_t hidden_bucket(const Config& config, std::uint64_t line) {
     return static_cast<std::size_t>(line / config.line_bytes & (config.hidden_filter_buckets - 1));
 }
 
-// Bucket of H3 hash hash (0 or 1) of a line or region number x in a filter of
-// bits buckets, a power of two (docs/protocol.md, Filter hash): the XOR of
-// Q[hash][j] over the set bits j < 32 of x, mod bits.
+// Bucket of H3 hash hash of a line or region number x in a filter of bits
+// buckets, a power of two (docs/protocol.md, Filter hash): the XOR of
+// Q[hash][j] over the set bits j < 32 of x, mod bits. The probe filters use
+// hashes 0 and 1; a skewed pool's way w uses hash w.
 std::uint64_t filter_bucket(std::uint64_t x, std::size_t hash, std::uint64_t bits);
 // The set of unit number u (a line or region number) in a table of sets sets:
 // u mod sets, or with PoolIndex::Hash, which only the dual pool uses
-// (docs/protocol.md, Pool index), (u mod sets) XOR (H(u / sets) mod sets), H
-// being filter hash 0. Hash needs a power-of-two sets, so u / sets is the
-// stored tag u >> log2(sets).
+// (docs/protocol.md, Pool index), pool_row(u, sets, 0). Not for a skewed pool.
 std::uint64_t table_set(PoolIndex index, std::uint64_t u, std::uint64_t sets);
+// The row of unit number u in way of a pool of sets rows per way, a power of
+// two: (u mod sets) XOR (H_way(u >> log2(sets)) mod sets), H_way being filter
+// hash way; 0 with one row. A skewed pool's way w uses it with way w
+// (docs/protocol.md, Skewed pool); the hashed index is way 0's row in every way.
+std::uint64_t pool_row(std::uint64_t u, std::uint64_t sets, std::size_t way);
 // Whether x is maybe present in a Bloom filter of filter.size() bits: all of
 // its first hashes buckets set. Otherwise x is absent.
 bool filter_maybe_present(const std::vector<bool>& filter, std::uint64_t x, std::uint64_t hashes);
@@ -285,14 +349,27 @@ bool filter_maybe_present(const std::vector<bool>& filter, std::uint64_t x, std:
 // Searches only the line's set.
 std::size_t find_cache_slot(const Config&, const CacheSnapshot& cache, std::uint64_t line);
 
+// Whether a dual presence bit on line may cover its owner's S copy: everywhere
+// with shared_presence(config), or in an uncached range's region under
+// range_policy: trace, where an accelerator's ReadNC leaves the owner S under
+// its bit (docs/protocol.md, Uncached-range lines). With no accelerator there
+// is no ReadNC, and the range is tracked exactly as hardware.
+inline bool shared_presence(const Config& config, const std::vector<PolicyDeclaration>& policies,
+                            std::uint64_t line) {
+    return shared_presence(config) ||
+           (config.mode == Mode::Dual && config.cpu_agents < config.agent_count &&
+            line_policy(config, policies, line) == LinePolicy::Uncached);
+}
+
 // Checks cache permissions and directory/memory agreement after each operation.
 // The runner separately checks data against the trace writes with ByteScoreboard.
 void validate_snapshot(const Config&, const ModelSnapshot&);
 
 class CoherenceModel {
 public:
-    // Validates the configuration (validate_config); the model runs every valid one.
-    explicit CoherenceModel(const Config&);
+    // Validates the configuration (validate_config) and the trace's policy
+    // declarations (validate_policies); the model runs every valid pair.
+    explicit CoherenceModel(const Config&, std::vector<PolicyDeclaration> policies = {});
     // Cold reset discards dirty data; a runner must reset its scoreboard/counters too.
     void reset();
     // InputError before mutation for malformed/out-of-order records and for a
@@ -314,13 +391,34 @@ private:
         Cause cause;
     };
 
+    // As configured, and as the current record's window runs it: they differ
+    // only with mode switching, in mode and the table sizes (window_config).
+    Config run_config_;
     Config config_;
+    std::vector<PolicyDeclaration> policies_; // Kept across reset().
     ModelSnapshot state_;
     // Agents that lost a granted or revoked entry since the last Commit or
     // ReleaseAck, which decides whether their bypassed-line filters clear. Every
     // loss is published in its own operation, so it is 0 between operations.
     std::uint32_t lost_bypass_entry_{};
+    // A skewed pool walk's listed slots, each with the index of the level-1
+    // candidate whose expansion listed it (no parent at level 1). Kept between
+    // walks only so that a one-set pool of many ways allocates it once.
+    std::vector<std::pair<std::size_t, std::size_t>> walk_;
+    // The walk's move, if it made one, until the new entry is placed: the source
+    // slot's entries and stamp as they moved (docs/protocol.md, Variant invariants).
+    struct Move {
+        std::size_t source{}, destination{};
+        DirectoryEntry line;
+        RegionEntry region;
+        std::uint64_t stamp{};
+    };
+    std::optional<Move> move_;
 
+    void reset_directory(ModelSnapshot&) const;
+    void recall(std::uint32_t agent, StepResult&);
+    LinePolicy policy(std::uint64_t line) const;
+    bool software_line(std::uint64_t line) const;
     std::uint64_t unit_base(std::uint64_t line) const;
     std::uint64_t unit_lines() const;
     std::uint64_t region_base(std::uint64_t line) const;
@@ -329,11 +427,13 @@ private:
     ReplacementState& region_replacement();
     std::size_t directory_set(std::uint64_t unit) const;
     std::size_t region_set(std::uint64_t base) const;
+    std::size_t pool_slot(std::uint64_t unit_number, std::size_t way) const;
     std::size_t find_directory(std::uint64_t unit) const;
     std::size_t find_region(std::uint64_t base) const;
     std::vector<std::size_t> unit_slots(std::uint32_t agent, std::uint64_t unit) const;
     std::vector<std::size_t> span_slots(std::uint32_t agent, std::uint64_t base, std::uint64_t lines) const;
     std::vector<bool> tracked_lines(std::uint64_t region, StepResult&) const;
+    bool held_by(std::uint32_t agents, std::uint64_t line) const;
     std::optional<std::size_t> find_tag(std::uint32_t agent, std::uint64_t region) const;
     void install_tag(std::uint32_t agent, std::uint64_t region, const Transaction&, StepResult&, bool m = false);
     void drop_tag(std::uint32_t agent, std::uint64_t region);
@@ -353,7 +453,13 @@ private:
     std::size_t allocate_cache(std::uint32_t agent, std::uint64_t line, StepResult&);
     void evict_line_entry(std::size_t index, Cause, const Transaction&, StepResult&);
     void evict_region_entry(std::size_t index, Cause, const Transaction&, StepResult&);
-    std::size_t allocate_directory(const Transaction&, std::size_t keep, StepResult&);
+    std::size_t region_line_count(std::size_t slot) const;
+    std::size_t fewest_lines_way(const ReplacementState&, std::size_t set, std::size_t ways, std::size_t way,
+                                 std::size_t keep, StepResult&) const;
+    std::size_t allocate_skewed(std::uint64_t unit_number, std::size_t keep, Cause, const Transaction&,
+                                StepResult&);
+    void check_move(std::size_t placed);
+    std::size_t allocate_directory(const Transaction&, std::size_t keep, Cause, StepResult&);
     std::size_t allocate_region(const Transaction&, StepResult&);
     bool split_filter_hit(std::uint64_t region) const;
     void count_demand_commit();
@@ -363,9 +469,16 @@ private:
     void bypass_fill(const TraceRecord&, std::size_t index, std::size_t tag, StepResult&);
     void demand(const TraceRecord&, std::size_t index, bool present, StepResult&);
     void broadcast_demand(const TraceRecord&, std::size_t index, bool present, StepResult&);
+    std::vector<bool> plan_fill(std::uint32_t agent, std::uint64_t target, const std::vector<bool>& excluded) const;
     // found is a copy: the fill appends to the events that hold the demand's.
+    // excluded is the dual exclusion mask, empty in region mode.
     void fill_region(std::uint32_t agent, std::uint64_t target, CacheState grant,
-                     std::optional<DirectoryEntry> found, StepResult&);
+                     std::optional<DirectoryEntry> found, const std::vector<bool>& excluded, StepResult&);
+    Bytes uncached_request(const TraceRecord&, StepResult&);
+    void self_invalidating_access(const TraceRecord&, StepResult&);
+    void self_invalidate(const TraceRecord&, StepResult&);
+    void merge_write(const TraceRecord&, const Transaction&, StepResult&);
+    void direct_access(const TraceRecord&, StepResult&);
     std::vector<std::size_t> range_slots(std::uint32_t agent, std::uint64_t address, std::uint64_t size) const;
     void software_access(const TraceRecord&, StepResult&);
     void software_evict(std::uint32_t agent, std::size_t slot, StepResult&);

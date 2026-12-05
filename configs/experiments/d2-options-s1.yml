@@ -1,0 +1,19 @@
+# d2-options.yml for the four seed-invariant headline presets, at seed 1. Full YAML,
+# read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline.yml
+workloads:
+  - handoff-headline
+  - gemm-headline
+  - llm_decode-headline
+  - flag_queue-headline
+seeds: [1]
+modes: [line, region, region_sectored, dual, dual_pool,
+        dual_fewest_lines, dual_pool_fewest_lines, region_sectored_fewest_lines,
+        region_fill, dual_fill]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+sufficient_threshold: 0.05
+full_check_every: 1000

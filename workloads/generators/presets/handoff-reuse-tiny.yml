@@ -1,0 +1,12 @@
+# Fits configs/default.yml (64 KiB, 8 cache lines per agent). Spandex's ReuseS case:
+# the 4-line input fits the accelerator cache and is handed to it unchanged two more
+# times, each followed by a full re-read; the output is 2 lines.
+pattern: handoff
+max_records: 10000
+buffer_align: 4096
+in_bytes: 256
+out_bytes: 128
+iterations: 2
+buffers: 1
+access_bytes: 8
+reuse_passes: 2

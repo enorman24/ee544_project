@@ -7,6 +7,7 @@ replayed: the model's per-record full-memory scoreboard makes the small ones
 take minutes. Small presets are generated and count-checked.
 """
 
+import gzip
 import hashlib
 import io
 import json
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -26,10 +28,11 @@ sys.path.insert(0, str(HERE))
 import yaml  # noqa: E402
 
 import bfs  # noqa: E402
+import dlrm_indices  # noqa: E402
 import generate  # noqa: E402
 import realdata  # noqa: E402
 import spmv  # noqa: E402
-from dgtrace import (GenerationError, Layout, TraceBuilder, block_owner,  # noqa: E402
+from dgtrace import (ROLES, GenerationError, Layout, TraceBuilder, block_owner,  # noqa: E402
                      block_range, rng_stream)
 
 ROOT = HERE.parents[1]
@@ -49,10 +52,18 @@ REACH_PATTERNS = ("partitioned_reuse", "llm_serve_paged", "agentic_colocate", "t
 # phase_reclaim, and adversarial's three targets (presets adversarial-<target>-<size>).
 TARGETS = ("region_false_sharing", "split_storm", "sparse_regions")
 PHASE_ADVERSARIAL = ("phase_reclaim",) + tuple(f"adversarial-{t}" for t in TARGETS)
-TINY = [f"{p}-tiny" for p in PATTERNS + REACH_PATTERNS + PHASE_ADVERSARIAL]
+# nic_ring has tiny and headline presets but no small one.
+NIC_RING_TINY = ["nic_ring-tiny", "nic_ring-inline-tiny"]
+# copy_offload likewise; its tiny presets differ in read_result only.
+COPY_OFFLOAD_TINY = ["copy_offload-tiny", "copy_offload-noread-tiny"]
+# The Chai patterns with their own generators (BFS by frontier size is a bfs knob).
+CHAI_TINY = ["histogram_merge-tiny", "inplace_pad-tiny"]
+TINY = ([f"{p}-tiny" for p in PATTERNS + REACH_PATTERNS + PHASE_ADVERSARIAL] + NIC_RING_TINY
+        + COPY_OFFLOAD_TINY + CHAI_TINY)
 SMALL = [f"{p}-small" for p in PATTERNS + REACH_PATTERNS + PHASE_ADVERSARIAL]
+# histogram_merge's bins come from the seeded pixel values.
 SEED_CHOSEN_ADDRESSES = (("bulk_shared", "sparse_gather", "random", "read_shared") + REACH_PATTERNS
-                         + ("phase_reclaim", "adversarial"))
+                         + ("phase_reclaim", "adversarial", "histogram_merge"))
 
 # Update together with the pattern's VERSION when output intentionally changes.
 EXPECTED_TRACE_HASHES = {
@@ -73,6 +84,12 @@ EXPECTED_TRACE_HASHES = {
     "adversarial-region_false_sharing-tiny": "8cd4d03d0070bf343ed14f4bf2ac6ed9e7b2e11c1ef3413a9d1a9eef9deaa29c",
     "adversarial-split_storm-tiny": "d826a4e2ccf2950da5e52f63963e5e35781e58d4278dc3386e2d2a895cfd2122",
     "adversarial-sparse_regions-tiny": "9c4450015b5f93612c89ed3d58ec16d5fe60be06ef42dde45393b98c711d9113",
+    "nic_ring-tiny": "e4b3f746b7c61df9000f629e69515548b1217cb2886da86a49838c68a2fe9c20",
+    "nic_ring-inline-tiny": "dfdc7a2ff0005712f342b197c80b130d873da2793b8e6b0add1ace888d73b9d2",
+    "copy_offload-tiny": "a315d8d958863fd83297ccb4794229fdc430785e06439c5f2459fd2400648e9e",
+    "copy_offload-noread-tiny": "1b8911042f34a2a3f6edc7cd28231c301f796aa045a743aa50b264d6a6b6cb72",
+    "histogram_merge-tiny": "b92c3167a6bf731df2f6d27067059e76262a4b88ea2d193fd7769d238e85798a",
+    "inplace_pad-tiny": "d4b38cc89e79b8f55b8e20015128ef0a8ee839abb70c63ebae1efa86b7ebd24c",
 }
 
 
@@ -827,6 +844,7 @@ REAL_PATTERNS = ("spmv", "bfs")
 EXPECTED_REAL_TRACE_HASHES = {
     "spmv-tiny": "4c303e0585fa96c91c4a9449d4139608835dc10fec22b76919633df5f67d8205",
     "bfs-tiny": "e51d03c244c7da99405f1c3499104b0dd655a267a8226975bd97e3c15c989e8d",
+    "bfs-frontier-tiny": "13ad8bf5a66258a2b1dd14de200fc8b986d1c59c94cbb9ee08332d6451965038",
 }
 DATA_PRESENT = all((realdata.DATA_DIR / d["file"]).exists() for d in realdata.DATASETS.values())
 NEEDS_DATA = unittest.skipUnless(DATA_PRESENT, "input data not downloaded; run `make workload-fetch`")
@@ -1040,7 +1058,7 @@ class RealPresetTest(TempDir):
 
     @NEEDS_DATA
     def test_tiny_presets_replay_in_line_mode(self):
-        for name in ("spmv-tiny", "bfs-tiny"):
+        for name in ("spmv-tiny", "bfs-tiny", "bfs-frontier-tiny"):
             with self.subTest(name=name):
                 data, f = build(name)
                 c = replay(self, TINY_CONFIG, data)
@@ -1203,7 +1221,7 @@ class AgentToolsTest(unittest.TestCase):
 
     def test_patterns_that_need_an_accelerator_say_so(self):
         for name in ("handoff-tiny", "gemm-tiny", "llm_decode-tiny", "sparse_gather-tiny",
-                     "flag_queue-tiny"):
+                     "flag_queue-tiny", "nic_ring-tiny", "copy_offload-tiny", *CHAI_TINY):
             with self.subTest(name=name), self.assertRaisesRegex(GenerationError, "needs an accel"):
                 build_agents(name, 3, 3)
         for name in ("bulk_shared-tiny", "read_shared-tiny", "random-tiny"):
@@ -1248,7 +1266,7 @@ class AgentPatternTest(TempDir):
 
     def test_real_data_patterns_replay_at_three_four_and_five_agents(self):
         for agents, cpus in ((4, 2), (5, 4), (3, 1)):
-            for name in ("spmv-tiny", "bfs-tiny"):
+            for name in ("spmv-tiny", "bfs-tiny", "bfs-frontier-tiny"):
                 with self.subTest(name=name, agents=agents, cpus=cpus):
                     self.replay_agents(name, agents, cpus)
 
@@ -1256,9 +1274,9 @@ class AgentPatternTest(TempDir):
     def test_real_data_results_do_not_depend_on_the_agent_count(self):
         # The final records read y (spmv) or the levels (bfs) back on CPU 0; the values
         # are computed from the data, so they match the two-agent trace.
-        for name, count in (("spmv-tiny", 48), ("bfs-tiny", 96)):
+        for name, count in (("spmv-tiny", 48), ("bfs-tiny", 96), ("bfs-frontier-tiny", 96)):
             with self.subTest(name=name):
-                two = [v for _, _, _, v in rows_of(build(name)[0])[-count:]]
+                two =[v for _, _, _, v in rows_of(build(name)[0])[-count:]]
                 for agents, cpus in ((4, 2), (5, 4), (3, 1)):
                     values = [v for _, _, _, v in rows_of(build_agents(name, agents, cpus)[0])[-count:]]
                     self.assertEqual(values, two)
@@ -1479,6 +1497,514 @@ class HeadlinePresetTest(unittest.TestCase):
                 self.assertGreater(stats["regions_touched_by_more_than_one_agent"], 0)
 
 
+FOOTPRINT_FACTORS = {"half": 0.5, "1x": 1, "2x": 2, "4x": 4, "8x": 8, "16x": 16, "32x": 32}
+# 16x and 32x need 64 MiB of memory; the rest fit workloads-headline.yml's 16 MiB.
+HEADLINE_M64_CONFIG = ROOT / "configs/workloads/workloads-headline-m64.yml"
+
+
+def accelerator_footprint_lines(p):
+    """Lines the accelerator touches: handoff's input plus output, gemm's A + B + C."""
+    if p["pattern"] == "handoff":
+        return p["buffers"] * (p["in_bytes"] + p["out_bytes"]) // LINE
+    return (p["m"] * p["k"] + p["k"] * p["n"] + p["m"] * p["n"]) * p["elem_bytes"] // LINE
+
+
+class FootprintPresetTest(unittest.TestCase):
+    def test_footprint_is_the_named_multiple_of_the_accelerator_cache(self):
+        for pattern in ("handoff", "gemm"):
+            for factor_name, factor in FOOTPRINT_FACTORS.items():
+                name = f"{pattern}-footprint-{factor_name}-headline"
+                cfg = config(HEADLINE_M64_CONFIG if factor >= 16 else HEADLINE_CONFIG)
+                with self.subTest(name=name):
+                    lines = accelerator_footprint_lines(preset(name))
+                    self.assertEqual(lines, factor * cfg["accel_cache_lines"])
+                    self.assertLessEqual(lines * LINE, cfg["memory_bytes"] // 2)
+
+    def test_footprint_formula_matches_the_generated_trace(self):
+        # Only the smallest of each series: the 32x traces take up to 59 million records.
+        cfg = config(HEADLINE_CONFIG)
+        for name in ("handoff-footprint-half-headline", "gemm-footprint-half-headline"):
+            with self.subTest(name=name):
+                _, f = generate.build(preset(name), cfg, 1, name)
+                self.assertEqual(f["trace_statistics"]["lines_touched_by_agent"][4],
+                                 accelerator_footprint_lines(preset(name)))
+                self.assertLessEqual(f["records"], preset(name)["max_records"])
+
+
+class HandoffReuseTest(TempDir):
+    def replay_as(self, data, accel_coherence):
+        settings = config(TINY_CONFIG) | {"accel_coherence": accel_coherence}
+        path = self.temp / f"{accel_coherence}.yml"
+        path.write_text("".join(f"{k}: {v}\n" for k, v in settings.items()))
+        return replay(self, path, data)
+
+    def test_reuse_passes_adds_rehandoffs_and_rereads(self):
+        p = preset("handoff-reuse-tiny")
+        _, f = build("handoff-reuse-tiny")
+        it, r = p["iterations"], p["reuse_passes"]
+        in_ops, out_ops = p["in_bytes"] // p["access_bytes"], p["out_bytes"] // p["access_bytes"]
+        self.assertEqual(f["record_counts"], {"READ": it * ((1 + r) * in_ops + out_ops),
+                                              "WRITE": it * (in_ops + out_ops),
+                                              "HANDOFF": it * (2 + r)})
+
+    def test_rereads_hit_when_tracked_and_miss_when_self_invalidated(self):
+        # The 4-line input and 2-line output fit the accelerator's 8-line cache. Tracked,
+        # the extra handoffs do nothing, so every re-read hits. Self-invalidating, each
+        # extra handoff drops the input, so each re-read pass misses on every input line
+        # and fetches it from memory with ReadNC.
+        p = preset("handoff-reuse-tiny")
+        extra_reads = p["iterations"] * p["reuse_passes"] * p["in_bytes"] // p["access_bytes"]
+        extra_lines = p["iterations"] * p["reuse_passes"] * p["in_bytes"] // LINE
+        without, _ = build("handoff-reuse-tiny", reuse_passes=0)
+        with_reuse, _ = build("handoff-reuse-tiny")
+        for coherence in ("tracked", "self_invalidate"):
+            with self.subTest(accel_coherence=coherence):
+                base = self.replay_as(without, coherence)
+                reuse = self.replay_as(with_reuse, coherence)
+                if coherence == "tracked":
+                    self.assertEqual(reuse["memory_line_reads"], base["memory_line_reads"])
+                    self.assertEqual(reuse["cache_read_hits"] - base["cache_read_hits"],
+                                     extra_reads)
+                else:
+                    self.assertEqual(reuse["memory_line_reads"] - base["memory_line_reads"],
+                                     extra_lines)
+                    self.assertEqual(reuse["cache_read_hits"] - base["cache_read_hits"],
+                                     extra_reads - extra_lines)
+
+    def test_reuse_replays_in_software_mode(self):
+        # Software mode checks both handoff rules on every HANDOFF, including the
+        # re-handoffs of a range its producer did not rewrite.
+        data, f = build("handoff-reuse-tiny")
+        c = replay(self, SOFTWARE_CONFIG, data)
+        self.assertEqual((c["read_ops"], c["write_ops"], c["handoff_ops"]),
+                         (f["record_counts"]["READ"], f["record_counts"]["WRITE"],
+                          f["record_counts"]["HANDOFF"]))
+
+    def test_headline_reuse_input_fits_the_accelerator_cache(self):
+        cfg = config(HEADLINE_CONFIG)
+        name = "handoff-reuse-headline"
+        _, f = generate.build(preset(name), cfg, 1, name)
+        self.assertLessEqual(f["trace_statistics"]["lines_touched_by_agent"][4],
+                             cfg["accel_cache_lines"])
+        self.assertLessEqual(f["records"], preset(name)["max_records"])
+
+
+class NicRingTest(TempDir):
+    def replay_as(self, data, accel_coherence):
+        settings = config(TINY_CONFIG) | {"accel_coherence": accel_coherence}
+        path = self.temp / f"{accel_coherence}.yml"
+        path.write_text("".join(f"{k}: {v}\n" for k, v in settings.items()))
+        return replay(self, path, data)
+
+    def test_rejects_bad_parameters(self):
+        for override in ({"inline_flag": 2}, {"tx": 2}, {"descriptors": 0}, {"descriptors": 6},
+                         {"descriptor_bytes": 4}, {"descriptor_bytes": 24}, {"buffers": 1},
+                         {"buffer_bytes": 100}, {"packet_bytes": 257}, {"packets": 0},
+                         {"batch": 0}, {"batch": 9}, {"access_bytes": 3}):
+            with self.subTest(override=override), self.assertRaises(GenerationError):
+                build("nic_ring-tiny", **override)
+
+    def test_closed_form_counts(self):
+        # Per packet each ring reads and writes its descriptor twice (D accesses each) and
+        # the packet once each way (P accesses); per batch each ring reads and writes its
+        # head and tail once; before the first batch the CPU posts the RX ring and its tail.
+        for name, inline, tx in (("nic_ring-tiny", 0, 1), ("nic_ring-inline-tiny", 1, 1),
+                                 ("nic_ring-tiny", 0, 0)):
+            with self.subTest(name=name, tx=tx):
+                p = preset(name)
+                _, f = build(name, tx=tx)
+                d = p["descriptor_bytes"] // p["access_bytes"]
+                packet = -(-p["packet_bytes"] // p["access_bytes"])
+                batches = -(-p["packets"] // p["batch"])
+                rings = 1 + tx
+                control = 0 if inline else 2 * rings * batches
+                post = p["descriptors"] * d + (0 if inline else 1)
+                per_ring = p["packets"] * (2 * d + packet)
+                self.assertEqual(f["record_counts"]["READ"], rings * per_ring + control)
+                self.assertEqual(f["record_counts"]["WRITE"], rings * per_ring + control + post)
+
+    def test_four_descriptors_per_line_written_by_both_sides(self):
+        data, f = build("nic_ring-tiny")
+        ring = f["buffers"]["rx_ring"]
+        ring_lines = range(ring["base"], ring["base"] + ring["bytes"], LINE)
+        self.assertEqual(len(ring_lines), preset("nic_ring-tiny")["descriptors"] // 4)
+        writers = {line: {a for a, op, addr, _ in accesses(data)
+                          if op == "WRITE" and addr // LINE * LINE == line}
+                   for line in ring_lines}
+        self.assertTrue(all(w == {0, 1} for w in writers.values()), writers)
+
+    def test_inline_flag_drops_the_control_lines(self):
+        _, register = build("nic_ring-tiny")
+        _, inline = build("nic_ring-inline-tiny")
+        self.assertEqual(set(register["buffers"]) - set(inline["buffers"]), {"control"})
+        self.assertEqual(set(build("nic_ring-tiny", tx=0)[1]["buffers"]),
+                         {"control", "rx_ring", "rx_pool"})
+
+    def test_half_the_writes_are_the_nics(self):
+        for name in NIC_RING_TINY:
+            with self.subTest(name=name):
+                writes = [a for a, op, _, _ in accesses(build(name)[0]) if op == "WRITE"]
+                self.assertAlmostEqual(writes.count(1) / len(writes), 0.5, delta=0.05)
+
+    def test_replays_with_an_untracked_accelerator(self):
+        # The handoffs must drop every stale NIC copy, or the byte scoreboard fails a read.
+        for name, override in [(n, {}) for n in NIC_RING_TINY] + [("nic_ring-tiny", {"tx": 0})]:
+            data, f = build(name, **override)
+            for coherence in ("self_invalidate", "uncached"):
+                with self.subTest(name=name, override=override, accel_coherence=coherence):
+                    c = self.replay_as(data, coherence)
+                    self.assertEqual(c["handoff_ops"], f["record_counts"]["HANDOFF"])
+        data, f = build("nic_ring-tiny", tx=0)
+        self.assertEqual(replay(self, SOFTWARE_CONFIG, data)["handoff_ops"],
+                         f["record_counts"]["HANDOFF"])
+
+    def test_queue_per_cpu_and_accelerator_pair(self):
+        _, two = build("nic_ring-tiny")
+        _, f = build_agents("nic_ring-tiny", 5, 4)
+        self.assertEqual(f["record_counts"],
+                         {op: 4 * n for op, n in two["record_counts"].items()})
+        self.assertIn("rx_pool3", f["buffers"])
+
+    def test_headline_footprints(self):
+        # Standard and inline: each CPU's rings and pools fit its cache. Leaky: they are
+        # about three times it, so each buffer has left the cache before it is reused.
+        cfg = config(HEADLINE_CONFIG)
+        for name, fits in (("nic_ring-headline", True), ("nic_ring-inline-headline", True),
+                           ("nic_ring-leaky-headline", False)):
+            with self.subTest(name=name):
+                p = preset(name)
+                self.assertGreaterEqual(p["packets"], 2 * max(p["descriptors"], p["buffers"]))
+                _, f = generate.build(p, cfg, 1, name)
+                per_cpu = f["trace_statistics"]["lines_touched_by_agent"][:4]
+                if fits:
+                    self.assertTrue(all(n < cfg["cpu_cache_lines"] for n in per_cpu), per_cpu)
+                else:
+                    self.assertTrue(all(n > 3 * cfg["cpu_cache_lines"] for n in per_cpu), per_cpu)
+                self.assertLessEqual(f["records"], p["max_records"])
+
+
+COPY_OFFLOAD_HEADLINE = ["copy_offload-4k-headline", "copy_offload-4k-noread-headline",
+                         "copy_offload-64k-headline", "copy_offload-64k-noread-headline"]
+
+
+class CopyOffloadTest(TempDir):
+    def replay_as(self, data, accel_coherence):
+        settings = config(TINY_CONFIG) | {"accel_coherence": accel_coherence}
+        path = self.temp / f"{accel_coherence}.yml"
+        path.write_text("".join(f"{k}: {v}\n" for k, v in settings.items()))
+        return replay(self, path, data)
+
+    def test_rejects_bad_parameters(self):
+        for override in ({"read_result": 2}, {"copy_bytes": 0}, {"copy_bytes": 100},
+                         {"buffers": 0}, {"copies": 0}, {"batch": 0}, {"batch": 5},
+                         {"access_bytes": 3}):
+            with self.subTest(override=override), self.assertRaises(GenerationError):
+                build("copy_offload-tiny", **override)
+        with self.assertRaises(GenerationError):  # a descriptor must fit one line
+            generate.build(preset("copy_offload-tiny"), config(TINY_CONFIG) | {"line_bytes": 32},
+                           0, "x")
+
+    def test_closed_form_counts(self):
+        # Per copy: the CPU writes the source (G accesses), the descriptor (D) and the zeroed
+        # status (1) and reads the status (1) and, with read_result, the destination (G); the
+        # engine reads the descriptor and source and writes the destination and record (C).
+        # Per batch of n: n source HANDOFFs, one descriptor and one completion HANDOFF each
+        # way (none to the engine before the first batch), and n destination HANDOFFs back
+        # with read_result. 7 copies in batches of 2 end with a batch of one.
+        for name, copies in ((n, c) for n in COPY_OFFLOAD_TINY for c in (8, 7)):
+            with self.subTest(name=name, copies=copies):
+                p = preset(name)
+                _, f = build(name, copies=copies)
+                s, read = p["access_bytes"], p["read_result"]
+                g, d, c = p["copy_bytes"] // s, 64 // s, 32 // s
+                batches = [min(p["batch"], copies - first)
+                           for first in range(0, copies, p["batch"])]
+                self.assertEqual(f["record_counts"], {
+                    "READ": copies * (d + g + 1 + read * g),
+                    "WRITE": copies * (g + d + 1 + g + c),
+                    "HANDOFF": sum(n + 2 + read * n for n in batches) + len(batches) - 1})
+
+    def test_completion_lines_change_hands_both_ways(self):
+        data, f = build("copy_offload-tiny")
+        handoffs = [(a, addr, n, peer) for a, op, addr, n, *peer in ops(data) if op == "HANDOFF"]
+        comp, desc, dst = (f["buffers"][k]["base"] for k in ("completions", "descriptors",
+                                                               "destinations"))
+        batches = preset("copy_offload-tiny")["copies"] // preset("copy_offload-tiny")["batch"]
+        to_engine = [h for h in handoffs if h[1] == comp and h[0] == 0]
+        to_cpu = [h for h in handoffs if h[1] == comp and h[0] == 1]
+        self.assertEqual((len(to_engine), len(to_cpu)), (batches - 1, batches))
+        self.assertTrue(all(h[0] == 0 for h in handoffs if h[1] == desc))
+        _, noread = build("copy_offload-noread-tiny")
+        self.assertEqual(f["record_counts"]["HANDOFF"] - noread["record_counts"]["HANDOFF"],
+                         preset("copy_offload-tiny")["copies"])
+        self.assertTrue(any(h[1] == dst for h in handoffs))
+
+    def test_cpu_zeroes_each_status_after_reading_it(self):
+        data, f = build("copy_offload-tiny")
+        comp = f["buffers"]["completions"]
+        rows = [r.split() for r in body(data)]
+        zeroed = [r for r in rows if r[1] == "0" and r[2] == "WRITE"
+                  and comp["base"] <= int(r[3], 16) < comp["base"] + comp["bytes"]]
+        self.assertEqual(len(zeroed), preset("copy_offload-tiny")["copies"])
+        self.assertTrue(all(int(r[5], 16) == 0 for r in zeroed))
+
+    def test_replays_with_an_untracked_accelerator(self):
+        # The handoffs must drop every stale engine copy, or the byte scoreboard fails a read.
+        for name in COPY_OFFLOAD_TINY:
+            data, f = build(name)
+            for coherence in ("self_invalidate", "uncached"):
+                with self.subTest(name=name, accel_coherence=coherence):
+                    c = self.replay_as(data, coherence)
+                    self.assertEqual(c["handoff_ops"], f["record_counts"]["HANDOFF"])
+
+    def test_queue_per_cpu_and_accelerator_pair(self):
+        _, two = build("copy_offload-tiny")
+        _, f = build_agents("copy_offload-tiny", 5, 4)
+        self.assertEqual(f["record_counts"],
+                         {op: 4 * n for op, n in two["record_counts"].items()})
+        self.assertIn("sources3", f["buffers"])
+
+    def test_headline_footprints(self):
+        # 4 KB copies: each CPU's buffers are half its cache. 64 KB: four times it.
+        cfg = config(HEADLINE_CONFIG)
+        for name in COPY_OFFLOAD_HEADLINE:
+            with self.subTest(name=name):
+                p = preset(name)
+                self.assertGreaterEqual(p["copies"], 2 * p["buffers"])
+                self.assertTrue(4 <= p["batch"] <= 8)
+                _, f = generate.build(p, cfg, 1, name)
+                cpu_buffers = 2 * p["buffers"] * p["copy_bytes"] // LINE
+                if name.startswith("copy_offload-4k"):
+                    self.assertEqual(cpu_buffers, cfg["cpu_cache_lines"] // 2)
+                else:
+                    self.assertEqual(cpu_buffers, 4 * cfg["cpu_cache_lines"])
+                self.assertEqual(f["trace_statistics"]["lines_touched_by_agent"][4],
+                                 4 * (cpu_buffers + 2 * p["batch"]))
+                self.assertLessEqual(f["records"], p["max_records"])
+
+
+def final_memory(data):
+    """Byte address -> value after every WRITE record of a trace."""
+    memory = {}
+    for op, addr, size, value in rows_of(data):
+        if op == "WRITE":
+            for i in range(size):
+                memory[addr + i] = (value >> (8 * i)) & 0xFF
+    return memory
+
+
+class AgenticStreamTest(TempDir):
+    """agentic_colocate's accel_stream_lines: a read-once stream through the accelerators."""
+
+    NAME = "agentic_colocate-pollution-tiny"
+    DEVICE_CONFIG = ROOT / "configs/workloads/workloads-headline-device.yml"
+
+    def split_stream(self, data, fields, names):
+        """(records inside the named stream buffers, all other records), without seq numbers."""
+        spans = [(fields["buffers"][n]["base"], fields["buffers"][n]["base"] + fields["buffers"][n]["bytes"])
+                 for n in names]
+        inside, outside = [], []
+        for r in body(data):
+            f = r.split()
+            (inside if any(lo <= int(f[3], 16) < hi for lo, hi in spans) else outside).append(f[1:])
+        return inside, outside
+
+    def test_off_is_the_trace_without_the_knob(self):
+        off, fields = build(self.NAME, accel_stream_lines=0)
+        self.assertNotIn("stream", fields["buffers"])
+        plain, _ = build("agentic_colocate-tiny", index_lines=4)
+        self.assertEqual(body(off), body(plain))
+
+    def test_stream_lines_are_read_once_and_nothing_else_changes(self):
+        for seed in (0, 3):
+            with self.subTest(seed=seed):
+                on, fields = build(self.NAME, seed=seed)
+                off, _ = build(self.NAME, seed=seed, accel_stream_lines=0)
+                stream, rest = self.split_stream(on, fields, ["stream"])
+                lines = preset(self.NAME)["accel_stream_lines"]
+                self.assertEqual(len(stream), lines)
+                self.assertEqual({(f[0], f[1]) for f in stream}, {("1", "READ")})  # the accelerator
+                addresses = [int(f[2], 16) for f in stream]
+                self.assertEqual(addresses, [fields["buffers"]["stream"]["base"] + i * LINE
+                                             for i in range(lines)])
+                # Every other record, the CPU's included, is where it was without the stream.
+                self.assertEqual(rest, [r.split()[1:] for r in body(off)])
+                others = [b for n, b in fields["buffers"].items() if n != "stream"]
+                self.assertGreaterEqual(fields["buffers"]["stream"]["base"],
+                                        max(b["base"] + b["bytes"] for b in others))
+                # Spread over the steps, not in one block.
+                at = [i for i, r in enumerate(body(on)) if r.split()[1:] in stream]
+                self.assertGreater(at[-1] - at[0] + 1, 2 * lines)
+
+    def test_every_accelerator_streams_its_own_lines(self):
+        on, fields = build_agents(self.NAME, 4, 2)
+        off, _ = build_agents(self.NAME, 4, 2, accel_stream_lines=0)
+        names = ["stream0", "stream1"]
+        stream, rest = self.split_stream(on, fields, names)
+        self.assertEqual(rest, [r.split()[1:] for r in body(off)])
+        for agent, name in zip((2, 3), names):
+            base = fields["buffers"][name]["base"]
+            mine = [int(f[2], 16) for f in stream if f[0] == str(agent)]
+            self.assertEqual(mine, [base + i * LINE for i in range(preset(self.NAME)["accel_stream_lines"])])
+        self.assertEqual({f[1] for f in stream}, {"READ"})
+        spans = [range(fields["buffers"][n]["base"], fields["buffers"][n]["base"] + fields["buffers"][n]["bytes"], LINE)
+                 for n in names]
+        self.assertFalse(set(spans[0]) & set(spans[1]))
+
+    def test_rejects_a_stream_larger_than_memory(self):
+        with self.assertRaises(GenerationError):
+            build(self.NAME, accel_stream_lines=MEMORY // LINE)
+
+    def test_replays_in_every_mode(self):
+        # The stream is read-only, so it needs no handoff; software mode and the
+        # self-invalidating cache run it as they run the trace without it.
+        data, fields = build(self.NAME, seed=2)
+        for settings in ({}, {"mode": "region"}, {"mode": "dual"}, {"mode": "software"},
+                         {"accel_coherence": "uncached"}, {"accel_coherence": "self_invalidate"}):
+            with self.subTest(settings=settings):
+                path = self.temp / "config.yml"
+                path.write_text("".join(f"{k}: {v}\n" for k, v in (config(TINY_CONFIG) | settings).items()))
+                c = replay(self, path, data)
+                self.assertEqual((c["read_ops"], c["write_ops"], c["handoff_ops"]),
+                                 (fields["record_counts"]["READ"], fields["record_counts"]["WRITE"],
+                                  fields["record_counts"]["HANDOFF"]))
+
+    def test_headline_streams_are_multiples_of_the_line_entries(self):
+        # The stream sizes follow the line table at the x1 budget (one entry per cached line)
+        # of the configuration each preset is for; only the stream differs from the control.
+        control = preset("agentic_colocate-pollution-off-headline")
+        self.assertEqual(control["accel_stream_lines"], 0)
+        for path, suffix in ((HEADLINE_CONFIG, "headline"), (self.DEVICE_CONFIG, "device")):
+            cfg = config(path)
+            entries = cfg["directory_line_entries"]
+            self.assertEqual(entries, cfg["cpu_agents"] * cfg["cpu_cache_lines"]
+                             + (cfg["agent_count"] - cfg["cpu_agents"]) * cfg["accel_cache_lines"])
+            for factor in (1, 2, 4):
+                with self.subTest(config=suffix, factor=factor):
+                    p = preset(f"agentic_colocate-pollution-{factor}x-{suffix}")
+                    self.assertEqual(p["accel_stream_lines"], factor * entries)
+                    self.assertEqual(p | {"accel_stream_lines": 0}, control)
+        self.assertEqual(control["index_lines"] * 2, config(HEADLINE_CONFIG)["cpu_cache_lines"])
+
+    def test_largest_headline_preset_fits(self):
+        name = "agentic_colocate-pollution-4x-headline"
+        data, fields = generate.build(preset(name), config(HEADLINE_CONFIG), 1, name)
+        stream = fields["buffers"]["stream"]
+        self.assertEqual(stream["bytes"], preset(name)["accel_stream_lines"] * LINE)
+        self.assertLessEqual(fields["records"], preset(name)["max_records"])
+        self.assertLessEqual(stream["base"] + stream["bytes"], config(HEADLINE_CONFIG)["memory_bytes"])
+
+
+class ChaiTest(TempDir):
+    """histogram_merge, inplace_pad and bfs's cpu_frontier_max (Chai's patterns)."""
+
+    def replay_as(self, data, accel_coherence):
+        settings = config(TINY_CONFIG) | {"accel_coherence": accel_coherence}
+        path = self.temp / f"{accel_coherence}.yml"
+        path.write_text("".join(f"{k}: {v}\n" for k, v in settings.items()))
+        return replay(self, path, data)
+
+    def test_rejects_bad_parameters(self):
+        cases = [("histogram_merge-tiny", o) for o in (
+            {"chunk_bytes": 0}, {"chunk_bytes": 100}, {"image_bytes": 192}, {"bins": 0},
+            {"accel_percent": 101}, {"frames": 0})]
+        cases += [("inplace_pad-tiny", o) for o in (
+            {"rows": 1}, {"row_bytes": 0}, {"row_bytes": 204}, {"padded_row_bytes": 260},
+            {"padded_row_bytes": 200}, {"accel_percent": 101}, {"iterations": 0})]
+        for name, override in cases:
+            with self.subTest(name=name, override=override), self.assertRaises(GenerationError):
+                build(name, **override)
+
+    def test_histogram_counts_every_pixel_into_the_shared_bins(self):
+        # The reader's bin values equal a histogram of the pixels written that frame,
+        # and every agent writes the shared bins at the merge.
+        p = preset("histogram_merge-tiny")
+        data, f = build("histogram_merge-tiny", frames=1)
+        image, bins = f["buffers"]["image"], f["buffers"]["bins"]
+        pixels = final_memory(data)
+        expected = [0] * p["bins"]
+        for a in range(image["base"], image["base"] + image["bytes"], 4):
+            expected[sum(pixels[a + i] << (8 * i) for i in range(4)) % p["bins"]] += 1
+        records = accesses(data)
+        reads = [r for r, (agent, op, addr, _) in zip(rows_of(data), records)
+                 if agent == 0 and op == "READ" and bins["base"] <= addr < bins["base"] + 4 * p["bins"]]
+        self.assertEqual([v for _, _, _, v in reads[-p["bins"]:]], expected)
+        writers = {agent for agent, op, addr, _ in records
+                   if op == "WRITE" and bins["base"] <= addr < bins["base"] + bins["bytes"]}
+        self.assertEqual(writers, {0, 1})
+
+    def test_padding_moves_every_row_to_its_new_place(self):
+        # One iteration: the first rows * row_bytes / 8 writes are the unpadded matrix.
+        # Moving a row before the later rows it overlaps have loaded would lose their data.
+        p = preset("inplace_pad-tiny")
+        data, f = build("inplace_pad-tiny", iterations=1)
+        base = f["buffers"]["matrix"]["base"]
+        old, new = p["row_bytes"], p["padded_row_bytes"]
+        writes = [(addr, v) for op, addr, _, v in rows_of(data) if op == "WRITE"]
+        original = dict(writes[:p["rows"] * old // 8])
+        memory = final_memory(data)
+        for r in range(p["rows"]):
+            for i in range(0, old, 8):
+                moved = sum(memory[base + r * new + i + j] << (8 * j) for j in range(8))
+                self.assertEqual(moved, original[base + r * old + i], (r, i))
+
+    def test_padding_shares_boundary_and_flag_lines(self):
+        data, f = build("inplace_pad-tiny")
+        self.assertGreater(f["trace_statistics"]["lines_touched_by_both"], 0)
+        flags = f["buffers"]["flags"]["base"]
+        flag_writers = {agent for agent, op, addr, _ in accesses(data)
+                        if op == "WRITE" and flags <= addr < flags + LINE}
+        self.assertEqual(flag_writers, {0, 1})
+
+    @NEEDS_DATA
+    def test_cpu_frontier_max_moves_small_frontiers_to_the_cpu(self):
+        # The same search, so the same accesses and levels; only who does them and the
+        # HANDOFFs change. 96 vertices have frontiers of 1, 81 and 14 vertices.
+        off, f_off = build("bfs-tiny")
+        on, f_on = build("bfs-frontier-tiny")
+        for op in ("READ", "WRITE"):
+            self.assertEqual(f_on["record_counts"][op], f_off["record_counts"][op])
+        self.assertEqual([v for _, _, _, v in rows_of(on)[-96:]],
+                         [v for _, _, _, v in rows_of(off)[-96:]])
+        level = f_on["buffers"]["level"]
+        level_writers = {agent for agent, op, addr, _ in accesses(on)
+                         if op == "WRITE" and level["base"] <= addr < level["base"] + level["bytes"]}
+        self.assertEqual(level_writers, {0, 1})
+        self.assertIn("cpu_discovered", f_on["buffers"])
+        self.assertNotIn("cpu_discovered", f_off["buffers"])
+        # A threshold above every frontier leaves the accelerator only the start-up handoffs.
+        all_cpu, _ = build("bfs-tiny", cpu_frontier_max=96)
+        self.assertEqual({agent for agent, *_ in accesses(all_cpu)}, {0})
+
+    def test_replays_with_an_untracked_accelerator_and_in_software_mode(self):
+        # The handoffs must drop every stale accelerator copy, or the byte scoreboard fails
+        # a read; software mode checks both handoff rules on every HANDOFF.
+        names = CHAI_TINY + (["bfs-frontier-tiny"] if DATA_PRESENT else [])
+        for name in names:
+            data, f = build(name)
+            for coherence in ("self_invalidate", "uncached"):
+                with self.subTest(name=name, accel_coherence=coherence):
+                    c = self.replay_as(data, coherence)
+                    self.assertEqual(c["handoff_ops"], f["record_counts"]["HANDOFF"])
+            with self.subTest(name=name, mode="software"):
+                c = replay(self, SOFTWARE_CONFIG, data)
+                self.assertEqual(c["handoff_ops"], f["record_counts"]["HANDOFF"])
+
+    def test_headline_footprints(self):
+        # Each CPU's lines fit its cache; the accelerator's fit the GPU cache (16384 lines,
+        # workloads-headline.yml) and exceed the device cache (2048, -device).
+        cfg = config(HEADLINE_CONFIG)
+        device = config(ROOT / "configs/workloads/workloads-headline-device.yml")
+        for name in ("histogram_merge-headline", "inplace_pad-headline"):
+            with self.subTest(name=name):
+                _, f = generate.build(preset(name), cfg, 1, name)
+                per_agent = f["trace_statistics"]["lines_touched_by_agent"]
+                self.assertTrue(all(n < cfg["cpu_cache_lines"] for n in per_agent[:4]), per_agent)
+                self.assertTrue(device["accel_cache_lines"] < per_agent[4] < cfg["accel_cache_lines"],
+                                per_agent)
+                self.assertLessEqual(f["records"], preset(name)["max_records"])
+
+
 class PhaseAdversarialTest(unittest.TestCase):
     """The structure that phase_reclaim and each adversarial target are sized around."""
 
@@ -1568,6 +2094,283 @@ class PhaseAdversarialTest(unittest.TestCase):
                                      stats["regions_touched"])
                 else:  # phase_reclaim and split_storm: split lines outnumber dual's line entries
                     self.assertGreater(stats["lines_touched_by_more_than_one_agent"], 15072)
+
+
+class MixPresetTest(unittest.TestCase):
+    """partitioned_reuse's present_lines, and the property the mix presets were set by."""
+
+    MGD_CONFIG = ROOT / "configs/workloads/workloads-mgd16.yml"
+    MGD_MIX = ("partitioned_reuse-mix4-mgd", "partitioned_reuse-mix8-mgd", "partitioned_reuse-mix12-mgd")
+
+    def test_present_lines_per_region_and_half_private(self):
+        p = preset("partitioned_reuse-mix2-tiny")
+        region = p["region_lines"] * LINE
+        for seed in range(4):
+            with self.subTest(seed=seed):
+                data, f = build("partitioned_reuse-mix2-tiny", seed)
+                for buffer in f["buffers"].values():
+                    self.assertEqual(buffer["base"] % region, 0)
+                touched = {}
+                for agent, op, addr, *_ in ops(data):
+                    if op != "HANDOFF":
+                        touched.setdefault(addr // LINE, set()).add(agent)
+                per_region = {}
+                for line in touched:
+                    per_region[line * LINE // region] = per_region.get(line * LINE // region, 0) + 1
+                self.assertEqual(set(per_region.values()), {p["present_lines"]})
+                for agent in (0, 1):
+                    own = [l for l, agents in touched.items() if agent in agents]
+                    self.assertEqual(2 * sum(touched[l] == {agent} for l in own), len(own))
+
+    def test_mgd_mix_presets_hold_the_stated_property(self):
+        cfg = config(self.MGD_CONFIG)
+        for name in self.MGD_MIX:
+            with self.subTest(name=name):
+                p = preset(name)
+                shard_lines = p["cpu_shard_bytes"] // LINE
+                self.assertEqual(p["region_lines"], cfg["region_lines"])
+                self.assertEqual(shard_lines, p["shared_lines"])  # half private
+                self.assertGreaterEqual(p["passes"], cfg["cpu_agents"])  # every CPU reduces once
+                self.assertAlmostEqual((shard_lines + p["shared_lines"]) / cfg["cpu_cache_lines"], 0.69, places=2)
+        self.assertEqual([preset(n)["present_lines"] for n in self.MGD_MIX], [4, 8, 12])
+
+    def test_rejects_bad_present_lines(self):
+        for override in ({"present_lines": 5}, {"region_lines": 3}, {"region_lines": 1}, {"region_lines": 128},
+                         {"shared_with_shards": 1}, {"shared_lines": 3}, {"cpu_shard_bytes": 192},
+                         {"present_lines": 0}):
+            with self.subTest(override=override), self.assertRaises(GenerationError):
+                build("partitioned_reuse-mix2-tiny", **override)
+
+
+def declarations(data):
+    """The trace's (address, size, policy) POLICY declarations."""
+    return [(int(f[1], 16), int(f[2]), f[3]) for f in (l.split() for l in data.decode().splitlines())
+            if f and f[0] == "POLICY"]
+
+
+def records(data):
+    """The record lines, declarations and comments left out."""
+    return [l for l in body(data) if not l.startswith("POLICY")]
+
+
+class RangePolicyTest(TempDir):
+    """--range-policies (docs/decisions/0021-range-policy.md, Generator roles)."""
+
+    # Every tiny preset, and the parameters that switch a pattern to its other allocations.
+    # embed_zipf-dlrm-tiny needs the converted DLRM indices (README, Real DLRM indices).
+    VARIANTS = ([(p.stem, {}) for p in sorted(PRESETS.glob("*-tiny.yml"))
+                 if p.stem != "embed_zipf-dlrm-tiny"
+                 or (dlrm_indices.DATA_DIR / dlrm_indices.DATA_FILE).exists()]
+                + [("flag_queue-tiny", {"separate_control": 1}), ("taskq_steal-tiny", {"separate_control": 1}),
+                   ("partitioned_reuse-tiny", {"shared_with_shards": 1}), ("bulk_shared-tiny", {"interleave_lines": 0})])
+
+    def built(self, name, maps, **override):
+        return generate.build(preset(name) | override, config(TINY_CONFIG), 3, name, maps)
+
+    def test_every_allocation_has_a_role(self):
+        for name, override in self.VARIANTS:
+            with self.subTest(name=name, **override):
+                data, fields = self.built(name, "software", **override)
+                for buffer in fields["buffers"].values():
+                    self.assertIn(buffer["role"], ROLES)
+        layout = Layout(MEMORY, 4096)
+        layout.alloc("a", 64)
+        with self.assertRaisesRegex(GenerationError, "a role for every buffer"):
+            generate.policy_ranges(layout, LINE, "software")
+        with self.assertRaisesRegex(GenerationError, "role"):
+            layout.alloc("b", 64, role="shared")
+
+    def test_none_leaves_trace_and_manifest_unchanged(self):
+        for name, override in self.VARIANTS:
+            with self.subTest(name=name, **override):
+                data, fields = self.built(name, "none", **override)
+                self.assertEqual((data, fields), generate.build(preset(name) | override, config(TINY_CONFIG), 3, name))
+                self.assertNotIn("range_policies", fields)
+                self.assertEqual(declarations(data), [])
+                for buffer in fields["buffers"].values():
+                    self.assertEqual(sorted(buffer), ["base", "bytes"])
+
+    def test_declarations_cover_whole_blocks_by_role(self):
+        for name, override in self.VARIANTS:
+            for maps in ("software", "uncached"):
+                with self.subTest(name=name, maps=maps, **override):
+                    data, fields = self.built(name, maps, **override)
+                    none, _ = self.built(name, "none", **override)
+                    self.assertEqual(records(data), records(none))
+                    self.assertEqual(fields["range_policies"], maps)
+                    align = preset(name)["buffer_align"]
+                    declared = declarations(data)
+                    self.assertEqual(declared, sorted(declared))
+                    for (a, size, _), (b, _, _) in zip(declared, declared[1:]):
+                        self.assertLessEqual(a + size, b)
+                    for buffer in fields["buffers"].values():
+                        want = {"private": "software", "data": maps, "control": "hardware"}[buffer["role"]]
+                        self.assertEqual(buffer["policy"], want)
+                        start = buffer["base"] // align * align
+                        end = -(-(buffer["base"] + buffer["bytes"]) // align) * align
+                        if want == "hardware":
+                            self.assertFalse(any(a < end and start < a + size for a, size, _ in declared))
+                        else:
+                            self.assertIn((start, end - start, want), declared)
+
+    def test_allocation_after_the_first_record(self):
+        b = builder()
+        layout = Layout(MEMORY, 4096, b)
+        layout.alloc("a", 64, role="data")
+        b.write(0, 0, 8)
+        with self.assertRaisesRegex(GenerationError, "after the first record"):
+            layout.alloc("b", 64, role="data")
+
+    def test_cli_and_replay(self):
+        out = self.temp / "out"
+        run = subprocess.run([sys.executable, str(HERE / "generate.py"), "--preset", str(PRESETS / "bfs-tiny.yml"),
+                              "--config", str(TINY_CONFIG), "--seed", "1", "--out-root", str(out),
+                              "--range-policies", "uncached"],
+                             capture_output=True, text=True, env=dict(os.environ, PYTHONPATH=""), cwd=ROOT)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        directory = Path(run.stdout.strip())
+        manifest = json.loads((directory / "manifest.json").read_text())
+        self.assertEqual(manifest["range_policies"], "uncached")
+        self.assertEqual(manifest["buffers"]["frontier"]["policy"], "hardware")
+        data = (directory / "trace").read_bytes()
+        # Each mode with the declarations applied, at the default R = 4, which divides buffer_align.
+        for mode in ("line", "region", "dual"):
+            with self.subTest(mode=mode):
+                text = TINY_CONFIG.read_text().replace("mode: line", f"mode: {mode}")
+                path = self.temp / f"{mode}.yml"
+                path.write_text(text.replace("range_policy: none", "range_policy: trace"))
+                counters = replay(self, path, data)
+                self.assertEqual(counters["read_ops"] + counters["write_ops"] + counters["handoff_ops"],
+                                 manifest["records"])
+
+
+DLRM_PRESENT = (dlrm_indices.DATA_DIR / dlrm_indices.DATA_FILE).exists()
+NEEDS_DLRM = unittest.skipUnless(DLRM_PRESENT, "converted DLRM indices not present; see "
+                                 "workloads/generators/README.md, Real DLRM indices")
+# Lookups per sample of three tables: table 1 has the most (5); tables 0 and 2 tie at 4,
+# so the lower number, 0, comes second.
+SMALL_DLRM = [[[5, 1], [1], [], [9]], [[2], [2, 3], [7], [2]], [[4, 4], [4], [0], []]]
+
+
+class DlrmIndicesTest(TempDir):
+    """dlrm_indices.py and embed_zipf's `dlrm_tables` and `row_bytes`, on a made-up input."""
+
+    def convert(self, tables=SMALL_DLRM, kept_tables=2, kept_samples=3):
+        import numpy as np
+        lengths = np.array([[len(s) for s in t] for t in tables], dtype=np.int32)
+        flat = [i for t in tables for s in t for i in s]
+        offsets = np.concatenate([[0], np.cumsum(lengths.ravel())]).astype(np.int64)
+        for name, array in (("indices", np.array(flat, dtype=np.float32)), ("offsets", offsets),
+                            ("lengths", lengths)):
+            np.save(self.temp / f"{name}.npy", array)
+        with mock.patch.multiple(dlrm_indices, TABLES=kept_tables, SAMPLES=kept_samples):
+            return dlrm_indices.convert(self.temp, self.temp / dlrm_indices.DATA_FILE)
+
+    def text(self):
+        with gzip.open(self.temp / dlrm_indices.DATA_FILE, "rt") as f:
+            return f.read()
+
+    def test_convert_keeps_the_tables_with_most_lookups_and_is_repeatable(self):
+        digest = self.convert()
+        self.assertEqual(self.convert(), digest)
+        lines = self.text().splitlines()
+        self.assertEqual(lines[2:], ["samples 3 of 4", lines[3],
+                                     "table 1 lookups_all 5 lookups_kept 4", "2", "2 3", "7",
+                                     "table 0 lookups_all 4 lookups_kept 3", "5 1", "1", ""])
+        self.assertEqual(dlrm_indices.parse(self.text()),
+                         [(1, [[2], [2, 3], [7]]), (0, [[5, 1], [1], []])])
+
+    def test_convert_rejects_indices_that_are_not_whole(self):
+        import numpy as np
+        self.convert()
+        np.save(self.temp / "indices.npy", np.array([5, 1.5, 1, 9, 2, 2, 3, 7, 2, 4, 4, 4, 0],
+                                                    dtype=np.float32))
+        with mock.patch.multiple(dlrm_indices, TABLES=2, SAMPLES=3), \
+                self.assertRaisesRegex(GenerationError, "whole number"):
+            dlrm_indices.convert(self.temp, self.temp / "out.gz")
+
+    def test_parser_is_strict(self):
+        self.convert()
+        good = self.text()
+        for bad in (good[:-1], good.replace("dlrm-indices 1", "dlrm-indices 2"),
+                    good.replace("\n2 3\n", "\n2 x\n"), good.replace("\n2 3\n", "\n2  3\n"),
+                    good.replace("lookups_kept 4", "lookups_kept 5"), good + "1\n"):
+            with self.subTest(bad=bad[-40:]), self.assertRaises(GenerationError):
+                dlrm_indices.parse(bad)
+
+    def test_lookups_check_the_pin_and_keep_sample_order(self):
+        with self.assertRaisesRegex(GenerationError, "missing"):
+            dlrm_indices.lookups(1, 1, self.temp)
+        digest = self.convert()
+        with self.assertRaisesRegex(GenerationError, "not the pinned"):
+            dlrm_indices.lookups(1, 1, self.temp)
+        with mock.patch.object(dlrm_indices, "DATA_SHA256", digest):
+            stream, details = dlrm_indices.lookups(2, 7, self.temp)
+            self.assertEqual(stream, [(0, 2), (1, 5), (1, 1), (0, 2), (0, 3), (1, 1), (0, 7)])
+            self.assertEqual(details["tables"], [1, 0])
+            self.assertEqual(dlrm_indices.lookups(1, 3, self.temp)[0], [(0, 2), (0, 2), (0, 3)])
+            for tables, count in ((3, 1), (0, 1), (2, 8)):
+                with self.subTest(tables=tables, count=count), self.assertRaises(GenerationError):
+                    dlrm_indices.lookups(tables, count, self.temp)
+
+    def build_dlrm(self, **override):
+        digest = self.convert()
+        settings = dict(table_lines=0, zipf_exponent_percent=0, dlrm_tables=2, steps=2,
+                        updates_per_step=1, gathers_per_step=2, row_bytes=96) | override
+        with mock.patch.multiple(dlrm_indices, DATA_DIR=self.temp, DATA_SHA256=digest):
+            return build("embed_zipf-tiny", **settings)
+
+    def test_rows_follow_the_real_lookups(self):
+        # The first 6 lookups map to rows 0 3 2 0 1 2 (table 1's indices 2, 3 are rows 0, 1;
+        # table 0's 1, 5 are rows 2, 3). Each step: one update, then two gathers.
+        data, fields = self.build_dlrm()
+        table = fields["buffers"]["table"]
+        self.assertEqual(table["bytes"], 384)  # 4 rows of 96 bytes
+        self.assertEqual(fields["input_data"]["rows_per_table"], [2, 2])
+        self.assertIs(fields["synthetic"], True)
+        gathers = [a for agent, op, a, _ in accesses(data) if agent == 1 and op == "READ"]
+        self.assertEqual(len(gathers), 4 * 12)
+        self.assertEqual([(a - table["base"]) // 96 for a in gathers[::12]], [3, 2, 1, 2])
+        self.assertEqual(gathers[:12], list(range(table["base"] + 288, table["base"] + 384, 8)))
+        table_writes = [a for agent, op, a, _ in accesses(data) if agent == 0 and op == "WRITE"
+                        and table["base"] <= a < table["base"] + table["bytes"]]
+        # The table's first write, then one update of row 0 each step.
+        self.assertEqual(len(table_writes), 384 // 8 + 2)
+        self.assertTrue(all(a < table["base"] + 96 for a in table_writes[-2:]))
+        counters = replay(self, TINY_CONFIG, data)
+        self.assertEqual(counters["read_ops"] + counters["write_ops"] + counters["handoff_ops"],
+                         fields["records"])
+
+    def test_row_handoffs_cover_the_updated_line_only(self):
+        data, fields = self.build_dlrm(structure_handoffs=0, row_bytes=128)
+        table = fields["buffers"]["table"]["base"]
+        handed = [(addr, n) for agent, op, addr, n, *_ in ops(data)
+                  if op == "HANDOFF" and agent == 0 and n == LINE]
+        self.assertTrue(handed)
+        self.assertTrue(all(table <= addr < table + 2 * LINE for addr, _ in handed))
+        replay(self, TINY_CONFIG, data)
+
+    def test_one_line_rows_are_the_off_value(self):
+        self.assertEqual(build("embed_zipf-tiny", row_bytes=LINE)[0], build("embed_zipf-tiny")[0])
+        wide, fields = build("embed_zipf-tiny", row_bytes=96)
+        self.assertEqual(fields["buffers"]["table"]["bytes"], 16 * 96)
+        replay(self, TINY_CONFIG, wide)
+
+    def test_rejects_bad_settings(self):
+        for override in ({"row_bytes": 12}, {"table_lines": 16}, {"zipf_exponent_percent": 90}):
+            with self.subTest(override=override), self.assertRaises(GenerationError):
+                self.build_dlrm(**override)
+
+    @NEEDS_DLRM
+    def test_tiny_preset_uses_the_pinned_file_and_replays(self):
+        data, fields = build("embed_zipf-dlrm-tiny")
+        self.assertEqual(hashlib.sha256(data).hexdigest(),
+                         "73aa33de14acd8581b9a18d4bb9d07042e7931d6eb0854cb22ef5ef6dca4b60e")
+        self.assertEqual(fields["input_data"]["converted_sha256"], dlrm_indices.DATA_SHA256)
+        self.assertEqual(fields["input_data"]["sha256"], dlrm_indices.SOURCE["sha256"])
+        self.assertNotEqual(build("embed_zipf-dlrm-tiny", seed=1)[0], data)
+        replay(self, TINY_CONFIG, data)
+        replay(self, SOFTWARE_CONFIG, data)
 
 
 if __name__ == "__main__":

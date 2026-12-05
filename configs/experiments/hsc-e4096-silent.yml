@@ -1,5 +1,6 @@
 # hsc-e4096.yml under clean_eviction: silent. hsc-e4096-silent-s1.yml runs the
 # seed-invariant presets. Full YAML, read only by scripts/compare_modes.py.
+# region_buffer_charged runs in hsc-e4096-silent-charged.yml.
 base_config: configs/workloads/workloads-headline-silent.yml
 workloads:
   - bulk_shared-headline
@@ -7,10 +8,11 @@ workloads:
   - read_shared-headline
   - random-headline
 seeds: [1, 2, 3]
-modes: [line, region, region_buffer, region_buffer_charged]
+modes: [line, region, region_buffer]
 read_grants: [exclusive]
 budgets:
   x1: 1
+  x0.75: 0.75
   x0.5: 0.5
   x0.25: 0.25
 owner_bypass_entries: 4096

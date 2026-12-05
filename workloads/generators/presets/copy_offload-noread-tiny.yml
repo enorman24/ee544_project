@@ -1,0 +1,11 @@
+# copy_offload-tiny without the CPU reading the result (read_result 0): the
+# destinations stay with the accelerator. Fits configs/default.yml.
+pattern: copy_offload
+max_records: 10000
+buffer_align: 256
+copy_bytes: 256
+buffers: 4
+copies: 8
+batch: 2
+read_result: 0
+access_bytes: 8

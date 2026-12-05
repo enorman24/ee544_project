@@ -1,0 +1,25 @@
+# Phase W (run 31, R9): Chai's CPU-accelerator collaboration patterns (Chai ISPASS'17
+# pattern, sizes ours; workloads/generators/README.md "Chai patterns"): private
+# histograms merged into shared bins, BFS with small frontiers on a CPU (and its
+# all-accelerator baseline), and in-place padding with flags between neighboring rows.
+# The held-out set for predicting each decider; nothing is tuned on these. On the "GPU"
+# accelerator size (workloads-headline.yml's 16384-line tracked cache, the size the
+# presets were sized against). Line, region, dual, the pool and software mode at three
+# budgets. histogram_merge's bins follow the seed, so three seeds; bfs does not use the
+# seed and inplace_pad's addresses do not follow it. phasew-chai-device.yml is the
+# "device" config. Synthetic, model only. Full YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline.yml
+workloads:
+  - histogram_merge-headline
+  - bfs-headline
+  - bfs-frontier-headline
+  - inplace_pad-headline
+seeds: [1, 2, 3]
+modes: [line, region, dual, dual_pool, software]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+sufficient_threshold: 0.05
+full_check_every: 1000

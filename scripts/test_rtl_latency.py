@@ -133,6 +133,23 @@ class ConfigTest(unittest.TestCase):
         self.assertGreaterEqual(half["dual_hidden"]["directory_region_entries"],
                                 half["dual_hidden"]["directory_region_ways"])
 
+    def test_sram_tables_skip_the_rejected_modes(self):
+        experiment = yaml.safe_load((ROOT / "configs/experiments/rtl-latency-tiny.yml").read_text())
+        base = compare_modes.read_flat_config(ROOT / experiment["base_config"])
+        runs, skipped = rl.rtl_runs(experiment, base, "sram")
+        ran = list(dict.fromkeys(run["mode"] for run in runs))
+        self.assertEqual(ran, ["line", "region", "dual", "dual_merge", "dual_pool", "dual_pool_merge"])
+        self.assertEqual(sorted(skipped + ran), sorted(rl.RTL_MODES))
+
+    def test_sram_counts_summed_per_mode(self):
+        records = [dict(record("line", seed, {"read": (1, 3, 3)}), sram_counts=dict.fromkeys(
+            rl.rtl_test.SRAM_COUNTS, seed)) for seed in (1, 2)]
+        records.append(dict(record("line", 3, {"read": (1, 3, 3)}, status="FAIL"),
+                            sram_counts=dict.fromkeys(rl.rtl_test.SRAM_COUNTS, 100)))
+        table = rl.sram_counts_table(records, ["line"])
+        self.assertEqual(table.splitlines()[-1], "| line | " + " | ".join(["3"] * len(rl.rtl_test.SRAM_COUNTS))
+                         + " |")
+
     def test_dry_run_runs_nothing(self):
         out = Path(tempfile.mkdtemp(prefix="dgc-rtl-latency-test-")) / "out"
         self.addCleanup(shutil.rmtree, out.parent)

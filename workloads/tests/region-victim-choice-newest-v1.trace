@@ -1,0 +1,17 @@
+# Region victim by fewest lines: misses rise, because the newest region is the
+# preferred victim.
+# Config: dual-default.yml with directory_region_entries: 2 and
+# directory_region_ways: 2 (one set, round_robin), run with
+# region_victim_choice replacement and fewest_lines.
+# Seq 0-4 are the reuse trace's. fewest_lines then evicts K at seq 4, so the
+# read of K0 at seq 5 misses and evicts H (one line, the newest region) in
+# preference to G (three lines). replacement evicted G at seq 4 and K0 hits.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1040 8 0x0 -
+2 0 READ 0x1080 8 0x0 -
+3 0 READ 0x1400 8 0x0 -
+4 0 READ 0x1800 8 0x0 -
+5 0 READ 0x1400 8 0x0 -

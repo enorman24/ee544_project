@@ -141,9 +141,17 @@
 // (split_replacement for a split, else directory_replacement). A split never
 // evicts the region entry it splits: tree_plru has just touched it, so never
 // points to it, and round_robin takes the next way instead.
+//
+// SramTables (decision 0003 section 11) stores each table in a one-port memory
+// of one word per set (g_windows), for line, coarse region and dual mode with
+// either layout and lazy merge; the other options stop at g_sram_check. The rules
+// above stay; only cycles change: a request waits for its sets to be read, and
+// lazy merge's lookup for its set (StMergeRead). 0 keeps flip-flop tables.
 module dgc_line_dir
   import dgc_pkg::*;
-(
+#(
+  parameter bit SramTables = 1'b0
+) (
   input  logic                     clk_i,
   input  logic                     rst_ni,
   input  logic        [AGENTS-1:0] req_valid_i,
@@ -173,9 +181,19 @@ module dgc_line_dir
   // Measurement (dgc_line_counters)
   output dir_ev_t                  ev_o
 );
-  localparam int NumEntries = int'(DIRECTORY_ENTRIES);
-  localparam int SlotWidth = (NumEntries > 1) ? $clog2(NumEntries) : 1;
+  // The tables' sizes. With SramTables the logic below runs on windows, register
+  // copies of the sets a transaction uses (g_windows), so NumEntries, Sets,
+  // NumRegions and RegionSets count window slots and windows there, and a slot
+  // is window * ways + way. Line windows: the target's line-type set; in the
+  // pool also its region set and, with lazy merge, the merge set. Region
+  // windows (two tables): the region set, and the merge set.
   localparam int Ways = DIRECTORY_WAYS;
+  localparam int TableEntries = int'(DIRECTORY_ENTRIES);
+  localparam int TableSets = TableEntries / Ways;
+  localparam int TableSetWidth = (TableSets > 1) ? $clog2(TableSets) : 1;
+  localparam int LineWindows = !DUAL_POOL ? 1 : DUAL_MERGE ? 3 : 2;
+  localparam int NumEntries = SramTables ? LineWindows * Ways : TableEntries;
+  localparam int SlotWidth = (NumEntries > 1) ? $clog2(NumEntries) : 1;
   localparam int Sets = NumEntries / Ways;
   localparam int WayWidth = (Ways > 1) ? $clog2(Ways) : 1;
   localparam int SetWidth = (Sets > 1) ? $clog2(Sets) : 1;
@@ -188,9 +206,14 @@ module dgc_line_dir
   typedef logic [AGENTS-1:0] mask_t;
   // Outside dual mode the region table keeps one slot that never becomes
   // valid, because an unpacked array can't be empty.
-  localparam int NumRegions = (REGION_TABLE_ENTRIES > 0) ? int'(REGION_TABLE_ENTRIES) : 1;
-  localparam int RegionSlotWidth = (NumRegions > 1) ? $clog2(NumRegions) : 1;
+  localparam int TableRegions = (REGION_TABLE_ENTRIES > 0) ? int'(REGION_TABLE_ENTRIES) : 1;
   localparam int RegionWays = REGION_TABLE_WAYS;
+  localparam int TableRegionSets = TableRegions / RegionWays;
+  localparam int TableRegionSetWidth = (TableRegionSets > 1) ? $clog2(TableRegionSets) : 1;
+  localparam int RegionWindows = DUAL_MERGE ? 2 : 1;
+  localparam int NumRegions = !SramTables ? TableRegions : DUAL_POOL ? NumEntries :
+                              DUAL_MODE ? RegionWindows * RegionWays : 1;
+  localparam int RegionSlotWidth = (NumRegions > 1) ? $clog2(NumRegions) : 1;
   localparam int RegionSets = NumRegions / RegionWays;
   localparam int RegionWayWidth = (RegionWays > 1) ? $clog2(RegionWays) : 1;
   localparam int RegionSetWidth = (RegionSets > 1) ? $clog2(RegionSets) : 1;
@@ -204,6 +227,23 @@ module dgc_line_dir
   typedef logic [PresenceIndexWidth-1:0] presence_index_t;
   localparam int SectorIndexWidth = (SECTOR_LINES > 1) ? $clog2(SECTOR_LINES) : 1;
   typedef logic [SectorIndexWidth-1:0] sector_index_t;
+
+  // The owner bypass, region buffer and filters read whole tables or other
+  // sets (tracked_lines, hide_fits, the filter arrays), and sectored entries
+  // make a set too wide to read at once.
+  if (SramTables && (SECTORED || BYPASS_TABLE || BYPASS_RESYNC || SPLIT_FILTER ||
+                     NON_INCLUSIVE)) begin : g_sram_check
+    $fatal(1, "SRAM tables: no sectored entries, owner bypass, region buffer or filter");
+  end
+
+  // SRAM tables: which sets the windows hold (g_windows; all invalid with flip-flop
+  // tables). tables_ready rises after the reset sweep; request_held says the
+  // windows hold the selected request's sets, read for it.
+  logic tables_ready, request_held;
+  logic [LineWindows-1:0] line_win_valid_q;
+  logic [TableSetWidth-1:0] line_win_set_q[LineWindows];
+  logic [RegionWindows-1:0] region_win_valid_q;
+  logic [TableRegionSetWidth-1:0] region_win_set_q[RegionWindows];
 
   // ---- Stable state (the testbench reads it by hierarchical reference) ----
   // In the pool the dir_* and region_* entry arrays are views of the slots, and
@@ -247,7 +287,8 @@ module dgc_line_dir
     StGrant,
     StCommit,
     StCommitAck,
-    StReleaseAck
+    StReleaseAck,
+    StMergeRead  // SRAM tables: reads the merge set before StMerge
   } phase_e;
 
   // Hold the entry's next state until the requester confirms installation with Commit.
@@ -306,9 +347,72 @@ module dgc_line_dir
   line_data_t buf_data_d, buf_data_q;  // that payload, or MemData awaiting the grant
 
   // ---- Helpers ----
-  // A unit's set: the line number, or the region number in region mode.
+  // A unit's set in the table: the line number, or the region number in region
+  // mode, mod the sets.
+  function automatic int line_table_set(addr_t unit);
+    return int'((unit >> UnitShift) % addr_t'(TableSets));
+  endfunction
+
+  // A region base's set in the region table, or in the pool.
+  function automatic int region_table_set(addr_t base);
+    return int'((base >> RegionShift) % addr_t'(TableRegionSets));
+  endfunction
+
+  // SRAM tables: whether a window holds table set s, and which. The pool's
+  // region entries share its line windows.
+  function automatic logic line_held(int s);
+    logic held;
+    held = 1'b0;
+    for (int k = 0; k < LineWindows; k++) begin
+      held |= line_win_valid_q[k] && int'(line_win_set_q[k]) == s;
+    end
+    return held;
+  endfunction
+
+  function automatic int line_window_of(int s);
+    int window;
+    window = 0;
+    for (int k = 0; k < LineWindows; k++) begin
+      if (line_win_valid_q[k] && int'(line_win_set_q[k]) == s) begin
+        window = k;
+      end
+    end
+    return window;
+  endfunction
+
+  function automatic logic region_held(int s);
+    logic held;
+    if (DUAL_POOL) begin
+      return line_held(s);
+    end
+    held = 1'b0;
+    for (int k = 0; k < RegionWindows; k++) begin
+      held |= region_win_valid_q[k] && int'(region_win_set_q[k]) == s;
+    end
+    return held;
+  endfunction
+
+  function automatic int region_window_of(int s);
+    int window;
+    if (DUAL_POOL) begin
+      return line_window_of(s);
+    end
+    window = 0;
+    for (int k = 0; k < RegionWindows; k++) begin
+      if (region_win_valid_q[k] && int'(region_win_set_q[k]) == s) begin
+        window = k;
+      end
+    end
+    return window;
+  endfunction
+
+  // A unit's set. With SRAM tables, the window that holds the table set, or
+  // window 0 if none does, which the logic never uses (WindowHit_A): a decoded
+  // tag belongs to its window's set, so a search of the wrong window misses.
   function automatic set_t set_of(addr_t unit);
-    return set_t'((unit >> UnitShift) % addr_t'(Sets));
+    int set;
+    set = line_table_set(unit);
+    return set_t'(SramTables ? line_window_of(set) : set);
   endfunction
 
   function automatic slot_t slot_of(set_t set, int way);
@@ -319,9 +423,25 @@ module dgc_line_dir
     return (int'(w) == Ways - 1) ? way_t'(0) : way_t'(int'(w) + 1);
   endfunction
 
-  // The region table's set of a region base: the region number.
+  // The region table's set of a region base: the region number. With SRAM
+  // tables, its window, as set_of.
   function automatic region_set_t region_set_of(addr_t base);
-    return region_set_t'((base >> RegionShift) % addr_t'(RegionSets));
+    int set;
+    set = region_table_set(base);
+    return region_set_t'(SramTables ? region_window_of(set) : set);
+  endfunction
+
+  // The phase after a demand chooses a line victim: StProbe, or with lazy merge
+  // StMerge, which SRAM tables precede by StMergeRead unless a window already
+  // holds the set of the victim's region.
+  function automatic phase_e line_victim_phase(addr_t victim);
+    if (!DUAL_MERGE) begin
+      return StProbe;
+    end
+    if (SramTables && !region_held(region_table_set(region_of(victim)))) begin
+      return StMergeRead;
+    end
+    return StMerge;
   endfunction
 
   function automatic region_slot_t region_slot_of(region_set_t set, int way);
@@ -398,10 +518,14 @@ module dgc_line_dir
 
   // Whether line slot s, a victim, is hidden: an S entry whose copies fit in
   // its counter as the counter stands before this transaction's Commit. The
-  // sum is in int, so it cannot wrap.
+  // sum is in int, so it cannot wrap. The mask is copied before $countones,
+  // which Genus cannot elaborate on an array element (CDFG-200).
   function automatic logic hide_fits(slot_t s);
-    return NON_INCLUSIVE && dir_state_q[s] == DIR_S &&
-        int'(hidden_count_q[bucket_of(dir_tag_q[s])]) + $countones(dir_mask_q[s]) <= HIDDEN_MAX;
+    mask_t mask;
+    int copies;
+    mask = dir_mask_q[s];
+    copies = int'(hidden_count_q[bucket_of(dir_tag_q[s])]) + $countones(mask);
+    return NON_INCLUSIVE && dir_state_q[s] == DIR_S && copies <= HIDDEN_MAX;
   endfunction
 
   // Whether the recently-split filter may hold line's region: every one of its
@@ -512,6 +636,7 @@ module dgc_line_dir
   // hide_slot.
   logic search, region_row, hidden_release, hide_now;
   slot_t hide_slot;
+  mask_t hide_mask;  // hide_slot's mask, copied for $countones (hide_fits)
   dir_state_e new_entry_state, fresh_entry_state;
   mask_t new_entry_mask, fresh_entry_mask;
   decide_t decide_accepted, decide_fresh;
@@ -806,9 +931,10 @@ module dgc_line_dir
   // ---- Outputs ----
   always_comb begin
     // Only the selected requester sees ready. A second simultaneous request
-    // (asserted never to happen) then waits instead of being dropped.
+    // (asserted never to happen) then waits instead of being dropped. SRAM
+    // tables also wait for the request's sets to be read.
     for (int a = 0; a < AGENTS; a++) begin
-      req_ready_o[a] = tx_q.phase == StIdle && req_selected == agent_t'(a);
+      req_ready_o[a] = tx_q.phase == StIdle && req_selected == agent_t'(a) && request_held;
     end
     probe_valid_o = '0;
     presp_ready_o = '0;
@@ -1043,7 +1169,7 @@ module dgc_line_dir
                   tx_d.hide = 1'b1;
                   tx_d.probe_todo = '0;
                 end
-                tx_d.phase = DUAL_MERGE ? StMerge : StProbe;
+                tx_d.phase = line_victim_phase(dir_tag_q[region_alloc_slot]);
               end else begin
                 tx_d.victim_region = 1'b1;
                 if (region_bypass_q[region_alloc_slot] != BYPASS_NONE) begin
@@ -1109,7 +1235,7 @@ module dgc_line_dir
                 tx_d.hide = 1'b1;
                 tx_d.probe_todo = '0;
               end
-              tx_d.phase = DUAL_MERGE ? StMerge : StProbe;
+              tx_d.phase = line_victim_phase(dir_tag_q[alloc_slot]);
             end
           end
         end
@@ -1301,6 +1427,8 @@ module dgc_line_dir
       StCommitAck: if (cack_hs) tx_d = '0;
       // StReleaseAck: send ReleaseAck
       StReleaseAck: if (grant_hs) tx_d = '0;
+      // StMergeRead (SRAM tables): g_windows reads the set of the victim's region
+      StMergeRead: tx_d.phase = StMerge;
       default: tx_d = '0;
     endcase
 
@@ -1361,9 +1489,9 @@ module dgc_line_dir
     // requester's own.
     hide_now = tx_d.hide && !tx_q.hide;
     hide_slot = tx_d.region_routed ? slot_t'(tx_d.region_slot) : tx_d.slot;
+    hide_mask = dir_mask_q[hide_slot];
     if (hide_now) begin
-      hidden_count_d[bucket_of(dir_tag_q[hide_slot])] +=
-          hidden_count_t'($countones(dir_mask_q[hide_slot]));
+      hidden_count_d[bucket_of(dir_tag_q[hide_slot])] += hidden_count_t'($countones(hide_mask));
     end
     if (hidden_release) begin
       hidden_count_d[bucket_of(selected_req.line)] -= 1'b1;
@@ -1399,16 +1527,27 @@ module dgc_line_dir
   end
 
   // ---- State ----
+  if (!SramTables) begin : g_replacement_flops
+    always_ff @(posedge clk_i or negedge rst_ni) begin
+      if (!rst_ni) begin
+        for (int s = 0; s < Sets; s++) begin
+          dir_next_way_q[s] <= '0;
+          dir_plru_q[s] <= '0;
+        end
+        for (int s = 0; s < RegionSets; s++) begin
+          region_next_way_q[s] <= '0;
+          region_plru_q[s] <= '0;
+        end
+      end else begin
+        dir_next_way_q <= dir_next_way_d;
+        dir_plru_q <= dir_plru_d;
+        region_next_way_q <= region_next_way_d;
+        region_plru_q <= region_plru_d;
+      end
+    end
+  end
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      for (int s = 0; s < Sets; s++) begin
-        dir_next_way_q[s] <= '0;
-        dir_plru_q[s] <= '0;
-      end
-      for (int s = 0; s < RegionSets; s++) begin
-        region_next_way_q[s] <= '0;
-        region_plru_q[s] <= '0;
-      end
       split_filter_q <= '0;
       split_filter_commits_q <= '0;
       for (int b = 0; b < HIDDEN_BUCKETS; b++) begin
@@ -1418,10 +1557,6 @@ module dgc_line_dir
       wb_line_q <= '0;
       buf_data_q <= '0;
     end else begin
-      dir_next_way_q <= dir_next_way_d;
-      dir_plru_q <= dir_plru_d;
-      region_next_way_q <= region_next_way_d;
-      region_plru_q <= region_plru_d;
       split_filter_q <= split_filter_d;
       split_filter_commits_q <= split_filter_commits_d;
       hidden_count_q <= hidden_count_d;
@@ -1473,13 +1608,16 @@ module dgc_line_dir
         end
       end
     end
-    always_ff @(posedge clk_i or negedge rst_ni) begin
-      if (!rst_ni) begin
-        for (int s = 0; s < NumEntries; s++) begin
-          pool_slot_q[s] <= '0;
+    // With SRAM tables the slots are window slots, which g_windows decodes.
+    if (!SramTables) begin : g_flops
+      always_ff @(posedge clk_i or negedge rst_ni) begin
+        if (!rst_ni) begin
+          for (int s = 0; s < NumEntries; s++) begin
+            pool_slot_q[s] <= '0;
+          end
+        end else begin
+          pool_slot_q <= pool_slot_d;
         end
-      end else begin
-        pool_slot_q <= pool_slot_d;
       end
     end
     // The views: a slot read as an entry of its own type. The other type's view
@@ -1505,40 +1643,963 @@ module dgc_line_dir
         end
       end
     end
-  end else begin : g_table_flops
+  end else begin : g_tables
     assign pool_slot_d[0] = '0;
     assign pool_slot_q[0] = '0;
-    always_ff @(posedge clk_i or negedge rst_ni) begin
-      if (!rst_ni) begin
-        for (int s = 0; s < NumEntries; s++) begin
-          dir_valid_q[s] <= 1'b0;
-          dir_tag_q[s] <= '0;
-          dir_state_q[s] <= DIR_U;
-          dir_mask_q[s] <= '0;
-          dir_line_mask_q[s] <= '0;
-          dir_line_m_q[s] <= '0;
+    if (!SramTables) begin : g_flops
+      always_ff @(posedge clk_i or negedge rst_ni) begin
+        if (!rst_ni) begin
+          for (int s = 0; s < NumEntries; s++) begin
+            dir_valid_q[s] <= 1'b0;
+            dir_tag_q[s] <= '0;
+            dir_state_q[s] <= DIR_U;
+            dir_mask_q[s] <= '0;
+            dir_line_mask_q[s] <= '0;
+            dir_line_m_q[s] <= '0;
+          end
+          for (int s = 0; s < NumRegions; s++) begin
+            region_valid_q[s] <= 1'b0;
+            region_base_q[s] <= '0;
+            region_owner_q[s] <= '0;
+            region_presence_q[s] <= '0;
+            region_bypass_q[s] <= BYPASS_NONE;
+          end
+        end else begin
+          dir_valid_q <= dir_valid_d;
+          dir_tag_q <= dir_tag_d;
+          dir_state_q <= dir_state_d;
+          dir_mask_q <= dir_mask_d;
+          dir_line_mask_q <= dir_line_mask_d;
+          dir_line_m_q <= dir_line_m_d;
+          region_valid_q <= region_valid_d;
+          region_base_q <= region_base_d;
+          region_owner_q <= region_owner_d;
+          region_presence_q <= region_presence_d;
+          region_bypass_q <= region_bypass_d;
         end
-        for (int s = 0; s < NumRegions; s++) begin
-          region_valid_q[s] <= 1'b0;
-          region_base_q[s] <= '0;
-          region_owner_q[s] <= '0;
-          region_presence_q[s] <= '0;
-          region_bypass_q[s] <= BYPASS_NONE;
-        end
-      end else begin
-        dir_valid_q <= dir_valid_d;
-        dir_tag_q <= dir_tag_d;
-        dir_state_q <= dir_state_d;
-        dir_mask_q <= dir_mask_d;
-        dir_line_mask_q <= dir_line_mask_d;
-        dir_line_m_q <= dir_line_m_d;
-        region_valid_q <= region_valid_d;
-        region_base_q <= region_base_d;
-        region_owner_q <= region_owner_d;
-        region_presence_q <= region_presence_d;
-        region_bypass_q <= region_bypass_d;
       end
     end
+  end
+
+  // ---- The table image (simulation only) ----
+  // The tables' logical content by real slot and set, with today's element
+  // types (full tags), which the testbench and the whole-table checks read. With
+  // flip-flop tables it is the arrays themselves. With SRAM tables g_windows
+  // writes each valid window's next state over its set at every edge, in the
+  // views' form (an invalid entry all zero), so the memories lag it by the dirty
+  // windows; it starts all zero, as the reset sweep leaves the memories.
+`ifndef SYNTHESIS
+  localparam int TablePoolSlots = DUAL_POOL ? TableEntries : 1;
+  logic tbl_dir_valid[TableEntries];
+  addr_t tbl_dir_tag[TableEntries];
+  dir_state_e tbl_dir_state[TableEntries];
+  mask_t tbl_dir_mask[TableEntries];
+  sector_masks_t tbl_dir_line_mask[TableEntries];
+  sector_m_t tbl_dir_line_m[TableEntries];
+  way_t tbl_dir_next_way[TableSets];
+  tree_t tbl_dir_plru[TableSets];
+  logic tbl_region_valid[TableRegions];
+  addr_t tbl_region_base[TableRegions];
+  agent_t tbl_region_owner[TableRegions];
+  region_presence_t tbl_region_presence[TableRegions];
+  bypass_e tbl_region_bypass[TableRegions];
+  region_way_t tbl_region_next_way[TableRegionSets];
+  region_tree_t tbl_region_plru[TableRegionSets];
+  pool_slot_t tbl_pool_slot[TablePoolSlots];
+  if (!SramTables) begin : g_flop_image
+    assign tbl_dir_valid = dir_valid_q;
+    assign tbl_dir_tag = dir_tag_q;
+    assign tbl_dir_state = dir_state_q;
+    assign tbl_dir_mask = dir_mask_q;
+    assign tbl_dir_line_mask = dir_line_mask_q;
+    assign tbl_dir_line_m = dir_line_m_q;
+    assign tbl_dir_next_way = dir_next_way_q;
+    assign tbl_dir_plru = dir_plru_q;
+    assign tbl_region_valid = region_valid_q;
+    assign tbl_region_base = region_base_q;
+    assign tbl_region_owner = region_owner_q;
+    assign tbl_region_presence = region_presence_q;
+    assign tbl_region_bypass = region_bypass_q;
+    assign tbl_region_next_way = region_next_way_q;
+    assign tbl_region_plru = region_plru_q;
+    assign tbl_pool_slot = pool_slot_q;
+  end
+  // A line-type window slot's real slot, and a region window slot's.
+  function automatic int table_slot(int slot);
+    return SramTables ? int'(line_win_set_q[slot/Ways]) * Ways + slot % Ways : slot;
+  endfunction
+  function automatic int table_region_slot(int slot);
+    if (!SramTables || DUAL_POOL) begin
+      return table_slot(slot);
+    end
+    return int'(region_win_set_q[slot/RegionWays]) * RegionWays + slot % RegionWays;
+  endfunction
+  // The image's next state of pool slot r and of set s's tree: the window's
+  // next state when a window holds the set.
+  function automatic pool_slot_t tbl_pool_slot_next(int r);
+    if (!SramTables) begin
+      return pool_slot_d[r];
+    end
+    for (int k = 0; k < LineWindows; k++) begin
+      if (line_win_valid_q[k] && int'(line_win_set_q[k]) == r / Ways) begin
+        return pool_slot_d[k*Ways+r%Ways].valid ? pool_slot_d[k*Ways+r%Ways] : '0;
+      end
+    end
+    return tbl_pool_slot[r];
+  endfunction
+  function automatic tree_t tbl_dir_plru_next(int s);
+    if (!SramTables) begin
+      return dir_plru_d[s];
+    end
+    for (int k = 0; k < LineWindows; k++) begin
+      if (line_win_valid_q[k] && int'(line_win_set_q[k]) == s) begin
+        return dir_plru_d[k];
+      end
+    end
+    return tbl_dir_plru[s];
+  endfunction
+`endif
+
+  if (!SramTables) begin : g_no_windows
+    assign tables_ready = 1'b1;
+    assign request_held = 1'b1;
+    assign line_win_valid_q = '0;
+    assign line_win_set_q = '{default: '0};
+    assign region_win_valid_q = '0;
+    assign region_win_set_q = '{default: '0};
+  end
+
+  // ---- SRAM tables (0003 section 11) ----
+  // Each table is a dgc_sram_1rw of one word per set: the set's replacement
+  // state (the configured policy's only), then way W - 1 down to way 0. A way is
+  // {valid, tag, fields}, its tag the unit number less its low floor(log2(sets))
+  // bits, which the set index gives back; an invalid way is all zero. The logic
+  // above runs on windows, register copies of the sets a transaction uses. A
+  // request is accepted in the cycle after its last set's read, the window's
+  // fresh cycle, whose view decodes the read data; every cycle each window's
+  // register captures its encoded next state, and a memory that is not reading
+  // writes its lowest dirty window back. A lookup waits for clean windows and
+  // drops them all, so a set has one copy, and windows stay put until the
+  // transaction ends; only StMergeRead loads one more. After reset a sweep
+  // writes every word zero.
+  if (SramTables) begin : g_windows
+    localparam bit TwoTables = DUAL_MODE && !DUAL_POOL;
+    // A line-type way: {valid, tag, state, mask}, or in the pool {valid, type,
+    // payload}, the payload a line's {tag, state, mask} or a region's {tag,
+    // owner, presence}, high-aligned and zero-padded.
+    localparam int LineTrim = $clog2(TableSets + 1) - 1;  // floor(log2(TableSets))
+    localparam int LineTagBits = ADDR_W - UnitShift - LineTrim;
+    localparam int PoolRegionTagBits = ADDR_W - RegionShift - LineTrim;
+    localparam int PoolLineBits = LineTagBits + LineBodyW;
+    localparam int PoolRegionBits = PoolRegionTagBits + RegionBodyW;
+    localparam int PoolPayloadBits =
+        (PoolLineBits > PoolRegionBits) ? PoolLineBits : PoolRegionBits;
+    localparam int LineWayBits = DUAL_POOL ? 2 + PoolPayloadBits : 1 + LineTagBits + 2 + AGENTS;
+    localparam int LineReplBits = TREE_PLRU ? Ways - 1 : $clog2(Ways);
+    localparam int LineWordBits = Ways * LineWayBits + LineReplBits;
+    // A region way (two tables): {valid, tag, owner, presence}.
+    localparam int RegionTrim = $clog2(TableRegionSets + 1) - 1;
+    localparam int RegionTagBits = ADDR_W - RegionShift - RegionTrim;
+    localparam int RegionWayBits = 1 + RegionTagBits + AGENT_W + PRESENCE_W;
+    localparam int RegionReplBits = TREE_PLRU ? RegionWays - 1 : $clog2(RegionWays);
+    localparam int RegionWordBits = RegionWays * RegionWayBits + RegionReplBits;
+    localparam int SweepSets = (TwoTables && TableRegionSets > TableSets) ? TableRegionSets :
+                                                                            TableSets;
+    localparam int SweepWidth = $clog2(SweepSets + 1);
+    localparam int LineWinWidth = (LineWindows > 1) ? $clog2(LineWindows) : 1;
+    typedef logic [LineWordBits-1:0] line_word_t;
+    typedef logic [LineWayBits-1:0] line_bits_t;
+    typedef logic [RegionWordBits-1:0] region_word_t;
+    typedef logic [RegionWayBits-1:0] region_bits_t;
+
+    // The address of the unit whose stored tag is tag in set, for any set
+    // count: the one number from tag << trim up with that remainder mod sets,
+    // which is unique since 2^trim <= sets; then shifted to an address.
+    function automatic addr_t rebuilt(longint unsigned tag, int trim, int sets, int set, int shift);
+      longint unsigned base, n, s;
+      base = tag << trim;
+      n = longint'(sets);
+      s = longint'(set);
+      return addr_t'((base + (s + n - base % n) % n) << shift);
+    endfunction
+
+    function automatic line_bits_t line_bits(logic valid, addr_t unit, dir_state_e state,
+                                             mask_t mask);
+      logic [LineTagBits-1:0] tag;
+      tag = LineTagBits'((unit >> UnitShift) >> LineTrim);
+      return valid ? line_bits_t'({1'b1, tag, state[1:0], mask}) : '0;
+    endfunction
+
+    function automatic line_bits_t pool_bits(pool_slot_t p);
+      logic [PoolPayloadBits-1:0] payload;
+      if (p.region) begin
+        payload = PoolPayloadBits'({PoolRegionTagBits'((p.tag >> RegionShift) >> LineTrim),
+                                    p.body[RegionBodyW-1:0]}) << (PoolPayloadBits - PoolRegionBits);
+      end else begin
+        payload = PoolPayloadBits'({LineTagBits'((p.tag >> OFFSET_W) >> LineTrim),
+                                    p.body[LineBodyW-1:0]}) << (PoolPayloadBits - PoolLineBits);
+      end
+      return p.valid ? line_bits_t'({1'b1, p.region, payload}) : '0;
+    endfunction
+
+    function automatic pool_slot_t pool_entry(line_bits_t bits, int set);
+      pool_slot_t p;
+      logic [PoolPayloadBits-1:0] payload;
+      payload = PoolPayloadBits'(bits);
+      p = '0;
+      if (bits[LineWayBits-1]) begin
+        p.valid = 1'b1;
+        p.region = bits[LineWayBits-2];
+        if (p.region) begin
+          p.tag = rebuilt(payload[PoolPayloadBits-1-:PoolRegionTagBits], LineTrim, TableSets, set,
+                          RegionShift);
+          p.body = PoolBodyW'(payload[PoolPayloadBits-1-PoolRegionTagBits-:RegionBodyW]);
+        end else begin
+          p.tag = rebuilt(payload[PoolPayloadBits-1-:LineTagBits], LineTrim, TableSets, set,
+                          OFFSET_W);
+          p.body = PoolBodyW'(payload[PoolPayloadBits-1-LineTagBits-:LineBodyW]);
+        end
+      end
+      return p;
+    endfunction
+
+    function automatic region_bits_t region_bits(logic valid, addr_t base, agent_t owner,
+                                                 region_presence_t presence);
+      logic [RegionTagBits-1:0] tag;
+      tag = RegionTagBits'((base >> RegionShift) >> RegionTrim);
+      return valid ? {1'b1, tag, owner, presence} : '0;
+    endfunction
+
+    // ---- Lookup reads ----
+    // A pending request with no windows read for it starts a lookup once every
+    // window is clean: it drops them all and reads the line-type set (with two
+    // tables, the region set from the other memory at once); the pool then
+    // reads its region set unless it is the line set. The request is accepted
+    // when the windows hold its sets. StMergeRead reads the merge set.
+    // windows_current: the windows were read for the pending request or the
+    // active transaction.
+    logic windows_current_q, windows_current_d, windows_clean, lookup_pending;
+    logic start_lookup, pool_region_read, merge_read, pool_region_window_valid;
+    int req_line_set, req_region_set, merge_set;
+    logic [SweepWidth-1:0] sweep_q;
+    logic [LineWindows-1:0] line_win_fresh_q, line_win_dirty_q;
+    logic [RegionWindows-1:0] region_win_dirty_q;
+    assign tables_ready = sweep_q == SweepWidth'(SweepSets);
+    // Simulation only: +sram_write_stall=<percent> holds each cycle's writebacks
+    // off with that chance. A dirty window may be written in any cycle the port
+    // is free, so every check must still pass; the stall makes dirty windows
+    // outlast the gap between records, so lookups wait for them and windows
+    // change in a cycle they are written, which the serialized protocol never
+    // does by itself. Without the plusarg no random number is drawn.
+    logic write_stall;
+`ifdef SYNTHESIS
+    assign write_stall = 1'b0;
+`else
+    int write_stall_percent;
+    initial begin
+      write_stall_percent = 0;
+      void'($value$plusargs("sram_write_stall=%d", write_stall_percent));
+    end
+    always_ff @(posedge clk_i or negedge rst_ni) begin
+      if (!rst_ni) begin
+        write_stall <= 1'b0;
+      end else if (write_stall_percent > 0) begin
+        write_stall <= int'($urandom_range(99, 0)) < write_stall_percent;
+      end
+    end
+`endif
+    always_comb begin
+      req_line_set = line_table_set(unit_of(selected_req.line));
+      req_region_set = region_table_set(region_of(selected_req.line));
+      merge_set = region_table_set(region_of(tx_q.probe_line));
+      lookup_pending = tables_ready && tx_q.phase == StIdle && req_valid_i != '0;
+      windows_clean = line_win_dirty_q == '0 && region_win_dirty_q == '0;
+      request_held = windows_current_q && line_held(req_line_set) &&
+                     (!DUAL_MODE || region_held(req_region_set));
+      start_lookup = lookup_pending && !windows_current_q && windows_clean;
+      // The pool reads window 1 once (its index is 0 outside the pool, unused).
+      pool_region_window_valid = line_win_valid_q[(LineWindows > 1) ? 1 : 0];
+      pool_region_read = DUAL_POOL && lookup_pending && windows_current_q &&
+                         !region_held(req_region_set) && !pool_region_window_valid;
+      merge_read = tx_q.phase == StMergeRead;
+      windows_current_d = (windows_current_q || start_lookup) && !(tx_q.valid && !tx_d.valid);
+    end
+
+    // ---- The line-type memory and its windows ----
+    line_word_t line_rdata, line_wdata;
+    line_word_t line_view[LineWindows], line_next[LineWindows], line_win_word_q[LineWindows];
+    logic [LineWindows-1:0] line_win_valid_d, line_win_fresh_d, line_win_dirty_d;
+    logic [TableSetWidth-1:0] line_win_set_d[LineWindows];
+    logic line_en, line_we, line_read, line_write;
+    logic [TableSetWidth-1:0] line_addr, line_read_set;
+    logic [LineWinWidth-1:0] line_read_win, line_write_win;
+    always_comb begin
+      for (int k = 0; k < LineWindows; k++) begin
+        line_view[k] = !line_win_valid_q[k] ? '0 : line_win_fresh_q[k] ? line_rdata :
+                                                                        line_win_word_q[k];
+      end
+    end
+    always_comb begin
+      // The pool's region set goes in window 1, its merge set in window 2.
+      line_read = start_lookup || pool_region_read || (DUAL_POOL && merge_read);
+      line_read_win = LineWinWidth'(start_lookup ? 0 : pool_region_read ? 1 : 2);
+      line_read_set = TableSetWidth'(start_lookup ? req_line_set :
+                                     pool_region_read ? req_region_set : merge_set);
+      line_write_win = '0;
+      for (int k = LineWindows - 1; k >= 0; k--) begin
+        if (line_win_dirty_q[k]) begin
+          line_write_win = LineWinWidth'(k);
+        end
+      end
+      line_write = tables_ready && !line_read && line_win_dirty_q != '0 && !write_stall;
+      // rst_ni keeps the enable known before the first edge's reset.
+      line_en = rst_ni && (tables_ready ? line_read || line_write : int'(sweep_q) < TableSets);
+      line_we = !line_read;
+      line_addr = !tables_ready ? TableSetWidth'(sweep_q) :
+                  line_read ? line_read_set : line_win_set_q[line_write_win];
+      line_wdata = tables_ready ? line_win_word_q[line_write_win] : '0;
+      for (int k = 0; k < LineWindows; k++) begin
+        line_win_valid_d[k] = line_win_valid_q[k] && !start_lookup;
+        line_win_set_d[k] = line_win_set_q[k];
+        line_win_fresh_d[k] = 1'b0;
+        // A window changed in the cycle it is written stays dirty.
+        line_win_dirty_d[k] = line_next[k] != line_view[k] ||
+                              (line_win_dirty_q[k] && !(line_write && int'(line_write_win) == k));
+        if (line_read && int'(line_read_win) == k) begin
+          line_win_valid_d[k] = 1'b1;
+          line_win_set_d[k] = line_read_set;
+          line_win_fresh_d[k] = 1'b1;
+          line_win_dirty_d[k] = 1'b0;
+        end
+      end
+    end
+    dgc_sram_1rw #(
+      .Depth(TableSets),
+      .Width(LineWordBits)
+    ) u_line_mem (
+      .clk_i,
+      .en_i   (line_en),
+      .we_i   (line_we),
+      .addr_i (line_addr),
+      .wdata_i(line_wdata),
+      .rdata_o(line_rdata)
+    );
+    always_ff @(posedge clk_i or negedge rst_ni) begin
+      if (!rst_ni) begin
+        windows_current_q <= 1'b0;
+        sweep_q <= '0;
+        line_win_valid_q <= '0;
+        line_win_fresh_q <= '0;
+        line_win_dirty_q <= '0;
+        for (int k = 0; k < LineWindows; k++) begin
+          line_win_set_q[k] <= '0;
+        end
+      end else begin
+        windows_current_q <= windows_current_d;
+        if (!tables_ready) begin
+          sweep_q <= sweep_q + 1'b1;
+        end
+        line_win_valid_q <= line_win_valid_d;
+        line_win_fresh_q <= line_win_fresh_d;
+        line_win_dirty_q <= line_win_dirty_d;
+        line_win_set_q <= line_win_set_d;
+      end
+    end
+    // A window's view is its register only once a read has loaded it.
+    always_ff @(posedge clk_i) begin
+      line_win_word_q <= line_next;
+    end
+
+    // The replacement state of each line-type window.
+    always_comb begin
+      for (int k = 0; k < LineWindows; k++) begin
+        dir_next_way_q[k] = TREE_PLRU ? '0 : way_t'(line_view[k] >> (Ways * LineWayBits));
+        dir_plru_q[k] = TREE_PLRU ? tree_t'(line_view[k] >> (Ways * LineWayBits)) : '0;
+      end
+    end
+    // Each window's word decoded into the arrays the logic reads (views), and its
+    // next word encoded from their next state.
+    if (DUAL_POOL) begin : g_pool_words
+      // The window slots, which g_pool_slots' views read.
+      always_comb begin
+        for (int k = 0; k < LineWindows; k++) begin
+          for (int w = 0; w < Ways; w++) begin
+            pool_slot_q[k*Ways+w] =
+                pool_entry(line_view[k][w*LineWayBits+:LineWayBits], int'(line_win_set_q[k]));
+          end
+        end
+      end
+      always_comb begin
+        for (int k = 0; k < LineWindows; k++) begin
+          line_next[k] = '0;
+          for (int w = 0; w < Ways; w++) begin
+            line_next[k][w*LineWayBits+:LineWayBits] = pool_bits(pool_slot_d[k*Ways+w]);
+          end
+          line_next[k] |= line_word_t'(TREE_PLRU ? line_word_t'(dir_plru_d[k]) :
+                                                   line_word_t'(dir_next_way_d[k])) <<
+                          (Ways * LineWayBits);
+        end
+      end
+    end else begin : g_line_words
+      always_comb begin
+        for (int k = 0; k < LineWindows; k++) begin
+          for (int w = 0; w < Ways; w++) begin
+            line_bits_t bits;
+            int e;
+            e = k * Ways + w;
+            bits = line_view[k][w*LineWayBits+:LineWayBits];
+            dir_valid_q[e] = bits[LineWayBits-1];
+            dir_tag_q[e] = bits[LineWayBits-1] ?
+                           rebuilt(bits[LineWayBits-2-:LineTagBits], LineTrim, TableSets,
+                                   int'(line_win_set_q[k]), UnitShift) : '0;
+            dir_state_q[e] = dir_state_e'(3'(bits[AGENTS+:2]));
+            dir_mask_q[e] = bits[AGENTS-1:0];
+            dir_line_mask_q[e] = '0;
+            dir_line_m_q[e] = '0;
+          end
+        end
+      end
+      always_comb begin
+        for (int k = 0; k < LineWindows; k++) begin
+          line_next[k] = '0;
+          for (int w = 0; w < Ways; w++) begin
+            int e;
+            e = k * Ways + w;
+            line_next[k][w*LineWayBits+:LineWayBits] =
+                line_bits(dir_valid_d[e], dir_tag_d[e], dir_state_d[e], dir_mask_d[e]);
+          end
+          line_next[k] |= line_word_t'(TREE_PLRU ? line_word_t'(dir_plru_d[k]) :
+                                                   line_word_t'(dir_next_way_d[k])) <<
+                          (Ways * LineWayBits);
+        end
+      end
+    end
+
+    // ---- The region memory (two tables) and its windows ----
+    if (TwoTables) begin : g_region_mem
+      localparam int RegionWinWidth = (RegionWindows > 1) ? $clog2(RegionWindows) : 1;
+      region_word_t region_rdata, region_wdata;
+      region_word_t region_view[RegionWindows], region_next[RegionWindows];
+      region_word_t region_win_word_q[RegionWindows];
+      logic [RegionWindows-1:0] region_win_valid_d, region_win_fresh_q, region_win_fresh_d;
+      logic [RegionWindows-1:0] region_win_dirty_d;
+      logic [TableRegionSetWidth-1:0] region_win_set_d[RegionWindows];
+      logic region_en, region_we, region_read, region_write;
+      logic [TableRegionSetWidth-1:0] region_addr, region_read_set;
+      logic [RegionWinWidth-1:0] region_read_win, region_write_win;
+      always_comb begin
+        for (int k = 0; k < RegionWindows; k++) begin
+          region_view[k] = !region_win_valid_q[k] ? '0 :
+                           region_win_fresh_q[k] ? region_rdata : region_win_word_q[k];
+        end
+      end
+      always_comb begin
+        // The region set goes in window 0, the merge set in window 1.
+        region_read = start_lookup || merge_read;
+        region_read_win = RegionWinWidth'(start_lookup ? 0 : 1);
+        region_read_set = TableRegionSetWidth'(start_lookup ? req_region_set : merge_set);
+        region_write_win = '0;
+        for (int k = RegionWindows - 1; k >= 0; k--) begin
+          if (region_win_dirty_q[k]) begin
+            region_write_win = RegionWinWidth'(k);
+          end
+        end
+        region_write = tables_ready && !region_read && region_win_dirty_q != '0 && !write_stall;
+        region_en = rst_ni && (tables_ready ? region_read || region_write :
+                                              int'(sweep_q) < TableRegionSets);
+        region_we = !region_read;
+        region_addr = !tables_ready ? TableRegionSetWidth'(sweep_q) :
+                      region_read ? region_read_set : region_win_set_q[region_write_win];
+        region_wdata = tables_ready ? region_win_word_q[region_write_win] : '0;
+        for (int k = 0; k < RegionWindows; k++) begin
+          region_win_valid_d[k] = region_win_valid_q[k] && !start_lookup;
+          region_win_set_d[k] = region_win_set_q[k];
+          region_win_fresh_d[k] = 1'b0;
+          region_win_dirty_d[k] =
+              region_next[k] != region_view[k] ||
+              (region_win_dirty_q[k] && !(region_write && int'(region_write_win) == k));
+          if (region_read && int'(region_read_win) == k) begin
+            region_win_valid_d[k] = 1'b1;
+            region_win_set_d[k] = region_read_set;
+            region_win_fresh_d[k] = 1'b1;
+            region_win_dirty_d[k] = 1'b0;
+          end
+        end
+      end
+      dgc_sram_1rw #(
+        .Depth(TableRegionSets),
+        .Width(RegionWordBits)
+      ) u_region_mem (
+        .clk_i,
+        .en_i   (region_en),
+        .we_i   (region_we),
+        .addr_i (region_addr),
+        .wdata_i(region_wdata),
+        .rdata_o(region_rdata)
+      );
+      always_ff @(posedge clk_i or negedge rst_ni) begin
+        if (!rst_ni) begin
+          region_win_valid_q <= '0;
+          region_win_fresh_q <= '0;
+          region_win_dirty_q <= '0;
+          for (int k = 0; k < RegionWindows; k++) begin
+            region_win_set_q[k] <= '0;
+          end
+        end else begin
+          region_win_valid_q <= region_win_valid_d;
+          region_win_fresh_q <= region_win_fresh_d;
+          region_win_dirty_q <= region_win_dirty_d;
+          region_win_set_q <= region_win_set_d;
+        end
+      end
+      always_ff @(posedge clk_i) begin
+        region_win_word_q <= region_next;
+      end
+      always_comb begin
+        for (int k = 0; k < RegionWindows; k++) begin
+          region_next_way_q[k] =
+              TREE_PLRU ? '0 : region_way_t'(region_view[k] >> (RegionWays * RegionWayBits));
+          region_plru_q[k] =
+              TREE_PLRU ? region_tree_t'(region_view[k] >> (RegionWays * RegionWayBits)) : '0;
+          for (int w = 0; w < RegionWays; w++) begin
+            region_bits_t bits;
+            int e;
+            e = k * RegionWays + w;
+            bits = region_view[k][w*RegionWayBits+:RegionWayBits];
+            region_valid_q[e] = bits[RegionWayBits-1];
+            region_base_q[e] =
+                bits[RegionWayBits-1] ?
+                rebuilt(bits[RegionWayBits-2-:RegionTagBits], RegionTrim, TableRegionSets,
+                        int'(region_win_set_q[k]), RegionShift) : '0;
+            region_owner_q[e] = bits[PRESENCE_W+:AGENT_W];
+            region_presence_q[e] = bits[PRESENCE_W-1:0];
+            region_bypass_q[e] = BYPASS_NONE;
+          end
+        end
+      end
+      always_comb begin
+        for (int k = 0; k < RegionWindows; k++) begin
+          region_next[k] = '0;
+          for (int w = 0; w < RegionWays; w++) begin
+            int e;
+            e = k * RegionWays + w;
+            region_next[k][w*RegionWayBits+:RegionWayBits] =
+                region_bits(region_valid_d[e], region_base_d[e], region_owner_d[e],
+                            region_presence_d[e]);
+          end
+          region_next[k] |= region_word_t'(TREE_PLRU ? region_word_t'(region_plru_d[k]) :
+                                                       region_word_t'(region_next_way_d[k])) <<
+                            (RegionWays * RegionWayBits);
+        end
+      end
+`ifndef SYNTHESIS
+      // The region table's image, and its checks as the line-type memory's.
+      always_ff @(posedge clk_i or negedge rst_ni) begin
+        if (!rst_ni) begin
+          for (int r = 0; r < TableRegions; r++) begin
+            tbl_region_valid[r] <= 1'b0;
+            tbl_region_base[r] <= '0;
+            tbl_region_owner[r] <= '0;
+            tbl_region_presence[r] <= '0;
+          end
+          for (int s = 0; s < TableRegionSets; s++) begin
+            tbl_region_next_way[s] <= '0;
+            tbl_region_plru[s] <= '0;
+          end
+        end else begin
+          for (int k = 0; k < RegionWindows; k++) begin
+            if (region_win_valid_q[k]) begin
+              tbl_region_next_way[region_win_set_q[k]] <= region_next_way_d[k];
+              tbl_region_plru[region_win_set_q[k]] <= region_plru_d[k];
+            end
+            // Real slot set * ways + w takes window slot k * ways + w.
+            for (int w = 0; w < RegionWays && region_win_valid_q[k]; w++) begin
+              tbl_region_valid[int'(region_win_set_q[k])*RegionWays+w] <=
+                  region_valid_d[k*RegionWays+w];
+              tbl_region_base[int'(region_win_set_q[k])*RegionWays+w] <=
+                  region_valid_d[k*RegionWays+w] ? region_base_d[k*RegionWays+w] : '0;
+              tbl_region_owner[int'(region_win_set_q[k])*RegionWays+w] <=
+                  region_valid_d[k*RegionWays+w] ? region_owner_d[k*RegionWays+w] : '0;
+              tbl_region_presence[int'(region_win_set_q[k])*RegionWays+w] <=
+                  region_valid_d[k*RegionWays+w] ? region_presence_d[k*RegionWays+w] : '0;
+            end
+          end
+        end
+      end
+      assign tbl_region_bypass = '{default: BYPASS_NONE};
+
+      function automatic region_word_t image_region_word(int s);
+        region_word_t word;
+        word = '0;
+        for (int w = 0; w < RegionWays; w++) begin
+          int r;
+          r = s * RegionWays + w;
+          word[w*RegionWayBits+:RegionWayBits] = region_bits(
+              tbl_region_valid[r], tbl_region_base[r], tbl_region_owner[r], tbl_region_presence[r]);
+        end
+        return word | (region_word_t'(TREE_PLRU ? region_word_t'(tbl_region_plru[s]) :
+                                                  region_word_t'(tbl_region_next_way[s])) <<
+                       (RegionWays * RegionWayBits));
+      endfunction
+
+`ifndef DGC_FAKERAM_TABLES
+      function automatic int region_memory_errors();
+        int errors;
+        errors = 0;
+        for (int s = 0; s < TableRegionSets; s++) begin
+          logic held_dirty;
+          held_dirty = 1'b0;
+          for (int k = 0; k < RegionWindows; k++) begin
+            held_dirty |= region_win_valid_q[k] && region_win_dirty_q[k] &&
+                          int'(region_win_set_q[k]) == s;
+          end
+          if (!held_dirty && u_region_mem.mem_q[s] !== image_region_word(s)) begin
+            $error("region memory word %0d is 0x%h, the image's 0x%h", s, u_region_mem.mem_q[s],
+                   image_region_word(s));
+            errors++;
+          end
+        end
+        return errors;
+      endfunction
+`endif
+
+      logic region_view_ok, region_stable, region_sets_distinct;
+      int region_view_bad;
+      region_word_t region_write_image;
+      always_comb begin
+        region_view_ok = 1'b1;
+        region_view_bad = 0;
+        region_stable = 1'b1;
+        region_sets_distinct = 1'b1;
+        for (int k = 0; k < RegionWindows; k++) begin
+          if (region_win_valid_q[k]) begin
+            int s;
+            logic ok;
+            s = int'(region_win_set_q[k]);
+            ok = region_next_way_q[k] === tbl_region_next_way[s] &&
+                 region_plru_q[k] === tbl_region_plru[s];
+            for (int w = 0; w < RegionWays; w++) begin
+              int e, r;
+              e = k * RegionWays + w;
+              r = s * RegionWays + w;
+              ok &= region_valid_q[e] === tbl_region_valid[r] &&
+                    region_base_q[e] === tbl_region_base[r] &&
+                    region_owner_q[e] === tbl_region_owner[r] &&
+                    region_presence_q[e] === tbl_region_presence[r];
+            end
+            if (!ok) begin
+              region_view_ok = 1'b0;
+              region_view_bad = k;
+            end
+            if (!(region_win_valid_d[k] && region_win_set_d[k] == region_win_set_q[k])) begin
+              region_stable = 1'b0;
+            end
+          end else if (region_win_valid_d[k] && !(merge_read && k == RegionWindows - 1)) begin
+            region_stable = 1'b0;
+          end
+          for (int j = 0; j < k; j++) begin
+            if (region_win_valid_q[j] && region_win_valid_q[k] &&
+                region_win_set_q[j] == region_win_set_q[k]) begin
+              region_sets_distinct = 1'b0;
+            end
+          end
+        end
+        region_write_image = image_region_word(int'(region_addr));
+      end
+      // verilog_format: off (the formatter breaks multi-line assertions badly)
+      RegionWindowView_A: assert property (@(posedge clk_i) disable iff (!rst_ni) region_view_ok)
+        else $fatal(1, "region window %0d differs from the table image", $sampled(region_view_bad));
+      RegionSramWrite_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+          region_en && region_we |->
+              region_wdata === region_write_image &&
+              (!tables_ready || region_addr == region_win_set_q[region_write_win]))
+        else $fatal(1, "region memory write of word %0d differs from the image",
+                    $sampled(region_addr));
+      RegionWindowSetsDistinct_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+          region_sets_distinct)
+        else $fatal(1, "two region windows hold one set");
+      RegionWindowStable_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+          tx_q.valid |-> region_stable)
+        else $fatal(1, "a region window moved during the transaction for 0x%h",
+                    $sampled(tx_q.line));
+      // verilog_format: on
+`endif
+    end else begin : g_region_mem
+      assign region_win_valid_q = '0;
+      assign region_win_set_q = '{default: '0};
+      assign region_win_dirty_q = '0;
+      assign region_next_way_q = '{default: '0};
+      assign region_plru_q = '{default: '0};
+      // Outside dual mode the region table is one placeholder slot; the pool's
+      // region views are g_pool_slots'.
+      if (!DUAL_POOL) begin : g_no_region_table
+        assign region_valid_q = '{default: '0};
+        assign region_base_q = '{default: '0};
+        assign region_owner_q = '{default: '0};
+        assign region_presence_q = '{default: '0};
+        assign region_bypass_q = '{default: BYPASS_NONE};
+`ifndef SYNTHESIS
+        assign tbl_region_valid = '{default: '0};
+        assign tbl_region_base = '{default: '0};
+        assign tbl_region_owner = '{default: '0};
+        assign tbl_region_presence = '{default: '0};
+        assign tbl_region_bypass = '{default: BYPASS_NONE};
+        assign tbl_region_next_way = '{default: '0};
+        assign tbl_region_plru = '{default: '0};
+`endif
+      end
+`ifndef SYNTHESIS
+      function automatic int region_memory_errors();
+        return 0;
+      endfunction
+`endif
+    end
+
+`ifndef SYNTHESIS
+    // ---- The table image (see "The table image" above) ----
+    always_ff @(posedge clk_i or negedge rst_ni) begin
+      if (!rst_ni) begin
+        for (int s = 0; s < TableSets; s++) begin
+          tbl_dir_next_way[s] <= '0;
+          tbl_dir_plru[s] <= '0;
+        end
+      end else begin
+        for (int k = 0; k < LineWindows; k++) begin
+          if (line_win_valid_q[k]) begin
+            tbl_dir_next_way[line_win_set_q[k]] <= dir_next_way_d[k];
+            tbl_dir_plru[line_win_set_q[k]] <= dir_plru_d[k];
+          end
+        end
+      end
+    end
+    if (DUAL_POOL) begin : g_pool_image
+      always_ff @(posedge clk_i or negedge rst_ni) begin
+        if (!rst_ni) begin
+          for (int r = 0; r < TableEntries; r++) begin
+            tbl_pool_slot[r] <= '0;
+          end
+        end else begin
+          for (int k = 0; k < LineWindows; k++) begin
+            for (int w = 0; w < Ways && line_win_valid_q[k]; w++) begin
+              tbl_pool_slot[int'(line_win_set_q[k])*Ways+w] <=
+                  pool_slot_d[k*Ways+w].valid ? pool_slot_d[k*Ways+w] : '0;
+            end
+          end
+        end
+      end
+      // The slots' line and region views, as g_pool_slots reads the slots.
+      always_comb begin
+        for (int r = 0; r < TableEntries; r++) begin
+          logic [1:0] state;
+          tbl_dir_valid[r] = tbl_pool_slot[r].valid && !tbl_pool_slot[r].region;
+          tbl_dir_tag[r] = tbl_pool_slot[r].region ? '0 : tbl_pool_slot[r].tag;
+          {state, tbl_dir_mask[r]} = tbl_pool_slot[r].region ? '0 :
+                                                              tbl_pool_slot[r].body[LineBodyW-1:0];
+          tbl_dir_state[r] = dir_state_e'(3'(state));
+          tbl_dir_line_mask[r] = '0;
+          tbl_dir_line_m[r] = '0;
+          tbl_region_valid[r] = tbl_pool_slot[r].valid && tbl_pool_slot[r].region;
+          tbl_region_base[r] = tbl_pool_slot[r].region ? tbl_pool_slot[r].tag : '0;
+          {tbl_region_owner[r], tbl_region_presence[r]} =
+              tbl_pool_slot[r].region ? tbl_pool_slot[r].body[AGENT_W+PRESENCE_W-1:0] : '0;
+          tbl_region_bypass[r] = BYPASS_NONE;
+        end
+      end
+      assign tbl_region_next_way = '{default: '0};
+      assign tbl_region_plru = '{default: '0};
+    end else begin : g_table_image
+      always_ff @(posedge clk_i or negedge rst_ni) begin
+        if (!rst_ni) begin
+          for (int r = 0; r < TableEntries; r++) begin
+            tbl_dir_valid[r] <= 1'b0;
+            tbl_dir_tag[r] <= '0;
+            tbl_dir_state[r] <= DIR_U;
+            tbl_dir_mask[r] <= '0;
+          end
+        end else begin
+          for (int k = 0; k < LineWindows; k++) begin
+            // Real slot set * ways + w takes window slot k * ways + w.
+            for (int w = 0; w < Ways && line_win_valid_q[k]; w++) begin
+              tbl_dir_valid[int'(line_win_set_q[k])*Ways+w] <= dir_valid_d[k*Ways+w];
+              tbl_dir_tag[int'(line_win_set_q[k])*Ways+w] <=
+                  dir_valid_d[k*Ways+w] ? dir_tag_d[k*Ways+w] : '0;
+              tbl_dir_state[int'(line_win_set_q[k])*Ways+w] <=
+                  dir_valid_d[k*Ways+w] ? dir_state_d[k*Ways+w] : DIR_U;
+              tbl_dir_mask[int'(line_win_set_q[k])*Ways+w] <=
+                  dir_valid_d[k*Ways+w] ? dir_mask_d[k*Ways+w] : '0;
+            end
+          end
+        end
+      end
+      assign tbl_dir_line_mask = '{default: '0};
+      assign tbl_dir_line_m = '{default: '0};
+      assign tbl_pool_slot = '{default: '0};
+    end
+
+    // A set's word as the image gives it.
+    function automatic line_word_t image_line_word(int s);
+      line_word_t word;
+      word = '0;
+      for (int w = 0; w < Ways; w++) begin
+        int r;
+        r = s * Ways + w;
+        word[w*LineWayBits+:LineWayBits] =
+            DUAL_POOL ? pool_bits(tbl_pool_slot[r]) :
+            line_bits(tbl_dir_valid[r], tbl_dir_tag[r], tbl_dir_state[r], tbl_dir_mask[r]);
+      end
+      return word | (line_word_t'(TREE_PLRU ? line_word_t'(tbl_dir_plru[s]) :
+                                              line_word_t'(tbl_dir_next_way[s])) <<
+                     (Ways * LineWayBits));
+    endfunction
+
+`ifndef DGC_FAKERAM_TABLES
+    // The per-record memory check (line_trace_tb): each word of the behavioral
+    // memory equals its set's encoded image unless a dirty window holds the
+    // set. It returns the count of words that differ.
+    function automatic int memory_errors();
+      int errors;
+      errors = g_region_mem.region_memory_errors();
+      for (int s = 0; s < TableSets; s++) begin
+        logic held_dirty;
+        held_dirty = 1'b0;
+        for (int k = 0; k < LineWindows; k++) begin
+          held_dirty |= line_win_valid_q[k] && line_win_dirty_q[k] && int'(line_win_set_q[k]) == s;
+        end
+        if (!held_dirty && u_line_mem.mem_q[s] !== image_line_word(s)) begin
+          $error("line-type memory word %0d is 0x%h, the image's 0x%h", s, u_line_mem.mem_q[s],
+                 image_line_word(s));
+          errors++;
+        end
+      end
+      return errors;
+    endfunction
+`endif
+
+    // ---- Checks ----
+    // line_view_ok: each valid window's views equal the image's set (in its
+    // fresh cycle that checks the read, and later the register's capture; the
+    // image holds what the logic wrote, so it also checks the encoding).
+    // line_stable: while a transaction is active no window moves or is dropped,
+    // and only StMergeRead loads one, the last. windows_hit: every set the logic
+    // uses at acceptance, in StMerge and at a touch is in a window.
+    logic line_view_ok, line_stable, line_sets_distinct, windows_hit;
+    int line_view_bad;
+    line_word_t line_write_image;
+    addr_t touch_line;
+    always_comb begin
+      line_view_ok = 1'b1;
+      line_view_bad = 0;
+      line_stable = 1'b1;
+      line_sets_distinct = 1'b1;
+      for (int k = 0; k < LineWindows; k++) begin
+        if (line_win_valid_q[k]) begin
+          int s;
+          logic ok;
+          s = int'(line_win_set_q[k]);
+          ok = dir_next_way_q[k] === tbl_dir_next_way[s] && dir_plru_q[k] === tbl_dir_plru[s];
+          for (int w = 0; w < Ways; w++) begin
+            int e, r;
+            e = k * Ways + w;
+            r = s * Ways + w;
+            if (DUAL_POOL) begin
+              ok &= pool_slot_q[e] === tbl_pool_slot[r];
+            end else begin
+              ok &= dir_valid_q[e] === tbl_dir_valid[r] && dir_tag_q[e] === tbl_dir_tag[r] &&
+                    dir_state_q[e] === tbl_dir_state[r] && dir_mask_q[e] === tbl_dir_mask[r];
+            end
+          end
+          if (!ok) begin
+            line_view_ok = 1'b0;
+            line_view_bad = k;
+          end
+          if (!(line_win_valid_d[k] && line_win_set_d[k] == line_win_set_q[k])) begin
+            line_stable = 1'b0;
+          end
+        end else if (line_win_valid_d[k] && !(DUAL_POOL && merge_read && k == LineWindows - 1))
+        begin
+          line_stable = 1'b0;
+        end
+        for (int j = 0; j < k; j++) begin
+          if (line_win_valid_q[j] && line_win_valid_q[k] && line_win_set_q[j] == line_win_set_q[k])
+          begin
+            line_sets_distinct = 1'b0;
+          end
+        end
+      end
+      line_write_image = image_line_word(int'(line_addr));
+      touch_line = (tx_q.phase == StIdle) ? selected_req.line : tx_q.line;
+      windows_hit =
+          (!req_accepted ||
+           (line_held(req_line_set) && (!DUAL_MODE || region_held(req_region_set)))) &&
+          (tx_q.phase != StMerge || region_held(merge_set)) &&
+          (!dir_touch || line_held(line_table_set(unit_of(touch_line)))) &&
+          (!region_touch || region_held(region_table_set(region_of(touch_line))));
+    end
+    // verilog_format: off (the formatter breaks multi-line assertions badly)
+    WindowView_A: assert property (@(posedge clk_i) disable iff (!rst_ni) line_view_ok)
+      else $fatal(1, "line-type window %0d differs from the table image", $sampled(line_view_bad));
+    SramWrite_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+        line_en && line_we |->
+            line_wdata === line_write_image &&
+            (!tables_ready || line_addr == line_win_set_q[line_write_win]))
+      else $fatal(1, "line-type memory write of word %0d differs from the image",
+                  $sampled(line_addr));
+    WindowSetsDistinct_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+        line_sets_distinct)
+      else $fatal(1, "two line-type windows hold one set");
+    WindowHit_A: assert property (@(posedge clk_i) disable iff (!rst_ni) windows_hit)
+      else $fatal(1, "a set used in phase %0d for 0x%h is in no window", $sampled(tx_q.phase),
+                  $sampled(touch_line));
+    WindowStable_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+        tx_q.valid |-> line_stable)
+      else $fatal(1, "a line-type window moved during the transaction for 0x%h",
+                  $sampled(tx_q.line));
+    LookupClean_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+        start_lookup || pool_region_read |-> line_win_dirty_q == '0 && region_win_dirty_q == '0)
+      else $fatal(1, "lookup read with a dirty window");
+    AcceptAfterSweep_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+        req_accepted |-> tables_ready)
+      else $fatal(1, "request accepted before the reset sweep finished");
+    // verilog_format: on
+
+    // Counts of the paths only SRAM tables have, which line_trace_tb prints:
+    // lookup reads, merge reads and merge sets already held, pool lookups of one
+    // set and of two, and lookups that waited for writeback and their cycles.
+    longint unsigned lookup_reads, merge_reads, merge_sets_held;
+    longint unsigned pool_one_set_lookups, pool_two_set_lookups, waited_lookups, wait_cycles;
+    logic waiting_q;
+    always_ff @(posedge clk_i or negedge rst_ni) begin
+      if (!rst_ni) begin
+        lookup_reads <= 0;
+        merge_reads <= 0;
+        merge_sets_held <= 0;
+        pool_one_set_lookups <= 0;
+        pool_two_set_lookups <= 0;
+        waited_lookups <= 0;
+        wait_cycles <= 0;
+        waiting_q <= 1'b0;
+      end else begin
+        lookup_reads <= lookup_reads + 64'(start_lookup || pool_region_read);
+        merge_reads <= merge_reads + 64'(merge_read);
+        merge_sets_held <= merge_sets_held + 64'(tx_q.phase == StIdle && tx_d.phase == StMerge);
+        if (DUAL_POOL && req_accepted) begin
+          if (req_line_set == req_region_set) begin
+            pool_one_set_lookups <= pool_one_set_lookups + 1;
+          end else begin
+            pool_two_set_lookups <= pool_two_set_lookups + 1;
+          end
+        end
+        if (lookup_pending && !windows_current_q && !windows_clean) begin
+          wait_cycles <= wait_cycles + 1;
+          waiting_q <= 1'b1;
+        end
+        if (start_lookup) begin
+          waited_lookups <= waited_lookups + 64'(waiting_q);
+          waiting_q <= 1'b0;
+        end
+      end
+    end
+`endif
   end
 
 `ifndef SYNTHESIS
@@ -1747,13 +2808,15 @@ module dgc_line_dir
   // hide sends nothing. The victim is the split's or search's line slot, or in
   // the pool a region-routed demand's region slot.
   slot_t chk_victim;
+  mask_t chk_victim_mask;  // copied for $countones (hide_fits)
   logic chk_line_victim, chk_fits;
   always_comb begin
     chk_victim = tx_d.region_routed ? slot_t'(tx_d.region_slot) : tx_d.slot;
+    chk_victim_mask = dir_mask_q[chk_victim];
     chk_line_victim = tx_d.replacement && !tx_d.victim_region;
     chk_fits = NON_INCLUSIVE && dir_valid_q[chk_victim] && dir_state_q[chk_victim] == DIR_S &&
                int'(hidden_count_q[(dir_tag_q[chk_victim]/LINE_BYTES)%HIDDEN_BUCKETS]) +
-                   $countones(dir_mask_q[chk_victim]) <= (1 << HIDDEN_BITS) - 1;
+                   $countones(chk_victim_mask) <= (1 << HIDDEN_BITS) - 1;
   end
   HideDecision_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
       (tx_q.phase == StIdle && req_accepted && selected_demand) || tx_q.phase == StMerge |->
@@ -1775,7 +2838,7 @@ module dgc_line_dir
     end
     if (tx_d.hide && !tx_q.hide) begin
       hidden_expected[(dir_tag_q[chk_victim]/LINE_BYTES)%HIDDEN_BUCKETS] +=
-          $countones(dir_mask_q[chk_victim]);
+          $countones(chk_victim_mask);
     end
     if (chk_hidden_release) begin
       hidden_expected[(selected_req.line/LINE_BYTES)%HIDDEN_BUCKETS] -= 1;
@@ -1973,33 +3036,36 @@ module dgc_line_dir
   // region table, not merge_ok's set lookup, finds a published entry of the
   // victim's region owned by the victim's one holder. The victim merges exactly
   // then, into that entry at its own offset, whose bit is clear (OneTable_A).
-  slot_t merge_victim;
+  // The search reads the table image by real slot (merge_victim, and the merge
+  // slot through table_region_slot).
+  int merge_victim, merge_expected_slot, merge_table_slot;
   addr_t merge_victim_region;
   logic merge_expected;
-  region_slot_t merge_expected_slot;
   always_comb begin
-    merge_victim = tx_q.region_routed ? slot_t'(tx_q.region_slot) : tx_q.slot;
-    merge_victim_region = region_of(dir_tag_q[merge_victim]);
+    merge_victim = table_slot(int'(tx_q.region_routed ? slot_t'(tx_q.region_slot) : tx_q.slot));
+    merge_table_slot = table_region_slot(int'(tx_d.merge_slot));
+    merge_victim_region = region_of(tbl_dir_tag[merge_victim]);
     merge_expected = 1'b0;
-    merge_expected_slot = '0;
-    for (int r = 0; r < NumRegions; r++) begin
-      if (region_valid_q[r] && region_base_q[r] == merge_victim_region &&
-          dir_mask_q[merge_victim] == (mask_t'(1) << region_owner_q[r])) begin
+    merge_expected_slot = 0;
+    for (int r = 0; r < TableRegions; r++) begin
+      if (tbl_region_valid[r] && tbl_region_base[r] == merge_victim_region &&
+          tbl_dir_mask[merge_victim] == (mask_t'(1) << tbl_region_owner[r])) begin
         merge_expected = 1'b1;
-        merge_expected_slot = region_slot_t'(r);
+        merge_expected_slot = r;
       end
     end
   end
   MergeDecision_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
       tx_q.phase == StMerge |->
-          dir_valid_q[merge_victim] && tx_d.merge == merge_expected &&
+          tbl_dir_valid[merge_victim] && tx_d.merge == merge_expected &&
           (!tx_d.merge ||
-           (tx_d.merge_slot == merge_expected_slot &&
-            tx_d.merge_offset == region_offset(dir_tag_q[merge_victim]) &&
-            !region_presence_q[merge_expected_slot][region_offset(dir_tag_q[merge_victim])])))
+           (merge_table_slot == merge_expected_slot &&
+            tx_d.merge_offset == region_offset(tbl_dir_tag[merge_victim]) &&
+            !tbl_region_presence[merge_expected_slot][region_offset(tbl_dir_tag[merge_victim])])))
     else $fatal(1, "victim 0x%h in slot %0d: merge %0d into region slot %0d, expected %0d into %0d",
-                $sampled(dir_tag_q[merge_victim]), $sampled(merge_victim), $sampled(tx_d.merge),
-                $sampled(tx_d.merge_slot), $sampled(merge_expected), $sampled(merge_expected_slot));
+                $sampled(tbl_dir_tag[merge_victim]), $sampled(merge_victim), $sampled(tx_d.merge),
+                $sampled(merge_table_slot), $sampled(merge_expected),
+                $sampled(merge_expected_slot));
   // Protocol: the directory holds a demand's proposed state in the transaction
   // until Commit. So from the cycle the demand is accepted until its Commit is
   // accepted, no entry of either table changes except:
@@ -2153,8 +3219,12 @@ module dgc_line_dir
   logic pool_region_touch;  // a region touch of the pool's state, in the line's set if shared
   tree_t line_touch_base;   // the line's set tree that a line touch starts from
   assign txn_line = tx_q.phase == StIdle ? selected_req.line : tx_q.line;
-  assign txn_set = set_of(unit_of(txn_line));
-  assign txn_region_set = region_set_of(region_of(txn_line));
+  // always_comb, not assign: with SRAM tables set_of also reads the windows,
+  // and an assign would wait for a change of its argument.
+  always_comb begin
+    txn_set = set_of(unit_of(txn_line));
+    txn_region_set = region_set_of(region_of(txn_line));
+  end
   assign pool_region_touch = DUAL_POOL && region_touch;
   assign line_touch_base =
       (pool_region_touch && int'(txn_region_set) == int'(txn_set)) ?
@@ -2227,10 +3297,14 @@ module dgc_line_dir
                                              RegionWays, region_touch_way))))
     else $fatal(1, "region set %0d tree not updated by a touch", $sampled(txn_region_set));
 `ifndef DGC_NO_SLOT_SVA
-  for (genvar s = 0; s < NumRegions; s++) begin : g_region_entry_check
+  // The table invariants read the image by real slot, with the real set
+  // arithmetic, so with SRAM tables a write under a wrong set fails at its edge.
+  for (genvar s = 0; s < TableRegions; s++) begin : g_region_table_check
     RegionInSet_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
-        region_valid_q[s] |-> int'(region_set_of(region_base_q[s])) == s / RegionWays)
-      else $fatal(1, "region slot %0d holds 0x%h outside its set", s, $sampled(region_base_q[s]));
+        tbl_region_valid[s] |-> region_table_set(tbl_region_base[s]) == s / RegionWays)
+      else $fatal(1, "region slot %0d holds 0x%h outside its set", s, $sampled(tbl_region_base[s]));
+  end
+  for (genvar s = 0; s < NumRegions; s++) begin : g_region_entry_check
     // Only a valid entry under the owner bypass has a bypass state.
     BypassStateLegal_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
         !(OWNER_BYPASS && region_valid_q[s]) |-> region_bypass_q[s] == BYPASS_NONE)
@@ -2252,6 +3326,12 @@ module dgc_line_dir
       else $fatal(1, "region slot %0d (0x%h, bypass state %0d) freed outside its free rule", s,
                   $sampled(region_base_q[s]), $sampled(region_bypass_q[s]));
   end
+  for (genvar s = 0; s < TableEntries; s++) begin : g_table_entry_check
+    // Lookups search only a unit's set, so every valid entry must be there.
+    EntryInSet_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+        tbl_dir_valid[s] |-> line_table_set(tbl_dir_tag[s]) == s / Ways)
+      else $fatal(1, "directory slot %0d holds 0x%h outside its set", s, $sampled(tbl_dir_tag[s]));
+  end
   // Replacement reuses a slot without clearing its valid bit, so only a
   // release frees an entry: a set bit from the entry's only holder, or in a
   // sectored entry, whatever the bit, a release by the only holder of the only
@@ -2267,10 +3347,6 @@ module dgc_line_dir
             (DUAL_POOL && region_victim_done && s == int'(tx_q.region_slot) &&
              !tx_q.victim_region))
       else $fatal(1, "directory slot %0d freed without a last-line release by its only holder", s);
-    // Lookups search only a unit's set, so every valid entry must be there.
-    EntryInSet_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
-        dir_valid_q[s] |-> int'(set_of(dir_tag_q[s])) == s / Ways)
-      else $fatal(1, "directory slot %0d holds 0x%h outside its set", s, $sampled(dir_tag_q[s]));
     ClearBitKeepsEntry_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
         !SECTORED && release_update && !release_by_region && !release_last_line &&
         release_slot == slot_t'(s) |->
@@ -2372,11 +3448,14 @@ module dgc_line_dir
       region_tracked[r] = OWNER_BYPASS ? tracked_lines(region_base_q[r]) : '0;
     end
   end
-  for (genvar r = 0; r < NumRegions; r++) begin : g_region_idle_check
+  for (genvar r = 0; r < TableRegions; r++) begin : g_region_idle_check
     RegionNotEmpty_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
-        tx_q.phase == StIdle && region_valid_q[r] && region_bypass_q[r] == BYPASS_NONE |->
-            region_presence_q[r] != '0)
+        tx_q.phase == StIdle && tbl_region_valid[r] && tbl_region_bypass[r] == BYPASS_NONE |->
+            tbl_region_presence[r] != '0)
       else $fatal(1, "region slot %0d is valid with no present line", r);
+  end
+  // The owner bypass, never with SRAM tables, reads the flip-flop arrays.
+  for (genvar r = 0; r < NumRegions; r++) begin : g_granted_idle_check
     GrantedNoLineEntries_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
         tx_q.phase == StIdle && region_valid_q[r] && region_bypass_q[r] == BYPASS_GRANTED |->
             region_tracked[r] == '0)
@@ -2386,26 +3465,26 @@ module dgc_line_dir
   // line_also_present[s]: line slot s's line also has its presence bit set in
   // a region entry. Only the ways of the line's region set are searched:
   // RegionInSet_A keeps every valid region entry in its set, so no other slot
-  // can hold the region.
-  logic line_also_present[NumEntries];
+  // can hold the region. It reads the image by real slot.
+  logic line_also_present[TableEntries];
   always_comb begin
-    for (int s = 0; s < NumEntries; s++) begin
+    for (int s = 0; s < TableEntries; s++) begin
       line_also_present[s] = 1'b0;
       for (int w = 0; w < RegionWays; w++) begin
-        region_slot_t r;
-        r = region_slot_of(region_set_of(region_of(dir_tag_q[s])), w);
-        if (region_valid_q[r] && region_base_q[r] == region_of(dir_tag_q[s]) &&
-            region_presence_q[r][region_offset(dir_tag_q[s])]) begin
+        int r;
+        r = region_table_set(region_of(tbl_dir_tag[s])) * RegionWays + w;
+        if (tbl_region_valid[r] && tbl_region_base[r] == region_of(tbl_dir_tag[s]) &&
+            tbl_region_presence[r][region_offset(tbl_dir_tag[s])]) begin
           line_also_present[s] = 1'b1;
         end
       end
     end
   end
-  for (genvar s = 0; s < NumEntries; s++) begin : g_line_idle_check
+  for (genvar s = 0; s < TableEntries; s++) begin : g_line_idle_check
     OneTable_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
-        tx_q.phase == StIdle && dir_valid_q[s] |-> !line_also_present[s])
+        tx_q.phase == StIdle && tbl_dir_valid[s] |-> !line_also_present[s])
       else $fatal(1, "line 0x%h is in line slot %0d and in its region entry's presence",
-                  $sampled(dir_tag_q[s]), s);
+                  $sampled(tbl_dir_tag[s]), s);
   end
 `endif
 
@@ -2413,8 +3492,10 @@ module dgc_line_dir
   // themselves, not the dir_* and region_* views, and find sets and tags by
   // their own arithmetic, not by the design's helpers. They use the package's
   // tree_plru functions, which define the policy.
+  // They read the table image by real slot and set, and compare the design's
+  // window slots through table_slot.
   if (DUAL_POOL) begin : g_pool_check
-    localparam int PoolSets = NumEntries / Ways;
+    localparam int PoolSets = TableEntries / Ways;
     localparam longint unsigned SpanBytes =
         dgc_cfg_pkg::CFG_LINE_BYTES * dgc_cfg_pkg::CFG_REGION_LINES;
     // A region slot's owner, by the body layout, and whether a slot holds an
@@ -2437,6 +3518,9 @@ module dgc_line_dir
     logic chk_line_hit, chk_region_hit, chk_line_full, chk_region_full, chk_split, chk_neither;
     logic chk_pool_search, same_set;
     plru_tree_t split_tree;
+    // The transaction's slots as real slots, and the line set's next tree.
+    int chk_slot, chk_region_slot;
+    plru_tree_t chk_line_tree_next;
     always_comb begin
       chk_line = selected_req.line;
       chk_region = chk_line - chk_line % addr_t'(SpanBytes);
@@ -2450,8 +3534,8 @@ module dgc_line_dir
       chk_region_full = 1'b1;
       for (int w = 0; w < Ways; w++) begin
         pool_slot_t line_slot, region_slot;
-        line_slot = pool_slot_q[chk_line_set*Ways+w];
-        region_slot = pool_slot_q[chk_region_set*Ways+w];
+        line_slot = tbl_pool_slot[chk_line_set*Ways+w];
+        region_slot = tbl_pool_slot[chk_region_set*Ways+w];
         chk_line_full &= line_slot.valid;
         chk_region_full &= region_slot.valid;
         if (!chk_line_hit && holds(line_slot, 1'b0, chk_line)) begin
@@ -2466,29 +3550,32 @@ module dgc_line_dir
       // A search: no line entry, no set bit for the line in its region
       // entry's body, and the line's counter above 0.
       chk_pool_search = NON_INCLUSIVE && selected_demand && !chk_line_hit &&
-                        !(chk_region_hit && pool_slot_q[chk_region_set*Ways+chk_region_way].body[
+                        !(chk_region_hit && tbl_pool_slot[chk_region_set*Ways+chk_region_way].body[
                               (chk_line-chk_region)/LINE_BYTES]) &&
                         hidden_count_q[(chk_line/LINE_BYTES)%HIDDEN_BUCKETS] != 0;
       chk_split = (selected_req.op == GET_S || selected_req.op == GET_M ||
                    (selected_req.op == UPGRADE && chk_pool_search)) && !chk_line_hit &&
                   chk_region_hit &&
-                  slot_owner(pool_slot_q[chk_region_set*Ways+chk_region_way]) != req_selected;
+                  slot_owner(tbl_pool_slot[chk_region_set*Ways+chk_region_way]) != req_selected;
       chk_neither = selected_demand && !chk_line_hit && !chk_region_hit && !chk_pool_search;
       same_set = chk_region_hit && chk_line_set == chk_region_set;
-      split_tree = plru_tree_t'(dir_plru_q[chk_line_set]);
+      split_tree = plru_tree_t'(tbl_dir_plru[chk_line_set]);
       if (same_set) begin
         split_tree = plru_touch(split_tree, Ways, chk_region_way);
       end
       if (TREE_PLRU) begin
         split_victim_way = plru_victim(split_tree, Ways);
-        region_victim_way = plru_victim(plru_tree_t'(dir_plru_q[chk_region_set]), Ways);
+        region_victim_way = plru_victim(plru_tree_t'(tbl_dir_plru[chk_region_set]), Ways);
       end else begin
-        split_victim_way = int'(dir_next_way_q[chk_line_set]);
+        split_victim_way = int'(tbl_dir_next_way[chk_line_set]);
         if (chk_split && same_set && split_victim_way == chk_region_way) begin
           split_victim_way = (split_victim_way + 1) % Ways;
         end
-        region_victim_way = int'(dir_next_way_q[chk_region_set]);
+        region_victim_way = int'(tbl_dir_next_way[chk_region_set]);
       end
+      chk_slot = table_slot(int'(tx_d.slot));
+      chk_region_slot = table_slot(int'(tx_d.region_slot));
+      chk_line_tree_next = plru_tree_t'(tbl_dir_plru_next(chk_line_set));
     end
     // The type tells a line entry from a region entry with an equal stored
     // address in one set (line G0 and region G both store G's base).
@@ -2509,18 +3596,18 @@ module dgc_line_dir
                          (chk_neither && chk_region_full)) |->
             tx_d.replacement &&
             ((chk_split || chk_pool_search) ?
-                 int'(tx_d.slot) == chk_line_set * Ways + split_victim_way :
-                 int'(tx_d.region_slot) == chk_region_set * Ways + region_victim_way))
+                 chk_slot == chk_line_set * Ways + split_victim_way :
+                 chk_region_slot == chk_region_set * Ways + region_victim_way))
       else $fatal(1, "pool victim for 0x%h: slot %0d or %0d, expected way %0d or %0d",
-                  $sampled(chk_line), $sampled(tx_d.slot), $sampled(tx_d.region_slot),
+                  $sampled(chk_line), $sampled(chk_slot), $sampled(chk_region_slot),
                   $sampled(split_victim_way), $sampled(region_victim_way));
     // tree_plru: a demand that finds both entries in one set touches the region
     // entry, then the line entry, so the line entry is the more recent.
     PoolTouchOrder_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
         TREE_PLRU && req_accepted && selected_demand && chk_line_hit && same_set |->
-            plru_tree_t'(dir_plru_d[chk_line_set]) ==
-                plru_touch(plru_touch(plru_tree_t'(dir_plru_q[chk_line_set]), Ways, chk_region_way),
-                           Ways, chk_line_way))
+            chk_line_tree_next ==
+                plru_touch(plru_touch(plru_tree_t'(tbl_dir_plru[chk_line_set]), Ways,
+                                      chk_region_way), Ways, chk_line_way))
       else $fatal(1, "pool set %0d: tree not touched region way %0d, then line way %0d",
                   $sampled(chk_line_set), $sampled(chk_region_way), $sampled(chk_line_way));
 
@@ -2543,14 +3630,14 @@ module dgc_line_dir
         split_q <= req_accepted && chk_split;
         line_alloc_q <= req_accepted && (chk_split || chk_pool_search);
         split_region_q <= chk_region;
-        split_owner_q <= slot_owner(pool_slot_q[chk_region_set*Ways+chk_region_way]);
+        split_owner_q <= slot_owner(tbl_pool_slot[chk_region_set*Ways+chk_region_way]);
       end
     end
     always_comb begin
       split_region_kept = 1'b0;
       for (int w = 0; w < Ways; w++) begin
         pool_slot_t p;
-        p = pool_slot_d[int'((split_region_q / SpanBytes) % PoolSets)*Ways+w];
+        p = tbl_pool_slot_next(int'((split_region_q / SpanBytes) % PoolSets) * Ways + w);
         if (holds(p, 1'b1, split_region_q) && slot_owner(p) == split_owner_q) begin
           split_region_kept = 1'b1;
         end
@@ -2573,15 +3660,17 @@ module dgc_line_dir
       PoolOneType_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
           !(dir_valid_d[s] && region_valid_d[s]))
         else $fatal(1, "pool slot %0d given a line entry and a region entry", s);
+    end
+    for (genvar s = 0; s < TableEntries; s++) begin : g_pool_table_check
       PoolSlotInSet_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
-          pool_slot_q[s].valid |->
-              (pool_slot_q[s].region ?
-                   pool_slot_q[s].tag % SpanBytes == 0 &&
-                   (pool_slot_q[s].tag / SpanBytes) % PoolSets == s / Ways :
-                   pool_slot_q[s].tag % LINE_BYTES == 0 &&
-                   (pool_slot_q[s].tag / LINE_BYTES) % PoolSets == s / Ways))
+          tbl_pool_slot[s].valid |->
+              (tbl_pool_slot[s].region ?
+                   tbl_pool_slot[s].tag % SpanBytes == 0 &&
+                   (tbl_pool_slot[s].tag / SpanBytes) % PoolSets == s / Ways :
+                   tbl_pool_slot[s].tag % LINE_BYTES == 0 &&
+                   (tbl_pool_slot[s].tag / LINE_BYTES) % PoolSets == s / Ways))
         else $fatal(1, "pool slot %0d holds 0x%h (region %0d) outside its set", s,
-                    $sampled(pool_slot_q[s].tag), $sampled(pool_slot_q[s].region));
+                    $sampled(tbl_pool_slot[s].tag), $sampled(tbl_pool_slot[s].region));
     end
 `endif
   end

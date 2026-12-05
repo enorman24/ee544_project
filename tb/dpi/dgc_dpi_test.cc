@@ -213,12 +213,14 @@ int report(const Fake& f, const Config& c) {
 }
 
 // What the testbench reports: every diagnostics_v3 counter, the v4 scalars
-// and each traffic_by_opcode message count but the prefetch cause's, which the
-// RTL never sends; not the derived byte and link counts.
+// and each traffic_by_opcode message count but the prefetch cause's and the
+// ReadNC to AckNC opcodes', which the RTL never sends; not the derived byte and
+// link counts.
 bool reported(const std::string& name) {
     const std::string messages = ".messages";
+    const bool nc = name.compare(0, 18, "traffic_by_opcode.") == 0 && name.find("NC.", 18) != std::string::npos;
     return name.compare(0, 8, "traffic_") != 0 ||
-           (name.compare(0, 18, "traffic_by_opcode.") == 0 && name.find(".prefetch.") == std::string::npos &&
+           (name.compare(0, 18, "traffic_by_opcode.") == 0 && name.find(".prefetch.") == std::string::npos && !nc &&
             name.compare(name.size() - messages.size(), messages.size(), messages) == 0);
 }
 
@@ -1679,12 +1681,60 @@ void errors() {
     }
     {
         // The region fill is model only, rejected in every mode it is valid in.
-        for (const char* mode : {"mode: line", "mode: region"}) {
+        for (const char* mode : {"mode: line", "mode: region", "mode: dual"}) {
             auto fill = text;
             fill.replace(fill.find("region_fill: none"), 17, "region_fill: region");
             fill.replace(fill.find("mode: line"), 10, mode);
             const auto path = write_file("fill.yml", fill);
             expect_fail(dgc_open(path.c_str(), handoff_trace.c_str(), &n), "region_fill: the RTL does not run");
+        }
+    }
+    {
+        // Untracked accelerators are model only, rejected in every mode they run in.
+        for (const char* mode : {"mode: line", "mode: region", "mode: dual"})
+            for (const std::string value : {"uncached", "self_invalidate"}) {
+                auto untracked = text;
+                untracked.replace(untracked.find("accel_coherence: tracked"), 24, "accel_coherence: " + value);
+                untracked.replace(untracked.find("mode: line"), 10, mode);
+                const auto path = write_file("untracked.yml", untracked);
+                expect_fail(dgc_open(path.c_str(), handoff_trace.c_str(), &n), "accel_coherence: the RTL does not run");
+            }
+        // Tracked accelerators beside untracked ones need accel_coherence other
+        // than tracked, so the same check rejects them.
+        for (const char* name : {"line", "region", "dual"}) {
+            const auto path = std::string("configs/accel/accel-mixed-") + name + ".yml";
+            expect_fail(dgc_open(path.c_str(), "workloads/tests/accel-mixed-read-v1.trace", &n),
+                        "accel_coherence: the RTL does not run");
+        }
+    }
+    {
+        // The skewed pool is model only, rejected in every mode, active (dual mode
+        // with a tree_plru pool) or not.
+        for (const char* mode : {"mode: line", "mode: region", "mode: dual"})
+            for (const std::string value : {"skew", "skew_relocate"}) {
+                auto skewed = text;
+                skewed.replace(skewed.find("dual_pool_index: modulo"), 23, "dual_pool_index: " + value);
+                skewed.replace(skewed.find("mode: line"), 10, mode);
+                if (mode == std::string("mode: dual")) {
+                    skewed.replace(skewed.find("replacement: round_robin"), 24, "replacement: tree_plru");
+                    skewed.replace(skewed.find("dual_pool_entries: 0"), 20, "dual_pool_entries: 8");
+                    skewed.replace(skewed.find("dual_pool_ways: 1"), 17, "dual_pool_ways: 2");
+                }
+                const auto path = write_file("skewed.yml", skewed);
+                expect_fail(dgc_open(path.c_str(), handoff_trace.c_str(), &n), "dual_pool_index: the RTL does not run");
+            }
+    }
+    {
+        // The region victim choice is model only, rejected in every mode, here
+        // where it is active: dual mode and sectored region entries.
+        for (const char* mode : {"mode: dual", "mode: region"}) {
+            auto choice = text;
+            choice.replace(choice.find("region_victim_choice: replacement"), 33, "region_victim_choice: fewest_lines");
+            choice.replace(choice.find("mode: line"), 10, mode);
+            if (mode == std::string("mode: region"))
+                choice.replace(choice.find("region_entry: coarse"), 20, "region_entry: sectored");
+            const auto path = write_file("choice.yml", choice);
+            expect_fail(dgc_open(path.c_str(), handoff_trace.c_str(), &n), "region_victim_choice: the RTL does not run");
         }
     }
     {
@@ -1741,6 +1791,38 @@ void errors() {
         const auto buffer = write_file("buffer.yml", bypass);
         check(dgc_open(buffer.c_str(), handoff_trace.c_str(), &n) == 0, "buffer: " + err());
     }
+    {
+        // Range policies are model only, rejected in every mode they run in; a
+        // trace's declarations under none open, and nothing reads them.
+        const std::string ranges_trace = "workloads/tests/range-policy-mixed-v1.trace";
+        for (const char* mode : {"mode: line", "mode: region", "mode: dual"}) {
+            auto ranges = read_file("configs/ranges/ranges-line.yml");
+            ranges.replace(ranges.find("mode: line"), 10, mode);
+            const auto path = write_file("ranges.yml", ranges);
+            expect_fail(dgc_open(path.c_str(), ranges_trace.c_str(), &n), "range_policy: the RTL does not run");
+            ranges.replace(ranges.find("range_policy: trace"), 19, "range_policy: none");
+            const auto none = write_file("ranges-none.yml", ranges);
+            check(dgc_open(none.c_str(), ranges_trace.c_str(), &n) == 0 && n == 9,
+                  std::string(mode) + " with none: " + err());
+        }
+    }
+    {
+        // Accelerator-owned regions are model only, rejected in every mode, active
+        // (dual mode) or not; the role configs open nothing.
+        for (const char* mode : {"mode: line", "mode: region", "mode: dual"}) {
+            auto owner = text;
+            owner.replace(owner.find("dual_region_owner: any"), 22, "dual_region_owner: accelerator");
+            owner.replace(owner.find("mode: line"), 10, mode);
+            const auto path = write_file("owner.yml", owner);
+            expect_fail(dgc_open(path.c_str(), handoff_trace.c_str(), &n), "dual_region_owner: the RTL does not run");
+        }
+        expect_fail(dgc_open("configs/role/role-dual.yml", "workloads/tests/role-cpu-private-v1.trace", &n),
+                    "dual_region_owner: the RTL does not run");
+    }
+    // Mode switching is model only (decision 0025 row 10), whatever mode it starts in.
+    for (const char* config : {"configs/switch/switch-dirty.yml", "configs/switch/switch-dirty-dr.yml"})
+        expect_fail(dgc_open(config, "workloads/tests/switch-dirty-v1.trace", &n),
+                    "mode_switch_window: the RTL does not run");
     {
         // The RTL runs lazy merge.
         auto merge = text;
@@ -1832,11 +1914,12 @@ void errors() {
         expect_fail(dgc_counter("read_hits", 0), "unknown counter read_hits");
     }
     // Byte counts and link totals are derived from the message counts, never
-    // reported, and the RTL sends no prefetch-cause message.
+    // reported, and the RTL sends no prefetch-cause or ReadNC to AckNC message.
     for (const char* derived : {"traffic_by_opcode.GetS.coherence.control_bytes",
                                 "traffic_by_opcode.MemData.coherence.payload_bytes",
                                 "traffic_by_link.cache_to_directory.messages",
-                                "traffic_by_opcode.MemRead.prefetch.messages"}) {
+                                "traffic_by_opcode.MemRead.prefetch.messages",
+                                "traffic_by_opcode.ReadNC.coherence.messages"}) {
         Session s(handoff_config, handoff_trace);
         expect_fail(dgc_counter(derived, 0), std::string("unknown counter ") + derived);
     }

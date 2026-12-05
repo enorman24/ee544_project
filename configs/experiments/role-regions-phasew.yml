@@ -1,0 +1,18 @@
+# Region entries for accelerators only (decision 0024, Experiment item 2): phase W's Chai
+# presets on the GPU-like preset; the seed-1 presets are in role-regions-phasew-s1.yml.
+# Model only; synthetic workloads.
+base_config: configs/workloads/workloads-headline-gpu.yml
+workloads:
+  - histogram_merge-headline
+  - bfs-headline
+  - bfs-frontier-headline
+  - inplace_pad-headline
+seeds: [1, 2, 3]
+modes: [line, dual, dual_pool, dual_role, dual_pool_role]
+region_sizes: [16, 64]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+full_check_every: 1000

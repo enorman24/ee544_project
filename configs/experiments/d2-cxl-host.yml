@@ -1,0 +1,21 @@
+# d2-cxl-device.yml with every buffer homed at the host (the off value of --cxl-home), so
+# the two files differ only in the home. Synthetic, model only. Full YAML, read only by
+# scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline-a2-cxl.yml
+workloads:
+  - bulk_shared-headline
+  - read_shared-headline
+  - sparse_gather-headline
+  - partitioned_reuse-headline
+  - random-headline
+seeds: [1, 2, 3]
+cxl_traffic: true
+cxl_home: host
+modes: [line, dual]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+sufficient_threshold: 0.05
+full_check_every: 1000

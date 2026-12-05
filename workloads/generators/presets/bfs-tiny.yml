@@ -4,3 +4,4 @@ pattern: bfs
 max_records: 10000
 buffer_align: 4096
 vertices: 96
+cpu_frontier_max: 0

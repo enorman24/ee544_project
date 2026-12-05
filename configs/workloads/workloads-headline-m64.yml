@@ -1,0 +1,51 @@
+# workloads-headline.yml with 64 MiB of memory instead of 16 MiB (configuration format
+# v1), for the 16x and 32x points of the footprint presets
+# (workloads/generators/README.md, Footprint presets): an accelerator footprint of 16x
+# its 16384-line cache is 262144 lines, all of a 16 MiB memory. Every other field is
+# workloads-headline.yml's, so the caches and tables are the same. A preset that fits
+# both memories gives the same trace on either (checked for handoff-headline, seed 1).
+# Row 14's protocol options (decisions/0007-realism-pass.md).
+mode: line
+memory_bytes: 67108864
+line_bytes: 64
+region_lines: 16
+agent_count: 5
+cpu_agents: 4
+cpu_cache_lines: 4096
+accel_cache_lines: 16384
+cache_ways: 8
+directory_line_entries: 32768
+directory_line_ways: 16
+directory_region_entries: 2048
+directory_region_ways: 16
+replacement: tree_plru
+read_grant: exclusive
+dirty_transfer: forward
+upgrade_grant: permission
+clean_eviction: notify
+owner_bypass_entries: 0
+owner_bypass_ways: 1
+region_entry: coarse
+dual_merge: none
+dual_pool_entries: 0
+dual_pool_ways: 1
+dual_pool_index: modulo
+dual_region_owner: any
+region_victim_probe: per_line
+region_victim_choice: replacement
+region_fill: none
+bypass_resync: none
+bypass_filter_bits: 0
+split_filter_bits: 0
+split_filter_period: 1
+filter_hashes: 2
+hidden_filter_buckets: 0
+hidden_filter_counter_bits: 4
+accel_coherence: tracked
+tracked_accel_agents: 0
+range_policy: none
+mode_switch_window: 0
+mode_schedule: none
+switch_dual_line_entries: 0
+switch_dual_region_entries: 0
+seed: 0

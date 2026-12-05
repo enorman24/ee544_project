@@ -1,0 +1,12 @@
+# Fits configs/default.yml (64 KiB, 8 cache lines per agent, 4-line regions). 16 rows
+# of 200 bytes padded to 256 (4 lines, one region), half the rows for the accelerator;
+# rows are not whole lines, so neighboring rows share their boundary lines before
+# the shift. 2 iterations.
+pattern: inplace_pad
+max_records: 10000
+buffer_align: 256
+rows: 16
+row_bytes: 200
+padded_row_bytes: 256
+accel_percent: 50
+iterations: 2

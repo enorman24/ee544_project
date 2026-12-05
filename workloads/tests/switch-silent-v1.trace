@@ -1,0 +1,21 @@
+# v1 test trace, mode switching (0025) under clean_eviction: silent. Use
+# switch-silent.yml (default.yml sizes, clean_eviction silent, mode_switch_window 9,
+# mode_schedule lr). a (agent 0, CPU) reads nine lines L0-L8 (0x2000 + 0x40 i) in line
+# mode; its 8-line cache drops L0 silently at L8, so L0's line entry still names a. The
+# recall sends ProbeI to a for all nine entries and the one for L0 finds nothing
+# (empty_probe_targets). In region mode a's miss on L0 is cache_replacement (the empty
+# probe changed nothing) and its miss on L1 is mode_switch.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x2000 8 0x0 -
+1 0 READ 0x2040 8 0x0 -
+2 0 READ 0x2080 8 0x0 -
+3 0 READ 0x20c0 8 0x0 -
+4 0 READ 0x2100 8 0x0 -
+5 0 READ 0x2140 8 0x0 -
+6 0 READ 0x2180 8 0x0 -
+7 0 READ 0x21c0 8 0x0 -
+8 0 READ 0x2200 8 0x0 -
+9 0 READ 0x2000 8 0x0 -
+10 0 READ 0x2040 8 0x0 -

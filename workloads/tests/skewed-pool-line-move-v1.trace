@@ -1,0 +1,17 @@
+# Skewed pool: relocation moves a line entry.
+# Config: dual-default.yml plus replacement: tree_plru, dual_pool_entries: 8 and
+# dual_pool_ways: 2 (S = 4 sets of two ways). The CPU writes 0x0100; the accelerator
+# reads it (a split: line 4, S, {CPU, accel}, region 1 freed). The CPU then owns regions
+# 0, 8 and 12 (0x0000, 0x0800, 0x0c00); region 12's two slots hold line 4 and region 8.
+# Under skew line 4 is evicted (both copies invalidated) and the CPU's last write is a
+# data miss; under skew_relocate line 4 moves to its free slot in the other way and the
+# last write is a permission miss that invalidates only the accelerator's copy.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x0100 8 0x1111111111111111 -
+1 1 READ 0x0100 8 0x1111111111111111 -
+2 0 WRITE 0x0000 8 0x2222222222222222 -
+3 0 WRITE 0x0800 8 0x3333333333333333 -
+4 0 WRITE 0x0c00 8 0x4444444444444444 -
+5 0 WRITE 0x0100 8 0x5555555555555555 -

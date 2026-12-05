@@ -1,0 +1,17 @@
+# Negative test: accel-mixed-dma without the HANDOFF from the DMA engine g to the
+# tracked h (its seq 6). In software mode h's read hits its stale X and the
+# scoreboard fails at seq 6; it passes with every accelerator uncached (h has no
+# cache then). It is the negative that needs tracked_accel_agents 1: h keeps a
+# software cache beside an uncached g. In hardware modes g's WriteNC invalidated
+# h's copy.
+# Config: accel-mixed-software.yml.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 0 HANDOFF 0x1000 64 - 2
+2 2 READ 0x1000 8 0x1111111111111111 -
+3 0 HANDOFF 0x1000 64 - 3
+4 3 READ 0x1000 8 0x1111111111111111 -
+5 3 WRITE 0x1004 4 0xdeadbeef -
+6 2 READ 0x1000 8 0xdeadbeef11111111 -

@@ -1,0 +1,17 @@
+# Fits configs/default.yml (2 agents, 8 cache lines each, 4-line regions). The mix
+# presets' shape for tests: a 2-line shard per agent and 2 shared lines, a seeded 2
+# lines of each 4-line region.
+pattern: partitioned_reuse
+max_records: 10000
+buffer_align: 4096
+cpu_shard_bytes: 128
+accel_shard_bytes: 128
+passes: 4
+chunk_lines: 2
+shared_lines: 2
+shared_updates: 1
+shared_with_shards: 0
+structure_handoffs: 1
+access_bytes: 8
+region_lines: 4
+present_lines: 2

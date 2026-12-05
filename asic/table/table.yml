@@ -1,0 +1,12 @@
+# Hammer settings for the step A table points (asic/table/table.mk): synthesis
+# only, two threads, and constraints.tcl beside this file. Each point's
+# generated sram.yml lists its fakeram shape.
+synthesis.inputs.top_module: "dgc_dir_table_syn"
+synthesis.inputs.preserve_modules: []
+synthesis.clock_gating_mode: ""
+vlsi.core.max_threads: 2
+vlsi.inputs:
+  custom_sdc_constraints: []
+  custom_sdc_files:
+    - "constraints.tcl"
+  custom_sdc_files_meta: prependlocal

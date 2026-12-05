@@ -1,0 +1,11 @@
+# Accelerator-owned regions: the CPU reads X first, then the accelerator reads and
+# writes it. Use configs/role/role-dual.yml and role-dual-exclusive.yml (agent 0 CPU,
+# agent 1 accelerator). Plain dual splits the CPU's region at seq 1; under the rule
+# X has a line entry from seq 0. X 0x1000 (region G).
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 1 READ 0x1000 8 0x0 -
+2 1 WRITE 0x1000 8 0x1111111111111111 -
+3 0 READ 0x1000 8 0x1111111111111111 -

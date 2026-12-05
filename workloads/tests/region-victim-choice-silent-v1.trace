@@ -1,0 +1,18 @@
+# Region victim by fewest lines under silent evictions: stale bits count.
+# Config: dual-silent.yml (2-line caches, silent) with directory_region_entries: 2
+# and directory_region_ways: 2 (one set, round_robin), run with
+# region_victim_choice replacement and fewest_lines.
+# The CPU reads G0 and G1, then K0 and H0, which silently drop G0 and G1 from its
+# 2-line cache. G keeps both bits but covers nothing, and K holds one real line.
+# The "Neither" of H0 (seq 3) has G as the base victim: replacement evicts it with
+# two empty probes, while fewest_lines sees 1 bit against 2 and evicts K,
+# invalidating a copy the CPU holds. Seq 4 reads K0 again: a hit under
+# replacement, and a miss under fewest_lines that evicts H the same way.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1040 8 0x0 -
+2 0 READ 0x1400 8 0x0 -
+3 0 READ 0x1800 8 0x0 -
+4 0 READ 0x1400 8 0x0 -

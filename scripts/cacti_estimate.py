@@ -213,6 +213,11 @@ def cacti_row(table, cacti_dir, template, tech_nm, cache):
 def estimate_result(path, cacti_dir, template, tech_nm, updates_per_search, clock_ghz, base, cache):
     result = latency_estimate.load_result(path)
     configuration = result["configuration"]
+    # One array holding three modes' tables in turn is an assumption with no layout to price
+    # (decision 0025 row 8). A result saved before mode switching has no such field.
+    if configuration.get("mode_switch_window", 0) > 0:
+        raise ValueError(f"{path}: mode_switch_window above 0: a mode switching run has no one table layout "
+                         "for CACTI to model")
     tables = []
     if configuration["mode"] in ("software", "broadcast"):  # No directory, so nothing for CACTI to model.
         return f"{Path(path).parent.name} ({configuration['mode']})", configuration, None, tables, None

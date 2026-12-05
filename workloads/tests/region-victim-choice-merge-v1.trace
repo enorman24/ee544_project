@@ -1,0 +1,22 @@
+# Region victim by fewest lines with lazy merge: a merged bit counts.
+# Config: dual-default.yml with dual_merge: lazy, directory_line_entries: 1,
+# directory_line_ways: 1, directory_region_entries: 2, directory_region_ways: 2,
+# accel_cache_lines: 1 and cache_ways: 1 (the CPU's 8 lines are 8 sets), run with
+# region_victim_choice replacement and fewest_lines, and with
+# region_victim_probe: region as well.
+# The CPU owns G (0x1000) with G0 and G1. The accel's reads of G1 and then H0
+# (0x1100) split G and H; its second read replaces its own G1, and the split's
+# victim, G1's line entry S{CPU}, merges into G's region entry: G has two bits,
+# one of them a merged S copy. The CPU's read of K2 (0x1280) takes the second
+# slot with one bit, and its read of M1 (0x1340) needs a victim with the pointer
+# at G: replacement evicts G, fewest_lines passes over it for K.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 0 READ 0x1040 8 0x0 -
+2 0 READ 0x1100 8 0x0 -
+3 1 READ 0x1040 8 0x0 -
+4 1 READ 0x1100 8 0x0 -
+5 0 READ 0x1280 8 0x0 -
+6 0 READ 0x1340 8 0x0 -

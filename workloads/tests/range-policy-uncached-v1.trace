@@ -1,0 +1,19 @@
+# Range policies: an uncached range under each mode. a writes U0 and U1; g reads
+# the hardware line H0 (a GetS: g is registered for H0), then reads U0 (ReadNC)
+# and writes U1 (WriteNC), and a writes U0 again. No entry ever names g for a U
+# line. The HANDOFF over U does nothing in hardware modes and makes the trace
+# valid in software mode.
+# U is 0x2000-0x20ff (uncached), H the hardware region at 0x3000.
+# Config: ranges-line.yml, ranges-region.yml and ranges-dual.yml with
+# range_policy trace and none, and ranges-line.yml with mode software and none.
+# Valid in every mode. The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+POLICY 0x2000 256 uncached
+# seq agent op address size value peer
+0 0 WRITE 0x2000 8 0x1111111111111111 -
+1 0 WRITE 0x2040 8 0x2222222222222222 -
+2 0 HANDOFF 0x2000 256 - 2
+3 2 READ 0x3000 8 0x0 -
+4 2 READ 0x2000 8 0x1111111111111111 -
+5 2 WRITE 0x2040 8 0x3333333333333333 -
+6 0 WRITE 0x2000 8 0x4444444444444444 -

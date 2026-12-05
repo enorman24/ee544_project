@@ -1,0 +1,22 @@
+# cgct4-buffer.yml with the region buffer at 8192 entries in 2 ways per agent (half
+# CGCT's RCA). Region and line rows repeat cgct4-buffer.yml's. Full YAML, read only
+# by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-cgct4.yml
+workloads:
+  - bulk_shared-headline
+  - read_shared-headline
+  - partitioned_reuse-headline
+  - phase_reclaim-headline
+  - random-headline
+seeds: [1, 2, 3]
+modes: [region_buffer]
+region_sizes: [4, 8, 16]
+read_grants: [exclusive]
+budgets:
+  x2: 2
+  x1: 1
+  x0.5: 0.5
+owner_bypass_entries: 8192
+owner_bypass_ways: 2
+sufficient_threshold: 0.05
+full_check_every: 1000

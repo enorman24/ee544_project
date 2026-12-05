@@ -1,0 +1,16 @@
+# Needs configs/workloads/workloads-headline.yml. Cohmeleon's footprint axis: the
+# accelerator's footprint, A + B + C, is 131072 lines, 8x its cache and half of
+# memory. 512x512x768 float64 (m x n x k): A and B 49152 lines each, C 32768
+# (gemm-footprint-half-headline.yml describes the series). 16x and 32x do not fit the
+# 16 MiB memory of workloads-headline.yml; they need workloads-headline-m64.yml.
+pattern: gemm
+max_records: 9000000
+buffer_align: 4096
+m: 512
+n: 512
+k: 768
+elem_bytes: 8
+tile_m: 64
+tile_n: 64
+tile_k: 64
+iterations: 1

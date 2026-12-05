@@ -47,8 +47,9 @@ extern "C" int pkg_check_cpp_enum(const char* name, unsigned long long* value) {
     return 0;
 }
 
-// The model's opcode names in Opcode order (the result's traffic_by_opcode keys).
-extern "C" int pkg_check_opcode_count() { return static_cast<int>(dgc::opcode_count); }
+// The model's opcode names in Opcode order (the result's traffic_by_opcode keys), up to
+// MemAck: the RTL package has no ReadNC, WriteNC, DataNC or AckNC, which are model only.
+extern "C" int pkg_check_opcode_count() { return static_cast<int>(dgc::Opcode::MemAck) + 1; }
 
 extern "C" const char* pkg_check_opcode_name(int index) {
     return dgc::opcode_names.at(static_cast<std::size_t>(index));

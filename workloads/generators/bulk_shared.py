@@ -41,18 +41,20 @@ def generate(b, layout, p, seed):
                               "line_bytes * max(interleave_lines, 1)")
 
     if k == 0:
-        bases = [layout.alloc(f"private{a}", p["private_bytes"]) for a in agents]
+        bases = [layout.alloc(f"private{a}", p["private_bytes"], role="private") for a in agents]
 
         def private_addr(agent, offset):
             return bases[agent] + offset
     else:
-        base = layout.alloc("private_interleaved", b.agent_count * p["private_bytes"])
+        # Each line is one agent's, though the buffer is split among them all.
+        base = layout.alloc("private_interleaved", b.agent_count * p["private_bytes"], role="private")
 
         def private_addr(agent, offset):
             local_line, within = divmod(offset, line)
             blk, off = divmod(local_line, k)
             return base + ((b.agent_count * blk + agent) * k + off) * line + within
-    shared = layout.alloc("shared", p["shared_lines"] * line)
+    # Lock-protected lines every agent rewrites, handed over one line at a time.
+    shared = layout.alloc("shared", p["shared_lines"] * line, role="control")
     choose = rng_stream(seed, SHARED_STREAM)
 
     def stream(agent):

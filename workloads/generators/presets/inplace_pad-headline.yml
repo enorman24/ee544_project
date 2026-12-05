@@ -1,0 +1,15 @@
+# Needs configs/workloads/workloads-headline.yml, or its -device and -gpu variants
+# (the same geometry and roles). Sized by the caches, so that each
+# CPU's lines fit its cache and the accelerator's fit the GPU accelerator cache but
+# not the device's: 128 rows of 1000 4-byte elements (4000 bytes) padded to 1024
+# (4096 bytes, 64 lines), a padded matrix of 8192 lines. The accelerator takes every
+# other row; each CPU writes a quarter of the unpadded rows and pads every eighth row.
+# 3 iterations, so two of them start with the matrix used.
+pattern: inplace_pad
+max_records: 2000000
+buffer_align: 4096
+rows: 128
+row_bytes: 4000
+padded_row_bytes: 4096
+accel_percent: 50
+iterations: 3

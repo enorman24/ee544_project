@@ -48,8 +48,18 @@ module line_trace_tb;
   localparam longint unsigned ProbeCount = 64'd2 * AGENTS + RegionProbes;
   localparam longint unsigned MemoryOps = 64'd2 + ProbeCount * ProbeLines;
   localparam longint unsigned ForwardCycles = DIRTY_TRANSFER_FORWARD ? 64'd2 * ProbeCount : 64'd0;
+  // SRAM tables (DGC_SRAM_TABLES, tb/sim/vcs.mk SIM_TABLES) add per directory
+  // transaction at most 2 lookup reads, 1 merge read and 3 writebacks; a record
+  // has at most two, the victim's release and the demand: 12 cycles, so 16.
+`ifdef DGC_SRAM_TABLES
+  localparam bit SramTables = 1'b1;
+  localparam longint unsigned SramCycles = 64'd16;
+`else
+  localparam bit SramTables = 1'b0;
+  localparam longint unsigned SramCycles = 64'd0;
+`endif
   localparam longint unsigned Watchdog = MemoryOps * (64'd2 * FairnessBound + 64'd8) +
-      ProbeCount * (64'd2 * ProbeLines + 64'd4) + ForwardCycles + 64'd64;
+      ProbeCount * (64'd2 * ProbeLines + 64'd4) + ForwardCycles + 64'd64 + SramCycles;
 
   logic clk = 1'b0;
   logic rst_n = 1'b0;
@@ -65,7 +75,9 @@ module line_trace_tb;
   mem_req_t mem_req;
   mem_resp_t mem_resp;
 
-  dgc_line_top dut (
+  dgc_line_top #(
+    .SramTables(SramTables)
+  ) dut (
     .clk_i           (clk),
     .rst_ni          (rst_n),
     .op_req_valid_i  (op_req_valid),
@@ -255,22 +267,22 @@ module line_trace_tb;
             addr_t line;
             cache_state_e held;
             logic registered, owner;
-            line = dut.u_dir.dir_tag_q[s] + (addr_t'(l) << OFFSET_W);
+            line = dut.u_dir.tbl_dir_tag[s] + (addr_t'(l) << OFFSET_W);
             held = CACHE_I;
             for (int w = 0; w < CACHE_WAYS; w++) begin
               int c;
               c = int'((line >> OFFSET_W) % addr_t'(CacheSets)) * CACHE_WAYS + w;
-              if (dut.u_dir.dir_valid_q[s] && dut.g_cache[a].u_cache.state_q[c] != CACHE_I &&
+              if (dut.u_dir.tbl_dir_valid[s] && dut.g_cache[a].u_cache.state_q[c] != CACHE_I &&
                   dut.g_cache[a].u_cache.tag_q[c] == line) begin
                 held = dut.g_cache[a].u_cache.state_q[c];
               end
             end
-            registered = dut.u_dir.dir_line_mask_q[s][l][a];
-            owner = registered && dut.u_dir.dir_line_m_q[s][l];
+            registered = dut.u_dir.tbl_dir_line_mask[s][l][a];
+            owner = registered && dut.u_dir.tbl_dir_line_m[s][l];
             if ((!Silent || held != CACHE_I) &&
                 (registered != (held != CACHE_I) || owner != (held == CACHE_M))) begin
               $fatal(1, "cache %0d holds 0x%h in %s; slot %0d line %0d mask bit %0d M %0d", a,
-                     line, held.name(), s, l, registered, dut.u_dir.dir_line_m_q[s][l]);
+                     line, held.name(), s, l, registered, dut.u_dir.tbl_dir_line_m[s][l]);
             end
           end
         end
@@ -285,7 +297,7 @@ module line_trace_tb;
             for (int w = 0; w < DIRECTORY_WAYS; w++) begin
               int e;
               e = int'((region / UNIT_BYTES) % (DirEntries / DIRECTORY_WAYS)) * DIRECTORY_WAYS + w;
-              if (dut.u_dir.dir_valid_q[e] && dut.u_dir.dir_tag_q[e] == region) begin
+              if (dut.u_dir.tbl_dir_valid[e] && dut.u_dir.tbl_dir_tag[e] == region) begin
                 tracked = 1'b1;
               end
             end
@@ -330,9 +342,9 @@ module line_trace_tb;
             for (int w = 0; w < DIRECTORY_WAYS; w++) begin
               int e;
               e = int'((line / LINE_BYTES) % PoolSets) * DIRECTORY_WAYS + w;
-              if (dut.u_dir.dir_valid_q[e] && dut.u_dir.dir_tag_q[e] == line) begin
+              if (dut.u_dir.tbl_dir_valid[e] && dut.u_dir.tbl_dir_tag[e] == line) begin
                 tracked = 1'b1;
-                if (dut.u_dir.dir_mask_q[e][a]) begin
+                if (dut.u_dir.tbl_dir_mask[e][a]) begin
                   registrations++;
                 end
               end
@@ -340,13 +352,13 @@ module line_trace_tb;
             for (int w = 0; w < DIRECTORY_WAYS; w++) begin
               int r;
               r = int'((region / PoolRegionBytes) % PoolSets) * DIRECTORY_WAYS + w;
-              if (dut.u_dir.region_valid_q[r] && dut.u_dir.region_base_q[r] == region) begin
-                bit_set |= dut.u_dir.region_presence_q[r][(line-region)/LINE_BYTES];
+              if (dut.u_dir.tbl_region_valid[r] && dut.u_dir.tbl_region_base[r] == region) begin
+                bit_set |= dut.u_dir.tbl_region_presence[r][(line-region)/LINE_BYTES];
               end
-              if (dut.u_dir.region_valid_q[r] && dut.u_dir.region_base_q[r] == region &&
-                  dut.u_dir.region_owner_q[r] == agent_t'(a)) begin
-                if (dut.u_dir.region_presence_q[r][(line-region)/LINE_BYTES] ||
-                    (!tracked && dut.u_dir.region_bypass_q[r] != BYPASS_NONE)) begin
+              if (dut.u_dir.tbl_region_valid[r] && dut.u_dir.tbl_region_base[r] == region &&
+                  dut.u_dir.tbl_region_owner[r] == agent_t'(a)) begin
+                if (dut.u_dir.tbl_region_presence[r][(line-region)/LINE_BYTES] ||
+                    (!tracked && dut.u_dir.tbl_region_bypass[r] != BYPASS_NONE)) begin
                   registrations++;
                 end
               end
@@ -365,17 +377,17 @@ module line_trace_tb;
           end
         end
         for (int e = 0; e < DirEntries && !Silent && !OWNER_BYPASS; e++) begin
-          if (dut.u_dir.dir_valid_q[e] && dut.u_dir.dir_mask_q[e][a]) begin
-            if (!holds(dut.u_dir.dir_tag_q[e])) begin
+          if (dut.u_dir.tbl_dir_valid[e] && dut.u_dir.tbl_dir_mask[e][a]) begin
+            if (!holds(dut.u_dir.tbl_dir_tag[e])) begin
               $fatal(1, "pool slot %0d registers cache %0d for 0x%h, which it does not hold", e, a,
-                     dut.u_dir.dir_tag_q[e]);
+                     dut.u_dir.tbl_dir_tag[e]);
             end
           end
           for (int l = 0; l < PRESENCE_W; l++) begin
             addr_t line;
-            line = dut.u_dir.region_base_q[e] + addr_t'(l * LINE_BYTES);
-            if (dut.u_dir.region_valid_q[e] && dut.u_dir.region_owner_q[e] == agent_t'(a) &&
-                dut.u_dir.region_presence_q[e][l]) begin
+            line = dut.u_dir.tbl_region_base[e] + addr_t'(l * LINE_BYTES);
+            if (dut.u_dir.tbl_region_valid[e] && dut.u_dir.tbl_region_owner[e] == agent_t'(a) &&
+                dut.u_dir.tbl_region_presence[e][l]) begin
               if (!holds(line)) begin
                 $fatal(1, "pool slot %0d has cache %0d's bit for 0x%h, which it does not hold", e,
                        a, line);
@@ -401,22 +413,22 @@ module line_trace_tb;
         bit [32*PresenceWords-1:0] presence;
         if ($isunknown(
                 {
-                  dut.u_dir.region_valid_q[s],
-                  dut.u_dir.region_base_q[s],
-                  dut.u_dir.region_owner_q[s],
-                  dut.u_dir.region_presence_q[s],
-                  dut.u_dir.region_bypass_q[s]
+                  dut.u_dir.tbl_region_valid[s],
+                  dut.u_dir.tbl_region_base[s],
+                  dut.u_dir.tbl_region_owner[s],
+                  dut.u_dir.tbl_region_presence[s],
+                  dut.u_dir.tbl_region_bypass[s]
                 }
             )) begin
           $fatal(1, "region slot %0d holds X/Z", s);
         end
-        presence = dut.u_dir.region_presence_q[s];
+        presence = dut.u_dir.tbl_region_presence[s];
         must(c_dpi_dgc_region_entry(
              s,
-             dut.u_dir.region_valid_q[s],
-             dut.u_dir.region_base_q[s],
-             dut.u_dir.region_owner_q[s],
-             dut.u_dir.region_bypass_q[s]
+             dut.u_dir.tbl_region_valid[s],
+             dut.u_dir.tbl_region_base[s],
+             dut.u_dir.tbl_region_owner[s],
+             dut.u_dir.tbl_region_bypass[s]
              ));
         for (int w = 0; w < PresenceWords; w++) begin
           must(c_dpi_dgc_region_presence(s, w, presence[32*w+:32]));
@@ -424,8 +436,8 @@ module line_trace_tb;
       end
       // The pool's one replacement state per set is the directory table's.
       for (int s = 0; s < RegionSlots / REGION_TABLE_WAYS && !DUAL_POOL; s++) begin
-        report_replacement(TableRegion, 0, s, dut.u_dir.region_next_way_q[s],
-                           dut.u_dir.region_plru_q[s], REGION_TABLE_WAYS);
+        report_replacement(TableRegion, 0, s, dut.u_dir.tbl_region_next_way[s],
+                           dut.u_dir.tbl_region_plru[s], REGION_TABLE_WAYS);
       end
       region_report_done = 1'b1;
     end
@@ -455,41 +467,41 @@ module line_trace_tb;
     for (int s = 0; s < DirEntries; s++) begin
       if ($isunknown(
               {
-                dut.u_dir.dir_valid_q[s],
-                dut.u_dir.dir_tag_q[s],
-                dut.u_dir.dir_state_q[s],
-                dut.u_dir.dir_mask_q[s],
-                dut.u_dir.dir_line_mask_q[s],
-                dut.u_dir.dir_line_m_q[s],
-                dut.u_dir.pool_slot_q[DUAL_POOL ? s : 0]
+                dut.u_dir.tbl_dir_valid[s],
+                dut.u_dir.tbl_dir_tag[s],
+                dut.u_dir.tbl_dir_state[s],
+                dut.u_dir.tbl_dir_mask[s],
+                dut.u_dir.tbl_dir_line_mask[s],
+                dut.u_dir.tbl_dir_line_m[s],
+                dut.u_dir.tbl_pool_slot[DUAL_POOL ? s : 0]
               }
           )) begin
         $fatal(1, "directory slot %0d holds X/Z", s);
       end
       must(c_dpi_dgc_dir_entry(
            s,
-           dut.u_dir.dir_valid_q[s],
-           dut.u_dir.dir_tag_q[s],
-           dut.u_dir.dir_state_q[s],
-           dut.u_dir.dir_mask_q[s]
+           dut.u_dir.tbl_dir_valid[s],
+           dut.u_dir.tbl_dir_tag[s],
+           dut.u_dir.tbl_dir_state[s],
+           dut.u_dir.tbl_dir_mask[s]
            ));
       // The per-agent registration check sees no agent in an empty mask, so a
       // stray M bit there, or bits left in an invalid slot, are caught here.
       for (int l = 0; l < SECTOR_LINES; l++) begin
         logic owned, legal;
         logic [AGENTS-1:0] sharers;
-        owned = dut.u_dir.dir_line_m_q[s][l];
-        sharers = dut.u_dir.dir_line_mask_q[s][l];
+        owned = dut.u_dir.tbl_dir_line_m[s][l];
+        sharers = dut.u_dir.tbl_dir_line_mask[s][l];
         legal = (!owned || $onehot(sharers)) &&
-                (dut.u_dir.dir_valid_q[s] || (!owned && sharers == '0));
+                (dut.u_dir.tbl_dir_valid[s] || (!owned && sharers == '0));
         if (SECTORED && !legal) begin
           $fatal(1, "directory slot %0d line %0d: illegal sectored bits", s, l);
         end
       end
     end
     for (int s = 0; s < DirEntries / DIRECTORY_WAYS; s++) begin
-      report_replacement(TableDirectory, 0, s, dut.u_dir.dir_next_way_q[s], dut.u_dir.dir_plru_q[s],
-                         DIRECTORY_WAYS);
+      report_replacement(TableDirectory, 0, s, dut.u_dir.tbl_dir_next_way[s],
+                         dut.u_dir.tbl_dir_plru[s], DIRECTORY_WAYS);
     end
     // The recently-split filter's bits and count, which the DPI requires
     // exactly when it is on.
@@ -604,6 +616,19 @@ module line_trace_tb;
         |dut.u_dir.u_sva.probe_pend_q || dut.u_dir.u_sva.await_commit_q) begin
       $fatal(1, "seq %0d: directory checker still tracks pending work", seq);
     end
+  endtask
+
+  // SRAM tables: each memory word equals its set's encoded image unless a dirty
+  // window holds the set, so a lost writeback fails at its own record. It waits
+  // for nothing, so timing is unchanged. The fakeram build has no such array.
+  task automatic check_memories(int unsigned seq);
+`ifdef DGC_SRAM_TABLES
+`ifndef DGC_FAKERAM_TABLES
+    if (dut.u_dir.g_windows.memory_errors() != 0) begin
+      $fatal(1, "seq %0d: a directory memory word differs from the table image", seq);
+    end
+`endif
+`endif
   endtask
 
   // ---- Probe and FwdData logs ----
@@ -761,6 +786,9 @@ module line_trace_tb;
     // negedges, so reset also releases at one.
     repeat (4) @(negedge clk);
     rst_n = 1'b1;
+    // SRAM tables clear their memories first; a level wait, so flip-flop
+    // tables (always ready) take no edge here.
+    wait (dut.u_dir.tables_ready);
 
     for (int unsigned i = 0; i < records; i++) begin
       @(negedge clk);
@@ -795,6 +823,7 @@ module line_trace_tb;
       rec_busy = 1'b0;
       check_idle(seq);
       report_state();
+      check_memories(seq);
       must(c_dpi_dgc_cycles(issue_edge, completion_edge));
       if ($isunknown(rdata)) begin
         $fatal(1, "seq %0d: rdata is X/Z", seq);
@@ -805,6 +834,17 @@ module line_trace_tb;
                op_name.name(), rec_cycles);
     end
 
+`ifdef DGC_SRAM_TABLES
+    // The last writebacks, then the memories equal the image everywhere.
+    wait (dut.u_dir.g_windows.windows_clean);
+    check_memories(seq);
+    $display({"line_trace: SRAM tables: %0d lookup reads, %0d merge reads, %0d merge sets ",
+              "held; pool lookups: %0d of one set, %0d of two; %0d lookups waited %0d cycles ",
+              "for writeback"}, dut.u_dir.g_windows.lookup_reads, dut.u_dir.g_windows.merge_reads,
+               dut.u_dir.g_windows.merge_sets_held, dut.u_dir.g_windows.pool_one_set_lookups,
+               dut.u_dir.g_windows.pool_two_set_lookups, dut.u_dir.g_windows.waited_lookups,
+               dut.u_dir.g_windows.wait_cycles);
+`endif
     must(c_dpi_dgc_finish(FairnessBound, Watchdog, seed, "result.json"));
     $display("line_trace: %0d records match the model; wrote result.json", records);
     $display("DGC_RESULT: PASS");

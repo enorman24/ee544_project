@@ -1,0 +1,16 @@
+# Dual region fill on an Upgrade of a merged S line: the owner's row answers
+# the Upgrade with a GrantM that has no data, and the fill still runs.
+# Config: dual-small-l.yml plus dual_merge: lazy, upgrade_grant: permission,
+# accel_cache_lines: 1 and cache_ways: 1 (the CPU cache is direct-mapped, 8
+# sets; lines 0x1000 to 0x10c0 fall in sets 0 to 3). Run with region_fill:
+# region and with none. CPU is agent 0, accelerator agent 1.
+# Regions G 0x1000 (lines 0x1000, 0x1040, 0x1080, 0x10c0) and H 0x1100.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 1 READ 0x1040 8 0x0 -
+2 1 WRITE 0x10c0 8 0x7777777777777777 -
+3 1 READ 0x1100 8 0x0 -
+4 0 WRITE 0x1040 8 0x8888888888888888 -
+5 0 READ 0x10c0 8 0x7777777777777777 -

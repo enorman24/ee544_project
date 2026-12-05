@@ -28,9 +28,13 @@ const std::string config_text =
     "read_grant: shared\ndirty_transfer: memory\nupgrade_grant: data\nclean_eviction: notify\n"
     "owner_bypass_entries: 0\nowner_bypass_ways: 1\nregion_entry: coarse\n"
     "dual_merge: none\ndual_pool_entries: 0\ndual_pool_ways: 1\ndual_pool_index: modulo\n"
-    "region_victim_probe: per_line\nregion_fill: none\n"
+    "dual_region_owner: any\n"
+    "region_victim_probe: per_line\nregion_victim_choice: replacement\nregion_fill: none\n"
     "bypass_resync: none\nbypass_filter_bits: 0\nsplit_filter_bits: 0\nsplit_filter_period: 1\n"
-    "filter_hashes: 2\nhidden_filter_buckets: 0\nhidden_filter_counter_bits: 4\nseed: 0\n";
+    "filter_hashes: 2\nhidden_filter_buckets: 0\nhidden_filter_counter_bits: 4\naccel_coherence: tracked\n"
+    "tracked_accel_agents: 0\nrange_policy: none\n"
+    "mode_switch_window: 0\nmode_schedule: none\nswitch_dual_line_entries: 0\nswitch_dual_region_entries: 0\n"
+    "seed: 0\n";
 
 std::string changed(const std::string& key, const std::string& value, std::string text = config_text) {
     const auto begin = text.find(key + ": ");
@@ -158,8 +162,8 @@ void config_valid_forms() {
                                                                                  changed("dual_pool_entries", "2")))));
     CHECK(dgc::lazy_merge(cfg) && dgc::dual_pool(cfg));
     CHECK(config(changed("dual_pool_ways", "3")).dual_pool_entries == 0);
-    // region_fill runs only in coarse region mode; line, software and sectored
-    // configs accept it inactive.
+    // region_fill runs in coarse region mode and dual mode; line, software and
+    // sectored configs accept it inactive.
     for (const auto* mode : {"line", "software"}) {
         cfg = config(changed("mode", mode, changed("region_fill", "region")));
         CHECK(cfg.region_fill == dgc::RegionFill::Region && !dgc::region_fill(cfg));
@@ -217,6 +221,159 @@ void config_valid_forms() {
     CHECK(dgc::non_inclusive(cfg) && cfg.owner_bypass_entries == 1 && cfg.region_fill == dgc::RegionFill::Region);
     // accel_cache_lines is still validated when every agent is a CPU.
     rejects([] { config(changed("accel_cache_lines", "0", changed("cpu_agents", "2"))); }, "accel_cache_lines");
+}
+
+// workloads/tests/README.md, Untracked accelerators: settings. The base is the
+// accelerator config in line mode with accel_coherence: uncached.
+void accel_settings() {
+    const auto base = changed("agent_count", "3", changed("cpu_agents", "2", changed("accel_cache_lines", "4",
+        changed("cache_ways", "2", changed("accel_coherence", "uncached")))));
+    CHECK(config(base).accel_coherence == dgc::AccelCoherence::Uncached);
+    CHECK(config().accel_coherence == dgc::AccelCoherence::Tracked);
+    using Fields = std::vector<std::pair<std::string, std::string>>;
+    const auto with = [](std::string text, const Fields& fields) {
+        for (const auto& field : fields) text = changed(field.first, field.second, text);
+        return text;
+    };
+    // Rows 1 to 7, in every mode; software mode's base is two agents.
+    const std::vector<Fields> combinations{
+        {{"owner_bypass_entries", "4"}, {"owner_bypass_ways", "1"}}, {{"bypass_resync", "held_mask"}},
+        {{"bypass_filter_bits", "8"}}, {{"split_filter_bits", "8"}}, {{"hidden_filter_buckets", "4"}},
+        {{"region_fill", "region"}}, {{"region_entry", "sectored"}}};
+    const auto software = changed("mode", "software", changed("accel_coherence", "uncached"));
+    for (const auto& mode_base : {base, changed("mode", "region", base), changed("mode", "dual", base), software}) {
+        for (const auto& fields : combinations) {
+            const auto field = fields.front().first;
+            const auto text = with(mode_base, fields);
+            rejects([&] { config(text); }, field + ": rejected with accel_coherence uncached");
+            if (mode_base != software)
+                rejects([&] { config(changed("accel_coherence", "self_invalidate", text)); },
+                        field + ": rejected with accel_coherence self_invalidate");
+            CHECK(config(changed("accel_coherence", "tracked", text)).accel_coherence == dgc::AccelCoherence::Tracked);
+        }
+    }
+    // Rows 9 to 11, 13 to 15.
+    for (const auto* value : {"uncached", "self_invalidate"})
+        rejects([&] { config(changed("cpu_agents", "3", changed("accel_coherence", value, base))); },
+                std::string("cpu_agents: rejected with accel_coherence ") + value);
+    rejects([&] { config(changed("accel_cache_lines", "3", base)); }, "accel_cache_lines");
+    rejects([&] { config(changed("accel_coherence", "self_invalidate", software)); },
+            "accel_coherence: self_invalidate is rejected in software mode");
+    const auto broadcast = with(base, {{"mode", "broadcast"}, {"cpu_agents", "1"}, {"cpu_cache_lines", "1"},
+                                       {"accel_cache_lines", "1"}, {"cache_ways", "1"}});
+    for (const auto* value : {"uncached", "self_invalidate"})
+        rejects([&] { config(changed("accel_coherence", value, broadcast)); },
+                "accel_coherence: rejected in broadcast mode");
+    CHECK(config(changed("accel_coherence", "tracked", broadcast)).mode == dgc::Mode::Broadcast);
+    for (const auto* value : {"coherent", "1"})
+        rejects([&] { config(changed("accel_coherence", value, base)); }, "accel_coherence");
+    rejects([&] {
+        auto text = base;
+        text.erase(text.find("accel_coherence: uncached\n"), 26);
+        config(text);
+    }, "missing field accel_coherence");
+    rejects([&] { config(base + "accel_coherence: uncached\n"); }, "accel_coherence: duplicate key");
+    // Row 12 and the accepted settings: each untracked one with uncached and
+    // with self_invalidate, which software mode rejects.
+    const auto dual = changed("mode", "dual", base);
+    const std::vector<std::string> accepted{
+        changed("accel_coherence", "tracked", changed("cpu_agents", "3", base)),
+        changed("accel_coherence", "tracked", base), base, changed("mode", "region", base), dual, software,
+        changed("dual_merge", "lazy", dual), with(dual, {{"dual_pool_entries", "2"}, {"dual_pool_ways", "2"}}),
+        with(dual, {{"dual_pool_entries", "2"}, {"dual_pool_ways", "2"}, {"dual_pool_index", "hash"}}),
+        changed("region_victim_probe", "region", dual), changed("region_victim_choice", "fewest_lines", dual),
+        changed("dirty_transfer", "forward", base),
+        changed("read_grant", "exclusive", base), changed("upgrade_grant", "permission", base),
+        changed("clean_eviction", "silent", base), changed("replacement", "tree_plru", base),
+        changed("region_lines", "8", base), changed("region_lines", "16", base),
+        changed("owner_bypass_ways", "2", base),
+        with(base, {{"directory_line_entries", "6"}, {"directory_line_ways", "3"}, {"directory_region_entries", "2"},
+                    {"directory_region_ways", "1"}}),
+        changed("agent_count", "2", changed("cpu_agents", "1", base))};
+    for (const auto& text : accepted) {
+        const auto cfg = config(text); // Throws if rejected.
+        if (cfg.accel_coherence == dgc::AccelCoherence::Tracked) continue;
+        const auto self_invalidate = changed("accel_coherence", "self_invalidate", text);
+        if (cfg.mode == dgc::Mode::Software)
+            rejects([&] { config(self_invalidate); }, "accel_coherence: self_invalidate is rejected in software mode");
+        else
+            CHECK(config(self_invalidate).accel_coherence == dgc::AccelCoherence::SelfInvalidate);
+    }
+}
+
+// Decision 0023 row 1, 5, 7 and test 8. The base is
+// configs/accel/accel-mixed-line.yml: CPUs 0 and 1, tracked accelerator 2,
+// untracked accelerator 3.
+void mixed_accel_settings() {
+    using Fields = std::vector<std::pair<std::string, std::string>>;
+    const auto with = [](std::string text, const Fields& fields) {
+        for (const auto& field : fields) text = changed(field.first, field.second, text);
+        return text;
+    };
+    const auto base = with(config_text, {{"agent_count", "4"}, {"cpu_agents", "2"}, {"accel_cache_lines", "4"},
+                                         {"cache_ways", "2"}, {"accel_coherence", "uncached"},
+                                         {"tracked_accel_agents", "1"}});
+    CHECK(config(base).tracked_accel_agents == 1);
+    CHECK(config().tracked_accel_agents == 0);
+    // Row 1: a positive K needs an untracked value and leaves an untracked accelerator.
+    rejects([&] { config(changed("accel_coherence", "tracked", base)); },
+            "tracked_accel_agents: a positive value requires accel_coherence other than tracked");
+    for (const auto* k : {"2", "3", "4294967295"})
+        rejects([&] { config(changed("tracked_accel_agents", k, base)); },
+                "tracked_accel_agents: expected 0 or below agent_count - cpu_agents");
+    rejects([&] { config(changed("tracked_accel_agents", "4294967296", base)); }, "tracked_accel_agents");
+    rejects([&] { config(changed("tracked_accel_agents", "-1", base)); }, "tracked_accel_agents");
+    CHECK(config(with(base, {{"agent_count", "5"}, {"tracked_accel_agents", "2"}})).tracked_accel_agents == 2);
+    rejects([&] {
+        auto text = config_text;
+        text.erase(text.find("tracked_accel_agents: 0\n"), 24);
+        config(text);
+    }, "missing field tracked_accel_agents");
+    // Row 5: software mode takes uncached with K, not self_invalidate; broadcast
+    // mode requires tracked, and with tracked row 1 names the field first.
+    const auto software = changed("mode", "software", base);
+    CHECK(config(software).tracked_accel_agents == 1);
+    rejects([&] { config(changed("accel_coherence", "self_invalidate", software)); },
+            "accel_coherence: self_invalidate is rejected in software mode");
+    const auto broadcast = with(base, {{"mode", "broadcast"}, {"cpu_cache_lines", "1"}, {"accel_cache_lines", "1"},
+                                       {"cache_ways", "1"}});
+    rejects([&] { config(broadcast); }, "accel_coherence: rejected in broadcast mode");
+    rejects([&] { config(changed("accel_coherence", "tracked", broadcast)); },
+            "tracked_accel_agents: a positive value requires");
+    // Row 7: 0017's rejections, 0021's range policies and 0022's skewed pool.
+    const std::vector<Fields> combinations{
+        {{"owner_bypass_entries", "4"}, {"owner_bypass_ways", "1"}}, {{"bypass_resync", "held_mask"}},
+        {{"bypass_filter_bits", "8"}}, {{"split_filter_bits", "8"}}, {{"hidden_filter_buckets", "4"}},
+        {{"region_fill", "region"}}, {{"region_entry", "sectored"}}};
+    for (const auto& mode_base : {base, changed("mode", "region", base), changed("mode", "dual", base), software})
+        for (const auto& fields : combinations) {
+            const auto text = with(mode_base, fields);
+            rejects([&] { config(text); }, fields.front().first + ": rejected with accel_coherence uncached");
+            if (mode_base != software)
+                rejects([&] { config(changed("accel_coherence", "self_invalidate", text)); },
+                        fields.front().first + ": rejected with accel_coherence self_invalidate");
+        }
+    rejects([&] { config(changed("range_policy", "trace", base)); }, "accel_coherence: rejected with range_policy trace");
+    for (const auto* index : {"skew", "skew_relocate"})
+        rejects([&] {
+            config(with(base, {{"mode", "dual"}, {"replacement", "tree_plru"}, {"dual_pool_entries", "8"},
+                               {"dual_pool_ways", "2"}, {"dual_pool_index", index}}));
+        }, std::string("accel_coherence: rejected with dual_pool_index ") + index);
+    // Accepted, each with uncached and with self_invalidate (software mode
+    // aside): the options of row 7 whose meaning is unchanged.
+    const auto dual = changed("mode", "dual", base);
+    const std::vector<std::string> accepted{
+        base, changed("mode", "region", base), dual, changed("dual_merge", "lazy", dual),
+        with(dual, {{"dual_pool_entries", "2"}, {"dual_pool_ways", "2"}}),
+        with(dual, {{"dual_pool_entries", "2"}, {"dual_pool_ways", "2"}, {"dual_pool_index", "hash"}}),
+        changed("region_victim_probe", "region", dual), changed("region_victim_choice", "fewest_lines", dual),
+        changed("clean_eviction", "silent", base), changed("read_grant", "exclusive", base),
+        changed("dirty_transfer", "forward", base), changed("upgrade_grant", "permission", base),
+        changed("replacement", "tree_plru", base)};
+    for (const auto& text : accepted) {
+        CHECK(config(text).tracked_accel_agents == 1);
+        CHECK(config(changed("accel_coherence", "self_invalidate", text)).tracked_accel_agents == 1);
+    }
 }
 
 void config_lexical_rejections() {
@@ -297,12 +454,35 @@ void config_semantic_rejections() {
         rejects([&] { config(changed("owner_bypass_entries", "1", text)); },
                 "owner_bypass_entries: the owner bypass is rejected with the non-inclusive filter");
     }
+    // Decision 0020: the dual region fill is rejected with the non-inclusive
+    // filter and with the owner bypass, and accepted with each other option.
     rejects([] { config(changed("mode", "dual", changed("region_fill", "region",
                                                         changed("hidden_filter_buckets", "4")))); },
-            "region_fill: region is not specified in dual mode");
-    // Dual-mode fill is not specified yet (decision 0014 row 6).
-    rejects([] { config(changed("mode", "dual", changed("region_fill", "region"))); },
-            "region_fill: region is not specified in dual mode");
+            "region_fill: region is rejected with the non-inclusive filter");
+    rejects([] { config(changed("mode", "dual", changed("region_fill", "region",
+                                                        changed("owner_bypass_entries", "4",
+                                                                changed("owner_bypass_ways", "4"))))); },
+            "region_fill: region is rejected with the owner bypass in dual mode");
+    rejects([] { config(changed("mode", "dual", changed("region_fill", "region",
+                                                        changed("accel_coherence", "uncached")))); },
+            "region_fill: rejected with accel_coherence uncached");
+    const auto dual_fill = changed("mode", "dual", changed("region_fill", "region"));
+    CHECK(dgc::region_fill(config(dual_fill)));
+    for (const auto& option : std::vector<std::vector<std::pair<std::string, std::string>>>{
+             {{"dual_pool_entries", "4"}, {"dual_pool_ways", "2"}},
+             {{"dual_pool_entries", "4"}, {"dual_pool_ways", "2"}, {"dual_pool_index", "hash"}},
+             {{"dual_merge", "lazy"}}, {{"region_victim_probe", "region"}},
+             {{"region_victim_choice", "fewest_lines"}}, {{"clean_eviction", "silent"}},
+             {{"dirty_transfer", "forward"}}, {{"read_grant", "exclusive"}}, {{"upgrade_grant", "permission"}},
+             {{"replacement", "tree_plru"}}}) {
+        auto text = dual_fill;
+        for (const auto& field : option) text = changed(field.first, field.second, text);
+        CHECK(dgc::region_fill(config(text)));
+    }
+    // Region mode keeps the fill with the region buffer (decision 0014).
+    CHECK(dgc::region_fill(config(changed("mode", "region", changed("region_fill", "region",
+                                                                    changed("owner_bypass_entries", "4",
+                                                                            changed("owner_bypass_ways", "4")))))));
     rejects([] { config(changed("owner_bypass_entries", "3", changed("owner_bypass_ways", "2"))); },
             "owner_bypass_entries: must be a multiple of owner_bypass_ways");
     rejects([] { config(changed("dual_pool_entries", "6", changed("dual_pool_ways", "4"))); },
@@ -311,7 +491,8 @@ void config_semantic_rejections() {
     // workloads/tests/README.md, Hashed pool index (Rejected and accepted
     // settings), on default.yml's values with mode: dual: hash needs a
     // power-of-two set count only where the pool is on.
-    rejects([] { config(changed("dual_pool_index", "other")); }, "dual_pool_index: expected modulo or hash");
+    rejects([] { config(changed("dual_pool_index", "other")); },
+            "dual_pool_index: expected modulo, hash, skew, or skew_relocate");
     rejects([] { config(changed("dual_pool_index", "1")); }, "dual_pool_index");
     const auto pool_index = [](const char* entries, const char* ways, const char* index, const char* mode = "dual") {
         return config(changed("mode", mode, changed("dual_pool_entries", entries,
@@ -344,6 +525,27 @@ void config_semantic_rejections() {
     for (const auto& inactive : {victim_probe("region", "line", "0"), victim_probe("region", "region", "0"),
                                  victim_probe("region", "region", "4")})
         CHECK(inactive.region_victim_probe == dgc::RegionVictimProbe::Region && !dgc::region_victim_probe(inactive));
+    // workloads/tests/README.md, Region victim choice: fewest_lines is rejected
+    // with the owner bypass only in dual mode; with sectored entries it is
+    // active, with coarse ones and in line and software mode inactive.
+    rejects([] { config(changed("region_victim_choice", "other")); },
+            "region_victim_choice: expected replacement or fewest_lines");
+    const auto victim_choice = [](const char* mode, const char* bypass, bool pool = false, bool sectored = false) {
+        auto text = changed("owner_bypass_entries", bypass,
+                            changed("owner_bypass_ways", bypass == std::string("0") ? "1" : bypass));
+        if (pool) text = changed("dual_pool_entries", "4", changed("dual_pool_ways", "2", text));
+        if (sectored) text = changed("region_entry", "sectored", text);
+        return config(changed("region_victim_choice", "fewest_lines", changed("mode", mode, text)));
+    };
+    rejects([&] { victim_choice("dual", "4"); }, "region_victim_choice: fewest_lines is rejected with the owner bypass");
+    CHECK(config(changed("owner_bypass_entries", "4", changed("owner_bypass_ways", "4", changed("mode", "dual"))))
+              .region_victim_choice == dgc::RegionVictimChoice::Replacement);
+    for (const auto& active : {victim_choice("dual", "0"), victim_choice("dual", "0", true),
+                               victim_choice("region", "4", false, true)})
+        CHECK(dgc::fewest_lines(active));
+    for (const auto& inactive : {victim_choice("region", "0"), victim_choice("line", "0"),
+                                 victim_choice("software", "0")})
+        CHECK(inactive.region_victim_choice == dgc::RegionVictimChoice::FewestLines && !dgc::fewest_lines(inactive));
     // tree_plru needs power-of-two ways in every cache and table, active or not.
     for (const auto& ways : {"cache_ways", "directory_line_ways", "directory_region_ways", "owner_bypass_ways",
                              "dual_pool_ways"}) {
@@ -389,13 +591,211 @@ void config_semantic_rejections() {
     cfg = config();
     cfg.mode = dgc::Mode::Dual;
     cfg.region_fill = dgc::RegionFill::Region;
-    rejects([&] { dgc::validate_config(cfg); }, "region_fill: region is not specified in dual mode");
+    cfg.owner_bypass_entries = 4;
+    cfg.owner_bypass_ways = 4;
+    rejects([&] { dgc::validate_config(cfg); }, "region_fill: region is rejected with the owner bypass in dual mode");
 }
 
 // workloads/tests/README.md, Broadcast mode (Settings), on its broadcast config:
 // each directory option is an input error naming the first field changed,
 // though the same text is valid in line mode; the active fields and the
 // inactive directory sizes take any valid value.
+// workloads/tests/README.md, Skewed pool (Accepted and rejected settings): on
+// this text with mode: dual and tree_plru, each error names its field first.
+void skew_settings() {
+    using Fields = std::vector<std::pair<std::string, std::string>>;
+    const auto with = [](const Fields& fields) {
+        auto text = changed("mode", "dual", changed("replacement", "tree_plru"));
+        for (const auto& field : fields) text = changed(field.first, field.second, text);
+        return config(text);
+    };
+    for (const auto* index : {"skew", "skew_relocate"}) {
+        const auto pool = [&](const char* entries, const char* ways, const Fields& more = {}) {
+            Fields fields{{"dual_pool_entries", entries}, {"dual_pool_ways", ways}, {"dual_pool_index", index}};
+            fields.insert(fields.end(), more.begin(), more.end());
+            return with(fields);
+        };
+        CHECK(dgc::skewed_pool(pool("8", "2")) && dgc::skewed_pool(pool("2", "2")));
+        CHECK(pool("8", "2").dual_pool_index ==
+              (index == std::string("skew") ? dgc::PoolIndex::Skew : dgc::PoolIndex::SkewRelocate));
+        const std::string name = index;
+        rejects([&] { pool("6", "2"); }, "dual_pool_index: " + name + " needs a power-of-two set count");
+        for (const auto& [field, more] : std::vector<std::pair<std::string, Fields>>{
+                 {"replacement", {{"replacement", "round_robin"}}},
+                 {"owner_bypass_entries", {{"owner_bypass_entries", "2"}, {"owner_bypass_ways", "2"}}},
+                 {"hidden_filter_buckets", {{"hidden_filter_buckets", "1"}}},
+                 {"region_fill", {{"region_fill", "region"}}},
+                 {"region_victim_choice", {{"region_victim_choice", "fewest_lines"}}},
+                 {"accel_coherence", {{"accel_coherence", "uncached"}}},
+                 {"range_policy", {{"range_policy", "trace"}}}})
+            rejects([&] { pool("8", "2", more); }, field + ": rejected with dual_pool_index " + name);
+        // Inactive with the pool off or outside dual mode, whatever S and replacement are.
+        const auto off = with({{"dual_pool_index", index}, {"replacement", "round_robin"}});
+        const auto line = with({{"mode", "line"}, {"dual_pool_entries", "6"}, {"dual_pool_ways", "2"},
+                                {"dual_pool_index", index}, {"replacement", "round_robin"}});
+        CHECK(!dgc::skewed_pool(off) && !dgc::skewed_pool(line));
+        CHECK(dgc::directory_index(off) == dgc::PoolIndex::Modulo && dgc::directory_index(line) == dgc::PoolIndex::Modulo);
+    }
+}
+
+// Decision 0024 rows 1, 6 and 7 and test 9: dual_region_owner. Each dual-mode
+// rejection names the field first; line, region and software mode accept
+// accelerator, inactive.
+void region_owner_settings() {
+    using Fields = std::vector<std::pair<std::string, std::string>>;
+    const auto with = [](std::string text, const Fields& fields) {
+        for (const auto& field : fields) text = changed(field.first, field.second, text);
+        return text;
+    };
+    CHECK(config().dual_region_owner == dgc::DualRegionOwner::Any);
+    const auto dual = changed("dual_region_owner", "accelerator", changed("mode", "dual"));
+    CHECK(config(dual).dual_region_owner == dgc::DualRegionOwner::Accelerator && dgc::accelerator_regions(config(dual)));
+    CHECK(!dgc::accelerator_regions(config(changed("mode", "dual"))));
+    rejects([] { config(changed("dual_region_owner", "cpu")); }, "dual_region_owner: expected any or accelerator");
+    rejects([] { config(changed("dual_region_owner", "no")); }, "dual_region_owner");
+    rejects([] {
+        auto text = config_text;
+        text.erase(text.find("dual_region_owner: any\n"), 23);
+        config(text);
+    }, "missing field dual_region_owner");
+    // Row 6: an accelerator to own the regions.
+    rejects([&] { config(changed("cpu_agents", "2", dual)); },
+            "dual_region_owner: accelerator needs an accelerator");
+    // Row 7, rejected in dual mode with two tables or the pool.
+    const auto pool = with(dual, {{"dual_pool_entries", "8"}, {"dual_pool_ways", "2"}});
+    const std::vector<std::pair<std::string, Fields>> rejected{
+        {"owner_bypass_entries above 0", {{"owner_bypass_entries", "4"}, {"owner_bypass_ways", "4"}}},
+        {"hidden_filter_buckets above 0", {{"hidden_filter_buckets", "4"}}},
+        {"region_fill region", {{"region_fill", "region"}}},
+        {"accel_coherence other than tracked", {{"accel_coherence", "uncached"}}},
+        {"accel_coherence other than tracked", {{"accel_coherence", "self_invalidate"}}},
+        {"accel_coherence other than tracked",
+         {{"agent_count", "4"}, {"cpu_agents", "2"}, {"accel_coherence", "uncached"}, {"tracked_accel_agents", "1"}}},
+        {"range_policy trace", {{"range_policy", "trace"}}}};
+    for (const auto& mode_base : {dual, pool})
+        for (const auto& [setting, fields] : rejected)
+            rejects([&] { config(with(mode_base, fields)); }, "dual_region_owner: accelerator is rejected with " + setting);
+    for (const auto* index : {"skew", "skew_relocate"})
+        rejects([&] { config(with(pool, {{"replacement", "tree_plru"}, {"dual_pool_index", index}})); },
+                std::string("dual_region_owner: accelerator is rejected with dual_pool_index ") + index);
+    rejects([&] { config(with(dual, {{"mode", "broadcast"}, {"cpu_cache_lines", "1"}, {"accel_cache_lines", "1"},
+                                     {"cache_ways", "1"}})); },
+            "dual_region_owner: rejected in broadcast mode");
+    // Accepted: the combinations of row 7 whose rules are unchanged.
+    const std::vector<std::string> accepted{
+        dual, pool, changed("dual_pool_index", "hash", pool), changed("dual_merge", "lazy", dual),
+        changed("dual_merge", "lazy", pool), changed("region_victim_probe", "region", dual),
+        changed("region_victim_choice", "fewest_lines", pool), changed("clean_eviction", "silent", dual),
+        changed("read_grant", "exclusive", dual), changed("dirty_transfer", "forward", dual),
+        changed("upgrade_grant", "permission", dual), changed("replacement", "tree_plru", pool),
+        // Skewed indexes are inactive with the pool off.
+        with(dual, {{"replacement", "tree_plru"}, {"dual_pool_index", "skew"}})};
+    for (const auto& text : accepted) CHECK(dgc::accelerator_regions(config(text)));
+    // Inactive outside dual mode, with any setting dual mode rejects beside it.
+    const std::vector<std::string> inactive{
+        changed("mode", "line", dual), changed("mode", "region", dual), changed("mode", "software", dual),
+        with(dual, {{"mode", "line"}, {"cpu_agents", "2"}}),
+        with(dual, {{"mode", "region"}, {"owner_bypass_entries", "4"}, {"owner_bypass_ways", "4"}}),
+        with(dual, {{"mode", "line"}, {"hidden_filter_buckets", "4"}}),
+        with(dual, {{"mode", "region"}, {"region_fill", "region"}}),
+        with(dual, {{"mode", "line"}, {"range_policy", "trace"}}),
+        with(dual, {{"mode", "region"}, {"accel_coherence", "uncached"}})};
+    for (const auto& text : inactive) {
+        CHECK(config(text).dual_region_owner == dgc::DualRegionOwner::Accelerator);
+        CHECK(!dgc::accelerator_regions(config(text)));
+    }
+}
+
+// Decision 0025 rows 1, 2 and 9 and test 7: the mode switching fields. Each
+// rejection names its field; every rejected option is rejected in every
+// starting mode, active there or not.
+void mode_switch_settings() {
+    using Fields = std::vector<std::pair<std::string, std::string>>;
+    const auto with = [](std::string text, const Fields& fields) {
+        for (const auto& field : fields) text = changed(field.first, field.second, text);
+        return text;
+    };
+    CHECK(config().mode_switch_window == 0 && config().mode_schedule == "none");
+    const auto on = with(config_text, {{"mode_switch_window", "2"}, {"mode_schedule", "lrdl"},
+                                       {"switch_dual_line_entries", "32"}, {"switch_dual_region_entries", "8"}});
+    const auto c = config(on);
+    CHECK(c.mode_switch_window == 2 && c.mode_schedule == "lrdl" && c.switch_dual_line_entries == 32 &&
+          c.switch_dual_region_entries == 8);
+    // Row 2: window i takes letter i; past the word's end, its last letter. Dual
+    // windows take the switch_dual tables.
+    CHECK(dgc::window_mode(c, 0) == dgc::Mode::Line && dgc::window_mode(c, 1) == dgc::Mode::Line &&
+          dgc::window_mode(c, 2) == dgc::Mode::Region && dgc::window_mode(c, 5) == dgc::Mode::Dual &&
+          dgc::window_mode(c, 7) == dgc::Mode::Line && dgc::window_mode(c, 1000) == dgc::Mode::Line);
+    const auto dual_window = dgc::window_config(c, 4);
+    CHECK(dual_window.mode == dgc::Mode::Dual && dual_window.directory_line_entries == 32 &&
+          dual_window.directory_region_entries == 8);
+    const auto region_window = dgc::window_config(c, 2);
+    CHECK(region_window.directory_line_entries == 16 && region_window.directory_region_entries == 4);
+    CHECK(config(with(on, {{"mode", "dual"}, {"mode_schedule", "d"}})).mode == dgc::Mode::Dual);
+    CHECK(config(changed("mode_switch_window", "4294967295", on)).mode_switch_window == 4294967295u);
+    rejects([&] { config(changed("mode_switch_window", "4294967296", on)); }, "mode_switch_window");
+    // Off: the other three must be off.
+    rejects([&] { config(changed("mode_schedule", "lr")); }, "mode_schedule: must be none with mode_switch_window 0");
+    rejects([&] { config(changed("switch_dual_line_entries", "16")); },
+            "switch_dual_line_entries: must be 0 with mode_switch_window 0");
+    rejects([&] { config(changed("switch_dual_region_entries", "4")); },
+            "switch_dual_region_entries: must be 0 with mode_switch_window 0");
+    // On: the schedule's letters and first letter, and the dual tables.
+    for (const auto* word : {"none", "lrx", "lr0", "lineregion"})
+        rejects([&] { config(changed("mode_schedule", word, on)); }, "mode_schedule: expected a word of the letters");
+    rejects([&] { config(changed("mode_schedule", "12", on)); }, "mode_schedule: expected a word of the letters");
+    rejects([&] { config(changed("mode_schedule", "rl", on)); }, "mode_schedule: the first letter must name mode");
+    rejects([&] { config(changed("mode", "dual", on)); }, "mode_schedule: the first letter must name mode");
+    rejects([&] { config(changed("switch_dual_line_entries", "0", on)); },
+            "switch_dual_line_entries: must be positive");
+    rejects([&] { config(changed("switch_dual_region_entries", "0", on)); },
+            "switch_dual_region_entries: must be positive");
+    rejects([&] { config(changed("switch_dual_line_entries", "8", on)); },
+            "switch_dual_line_entries: must be a multiple of directory_line_ways");
+    rejects([&] { config(changed("switch_dual_region_entries", "3", on)); },
+            "switch_dual_region_entries: must be a multiple of directory_region_ways");
+    rejects([&] { config(with(on, {{"mode", "software"}, {"mode_schedule", "l"}})); },
+            "mode_switch_window: rejected in software mode");
+    rejects([&] { config(with(on, {{"mode", "broadcast"}, {"cpu_cache_lines", "1"}, {"accel_cache_lines", "1"},
+                                   {"cache_ways", "1"}})); },
+            "mode_switch_window: rejected in broadcast mode");
+    // Row 9: each option that leaves unregistered copies or makes a window a variant.
+    const std::vector<std::pair<std::string, Fields>> rejected{
+        {"owner_bypass_entries", {{"owner_bypass_entries", "4"}, {"owner_bypass_ways", "4"}}},
+        {"bypass_resync", {{"bypass_resync", "held_mask"}}},
+        {"bypass_filter_bits", {{"bypass_filter_bits", "64"}}},
+        {"split_filter_bits", {{"split_filter_bits", "64"}}},
+        {"hidden_filter_buckets", {{"hidden_filter_buckets", "4"}}},
+        {"accel_coherence", {{"accel_coherence", "uncached"}}},
+        {"accel_coherence", {{"accel_coherence", "self_invalidate"}}},
+        {"accel_coherence",
+         {{"agent_count", "4"}, {"cpu_agents", "2"}, {"accel_coherence", "uncached"}, {"tracked_accel_agents", "1"}}},
+        {"range_policy", {{"range_policy", "trace"}}},
+        {"dual_merge", {{"dual_merge", "lazy"}}},
+        {"dual_pool_entries", {{"dual_pool_entries", "8"}, {"dual_pool_ways", "2"}}},
+        {"region_victim_probe", {{"region_victim_probe", "region"}}},
+        {"region_victim_choice", {{"region_victim_choice", "fewest_lines"}}},
+        {"region_fill", {{"region_fill", "region"}}},
+        {"region_entry", {{"region_entry", "sectored"}}},
+        {"dual_region_owner", {{"dual_region_owner", "accelerator"}}}};
+    for (const auto& [mode, letters] : {std::pair{"line", "ld"}, {"region", "rl"}, {"dual", "dr"}})
+        for (const auto& [field, fields] : rejected) {
+            const auto text = with(on, {{"mode", mode}, {"mode_schedule", letters}});
+            config(text);
+            rejects([&] { config(with(text, fields)); }, field + ": rejected with mode_switch_window above 0");
+        }
+    // Accepted beside it: every protocol option and replacement.
+    for (const auto& fields : {Fields{{"clean_eviction", "silent"}}, Fields{{"read_grant", "exclusive"}},
+                               Fields{{"dirty_transfer", "forward"}}, Fields{{"upgrade_grant", "permission"}},
+                               Fields{{"replacement", "tree_plru"}}})
+        CHECK(config(with(on, fields)).mode_switch_window == 2);
+    rejects([] {
+        auto text = config_text;
+        text.erase(text.find("mode_schedule: none\n"), 20);
+        config(text);
+    }, "missing field mode_schedule");
+}
+
 void broadcast_settings() {
     const auto base = changed("mode", "broadcast", changed("agent_count", "3", changed("cpu_cache_lines", "1",
         changed("accel_cache_lines", "1", changed("cache_ways", "1")))));
@@ -408,8 +808,8 @@ void broadcast_settings() {
     const std::vector<Fields> rejected{
         {{"owner_bypass_entries", "4"}, {"owner_bypass_ways", "4"}}, {{"region_entry", "sectored"}},
         {{"dual_merge", "lazy"}}, {{"dual_pool_entries", "4"}, {"dual_pool_ways", "2"}},
-        {{"region_victim_probe", "region"}}, {{"region_fill", "region"}}, {{"bypass_resync", "held_mask"}},
-        {{"bypass_filter_bits", "8"}}, {{"split_filter_bits", "8"}}, {{"hidden_filter_buckets", "4"}}};
+        {{"region_victim_probe", "region"}}, {{"region_victim_choice", "fewest_lines"}},
+        {{"region_fill", "region"}}, {{"bypass_resync", "held_mask"}}, {{"bypass_filter_bits", "8"}}, {{"split_filter_bits", "8"}}, {{"hidden_filter_buckets", "4"}}};
     for (const auto& fields : rejected) {
         const auto text = with(fields);
         rejects([&] { config(text); }, fields.front().first + ": rejected in broadcast mode");
@@ -440,7 +840,7 @@ void encoding_and_line_endings() {
         rejects([&] { config(std::string(prefix) + config_text); }, "line 1");
     auto lone_cr = config_text;
     lone_cr.back() = '\r';
-    rejects([&] { config(lone_cr); }, "line 35"); // seed, the last of the 35 fields
+    rejects([&] { config(lone_cr); }, "line 44"); // seed, the last of the 44 fields
     rejects([] { trace("DGTRACE 1\r"); }, "line 1");
     rejects([] { trace(u8"# café\nDGTRACE 1\n"); }, "line 1");
 }
@@ -474,6 +874,112 @@ void trace_valid_forms() {
     CHECK(wide[0].agent == 3 && wide[1].agent == 2 && wide[1].peer == 3);
     rejects([&] { trace("DGTRACE 1\n0 4 READ 0x0 1 - -\n", four); }, "agent");
     rejects([&] { trace("DGTRACE 1\n0 0 HANDOFF 0x0 64 - 4\n", four); }, "peer");
+}
+// Decision 0021 rows 2, 3, 4 and 10, and workloads/tests/README.md (Range
+// policies, Declarations the parser rejects). The base is
+// configs/ranges/ranges-line.yml: three agents, one a tracked accelerator.
+void range_policy_settings() {
+    const auto base = changed("agent_count", "3", changed("cpu_agents", "2", changed("accel_cache_lines", "4",
+        changed("cache_ways", "2", changed("range_policy", "trace")))));
+    CHECK(config(base).range_policy == dgc::RangePolicy::Trace);
+    CHECK(config().range_policy == dgc::RangePolicy::None);
+    using Fields = std::vector<std::pair<std::string, std::string>>;
+    const auto with = [](std::string text, const Fields& fields) {
+        for (const auto& field : fields) text = changed(field.first, field.second, text);
+        return text;
+    };
+    // Row 10, in line, region and dual mode: each rejection names the field and range_policy.
+    const std::vector<Fields> rejected{
+        {{"accel_coherence", "uncached"}}, {{"accel_coherence", "self_invalidate"}},
+        {{"owner_bypass_entries", "4"}, {"owner_bypass_ways", "1"}}, {{"bypass_resync", "held_mask"}},
+        {{"bypass_filter_bits", "8"}}, {{"split_filter_bits", "8"}}, {{"hidden_filter_buckets", "4"}},
+        {{"region_fill", "region"}}, {{"region_entry", "sectored"}}};
+    for (const auto& mode_base : {base, changed("mode", "region", base), changed("mode", "dual", base)})
+        for (const auto& fields : rejected) {
+            const auto text = with(mode_base, fields);
+            rejects([&] { config(text); }, fields.front().first + ": rejected with range_policy trace");
+            config(changed("range_policy", "none", text)); // Each is valid with none.
+        }
+    // Row 3: software and broadcast mode.
+    rejects([&] { config(changed("mode", "software", base)); }, "range_policy: trace is rejected in software mode");
+    const auto broadcast = with(base, {{"mode", "broadcast"}, {"cpu_agents", "1"}, {"cpu_cache_lines", "1"},
+                                       {"accel_cache_lines", "1"}, {"cache_ways", "1"}});
+    rejects([&] { config(broadcast); }, "range_policy: trace is rejected in broadcast mode");
+    CHECK(config(changed("range_policy", "none", broadcast)).mode == dgc::Mode::Broadcast);
+    for (const auto* value : {"hardware", "1", "software"})
+        rejects([&] { config(changed("range_policy", value, base)); }, "range_policy");
+    rejects([&] {
+        auto text = config_text;
+        text.erase(text.find("range_policy: none\n"), 19);
+        config(text);
+    }, "missing field range_policy");
+    // Row 10's accepted settings, and no accelerator (row 6).
+    const auto dual = changed("mode", "dual", base);
+    const std::vector<std::string> accepted{
+        changed("cpu_agents", "3", base), changed("mode", "region", base), dual,
+        changed("dual_merge", "lazy", dual), with(dual, {{"dual_pool_entries", "2"}, {"dual_pool_ways", "2"}}),
+        with(dual, {{"dual_pool_entries", "2"}, {"dual_pool_ways", "2"}, {"dual_pool_index", "hash"}}),
+        changed("region_victim_probe", "region", dual), changed("region_victim_choice", "fewest_lines", dual),
+        changed("clean_eviction", "silent", base), changed("read_grant", "exclusive", base),
+        changed("dirty_transfer", "forward", base), changed("upgrade_grant", "permission", base),
+        changed("replacement", "tree_plru", base)};
+    for (const auto& text : accepted) CHECK(config(text).range_policy == dgc::RangePolicy::Trace);
+
+    // Declarations: parsed beside the records, in every mode and under none too.
+    std::vector<dgc::PolicyDeclaration> policies;
+    const auto parse = [&](const std::string& text, const dgc::Config& cfg) {
+        std::istringstream input(text);
+        return dgc::parse_trace(input, cfg, &policies);
+    };
+    const auto adjacent = "DGTRACE 1\nPOLICY 0x1000 256 software\n# comment\nPOLICY\t0x1100 256 uncached\n"
+                          "0 0 READ 0x1000 8 - -\n";
+    for (const auto& text : {base, config_text, dual}) {
+        CHECK(parse(adjacent, config(text)).size() == 1);
+        CHECK(policies.size() == 2 && policies[0].address == 0x1000 && policies[0].size == 256 &&
+              policies[0].policy == dgc::LinePolicy::Software && policies[1].address == 0x1100 &&
+              policies[1].policy == dgc::LinePolicy::Uncached);
+    }
+    CHECK(trace(adjacent).size() == 1); // The declarations are dropped without an output.
+    CHECK(parse("DGTRACE 1\n", config(base)).empty() && policies.empty());
+    CHECK(dgc::declared_policy(std::vector<dgc::PolicyDeclaration>{{0x1000, 256, dgc::LinePolicy::Software}},
+                               0x10ff) == dgc::LinePolicy::Software);
+    CHECK(dgc::declared_policy(std::vector<dgc::PolicyDeclaration>{{0x1000, 256, dgc::LinePolicy::Software}},
+                               0x1100) == dgc::LinePolicy::Hardware);
+    CHECK(dgc::declared_policy({}, 0) == dgc::LinePolicy::Hardware);
+    const std::vector<std::pair<std::string, std::string>> bad{
+        {"POLICY 0x1000 256 software\nPOLICY 0x1080 256 uncached\n", "overlap"},
+        {"POLICY 0x2000 256 uncached\nPOLICY 0x1000 256 software\n", "ascending address order"},
+        {"POLICY 0x1010 256 software\n", "line aligned"}, {"POLICY 0x1000 100 software\n", "line aligned"},
+        {"POLICY 0x1000 0 software\n", "nonempty range"}, {"POLICY 0xff00 512 software\n", "fit memory_bytes"},
+        {"POLICY 0x1000 256 hardware\n", "expected software or uncached"},
+        {"POLICY 0x1000 256\n", "four fields"}, {"POLICY 0x1000 256 software extra\n", "four fields"},
+        {"POLICY 1000 256 software\n", "POLICY address"}, {"POLICY 0x1000 0x100 software\n", "POLICY size"},
+        {"policy 0x1000 256 software\n", "seven fields"},
+        {"0 0 READ 0x0 1 - -\nPOLICY 0x1000 256 software\n", "a declaration after the first record"}};
+    for (const auto& text : {base, config_text})
+        for (const auto& [rows, context] : bad)
+            rejects([&] { parse("DGTRACE 1\n" + rows, config(text)); }, context);
+    // Row 4: region alignment only with trace, in region and dual mode. Both the
+    // start and the size must be region multiples: the first range starts
+    // misaligned and ends aligned, the second the reverse.
+    for (const std::string declaration : {"POLICY 0x1040 192 software", "POLICY 0x1000 192 software"}) {
+        const auto straddle = "DGTRACE 1\n" + declaration + "\n";
+        for (const auto& mode : {"region", "dual"}) {
+            rejects([&] { parse(straddle, config(changed("mode", mode, base))); },
+                    declaration + ": range_policy trace in region and dual mode needs ranges on region "
+                    "boundaries (region_lines 4)");
+            CHECK(parse(straddle, config(changed("range_policy", "none", changed("mode", mode, base)))).empty());
+        }
+        CHECK(parse(straddle, config(base)).empty() && policies.size() == 1);
+        CHECK(parse(straddle, config(changed("region_lines", "1", changed("mode", "region", base)))).empty());
+    }
+    // validate_policies applies the same rules to a list built in code.
+    const auto region = config(changed("mode", "region", base));
+    rejects([&] { dgc::validate_policies({{0x1040, 192, dgc::LinePolicy::Software}}, region); }, "region_lines 4");
+    rejects([&] { dgc::validate_policies({{0x1000, 192, dgc::LinePolicy::Software}}, region); }, "region_lines 4");
+    rejects([&] { dgc::validate_policies({{0x1000, 256, dgc::LinePolicy::Hardware}}, region); }, "POLICY");
+    dgc::validate_policies({{0x1000, 256, dgc::LinePolicy::Software}, {0x1100, 256, dgc::LinePolicy::Uncached}},
+                           region);
 }
 
 void trace_header_rejections() {
@@ -552,7 +1058,10 @@ int main(int argc, char** argv) {
     const std::vector<std::pair<std::string, std::function<void()>>> tests{
         {"handoff", handoff_parsing}, {"config-valid", config_valid_forms},
         {"config-lexical", config_lexical_rejections}, {"config-semantic", config_semantic_rejections},
-        {"broadcast-settings", broadcast_settings},
+        {"broadcast-settings", broadcast_settings}, {"accel-settings", accel_settings},
+        {"mixed-accel-settings", mixed_accel_settings},
+        {"skew-settings", skew_settings}, {"region-owner-settings", region_owner_settings},
+        {"range-policy-settings", range_policy_settings}, {"mode-switch-settings", mode_switch_settings},
         {"encoding", encoding_and_line_endings},
         {"trace-valid", trace_valid_forms}, {"trace-header", trace_header_rejections},
         {"trace-records", trace_record_rejections}, {"complete-input", complete_input_and_io_errors}};

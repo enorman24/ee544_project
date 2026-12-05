@@ -12,3 +12,5 @@ steps: 6
 out_bytes: 64
 structure_handoffs: 1
 access_bytes: 8
+row_bytes: 0
+dlrm_tables: 0

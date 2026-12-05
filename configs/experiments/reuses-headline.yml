@@ -1,0 +1,21 @@
+# A ReuseS-like preset (run 31; Alsop et al., Spandex, ISCA 2018: self-invalidation's
+# known failure when unchanged data is re-read across handoffs, 209-211% traffic):
+# handoff-reuse-headline re-hands the same input unchanged, so a self-invalidating
+# accelerator re-misses where a tracked one hits. Line, region and dual with each
+# accelerator setting, plus software. Seed 1 (no address depends on the seed).
+# Synthetic, model only. Full YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline.yml
+workloads:
+  - handoff-reuse-headline
+  - handoff-headline
+seeds: [1]
+modes: [line, region, dual, line_uncached, region_uncached, dual_uncached,
+        line_self_invalidate, region_self_invalidate, dual_self_invalidate,
+        software, software_uncached]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+sufficient_threshold: 0.05
+full_check_every: 1000

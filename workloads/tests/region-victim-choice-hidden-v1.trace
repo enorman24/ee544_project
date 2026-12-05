@@ -1,0 +1,26 @@
+# Region victim by fewest lines with the non-inclusive filter: a hidden copy has
+# a clear bit, so it is not counted and survives.
+# Config: dual-small-l.yml (one line slot) with directory_region_entries: 2,
+# directory_region_ways: 2, hidden_filter_buckets: 4 and
+# hidden_filter_counter_bits: 2, run with region_victim_choice replacement and
+# fewest_lines.
+# The CPU owns K (0x1400) with K0, K1, K2, K3 and G (0x1000) with G0, G1. The
+# accel's reads of G1 and K1 split G and K; the second split's victim, G1's line
+# entry S{CPU, accel}, is hidden: nothing is sent and both caches keep G1. G now
+# has one bit and K three (K1 has a line entry). The read of H0 (0x1800) needs a
+# victim with the pointer at K's way: replacement evicts K, fewest_lines evicts
+# G, invalidating G0 only. The last read of G1 hits under both: the hidden copy
+# survived.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1400 8 0x0 -
+1 0 READ 0x1440 8 0x0 -
+2 0 READ 0x1000 8 0x0 -
+3 0 READ 0x1040 8 0x0 -
+4 1 READ 0x1040 8 0x0 -
+5 1 READ 0x1440 8 0x0 -
+6 0 READ 0x1480 8 0x0 -
+7 0 READ 0x14c0 8 0x0 -
+8 0 READ 0x1800 8 0x0 -
+9 0 READ 0x1040 8 0x0 -

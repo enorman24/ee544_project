@@ -1,0 +1,12 @@
+# Fits configs/default.yml (64 KiB, 8 cache lines per agent, 4-line regions). A
+# 16-line image in 2-line chunks (8 chunks, so each of 4 CPUs gets one at 5 agents),
+# half for the accelerator; 32 bins (2 lines); 2 frames, so the bins and the image
+# are reused.
+pattern: histogram_merge
+max_records: 10000
+buffer_align: 256
+image_bytes: 1024
+chunk_bytes: 128
+bins: 32
+accel_percent: 50
+frames: 2

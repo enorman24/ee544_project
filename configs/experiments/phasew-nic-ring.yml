@@ -1,0 +1,21 @@
+# Phase W (run 31, R2): the nic_ring presets (a NIC as the accelerator, a CPU as its
+# driver: descriptor rings and recycled packet buffers; workloads/generators/README.md
+# "NIC rings") on the "GPU" accelerator config (a 16384-line tracked cache). Line,
+# region, dual, the pool and software mode at three budgets; the link-cost columns of
+# the accelerator link counters come with every run. Addresses do not depend on the
+# seed, so seed 1 only. phasew-nic-ring-device.yml is the "device" config. Synthetic,
+# model only. Full YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline-gpu.yml
+workloads:
+  - nic_ring-headline
+  - nic_ring-inline-headline
+  - nic_ring-leaky-headline
+seeds: [1]
+modes: [line, region, dual, dual_pool, software]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+sufficient_threshold: 0.05
+full_check_every: 1000

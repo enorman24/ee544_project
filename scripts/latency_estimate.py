@@ -15,7 +15,13 @@ modeled cycles and cycles per READ/WRITE at the base coefficients, the least and
 greatest per-operation value over the sweep (base included), and the directory
 busyness, the share of the modeled time spent in directory lookups, with its
 sweep range. Busyness is modeled and serial, not contention: this machine runs
-one operation at a time, so nothing queues at the directory.
+one operation at a time, so nothing queues at the directory. It then gives the
+cycles per READ/WRITE with the accelerator link cost of the coefficient file's
+accelerator_link mapping, which the sweep never reads: a message crossing the
+link to an accelerator costs k local messages (the model-only accelerator link
+counters), and each back-invalidation of an accelerator s more crossing messages.
+One column per link_factor point, and one at k = 4 with the largest surcharge
+point; blank for a row saved before the counters.
 
 The estimate is additive: every message and memory access costs its coefficient
 and all of them are sequential. That is close for this machine, which runs one
@@ -25,12 +31,13 @@ RTL cycles, and are kept out of the result files.
 
 A software-mode result also gets the software maintenance cost C of
 docs/metrics.md as its own component; its flushes' memory traffic is already
-in the message and memory components.
+in the message and memory components. So does a range_policy: trace result,
+over its software ranges: c_handoff for each HANDOFF that covers one.
 
 A miss that skips the directory (owner bypass, region buffer) is priced by the
 same components: it has no lookup and no cache-directory messages, only its
 memory messages. The report gives bypassed_misses and the price of one such
-miss beside the totals. A region fill's `prefetch` traffic is in the additive
+miss beside the totals, and self_invalidated_lines, which cost nothing. A region fill's `prefetch` traffic is in the additive
 total; the report also gives the total with the fill fully overlapped, which
 still charges the read of each filled line never used.
 """
@@ -47,7 +54,9 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 COEFFICIENTS_FILE = ROOT / "configs/experiments/latency-coefficients.yml"
 # Configuration modes, and compare_modes.py modes, whose runs pay the software cost C.
-SOFTWARE_MODES = ("software", "software_uncached")
+SOFTWARE_MODES = ("software", "software_uncached", "software_mixed")
+# The compare_modes.py modes with range_policy: trace, which pay C over their software ranges only.
+RANGE_MODES = ("line_ranges", "region_ranges", "dual_ranges")
 # The raw.csv columns that name a run in the --raw-csv output.
 RUN_COLUMNS = ("workload", "seed", "mode", "read_grant", "budget", "region_lines")
 # raw.csv columns that hold text even where it looks like a number (a budget label "2").
@@ -59,6 +68,11 @@ COEFFICIENTS = ("cache_hit_cycles", "directory_lookup_cycles",
                 *(f"{link}_message_cycles" for link in LINKS),
                 "payload_cycles_per_byte", "memory_read_cycles", "memory_write_cycles",
                 "software_handoff_cycles", "software_flush_cycles", "software_invalidate_cycles")
+# The accelerator link cost's two entries (the coefficient file's accelerator_link mapping),
+# the requester roles of its counters, and the link factor of the comparison's decider row.
+LINK_COST = ("link_factor", "eviction_surcharge")
+ROLES = ("cpu", "accelerator")
+DECIDER_LINK_FACTOR = 4
 ASSUMPTION = ("Modeled latency, additive: each message and memory access costs its coefficient "
               "and all of them are sequential. Probes to several sharers could overlap in "
               "hardware, so a real system could be faster. Coefficients are assumptions, not "
@@ -79,6 +93,52 @@ def load_coefficients(path):
                 or any(type(n) not in (int, float) or n < 0 for n in numbers)):
             raise ValueError(f"{path}: {name} needs a nonnegative value, a nonempty sweep, and a note")
     return table
+
+
+def load_link_cost(path):
+    """Return the accelerator_link mapping, {name: {"value", "points", "note"}}, after checking it."""
+    data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    table = data.get("accelerator_link") if isinstance(data, dict) else None
+    if not isinstance(table, dict) or set(table) != set(LINK_COST):
+        raise ValueError(f"{path}: expected an 'accelerator_link' mapping of exactly {list(LINK_COST)}")
+    for name, entry in table.items():
+        numbers = [entry.get("value"), *entry.get("points", [])]
+        if (set(entry) != {"value", "points", "note"} or not entry["points"]
+                or any(type(n) is not int or n < 0 for n in numbers)):
+            raise ValueError(f"{path}: {name} needs a nonnegative integer value, nonempty points, and a note")
+    if DECIDER_LINK_FACTOR not in table["link_factor"]["points"]:
+        raise ValueError(f"{path}: link_factor points must include {DECIDER_LINK_FACTOR}, the decider's")
+    return table
+
+
+def link_settings(link_cost):
+    """(k, s) of each --raw-csv link column: each link_factor point with the surcharge at its value,
+    then the decider's k with the largest surcharge point."""
+    surcharge = link_cost["eviction_surcharge"]
+    return ([(k, surcharge["value"]) for k in link_cost["link_factor"]["points"]]
+            + [(DECIDER_LINK_FACTOR, max(surcharge["points"]))])
+
+
+def link_column(k, s):
+    return f"modeled_cycles_per_op_link_k{k}" + (f"_s{s}" if s else "")
+
+
+def link_cycles_per_op(row, values, k, s):
+    """Modeled cycles per READ/WRITE of a raw.csv row with the accelerator link cost (docs/metrics.md,
+    Latency and software maintenance), summed over both roles: each crossing costs k local messages
+    and its payload k times, and each back-invalidation adds s crossing directory_to_cache messages.
+    None for a row with no READ or WRITE records, or saved before the accelerator link counters."""
+    ops = row["read_ops"] + row["write_ops"]
+    if not ops or row.get("accelerator_back_invalidations.cpu", "") == "":
+        return None
+    extra = 0
+    for role in ROLES:
+        for name in LINKS:
+            crossed = f"accelerator_link.{role}.{name}."
+            extra += (k - 1) * (values[f"{name}_message_cycles"] * row[crossed + "messages"]
+                                + values["payload_cycles_per_byte"] * row[crossed + "payload_bytes"])
+        extra += s * k * values["directory_to_cache_message_cycles"] * row[f"accelerator_back_invalidations.{role}"]
+    return (sum(counter_components(row, row["mode"], values).values()) + extra) / ops
 
 
 def load_result(path):
@@ -118,18 +178,30 @@ def counter_components(counters, mode, values):
     cycles["memory writes"] = values["memory_write_cycles"] * counters["memory_line_writes"]
     # C = handoff_ops * c_handoff + software_flush_lines * c_flush
     #   + invalidated_lines.software * c_invalidate; HANDOFF costs nothing in hardware modes.
+    # A range-policy row pays c_handoff only for the HANDOFFs that cover a software range:
+    # one over hardware lines alone needs no maintenance (docs/metrics.md).
     cycles["software maintenance (C)"] = 0
-    if mode in SOFTWARE_MODES:
+    if mode in SOFTWARE_MODES or mode in RANGE_MODES:
+        handoffs = (counters["handoff_ops"] if mode in SOFTWARE_MODES
+                    else counters["by_declared_policy.software_handoff_ops"])
         cycles["software maintenance (C)"] = (
-            values["software_handoff_cycles"] * counters["handoff_ops"]
+            values["software_handoff_cycles"] * handoffs
             + values["software_flush_cycles"] * counters["dirty_writeback_lines.software"]
             + values["software_invalidate_cycles"] * counters["invalidated_lines.software"])
     return cycles
 
 
 def components(result, values):
-    """Cycles per component for one result; `values` maps coefficient name to number."""
-    return counter_components(flatten_counters(result["counters"]), result["configuration"]["mode"], values)
+    """Cycles per component for one result; `values` maps coefficient name to number. A
+    range_policy: trace result is costed as its compare_modes.py mode, <mode>_ranges."""
+    config = result["configuration"]
+    counters = flatten_counters(result["counters"])
+    mode = config["mode"]
+    if config.get("range_policy") == "trace":
+        mode += "_ranges"
+        counters["by_declared_policy.software_handoff_ops"] = (
+            result["model_only_counters"]["by_declared_policy"]["software_handoff_ops"])
+    return counter_components(counters, mode, values)
 
 
 def sweep_settings(coefficients):
@@ -153,8 +225,9 @@ def row_estimate(row, settings):
                      for cycles, total in zip(breakdowns, totals)]}
 
 
-def raw_csv_report(coefficients, rows):
-    """One CSV row per raw.csv row: modeled cycles and directory busyness, base and sweep range."""
+def raw_csv_report(coefficients, link_cost, rows):
+    """One CSV row per raw.csv row: modeled cycles and directory busyness, base and sweep range,
+    then modeled cycles per READ/WRITE at each accelerator link setting (base coefficients)."""
     settings = sweep_settings(coefficients)
     out = []
     for row in rows:
@@ -167,7 +240,9 @@ def raw_csv_report(coefficients, rows):
                     "modeled_cycles_per_op_sweep_max": max(per_op, default=None),
                     "directory_busy_share": estimate["busy"][0],
                     "directory_busy_share_sweep_min": min(estimate["busy"]),
-                    "directory_busy_share_sweep_max": max(estimate["busy"])})
+                    "directory_busy_share_sweep_max": max(estimate["busy"]),
+                    **{link_column(k, s): link_cycles_per_op(row, settings[0], k, s)
+                       for k, s in link_settings(link_cost)}})
     return out
 
 
@@ -217,6 +292,11 @@ def bypassed_misses(result):
     return None if model_only is None else model_only["bypass"]["bypassed_misses"]
 
 
+def self_invalidated_lines(result):
+    """None for an RTL result, or a result saved before the untracked accelerator counters."""
+    return result.get("model_only_counters", {}).get("self_invalidated_lines")
+
+
 def overlapped_fill_total(result, values):
     """Total modeled cycles as if the region fill overlapped other work entirely.
 
@@ -260,7 +340,8 @@ def report(coefficients, results):
     text = ["# Modeled latency estimate", "", ASSUMPTION, "",
             "Cycles are totals over the trace; per-operation figures divide by READ and WRITE "
             "records. Software maintenance (C: handoffs, flushes, invalidations) is costed only "
-            "for software-mode results; their memory traffic is in the message and memory rows.", "",
+            "for software-mode results and the software ranges of range_policy: trace results; "
+            "their memory traffic is in the message and memory rows.", "",
             "## Base coefficients", "",
             "| coefficient | value | note |", "| --- | --- | --- |"]
     text += [f"| {n} | {e['value']} | {e['note']} |" for n, e in coefficients.items()]
@@ -278,13 +359,18 @@ def report(coefficients, results):
                 + " | ".join("" if n is None else str(n) for n in misses) + " |")
     text.append("| modeled cycles of one bypassed miss | "
                 + " | ".join(number(memory_fetch_cycles(r, base)) for _, r in results) + " |")
+    dropped = [self_invalidated_lines(r) for _, r in results]
+    text.append("| self-invalidated lines (no cost) | "
+                + " | ".join("" if n is None else str(n) for n in dropped) + " |")
     text += ["", "A bypassed miss makes no directory lookup and sends no cache-directory message; "
              "its MemRead and MemData are in the memory link rows, so one costs "
              "directory_to_memory + memory_read + memory_to_directory + line_bytes * payload cycles. "
              "The overlapped-fill total removes the region fill's `prefetch` messages and memory "
              "reads, as if the fill ran off the demand's critical path, but keeps the read of each "
              "filled line never used; it is blank for results without the `prefetch` cause, and "
-             "the bypassed-miss count is blank for RTL results."]
+             "the bypassed-miss count is blank for RTL results. A self-invalidating accelerator's "
+             "HANDOFF drops its lines at no modeled cost; their count is blank for RTL results and "
+             "results saved before the counter."]
     text += ["", "## Sweep: modeled cycles per READ/WRITE, one coefficient varied at a time", "",
              "Other coefficients stay at their base values.", "",
              "| coefficient | value | " + " | ".join(names) + " |",
@@ -308,7 +394,7 @@ def main(argv=None):
     try:
         coefficients = load_coefficients(args.coefficients)
         if args.raw_csv:
-            rows = raw_csv_report(coefficients, read_raw_csv(args.raw_csv))
+            rows = raw_csv_report(coefficients, load_link_cost(args.coefficients), read_raw_csv(args.raw_csv))
             buffer = io.StringIO()
             writer = csv.DictWriter(buffer, list(rows[0]) if rows else list(RUN_COLUMNS), lineterminator="\n")
             writer.writeheader()

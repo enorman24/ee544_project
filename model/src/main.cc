@@ -1,5 +1,6 @@
 // model_runner --config PATH --trace PATH [--full-check-every N] [--warmup-records N]
-//              [--timeseries-every N --timeseries PATH] [--event-log PATH] [--cxl-traffic]
+//              [--timeseries-every N --timeseries PATH] [--event-log PATH]
+//              [--cxl-traffic [--cxl-home host|device]]
 // Parses both complete inputs, replays them through the model in the
 // configuration's mode with the byte scoreboard, and prints one success JSON
 // object only after every record passes. The time series and event log
@@ -19,7 +20,8 @@ namespace {
 
 const char* const usage =
     "usage: model_runner --config PATH --trace PATH [--full-check-every N] [--warmup-records N]\n"
-    "                    [--timeseries-every N --timeseries PATH] [--event-log PATH] [--cxl-traffic]\n";
+    "                    [--timeseries-every N --timeseries PATH] [--event-log PATH]\n"
+    "                    [--cxl-traffic [--cxl-home host|device]]\n";
 
 template<class Parse> auto parse_file(const std::string& path, Parse parse) {
     std::ifstream input(path, std::ios::binary); // Parsers handle LF/CRLF themselves.
@@ -55,7 +57,7 @@ std::ofstream open_output(const std::string& path) {
 
 int main(int argc, char** argv) {
     const std::set<std::string> options{"--config", "--trace", "--full-check-every", "--warmup-records",
-                                        "--timeseries-every", "--timeseries", "--event-log"};
+                                        "--timeseries-every", "--timeseries", "--event-log", "--cxl-home"};
     std::map<std::string, std::string> arguments;
     dgc::ReplayOptions replay_options;
     for (int i = 1; i < argc;) {
@@ -79,6 +81,14 @@ int main(int argc, char** argv) {
         std::cerr << "model_runner: --timeseries-every and --timeseries go together\n" << usage;
         return 2;
     }
+    if (arguments.count("--cxl-home")) {
+        const auto& home = arguments.at("--cxl-home");
+        if (!replay_options.cxl_traffic || (home != "host" && home != "device")) {
+            std::cerr << "model_runner: --cxl-home takes host or device, with --cxl-traffic\n" << usage;
+            return 2;
+        }
+        replay_options.cxl_home = home == "device" ? dgc::CxlHome::Device : dgc::CxlHome::Host;
+    }
     std::uint64_t full_check_every = 1;
     for (const auto& [option, value, positive] :
          {std::tuple{"--full-check-every", &full_check_every, true},
@@ -97,10 +107,12 @@ int main(int argc, char** argv) {
     const auto& trace_path = arguments.at("--trace");
     try {
         const auto config = parse_file(config_path, [](std::istream& in) { return dgc::parse_config(in); });
-        const auto records = parse_file(trace_path, [&](std::istream& in) { return dgc::parse_trace(in, config); });
+        std::vector<dgc::PolicyDeclaration> policies;
+        const auto records =
+            parse_file(trace_path, [&](std::istream& in) { return dgc::parse_trace(in, config, &policies); });
         // Before any output file exists, so a refused run leaves none.
         try {
-            dgc::check_replay_options(replay_options.warmup_records, arguments.count("--event-log") != 0,
+            dgc::check_replay_options(config, replay_options.warmup_records, arguments.count("--event-log") != 0,
                                       records.size());
         } catch (const dgc::InputError& e) {
             throw dgc::InputError(trace_path + ": " + e.what());
@@ -116,7 +128,7 @@ int main(int argc, char** argv) {
         }
         dgc::ReplayResult result;
         try {
-            result = dgc::replay(config, records, full_check_every, replay_options);
+            result = dgc::replay(config, records, full_check_every, replay_options, policies);
         } catch (const dgc::InputError& e) {
             throw dgc::InputError(trace_path + ": " + e.what());
         } catch (const dgc::ModelError& e) {

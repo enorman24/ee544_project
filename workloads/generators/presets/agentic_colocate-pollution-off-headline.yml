@@ -1,0 +1,23 @@
+# Needs configs/workloads/workloads-headline.yml or -headline-device.yml. The no-stream
+# control of the agentic_colocate-pollution-*-headline and -device presets, which differ
+# from it only in accel_stream_lines. 16 requests of 640 reused lines (10240, with masks
+# and outputs 0.64 of the GPU's cache) as in agentic_colocate-headline. Each CPU's
+# private index is 2048 lines, half its cache, so the CPU's scans reuse it while its
+# entries stay in the directory (agentic_colocate-headline's 16384 lines are never
+# reused). Tool calls come every 4 idle steps, enough for each CPU to make several.
+pattern: agentic_colocate
+max_records: 4000000
+buffer_align: 4096
+requests: 16
+kv_lines: 640
+steps: 100
+mask_lines: 32
+tool_every: 4
+tool_steps: 6
+index_lines: 2048
+scan_lines_per_step: 512
+result_lines: 32
+prompt_lines: 64
+structure_handoffs: 1
+access_bytes: 8
+accel_stream_lines: 0

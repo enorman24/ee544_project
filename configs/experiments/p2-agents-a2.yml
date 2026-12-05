@@ -1,0 +1,22 @@
+# P2, dual against line as agents grow (run 31): headline-shaped presets at 2, 4, 8
+# and 16 agents (p2-agents-a2, -a4, -a8, -a16, and -a16-accel with 8 CPUs and 8
+# accelerators), equal bits at x1, x0.5 and x0.25, beside the 5-agent headline runs.
+# The presets are the headline ones whose addresses follow the seed and that need no
+# handoff structure; synthetic, model only. Full YAML, read only by
+# scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline-a2.yml
+workloads:
+  - bulk_shared-headline
+  - read_shared-headline
+  - sparse_gather-headline
+  - partitioned_reuse-headline
+  - random-headline
+seeds: [1, 2, 3]
+modes: [line, region, dual, dual_pool]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+sufficient_threshold: 0.05
+full_check_every: 1000

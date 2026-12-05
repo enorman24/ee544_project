@@ -49,7 +49,7 @@ void ByteScoreboard::observe(const TraceRecord& r, const StepResult& result,
         mismatch(r, "read length", std::to_string(result.read_bytes.size()) + " bytes returned");
     if (full_check) {
         try {
-            validate_snapshot(config_, snapshot);
+            validate_snapshot(window_config(config_, r.seq), snapshot); // The record's window's mode.
         } catch (const ModelError& e) {
             mismatch(r, "snapshot", e.what());
         }

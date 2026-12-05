@@ -1,0 +1,17 @@
+# Region entries for accelerators only (decision 0024, Experiment item 1): the four
+# seed-invariant headline presets at seed 1; see role-regions.yml. Model only; synthetic workloads.
+base_config: configs/workloads/workloads-headline.yml
+workloads:
+  - handoff-headline
+  - gemm-headline
+  - llm_decode-headline
+  - flag_queue-headline
+seeds: [1]
+modes: [line, dual, dual_pool, dual_role, dual_pool_role]
+region_sizes: [16, 64]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+full_check_every: 1000

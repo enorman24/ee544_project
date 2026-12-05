@@ -1,0 +1,22 @@
+# Range policies, three agents (0 and 1 CPUs, 2 an accelerator): one cache holds
+# a software-range line and a hardware line. a writes S0 (software) and H0
+# (hardware) and hands both to g; g reads both and writes S0; the return HANDOFF
+# over S lets a read g's bytes.
+# S is 0x1000-0x10ff (software), U 0x2000-0x20ff (uncached, unused here), H is the
+# hardware region at 0x3000.
+# Config: ranges-line.yml, ranges-region.yml and ranges-dual.yml with
+# range_policy trace and none, and ranges-line.yml with mode software and none.
+# Valid in every mode. The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+POLICY 0x1000 256 software
+POLICY 0x2000 256 uncached
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 0 WRITE 0x3000 8 0x2222222222222222 -
+2 0 HANDOFF 0x1000 256 - 2
+3 0 HANDOFF 0x3000 64 - 2
+4 2 READ 0x1000 8 0x1111111111111111 -
+5 2 READ 0x3000 8 0x2222222222222222 -
+6 2 WRITE 0x1000 8 0x3333333333333333 -
+7 2 HANDOFF 0x1000 256 - 0
+8 0 READ 0x1000 8 0x3333333333333333 -

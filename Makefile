@@ -67,6 +67,8 @@ cacti-estimate: $(CACTI) | $(VENV)/.installed
 
 estimate-test: | $(VENV)/.installed
 	$(PYTHON) scripts/test_latency_estimate.py
+	$(PYTHON) scripts/test_software_baseline.py
+	$(PYTHON) scripts/test_handoff_lines.py
 	$(PYTHON) scripts/test_cacti_estimate.py
 	$(PYTHON) scripts/test_rtl_latency.py
 	$(PYTHON) scripts/test_rtl_run.py
@@ -93,6 +95,7 @@ help:
 	  'make venv'              'Create .venv and install dependencies' \
 	  'make cacti'             'Clone and build CACTI 7 under build/tools/' \
 	  'make hammer-flow'       'Clone the ee477 Sky130 Hammer flow into third_party/' \
+	  'make asic-syn'          'Synthesize the asic/ designs (Genus, Sky130, flip-flop tables)' \
 	  'make check'             'Check Markdown links' \
 	  'make model-build'       'Build model tests and runner' \
 	  'make model-test'        'Run all model and workload tests' \
@@ -114,7 +117,7 @@ help:
 	  'make plots'             'Plot a comparison (PLOT_RESULTS=results/<experiment>)' \
 	  'make latency-estimate'  'Modeled latency from RESULTS="result.json ..." (LATENCY_COEFFICIENTS=)' \
 	  'make cacti-estimate'    'CACTI area and energy from RESULTS="result.json ..." (CACTI_TECH_NM=)' \
-	  'make estimate-test'     'Test the latency and CACTI estimate scripts, rtl_latency.py and rtl_run.py' \
+	  'make estimate-test'     'Test the latency, software baseline, handoff lines and CACTI estimate scripts, rtl_latency.py and rtl_run.py' \
 	  'make viz'               'Build the run viewer for VIZ_RESULT=<run dir> into VIZ_OUT (runs/viz)' \
 	  'make viz-serve'         'Serve VIZ_OUT on 127.0.0.1:VIZ_PORT (8765) for an ssh port forward' \
 	  'make dirs'              'Create build/ and runs/' \
@@ -122,8 +125,8 @@ help:
 	  'make sim-build'         'Compile TEST with VCS' \
 	  'make sim'               'Build and run TEST; check PASS' \
 	  'make line-rtl-test'     'Run all line-mode RTL test traces' \
-	  'make rtl-test'          'Run the RTL regression (RTL_TEST_TIER=, _JOBS=, _CASE_JOBS=, _FILTER=)' \
-	  'make rtl-latency'       'RTL latency per mode on tiny presets (RTL_LATENCY_OUT=, _EXPERIMENT=, _SEEDS=)' \
+	  'make rtl-test'          'Run the RTL regression (RTL_TEST_TIER=, _JOBS=, _CASE_JOBS=, _FILTER=, _TABLES=sram)' \
+	  'make rtl-latency'       'RTL latency per mode on tiny presets (RTL_LATENCY_OUT=, _EXPERIMENT=, _SEEDS=, _TABLES=sram)' \
 	  'make rtl-run'           'Save one SIM_TRACE/SIM_CONFIG RTL run with run details (RTL_RUN_ROOT=, _NAME=, _REPLACE=1, _TRACE_MANIFEST=)' \
 	  'make quick'             'Checks for the changed files; not the full regression' \
 	  'make view'              'Open TEST waveform in Verdi' \

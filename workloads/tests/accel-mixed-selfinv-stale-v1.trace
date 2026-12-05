@@ -1,0 +1,13 @@
+# Negative test: accel-mixed-selfinv without the HANDOFF at its seq 4. Under
+# accel_coherence self_invalidate g's read hits its stale copy of X (the tracked h's
+# write did not probe g) and the scoreboard fails at seq 4. It passes with
+# uncached (tracked_accel_agents 1 or 0) and with every accelerator tracked.
+# Config: accel-mixed-line.yml (also region and dual mode).
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 2 WRITE 0x1000 8 0x1111111111111111 -
+1 2 HANDOFF 0x1000 64 - 3
+2 3 READ 0x1000 8 0x1111111111111111 -
+3 2 WRITE 0x1000 8 0x2222222222222222 -
+4 3 READ 0x1000 8 0x2222222222222222 -

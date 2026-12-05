@@ -8,3 +8,4 @@ out_bytes: 256
 iterations: 4
 buffers: 2
 access_bytes: 8
+reuse_passes: 0

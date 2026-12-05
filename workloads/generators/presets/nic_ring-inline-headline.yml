@@ -1,0 +1,16 @@
+# nic_ring-headline with CC-NIC's ready flag inside the descriptor (inline_flag 1):
+# no head or tail lines. Needs configs/workloads/workloads-headline.yml or its
+# -device and -gpu variants.
+pattern: nic_ring
+max_records: 4000000
+buffer_align: 4096
+descriptors: 256
+descriptor_bytes: 16
+buffers: 32
+buffer_bytes: 2048
+packet_bytes: 1500
+packets: 512
+batch: 16
+inline_flag: 1
+tx: 1
+access_bytes: 8

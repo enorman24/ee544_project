@@ -1,0 +1,16 @@
+# Needs configs/workloads/workloads-headline-device.yml (or the headline geometry). The
+# dlrm-headline lookups scaled to the 2048-line device cache: 256 gathers and 64 updates
+# a step, 20 steps, 128-byte rows.
+pattern: embed_zipf
+max_records: 4000000
+buffer_align: 4096
+table_lines: 0
+zipf_exponent_percent: 0
+gathers_per_step: 256
+updates_per_step: 64
+steps: 20
+out_bytes: 8192
+structure_handoffs: 0
+access_bytes: 8
+row_bytes: 128
+dlrm_tables: 8

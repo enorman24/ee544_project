@@ -1,0 +1,12 @@
+# Accelerator-owned regions: with one line entry, a CPU's "Neither" allocation
+# replaces a line entry the accelerator shares (cause directory_replacement), and a
+# later split replaces the CPU's entry (cause split_replacement). Use
+# configs/role/role-dual-small-l.yml. X 0x1000 (region G), V 0x1200 (region K).
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 READ 0x1000 8 0x0 -
+1 1 READ 0x1000 8 0x0 -
+2 0 READ 0x1200 8 0x0 -
+3 1 READ 0x1000 8 0x0 -
+4 0 READ 0x1000 8 0x0 -

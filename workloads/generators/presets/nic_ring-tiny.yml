@@ -1,0 +1,18 @@
+# Fits configs/default.yml (64 KiB, 8 cache lines per agent, 4-line regions).
+# 8 descriptors (2 lines) per ring and 2 buffers of 4 lines; a 184-byte packet
+# fills 3 of them. Batches of 2 split each descriptor line between batches, so the
+# NIC and the CPU write the same line in turn. 12 packets wrap the ring and recycle
+# the pool. buffer_align 256 (one region) keeps the 4 queues at 4 agents in memory.
+pattern: nic_ring
+max_records: 10000
+buffer_align: 256
+descriptors: 8
+descriptor_bytes: 16
+buffers: 2
+buffer_bytes: 256
+packet_bytes: 184
+packets: 12
+batch: 2
+inline_flag: 0
+tx: 1
+access_bytes: 8

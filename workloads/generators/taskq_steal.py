@@ -71,11 +71,12 @@ def generate(b, layout, p, seed):
     choose = rng_stream(seed, CHOICE_STREAM)
     first_shift = choose.randrange(layout.align // line) * line
     if p["separate_control"]:
-        head = layout.alloc("control", 2 * line, first_shift)
+        head = layout.alloc("control", 2 * line, first_shift, role="control")
+        # Descriptors carry ready and status fields, which make the allocation control.
         descriptors = layout.alloc("descriptors_and_payloads", slots * line + slots * area,
-                                   layout.packed_shift(first_shift))
+                                   layout.packed_shift(first_shift), role="control")
     else:
-        head = layout.alloc("queue", 2 * line + slots * line + slots * area, first_shift)
+        head = layout.alloc("queue", 2 * line + slots * line + slots * area, first_shift, role="control")
         descriptors = head + 2 * line
     tail = head + line
     payload_pool = descriptors + slots * line

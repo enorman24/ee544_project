@@ -1,0 +1,23 @@
+# hsc-e1024.yml (HSC-matched region buffer, 1024 entries in 8 ways per agent, with HSC's
+# storage-ratio and provisioning rows) on R9's Chai presets: bfs (with and without the
+# CPU taking small frontiers) and the histogram merge, so HSC's GPU-like patterns sit
+# beside the headline ones. M12's region density is in every run's summary, beside
+# HSC's "nearly 75%". Synthetic, model only. Full YAML, read only by
+# scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline.yml
+workloads:
+  - bfs-headline
+  - bfs-frontier-headline
+  - histogram_merge-headline
+seeds: [1, 2, 3]
+modes: [line, region, region_buffer, region_buffer_charged]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.75: 0.75
+  x0.5: 0.5
+  x0.25: 0.25
+owner_bypass_entries: 1024
+owner_bypass_ways: 8
+sufficient_threshold: 0.05
+full_check_every: 1000

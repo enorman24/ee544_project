@@ -1,0 +1,14 @@
+# Needs configs/workloads/workloads-headline-m64.yml (workloads-headline.yml with 64 MiB
+# of memory); it does not fit workloads-headline.yml's 16 MiB. Cohmeleon's footprint
+# axis: the accelerator's footprint, input plus output with one buffer set, is 262144
+# lines, 16x its 16384-line cache: a 229376-line input in 57344-line CPU slices and a
+# 32768-line output (handoff-footprint-half-headline.yml describes the series).
+pattern: handoff
+max_records: 12000000
+buffer_align: 4096
+in_bytes: 14680064
+out_bytes: 2097152
+iterations: 2
+buffers: 1
+access_bytes: 8
+reuse_passes: 0

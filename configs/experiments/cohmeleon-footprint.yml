@@ -1,0 +1,27 @@
+# Cohmeleon's footprint axis (run 31; Zuckerman et al., MICRO 2021, Fig. 2): handoff
+# and gemm with the accelerator footprint at 0.5-8x its 16384-line cache, under each
+# accelerator coherence setting: tracked (line, dual), uncached (coherent DMA), the
+# self-invalidating cache, and software with and without uncached (non-coherent
+# DMA). Read in Cohmeleon's form: each mode against software_uncached, as (modeled
+# cycles, memory accesses). The presets choose no addresses by seed: seed 1 only, x1
+# only. cohmeleon-footprint-m64.yml has 16x and 32x. Synthetic, model only. Full
+# YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline.yml
+workloads:
+  - handoff-footprint-half-headline
+  - handoff-footprint-1x-headline
+  - handoff-footprint-2x-headline
+  - handoff-footprint-4x-headline
+  - handoff-footprint-8x-headline
+  - gemm-footprint-half-headline
+  - gemm-footprint-1x-headline
+  - gemm-footprint-2x-headline
+  - gemm-footprint-4x-headline
+  - gemm-footprint-8x-headline
+seeds: [1]
+modes: [line, dual, line_uncached, line_self_invalidate, software, software_uncached]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+sufficient_threshold: 0.05
+full_check_every: 1000

@@ -1,0 +1,12 @@
+# copy_offload-64k-headline without the CPU reading the result (read_result 0): the
+# destinations stay with the engine. Needs configs/workloads/workloads-headline.yml
+# or its -device and -gpu variants.
+pattern: copy_offload
+max_records: 4000000
+buffer_align: 4096
+copy_bytes: 65536
+buffers: 8
+copies: 16
+batch: 4
+read_result: 0
+access_bytes: 8

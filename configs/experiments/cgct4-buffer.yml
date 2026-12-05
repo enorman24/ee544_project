@@ -1,0 +1,29 @@
+# CGCT's region coherence array on cgct4.yml's system (prior-work plan, Tier 3;
+# Cantin et al., ISCA 2005, Figs. 7 and 8): the region buffer at 16384 entries in 2
+# ways per agent (CGCT's RCA, 8192 sets x 2) beside region and line mode. The share of
+# demand requests that skipped the directory (bypassed_misses over demand requests)
+# sits beside the oracle region-private share (oracle_region_private_misses). CGCT
+# counts write-backs in its denominator and this model does not, so the two are
+# comparable only in kind. cgct4-buffer-e8192.yml is the same at 8192 entries. The
+# buffer here is storage beside the budget, as CGCT's RCA is beside its caches;
+# cgct4-buffer-charged.yml charges it to the budget, which at x0.5 is smaller than
+# the buffers themselves. Full YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-cgct4.yml
+workloads:
+  - bulk_shared-headline
+  - read_shared-headline
+  - partitioned_reuse-headline
+  - phase_reclaim-headline
+  - random-headline
+seeds: [1, 2, 3]
+modes: [line, region, region_buffer]
+region_sizes: [4, 8, 16]
+read_grants: [exclusive]
+budgets:
+  x2: 2
+  x1: 1
+  x0.5: 0.5
+owner_bypass_entries: 16384
+owner_bypass_ways: 2
+sufficient_threshold: 0.05
+full_check_every: 1000

@@ -1,0 +1,18 @@
+# Needs configs/workloads/workloads-headline.yml, or its -device and -gpu variants (the
+# same geometry and roles). Real lookups of the 8 dlrm_datasets tables with the most
+# lookups (dlrm_indices.py; needs the converted file, README "Real DLRM indices"), 128-byte
+# rows (32 floats, 2 lines). As embed_zipf-headline: 2048 gathers and 512 updates a step,
+# row handoffs; 20 steps.
+pattern: embed_zipf
+max_records: 4000000
+buffer_align: 4096
+table_lines: 0
+zipf_exponent_percent: 0
+gathers_per_step: 2048
+updates_per_step: 512
+steps: 20
+out_bytes: 8192
+structure_handoffs: 0
+access_bytes: 8
+row_bytes: 128
+dlrm_tables: 8

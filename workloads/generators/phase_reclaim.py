@@ -72,7 +72,8 @@ def generate(b, layout, p, seed):
     regions = {}  # owner -> base address of each of its regions
     for a in agents:
         count = p["cpu_regions"] if a in b.cpus else p["accel_regions"]
-        base = layout.alloc(f"regions{a}", count * region_bytes, layout.packed_shift(first_shift))
+        # Other agents read a few lines of each region, so the regions are shared data.
+        base = layout.alloc(f"regions{a}", count * region_bytes, layout.packed_shift(first_shift), role="data")
         regions[a] = [base + j * region_bytes for j in range(count)]
     pass_order = {a: choose.sample([r + i * line for r in regions[a] for i in range(region_lines)],
                                    len(regions[a]) * region_lines) for a in agents}

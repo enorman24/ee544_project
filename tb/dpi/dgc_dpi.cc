@@ -99,16 +99,21 @@ struct ForwardReport {
 // One set's replacement words, as dgc_cache_replacement documents them.
 using SetReport = std::vector<std::optional<std::uint32_t>>;
 
-// Whether a traffic_by_opcode path has the region fill's cause, which the RTL
-// never sends (the RTL subset rejects the fill), so it is 0 without a report.
-bool prefetch_traffic(const std::string& path) {
-    return path.find(std::string(".") + traffic_cause_names[static_cast<std::size_t>(Cause::Prefetch)] + ".") !=
-           std::string::npos;
+// Whether a traffic_by_opcode path is one the RTL never sends, so it is 0
+// without a report: the region fill's cause, and the untracked accelerators'
+// ReadNC to AckNC (the RTL subset rejects both options).
+bool model_only_traffic(const std::string& path) {
+    if (path.find(std::string(".") + traffic_cause_names[static_cast<std::size_t>(Cause::Prefetch)] + ".") !=
+        std::string::npos)
+        return true;
+    for (auto op = static_cast<std::size_t>(Opcode::ReadNC); op < opcode_count; ++op)
+        if (path.find(std::string(".") + opcode_names[op] + ".") != std::string::npos) return true;
+    return false;
 }
 
 // The counters the RTL reports, by result-JSON name: the diagnostics_v3 set, the
 // diagnostics_v4 scalars, and each traffic_by_opcode entry's message count but
-// the prefetch cause's. The byte counts and traffic_by_link follow from those
+// the model-only ones. The byte counts and traffic_by_link follow from those
 // (with_traffic_bytes).
 const std::set<std::string>& reported_counters() {
     static const auto names = [] {
@@ -120,7 +125,7 @@ const std::set<std::string>& reported_counters() {
             const bool message_count = name.compare(0, opcode.size(), opcode) == 0 &&
                 name.size() > messages.size() &&
                 name.compare(name.size() - messages.size(), messages.size(), messages) == 0 &&
-                !prefetch_traffic(name);
+                !model_only_traffic(name);
             if (message_count || name.compare(0, 8, "traffic_") != 0) found.insert(name);
         }
         return found;
@@ -157,6 +162,10 @@ constexpr std::array<OpcodeTraffic, opcode_count> opcode_traffic{{
     {Link::DirectoryToMemory, true},  // MemWrite
     {Link::MemoryToDirectory, true},  // MemData
     {Link::MemoryToDirectory, false}, // MemAck
+    {Link::CacheToDirectory, false},  // ReadNC
+    {Link::CacheToDirectory, false},  // WriteNC: its payload is the record's size, and the RTL never sends one
+    {Link::DirectoryToCache, true},   // DataNC
+    {Link::DirectoryToCache, false},  // AckNC
 }};
 
 // The reference header of docs/metrics.md: 5-bit opcode, 32-bit ID, source and
@@ -195,7 +204,8 @@ std::map<std::string, std::uint64_t> with_traffic_bytes(const Config& config,
     for (std::size_t op = 0; op < opcode_count; ++op)
         for (std::size_t cause = 0; cause < traffic_cause_count; ++cause) {
             const auto path = std::string("traffic_by_opcode.") + opcode_names[op] + "." + traffic_cause_names[cause];
-            if (static_cast<Cause>(cause) == Cause::Prefetch) counts[path + ".messages"] = 0;
+            if (static_cast<Cause>(cause) == Cause::Prefetch || op >= static_cast<std::size_t>(Opcode::ReadNC))
+                counts[path + ".messages"] = 0; // model_only_traffic: never reported.
             const auto messages = counts.at(path + ".messages");
             const auto with_line = path == grant_m ? messages - permission_only : messages;
             const auto payload = opcode_traffic[op].data ? with_line * config.line_bytes : 0;

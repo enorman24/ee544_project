@@ -64,26 +64,78 @@ std::string searches(const TableSearches& s) {
                    {"internal", std::to_string(s.internal)}}, "    ");
 }
 
+std::string data_causes(const DataMissCauses& data, const std::string& indent) {
+    return object({{"cold", std::to_string(data.cold)},
+                   {"cache_replacement", std::to_string(data.cache_replacement)},
+                   {"coherence", std::to_string(data.coherence)},
+                   {"false_invalidation", std::to_string(data.false_invalidation)},
+                   {"directory_replacement", std::to_string(data.directory_replacement)},
+                   {"split_replacement", std::to_string(data.split_replacement)},
+                   {"software", std::to_string(data.software)},
+                   {"self_invalidation", std::to_string(data.self_invalidation)},
+                   {"mode_switch", std::to_string(data.mode_switch)}}, indent);
+}
+
+std::string permission_causes(const PermissionMissCauses& permission, const std::string& indent) {
+    return object({{"shared_grant", std::to_string(permission.shared_grant)},
+                   {"coherence", std::to_string(permission.coherence)},
+                   {"collateral_downgrade", std::to_string(permission.collateral_downgrade)},
+                   {"sharer_present", std::to_string(permission.sharer_present)},
+                   {"region_sharer", std::to_string(permission.region_sharer)}}, indent);
+}
+
+// One requester role's object in demand_by_role.
+std::string role(const RoleCounters& r) {
+    return object({{"read_ops", std::to_string(r.read_ops)},
+                   {"write_ops", std::to_string(r.write_ops)},
+                   {"cache_data_misses", std::to_string(r.cache_data_misses)},
+                   {"cache_permission_misses", std::to_string(r.cache_permission_misses)},
+                   {"directory_demand_lookups", std::to_string(r.directory_demand_lookups)},
+                   {"data_miss_causes", data_causes(r.data_miss_causes, "        ")},
+                   {"permission_miss_causes", permission_causes(r.permission_miss_causes, "        ")}},
+                  "      ");
+}
+
+// One requester role's object in accelerator_link: its crossings by link class.
+std::string link_role(const std::array<LinkCrossings, link_count>& links) {
+    Members members;
+    for (std::size_t link = 0; link < link_count; ++link)
+        members.emplace_back(link_names[link], object({{"messages", std::to_string(links[link].messages)},
+                                                       {"payload_bytes", std::to_string(links[link].payload_bytes)},
+                                                       {"logical_bytes", std::to_string(links[link].logical_bytes)}},
+                                                      "        "));
+    return object(members, "      ");
+}
+
+// splits_by_role or split_owner_transfers_by_role: by requester role, then by
+// the region owner's role.
+std::string splits(const SplitsByRole& s) {
+    const auto by_owner = [](const SplitsByOwnerRole& o) {
+        return object({{"cpu_owner", std::to_string(o.cpu_owner)},
+                       {"accelerator_owner", std::to_string(o.accelerator_owner)}}, "      ");
+    };
+    return object({{"cpu", by_owner(s.cpu)}, {"accelerator", by_owner(s.accelerator)}}, "    ");
+}
+
+// One declared policy's object in by_declared_policy.
+std::string policy_counts(const PolicyCounters& p) {
+    return object({{"read_ops", std::to_string(p.read_ops)},
+                   {"write_ops", std::to_string(p.write_ops)},
+                   {"cache_data_misses", std::to_string(p.cache_data_misses)},
+                   {"cache_permission_misses", std::to_string(p.cache_permission_misses)},
+                   {"directory_demand_lookups", std::to_string(p.directory_demand_lookups)},
+                   {"messages", std::to_string(p.messages)},
+                   {"logical_bytes", std::to_string(p.logical_bytes)},
+                   {"cached_lines_live_sum", std::to_string(p.cached_lines_live_sum)}}, "      ");
+}
+
 std::string model_only(const ModelOnlyCounters& c) {
-    const auto& data = c.data_miss_causes;
-    const auto& permission = c.permission_miss_causes;
     const auto& b = c.bypass;
     const auto& v = c.dual_variant;
     const auto& h = c.hidden_filter;
-    return object({{"data_miss_causes", object({
-                       {"cold", std::to_string(data.cold)},
-                       {"cache_replacement", std::to_string(data.cache_replacement)},
-                       {"coherence", std::to_string(data.coherence)},
-                       {"false_invalidation", std::to_string(data.false_invalidation)},
-                       {"directory_replacement", std::to_string(data.directory_replacement)},
-                       {"split_replacement", std::to_string(data.split_replacement)},
-                       {"software", std::to_string(data.software)}}, "    ")},
-                   {"permission_miss_causes", object({
-                       {"shared_grant", std::to_string(permission.shared_grant)},
-                       {"coherence", std::to_string(permission.coherence)},
-                       {"collateral_downgrade", std::to_string(permission.collateral_downgrade)},
-                       {"sharer_present", std::to_string(permission.sharer_present)},
-                       {"region_sharer", std::to_string(permission.region_sharer)}}, "    ")},
+    const auto& m = c.mode_switch;
+    return object({{"data_miss_causes", data_causes(c.data_miss_causes, "    ")},
+                   {"permission_miss_causes", permission_causes(c.permission_miss_causes, "    ")},
                    {"bypass_eligible_lookups", std::to_string(c.bypass_eligible_lookups)},
                    {"owner_region_lookups", std::to_string(c.owner_region_lookups)},
                    {"bypass", object({
@@ -123,8 +175,59 @@ std::string model_only(const ModelOnlyCounters& c) {
                        {"hidden_empty_searches", std::to_string(h.hidden_empty_searches)},
                        {"hidden_line_allocations", std::to_string(h.hidden_line_allocations)},
                        {"peak_hidden_copies", std::to_string(h.peak_hidden_copies)}}, "    ")},
+                   {"uncached_reads", std::to_string(c.uncached_reads)},
+                   {"uncached_writes", std::to_string(c.uncached_writes)},
+                   {"self_invalidated_lines", std::to_string(c.self_invalidated_lines)},
                    {"oracle_line_private_misses", std::to_string(c.oracle_line_private_misses)},
-                   {"oracle_region_private_misses", std::to_string(c.oracle_region_private_misses)}},
+                   {"oracle_region_private_misses", std::to_string(c.oracle_region_private_misses)},
+                   {"line_entries_live_sum", std::to_string(c.line_entries_live_sum)},
+                   {"region_entries_live_sum", std::to_string(c.region_entries_live_sum)},
+                   {"cached_lines_live_sum", std::to_string(c.cached_lines_live_sum)},
+                   {"cached_regions_live_sum", std::to_string(c.cached_regions_live_sum)},
+                   {"line_entry_allocations", std::to_string(c.line_entry_allocations)},
+                   {"region_entry_allocations", std::to_string(c.region_entry_allocations)},
+                   {"directory_victims_empty", object({
+                       {"line", std::to_string(c.directory_victims_empty.line)},
+                       {"region", std::to_string(c.directory_victims_empty.region)}}, "    ")},
+                   {"region_victim_cached_lines", object({
+                       {"zero", std::to_string(c.region_victim_cached_lines.zero)},
+                       {"one", std::to_string(c.region_victim_cached_lines.one)},
+                       {"two", std::to_string(c.region_victim_cached_lines.two)},
+                       {"three_or_more", std::to_string(c.region_victim_cached_lines.three_or_more)}}, "    ")},
+                   {"demand_by_role", object({{"cpu", role(c.demand_by_role.cpu)},
+                                              {"accelerator", role(c.demand_by_role.accelerator)}}, "    ")},
+                   {"accelerator_link", object({{"cpu", link_role(c.accelerator_link.cpu)},
+                                                {"accelerator", link_role(c.accelerator_link.accelerator)}}, "    ")},
+                   {"accelerator_back_invalidations", object({
+                       {"cpu", std::to_string(c.accelerator_back_invalidations.cpu)},
+                       {"accelerator", std::to_string(c.accelerator_back_invalidations.accelerator)}}, "    ")},
+                   {"region_entry_allocations_by_role", object({
+                       {"cpu", std::to_string(c.region_entry_allocations_by_role.cpu)},
+                       {"accelerator", std::to_string(c.region_entry_allocations_by_role.accelerator)}}, "    ")},
+                   {"splits_by_role", splits(c.splits_by_role)},
+                   {"split_owner_transfers_by_role", splits(c.split_owner_transfers_by_role)},
+                   {"region_victims_changed", std::to_string(c.region_victims_changed)},
+                   {"by_declared_policy", object({
+                       {"hardware", policy_counts(c.by_declared_policy.hardware)},
+                       {"software", policy_counts(c.by_declared_policy.software)},
+                       {"uncached", policy_counts(c.by_declared_policy.uncached)},
+                       {"software_handoff_ops", std::to_string(c.by_declared_policy.software_handoff_ops)}},
+                       "    ")},
+                   {"pool_walk", object({
+                       {"free_slot", std::to_string(c.pool_walk.free_slot)},
+                       {"free_slot_after_move", std::to_string(c.pool_walk.free_slot_after_move)},
+                       {"victim", std::to_string(c.pool_walk.victim)},
+                       {"victim_after_move", std::to_string(c.pool_walk.victim_after_move)},
+                       {"expansions", std::to_string(c.pool_walk.expansions)}}, "    ")},
+                   {"mode_switch", object({
+                       {"switches", std::to_string(m.switches)},
+                       {"recalled_entries", object({
+                           {"line", std::to_string(m.recalled_entries.line)},
+                           {"region", std::to_string(m.recalled_entries.region)}}, "      ")},
+                       {"invalidated_lines", std::to_string(m.invalidated_lines)},
+                       {"dirty_writeback_lines", std::to_string(m.dirty_writeback_lines)},
+                       {"empty_probe_targets", std::to_string(m.empty_probe_targets)},
+                       {"traffic_by_link", link_role(m.traffic_by_link)}}, "    ")}},
                   "  ");
 }
 
@@ -177,6 +280,7 @@ std::string cxl_traffic(const CxlTraffic& traffic) {
         opcodes.emplace_back(opcode_names[op], object(causes, "      "));
     }
     return object({
+        {"home", word(traffic.home == CxlHome::Device ? "device" : "host")},
         {"events_by_opcode", object(opcodes, "    ")},
         {"host_to_device_payload_bytes", std::to_string(traffic.host_to_device_payload_bytes)},
         {"device_to_host_payload_bytes", std::to_string(traffic.device_to_host_payload_bytes)}}, "  ");
@@ -214,9 +318,14 @@ void write_result_json(std::ostream& out, const Config& config, const ReplayResu
         {"dual_merge", word(config.dual_merge == DualMerge::Lazy ? "lazy" : "none")},
         {"dual_pool_entries", std::to_string(config.dual_pool_entries)},
         {"dual_pool_ways", std::to_string(config.dual_pool_ways)},
-        {"dual_pool_index", word(config.dual_pool_index == PoolIndex::Hash ? "hash" : "modulo")},
+        {"dual_pool_index", word(config.dual_pool_index == PoolIndex::Hash ? "hash"
+                                 : config.dual_pool_index == PoolIndex::Skew ? "skew"
+                                 : config.dual_pool_index == PoolIndex::SkewRelocate ? "skew_relocate" : "modulo")},
+        {"dual_region_owner", word(config.dual_region_owner == DualRegionOwner::Accelerator ? "accelerator" : "any")},
         {"region_victim_probe",
          word(config.region_victim_probe == RegionVictimProbe::Region ? "region" : "per_line")},
+        {"region_victim_choice",
+         word(config.region_victim_choice == RegionVictimChoice::FewestLines ? "fewest_lines" : "replacement")},
         {"region_fill", word(config.region_fill == RegionFill::Region ? "region" : "none")},
         {"bypass_resync", word(config.bypass_resync == BypassResync::HeldMask ? "held_mask" : "none")},
         {"bypass_filter_bits", std::to_string(config.bypass_filter_bits)},
@@ -225,6 +334,15 @@ void write_result_json(std::ostream& out, const Config& config, const ReplayResu
         {"filter_hashes", std::to_string(config.filter_hashes)},
         {"hidden_filter_buckets", std::to_string(config.hidden_filter_buckets)},
         {"hidden_filter_counter_bits", std::to_string(config.hidden_filter_counter_bits)},
+        {"accel_coherence", word(config.accel_coherence == AccelCoherence::Uncached ? "uncached"
+                                 : config.accel_coherence == AccelCoherence::SelfInvalidate ? "self_invalidate"
+                                                                                             : "tracked")},
+        {"tracked_accel_agents", std::to_string(config.tracked_accel_agents)},
+        {"range_policy", word(config.range_policy == RangePolicy::Trace ? "trace" : "none")},
+        {"mode_switch_window", std::to_string(config.mode_switch_window)},
+        {"mode_schedule", word(config.mode_schedule)}, // l, r and d only, or none: no escaping.
+        {"switch_dual_line_entries", std::to_string(config.switch_dual_line_entries)},
+        {"switch_dual_region_entries", std::to_string(config.switch_dual_region_entries)},
         {"seed", std::to_string(config.seed)}}, "  ");
 #define DGC_SCALAR_JSON(name) {#name, std::to_string(c.name)},
 #define DGC_CAUSED_JSON(name) {#name, causes(c.name, result.v4_counters.name##_software)},

@@ -1,0 +1,20 @@
+# Untracked accelerator in dual mode, three agents (0 and 1 CPUs, 2 an
+# accelerator): a ReadNC and a WriteNC to a line whose region entry has its
+# presence bit clear, and to a line whose region has no entry. Neither probes,
+# and neither allocates an entry.
+# X (0x1000) and Y (0x1040) are in one region of four lines; V (0x1100) is in
+# the next region.
+# Config: the dual accelerator config of the README, with accel_coherence
+# uncached and self_invalidate. Valid in every mode.
+# The walkthrough is in workloads/tests/README.md.
+DGTRACE 1
+# seq agent op address size value peer
+0 0 WRITE 0x1000 8 0x1111111111111111 -
+1 2 READ 0x1040 8 0x0 -
+2 2 WRITE 0x1040 8 0x4444444444444444 -
+3 2 READ 0x1100 8 0x0 -
+4 2 WRITE 0x1100 4 0x55555555 -
+5 2 HANDOFF 0x1040 64 - 0
+6 0 READ 0x1040 8 0x4444444444444444 -
+7 2 HANDOFF 0x1100 64 - 1
+8 1 READ 0x1100 4 0x55555555 -

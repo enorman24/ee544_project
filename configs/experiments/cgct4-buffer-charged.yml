@@ -1,0 +1,22 @@
+# cgct4-buffer.yml's region buffer with its bits charged to the budget, at 16384
+# entries (cgct4-buffer-charged.yml) and 8192 entries (cgct4-buffer-charged-e8192.yml),
+# 2 ways per agent. Only x2 and x1: at x0.5 the four agents' 16384-entry buffers alone
+# exceed the budget. Full YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-cgct4.yml
+workloads:
+  - bulk_shared-headline
+  - read_shared-headline
+  - partitioned_reuse-headline
+  - phase_reclaim-headline
+  - random-headline
+seeds: [1, 2, 3]
+modes: [region_buffer_charged]
+region_sizes: [4, 8, 16]
+read_grants: [exclusive]
+budgets:
+  x2: 2
+  x1: 1
+owner_bypass_entries: 16384
+owner_bypass_ways: 2
+sufficient_threshold: 0.05
+full_check_every: 1000

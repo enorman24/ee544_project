@@ -79,12 +79,14 @@ def generate(b, layout, p, seed):
     structure = p["structure_handoffs"]
     choose = rng_stream(seed, CHOICE_STREAM)
     first_shift = choose.randrange(max(1, layout.align // block_bytes)) * block_bytes
-    pool = layout.alloc("kv_pool", p["pool_blocks"] * block_bytes, first_shift)
-    control = layout.alloc("control", p["sequences"] * line, layout.packed_shift(first_shift))
+    # Bulk KV blocks that migrate whole.
+    pool = layout.alloc("kv_pool", p["pool_blocks"] * block_bytes, first_shift, role="data")
+    # Token ids and the block table.
+    control = layout.alloc("control", p["sequences"] * line, layout.packed_shift(first_shift), role="control")
     outputs = {agent: layout.alloc(f"out{agent}", p["sequences"] * line,
-                                   layout.packed_shift(first_shift))
+                                   layout.packed_shift(first_shift), role="data")
                for agent in range(b.agent_count)}
-    weights = layout.alloc("weights", p["weight_lines"] * line, layout.packed_shift(first_shift))
+    weights = layout.alloc("weights", p["weight_lines"] * line, layout.packed_shift(first_shift), role="data")
     free = [pool + i * block_bytes for i in choose.sample(range(p["pool_blocks"]),
                                                            p["pool_blocks"])]
 

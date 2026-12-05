@@ -2,6 +2,14 @@
 """Generate a synthetic trace v1 file plus manifest.json from a preset.
 
 usage: generate.py --preset FILE.yml --config RUN.yml --seed N --out-root DIR
+                   [--range-policies none|software|uncached]
+
+With --range-policies software or uncached the trace declares each buffer's range,
+rounded out to whole buffer_align blocks, by its role: private and data buffers
+software, or under uncached data buffers uncached; control buffers stay hardware
+(docs/decisions/0021-range-policy.md, Generator roles). The records do not change, and
+the manifest adds range_policies and each buffer's role and policy. With none, the
+default, the trace and manifest are what they were before range policies.
 
 The preset (full YAML, Python-only) names the pattern and every parameter; no
 defaults are hidden. From the flat run configuration the trace uses only
@@ -32,12 +40,16 @@ import adversarial
 import agentic_colocate
 import bfs
 import bulk_shared
+import copy_offload
 import embed_zipf
 import flag_queue
 import gemm
 import handoff
+import histogram_merge
+import inplace_pad
 import llm_decode
 import llm_serve_paged
+import nic_ring
 import partitioned_reuse
 import phase_reclaim
 import random_stress  # not named random.py, which would shadow the standard library
@@ -56,9 +68,14 @@ PATTERNS = {"handoff": handoff, "bulk_shared": bulk_shared, "gemm": gemm,
             "partitioned_reuse": partitioned_reuse, "taskq_steal": taskq_steal,
             "embed_zipf": embed_zipf, "llm_serve_paged": llm_serve_paged,
             "agentic_colocate": agentic_colocate, "phase_reclaim": phase_reclaim,
-            "adversarial": adversarial}
+            "adversarial": adversarial, "nic_ring": nic_ring, "copy_offload": copy_offload,
+            "histogram_merge": histogram_merge, "inplace_pad": inplace_pad}
 COMMON = ("pattern", "max_records", "buffer_align")
 VALUE_STREAM = 0
+# The declared policy of each role under each --range-policies map; a role it leaves out
+# is hardware, which is never declared.
+ROLE_POLICIES = {"none": {}, "software": {"private": "software", "data": "software"},
+                 "uncached": {"private": "software", "data": "uncached"}}
 
 
 def sha256(data):
@@ -126,8 +143,31 @@ def region_lines_of(config):
     return region_lines
 
 
-def build(preset, config, seed, preset_name):
+def policy_ranges(layout, line_bytes, range_policies):
+    """The trace's (address, size, policy) declarations, in address order, and each buffer's
+    policy. A buffer's range is its extent rounded out to whole buffer_align blocks; no two
+    buffers share a block, so the ranges never overlap."""
+    by_role = ROLE_POLICIES[range_policies]
+    missing = sorted(set(layout.buffers) - set(layout.roles))
+    if missing:
+        raise GenerationError(f"--range-policies needs a role for every buffer; none for {missing}")
+    if layout.align % line_bytes:
+        raise GenerationError(f"--range-policies needs buffer_align {layout.align} to be a multiple of "
+                              f"line_bytes {line_bytes}")
+    policies, ranges = {}, []
+    for name, buffer in layout.buffers.items():
+        policies[name] = by_role.get(layout.roles[name], "hardware")
+        if policies[name] != "hardware":
+            start = buffer["base"] // layout.align * layout.align
+            end = -(-(buffer["base"] + buffer["bytes"]) // layout.align) * layout.align
+            ranges.append((start, end - start, policies[name]))
+    return sorted(ranges), policies
+
+
+def build(preset, config, seed, preset_name, range_policies="none"):
     """Return (trace bytes, manifest fields) without touching the filesystem."""
+    if range_policies not in ROLE_POLICIES:
+        raise GenerationError(f"range_policies must be one of {sorted(ROLE_POLICIES)}")
     if not is_int(seed) or not 0 <= seed < 1 << 32:
         raise GenerationError("seed must be an integer in 0..2^32-1")
     module = check_preset(preset)
@@ -138,15 +178,18 @@ def build(preset, config, seed, preset_name):
     b = TraceBuilder(geo["line_bytes"], geo["memory_bytes"], preset["max_records"],
                      rng_stream(seed, VALUE_STREAM),
                      agent_count, cpu_agents)
-    layout = Layout(geo["memory_bytes"], preset["buffer_align"])
+    layout = Layout(geo["memory_bytes"], preset["buffer_align"], b)
     input_data = module.generate(b, layout, params, seed)  # real-data patterns return details
     pattern = preset["pattern"]
+    declarations, policies = [], {}
+    if range_policies != "none":
+        declarations, policies = policy_ranges(layout, geo["line_bytes"], range_policies)
     # The preset file name stays out of the trace bytes (it is in the
     # manifest), so a renamed copy of a preset yields the same trace.
     data = b.render([
         f"Synthetic {pattern} workload; not an application execution.",
         f"generator {pattern} v{module.VERSION}, seed {seed}; provenance in manifest.json.",
-    ])
+    ], declarations)
     fields = {
         "pattern": pattern,
         "generator_version": module.VERSION,
@@ -162,6 +205,10 @@ def build(preset, config, seed, preset_name):
         "records": len(b.records),
         "trace_statistics": b.statistics(region_lines) | b.agent_statistics(region_lines),
     }
+    if range_policies != "none":
+        fields["range_policies"] = range_policies
+        fields["buffers"] = {name: dict(buffer, role=layout.roles[name], policy=policies[name])
+                             for name, buffer in layout.buffers.items()}
     if input_data is not None:
         fields["input_data"] = input_data
     return data, fields
@@ -196,6 +243,7 @@ def main(argv=None):
     parser.add_argument("--config", required=True)
     parser.add_argument("--seed", required=True, type=int)
     parser.add_argument("--out-root", required=True)
+    parser.add_argument("--range-policies", choices=sorted(ROLE_POLICIES), default="none")
     args = parser.parse_args(argv)
     run_dir = None
     try:
@@ -203,7 +251,7 @@ def main(argv=None):
         config_bytes = Path(args.config).read_bytes()
         preset_name = Path(args.preset).stem
         data, fields = build(load_yaml(args.preset, "preset"), load_yaml(args.config, "config"),
-                             args.seed, preset_name)
+                             args.seed, preset_name, args.range_policies)
         now = datetime.datetime.now(datetime.timezone.utc)
         root = Path(args.out_root).resolve()
         root.mkdir(parents=True, exist_ok=True)

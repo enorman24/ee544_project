@@ -51,11 +51,12 @@ def generate(b, layout, p, seed):
     queues = []  # (producer, consumer, head, tail, ring) per pair
     for number, (cpu, acc) in enumerate(pairs):
         if p["separate_control"]:
-            head = layout.alloc(indexed_name("control", number, len(pairs)), 2 * line)
-            ring = layout.alloc(indexed_name("ring", number, len(pairs)), ring_bytes)
+            head = layout.alloc(indexed_name("control", number, len(pairs)), 2 * line, role="control")
+            ring = layout.alloc(indexed_name("ring", number, len(pairs)), ring_bytes, role="data")
         else:
+            # The head and tail lines make the whole allocation control.
             head = layout.alloc(indexed_name("control_and_ring", number, len(pairs)),
-                                2 * line + ring_bytes)
+                                2 * line + ring_bytes, role="control")
             ring = head + 2 * line
         queues.append((cpu, acc, head, head + line, ring))
 

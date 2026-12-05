@@ -8,7 +8,9 @@ configs/experiments/rtl-latency-tiny.yml). Its configurations come from
 compare_modes.expand, so each mode gets the same capacities as in the model
 comparison: the largest whole-set tables within line mode's tracking bits.
 Modes outside RTL_MODES (software, broadcast, and any option the RTL rejects) are
-skipped and named. Each (workload, experiment seed) trace is generated once
+skipped and named. --tables sram runs the SRAM-table build (decision 0003
+section 11) instead, skipping also the modes it rejects, into
+runs/rtl-latency-sram/ by default, with its simulation-only counts per mode. Each (workload, experiment seed) trace is generated once
 with make workload-gen into <out>/traces/. --dry-run lists the modes and
 cases and runs nothing.
 
@@ -69,11 +71,15 @@ def config_text(run: dict, experiment: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def rtl_runs(experiment: dict, base: dict) -> tuple[list[dict], list[str]]:
-    """The experiment's runs the RTL can replay, and the modes it skips."""
+def rtl_runs(experiment: dict, base: dict, tables: str = "flops") -> tuple[list[dict], list[str]]:
+    """The experiment's runs the RTL can replay, and the modes it skips: with
+    SRAM tables also those whose configuration g_sram_check rejects."""
+    def replayed(run):
+        return run["mode"] in RTL_MODES and not (
+            tables == "sram" and rtl_test.sram_rejection({k: str(v) for k, v in run["config"].items()}))
     runs = compare_modes.expand(experiment, base)
-    skipped = sorted({run["mode"] for run in runs if run["mode"] not in RTL_MODES})
-    return [run for run in runs if run["mode"] in RTL_MODES], skipped
+    skipped = sorted({run["mode"] for run in runs if not replayed(run)})
+    return [run for run in runs if replayed(run)], skipped
 
 
 def generate_trace(workload: str, seed: int, base_config: str, root: Path) -> Path:
@@ -174,7 +180,8 @@ def dry_run_text(runs: list[dict], skipped: list[str], modes: list[str], sim_see
     return "\n".join(lines + [f"cases ({len(names)}):"] + names) + "\n"
 
 
-def plan(runs: list[dict], experiment_path: str, base_config: str, sim_seeds, out: Path):
+def plan(runs: list[dict], experiment_path: str, base_config: str, sim_seeds, out: Path,
+         tables: str = "flops"):
     """Write the configs and traces; return (record without its outcome, Case) pairs."""
     (out / "configs").mkdir()
     traces = {}
@@ -191,10 +198,29 @@ def plan(runs: list[dict], experiment_path: str, base_config: str, sim_seeds, ou
             record = {"workload": run["workload"], "experiment_seed": run["seed"], "budget": run["budget"],
                       "budget_bits": run["budget_bits"], "read_grant": run["read_grant"], "mode": run["mode"],
                       "simulation_seed": sim_seed, "config": str(config), "trace": str(trace_dir / "trace")}
-            planned.append((record, rtl_test.Case(case_name(run, sim_seed), "line_trace", "synthetic", sim_seed,
+            name = ("sram/" if tables == "sram" else "") + case_name(run, sim_seed)
+            planned.append((record, rtl_test.Case(name, "line_trace", "synthetic", sim_seed,
                                                   str(config), str(trace_dir / "trace"),
-                                                  str(trace_dir / "manifest.json"))))
+                                                  str(trace_dir / "manifest.json"), tables=tables)))
     return planned
+
+
+def sram_counts(case_out: Path) -> dict[str, int]:
+    """line_trace_tb's SRAM counts from a case's sim.log (rtl_test.SRAM_COUNTS)."""
+    log = case_out / "sim.log"
+    match = rtl_test.SRAM_COUNTS_LINE.search(log.read_text(errors="replace")) if log.exists() else None
+    return dict(zip(rtl_test.SRAM_COUNTS, map(int, match.groups()))) if match else {}
+
+
+def sram_counts_table(records: list[dict], modes) -> str:
+    """The SRAM counts summed per mode over the passing runs."""
+    header = ["mode"] + list(rtl_test.SRAM_COUNTS)
+    lines = ["| " + " | ".join(header) + " |", "|" + " --- |" * len(header)]
+    for mode in modes:
+        sums = [sum(r["sram_counts"].get(name, 0) for r in records if r["mode"] == mode and r["status"] == "PASS")
+                for name in rtl_test.SRAM_COUNTS]
+        lines.append("| " + " | ".join([mode] + [str(value) for value in sums]) + " |")
+    return "\n".join(lines) + "\n"
 
 
 def main(argv=None) -> int:
@@ -205,17 +231,23 @@ def main(argv=None) -> int:
                         help="memory-timing seeds, such as 1 or 1,2,3 (default 1,2,3)")
     parser.add_argument("--case-jobs", type=rtl_test.parse_case_jobs, default=rtl_test.CASE_JOBS,
                         help=f"most simulations at once, 1 to {rtl_test.MAX_JOBS} (default {rtl_test.CASE_JOBS})")
-    parser.add_argument("--out", type=Path, default=ROOT / "runs" / "rtl-latency", help="output directory")
+    parser.add_argument("--out", type=Path,
+                        help="output directory (default runs/rtl-latency, or runs/rtl-latency-sram with "
+                        "--tables sram)")
+    parser.add_argument("--tables", choices=("flops", "sram"), default="flops",
+                        help="the directory's tables: flops (default) or sram, which skips the modes whose "
+                        "configuration the SRAM build rejects")
     parser.add_argument("--dry-run", action="store_true",
                         help="list the modes and cases, then stop: no VCS, no traces, no output directory")
     args = parser.parse_args(argv)
-    out = args.out.resolve()
+    sram = args.tables == "sram"
+    out = (args.out or ROOT / "runs" / ("rtl-latency-sram" if sram else "rtl-latency")).resolve()
     try:
         if not args.dry_run:
             rtl_test.check_replaceable(out)
         experiment = yaml.safe_load((ROOT / args.experiment).read_text(encoding="utf-8"))
         base = compare_modes.read_flat_config(ROOT / experiment["base_config"])
-        runs, skipped = rtl_runs(experiment, base)
+        runs, skipped = rtl_runs(experiment, base, args.tables)
     except (ValueError, OSError, KeyError) as error:
         print(f"rtl-latency: {error}", file=sys.stderr)
         return 2
@@ -251,8 +283,11 @@ def main(argv=None) -> int:
         (out / rtl_test.MARKER).write_text("Written by scripts/rtl_latency.py, which clears this directory "
                                            "on its next run.\n")
         if skipped:
-            print(f"rtl-latency: skipping modes outside the RTL subset: {', '.join(skipped)}", flush=True)
-        planned = plan(runs, args.experiment, experiment["base_config"], args.seeds, out)
+            print(f"rtl-latency: skipping modes outside the RTL subset"
+                  f"{' or rejected by the SRAM build' if sram else ''}: {', '.join(skipped)}", flush=True)
+        if sram:
+            print(f"rtl-latency: SRAM tables, behavioral memory; modes run: {', '.join(modes)}", flush=True)
+        planned = plan(runs, args.experiment, experiment["base_config"], args.seeds, out, args.tables)
         cases = [case for _, case in planned]
         print(f"rtl-latency: {len(cases)} cases, up to {jobs} jobs ({case_jobs} simulations) on CPUs "
               f"{sorted(cpus)}; log {out / 'run.log'}", flush=True)
@@ -274,16 +309,26 @@ def main(argv=None) -> int:
     records = [dict(record, status=case.result["_status"], error=case.result.get("_error"),
                     latency_cycles=case.result.get("rtl", {}).get("latency_cycles", {}))
                for record, case in planned]
+    if sram:
+        for record, (_, case) in zip(records, planned):
+            record["sram_counts"] = sram_counts(out / "cases" / case.name)
     (out / "summary.json").write_text(json.dumps({
-        "schema_version": 1, "backend": "rtl", "experiment": args.experiment,
+        "schema_version": 1, "backend": "rtl", "experiment": args.experiment, "tables": args.tables,
         "note": "synthetic workloads; latency in this project's RTL cycles, not a real system's",
         "skipped_modes": skipped, "cases": records}, indent=2) + "\n")
     rows = latency_table(records, modes)
     write_csv(rows, out / "latency.csv")
     table = markdown_table(rows, modes)
+    label = ""
+    if sram:
+        label = (f"SRAM tables, behavioral memory (decision 0003 section 11). Modes run: {', '.join(modes)}; "
+                 f"skipped: {', '.join(skipped) or 'none'}. ")
+        table += ("\nSimulation-only SRAM counts per mode, summed over the passing runs:\n\n"
+                  + sram_counts_table(records, modes))
     (out / "latency.md").write_text(
         f"RTL latency_cycles (issue to completion) from {args.experiment}, pooled over memory-timing seeds "
-        f"{','.join(map(str, sorted(args.seeds)))}. Synthetic workloads; this project's RTL cycles.\n\n" + table)
+        f"{','.join(map(str, sorted(args.seeds)))}. {label}Synthetic workloads; this project's RTL "
+        "cycles.\n\n" + table)
     print(table, end="")
     print(f"rtl-latency: {len(cases) - failures} of {len(cases)} cases passed; table {out / 'latency.md'}")
     return 1 if failures else 0
