@@ -1,0 +1,10 @@
+mode,directory_size,accelerators,agents,directory_entries,bits_per_entry,tracking_bits,cached_lines,budget_bits_per_cached_line,bits_per_line_tracked,source
+dual,0.25,1,5,2912,35,204304,32768,6.25,2.19,"calculated, not simulated: budget_capacities and tracking_bits of scripts/compare_modes.py on configs/workloads/workloads-headline.yml with agent_count 4 + accelerators"
+dual,0.25,2,6,4688,34,318800,49152,6.5,2.12,"calculated, not simulated: budget_capacities and tracking_bits of scripts/compare_modes.py on configs/workloads/workloads-headline.yml with agent_count 4 + accelerators"
+dual,0.25,4,8,8368,33,552560,81920,6.75,2.06,"calculated, not simulated: budget_capacities and tracking_bits of scripts/compare_modes.py on configs/workloads/workloads-headline.yml with agent_count 4 + accelerators"
+dual,0.25,8,12,16752,33,1105360,147456,7.5,2.06,"calculated, not simulated: budget_capacities and tracking_bits of scripts/compare_modes.py on configs/workloads/workloads-headline.yml with agent_count 4 + accelerators"
+line,0.25,16,20,69632,37,2576384,278528,9.25,37.00,"calculated, not simulated: budget_capacities and tracking_bits of scripts/compare_modes.py on configs/workloads/workloads-headline.yml with agent_count 4 + accelerators"
+region,0.25,16,20,78064,33,2576112,278528,9.25,2.06,"calculated, not simulated: budget_capacities and tracking_bits of scripts/compare_modes.py on configs/workloads/workloads-headline.yml with agent_count 4 + accelerators"
+region_sectored,0.25,16,20,7328,351,2572128,278528,9.25,21.94,"calculated, not simulated: budget_capacities and tracking_bits of scripts/compare_modes.py on configs/workloads/workloads-headline.yml with agent_count 4 + accelerators"
+dual_pool,0.25,16,20,67792,38,2576096,278528,9.25,2.38,"calculated, not simulated: budget_capacities and tracking_bits of scripts/compare_modes.py on configs/workloads/workloads-headline.yml with agent_count 4 + accelerators"
+dual,0.25,16,20,39024,33,2575536,278528,9.25,2.06,"calculated, not simulated: budget_capacities and tracking_bits of scripts/compare_modes.py on configs/workloads/workloads-headline.yml with agent_count 4 + accelerators"
