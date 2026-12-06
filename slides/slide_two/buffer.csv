@@ -1,0 +1,12 @@
+workload,mode,buffer_entries,directory_size,seeds,total_misses_per_1k_median,directory_lookups_per_1k_median,lookups_on_misses_per_1k_median,messages_per_1k_median,modeled_cycles_per_access_median,modeled_cycles_per_access_sweep_min,modeled_cycles_per_access_sweep_max,source
+sparse_gather,line,0,1,5,346.018,634.603,346.018,2798.92,79.5539,64.0215,110.619,run31/c1/merged/filters-headline
+sparse_gather,region,0,1,5,346.485,608.567,346.485,2763.24,82.6086,65.4084,117.009,run31/c1/merged/filters-headline
+sparse_gather,region_buffer,16,1,5,346.485,558.674,296.618,2563.67,79.7167,62.5165,114.117,run31/c1/merged/filters-headline
+embed_zipf_dlrm,line,0,1,5,126.376,221.864,126.376,1091.38,37.1395,31.4991,48.4216,run32/slide2/results/slide2-buffer-dlrm
+embed_zipf_dlrm,region,0,1,5,129.957,207.293,129.957,1112,38.8913,32.7593,51.1553,run32/slide2/results/slide2-buffer-dlrm
+embed_zipf_dlrm,region_buffer,16,1,5,129.957,124.51,47.1885,780.878,34.0917,27.9597,46.3557,run32/slide2/results/slide2-buffer-dlrm
+read_shared,line,0,1,5,110.892,195.105,110.892,876.836,28.153,22.7525,38.954,run31/c1/merged/filters-headline
+read_shared,region,0,1,5,111.753,194.701,111.753,863.626,28.405,22.8263,39.5593,run31/c1/merged/filters-headline
+read_shared,region_buffer,16,1,5,111.753,89.9882,7.0399,444.676,22.3302,16.7515,33.4875,run31/c1/merged/filters-headline
+sparse_gather,region_buffer,1024,1,3,346.485,421.447,159.348,2014.69,71.7531,54.5541,106.151,run31/c1/merged/hsc-e1024
+read_shared,region_buffer,1024,1,3,111.753,89.9762,7.02787,444.625,22.3293,16.7507,33.4866,run31/c1/merged/hsc-e1024
