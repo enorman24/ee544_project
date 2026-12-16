@@ -1,0 +1,23 @@
+# Transcribed by hand from results/README.md, section "Side by side with the papers" (table at lines 3101-3125 on 2026-12-11), columns merged: paper_value joins the paper's value with its unit, denominator, mean and system; ours joins our value with what is counted. Ours is synthetic, model only, unless the row says Sky130 synthesis. See SOURCE.txt.
+paper,quantity,paper_value,paper_measures,ours,ours_counts
+CGCT,Requests that need no broadcast (oracle),67% (15% to 94%),"% of requests incl. write-backs and I-fetch; arithmetic mean over 9 applications; 4 processors",0.47 (0.17 to 0.84),"oracle line-private misses over misses; arithmetic mean over 5 presets; 4 CPUs"
+CGCT,"Requests skipping the broadcast, 256 B / 512 B / 1 KB RCA",about 51% / 56% / 57% (read from a chart),"% of requests; arithmetic mean; 4 processors; regions of 4, 8, 16 lines",0.49 / 0.58 / 0.66,"skipped misses over misses; 16,384 x 2 buffer; R = 4, 8, 16"
+CGCT,Unnecessary broadcasts eliminated,55% to 97%,share of the oracle's; abstract only; 4 processors; 3 sizes,not computed,"skipped exceeds the oracle on 3 of 5 presets at R = 8 and 16 (shared reads), so the share is not defined"
+CGCT,"RCA storage, 16K / 8K entries, 512 B regions",5.9% / 3.0%,% of cache space; per processor; 8 lines,2.3% / 1.3%,"buffer bits over cache data bits, one agent; 16,384 / 8,192 entries"
+CGCT,"Run time, mean of 9",-8.8% (max -21.7%),normalized run time; arithmetic mean; 512 B regions,not measured,no timing in the model
+CGCT,"Evicted regions with 0 / 1 / 2 lines",65.1% / 17.2% / 5.1%,"% of evicted regions; 512 B regions; same associativity","pool 45.4% / 28.8% / 10.5% at x1; dual 0.9% / 74.4% / 19.4% at x0.25","% of evicted directory region entries; clean_eviction silent; R = 16; 8 presets, seeds 1-3"
+HSC,Directory demand lookups removed,94% mean (about 87% to over 99%; read from a chart),"against the block directory; arithmetic mean over 11 kernels; 2 CPUs + 32 CUs; 16 lines",66% mean (0% to 94%),"against line x1; 1,024-entry buffer, 8 ways; 7 presets; 1 CPU + 1 accelerator; 16 lines"
+HSC,Kernels above 99%,four of eleven,directory bandwidth,"none (largest 96%)","4,096-entry buffer, notify or silent"
+HSC,"4,096-entry buffer, lookups removed",-,-,59% mean over 4 presets,"notify; demand lookups only"
+HSC,Added storage over baseline directory,238 KB over 820 KB (0.29),KB; whole system,0.27 of line x1's bits,"charged x0.25: buffers and region table together"
+HSC,Region buffer entry,36 bits,"bits; 1 KB regions, 40-bit addresses",42.5 bits,"buffer bits / entries (2 agents, 1,024 entries)"
+HSC,Region density,nearly 75% (12 of 16); about 1 block written,valid blocks per region; per cache,"11.5, 12.4, 16.0, 5.6 lines of 16","bulk_shared, sparse_gather, read_shared, random; all caches together"
+HSC,Speedup over 32-MSHR baseline,2x mean (4.5x max),execution time,not measured,"serialized model, no MSHRs"
+MGD,"Area, DgD8way over Sparse1x",0.59,ratio; CACTI 6.5; 16 cores; 1 KB regions,0.52,"Sky130 synthesis; SRAM from CACTI (fakeram); same shape"
+MGD,"Area, Sparse2x over Sparse1x",1.75,ratio; CACTI 6.5,1.81,"Sky130 synthesis; SRAM from CACTI (fakeram)"
+MGD,"Read energy, DgD8way over Sparse1x",0.65,ratio per access; CACTI 6.5,0.77 per access; 1.54 per demand,"Sky130 synthesis; SRAM from CACTI (fakeram); 2 reads per demand"
+MGD,"Leakage, DgD8way / Sparse2x over Sparse1x",0.67 / 1.64,ratio; CACTI 6.5,0.53 / 1.67,"Sky130 synthesis; SRAM from CACTI (fakeram)"
+MGD,Sparse0.5x slowdown and L2 MPKI,-2.7% mean; up to +22% MPKI,speedup (harmonic mean); 16 cores,up to 8.14x misses over Sparse1x,"misses, not time; largest of 6 non-adversarial presets"
+MGD,DgD8way slowdown and L2 MPKI,about -0.2% mean; at most +1% MPKI,speedup (harmonic mean); 16 cores,up to 1.01x,"same presets; adversarial-sparse_regions is 34.88x"
+MGD,DgD8way entries over Sparse1x,0.5,entries per cached block,0.50 (equal-bits pool at x0.5: 0.47),"hand configuration; pool at 16 agents"
+MGD,"Entries over unique cached blocks, 1 KB regions",about 0.2 to 0.4 (read from a chart),iMGD / DgD per workload; 16 cores,"0.82, 0.76, 0.07, 0.80, 1.00","dual, 5 presets, R = 16, all caches together"

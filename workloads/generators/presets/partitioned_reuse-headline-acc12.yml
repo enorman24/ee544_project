@@ -1,0 +1,18 @@
+# partitioned_reuse-headline with max_records 8 M instead of 4 M, for
+# configs/workloads/workloads-headline-acc12.yml (4 CPUs, 12 accelerators): every agent
+# gets its own shard, so the trace grows to about 5.9 M records. Everything else is
+# partitioned_reuse-headline's, so the records are the same.
+pattern: partitioned_reuse
+max_records: 8000000
+buffer_align: 4096
+cpu_shard_bytes: 180224
+accel_shard_bytes: 720896
+passes: 20
+chunk_lines: 64
+shared_lines: 64
+shared_updates: 16
+shared_with_shards: 0
+structure_handoffs: 1
+access_bytes: 8
+region_lines: 0
+present_lines: 0

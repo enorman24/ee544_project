@@ -1,0 +1,5 @@
+Copied on 2026-12-11, unchanged, from ~/claude-scratch/ee544/run31/c1/results/batch2-headline-s1/
+(summary.csv, experiment.yml, run-details.json). Seed 1 only, for handoff, gemm, llm_decode and flag_queue, whose traces
+do not depend on the seed. results/report/batch2-headline/ holds seeds 1-3 of bulk_shared, read_shared, sparse_gather and
+random; together the two folders hold the seven workloads of results/README.md "Batch 2" that have a software run.
+Model runs, synthetic workloads, exclusive grant.

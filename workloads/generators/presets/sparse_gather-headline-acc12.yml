@@ -1,0 +1,14 @@
+# sparse_gather-headline with 12 accelerators: needs configs/workloads/workloads-headline-acc12.yml.
+# The table stays 32768 lines; lookups_per_step is 8192 x 12, because the accelerators split
+# each step's lookups, so each still does 8192 per step and samples the table as at 4+1.
+# max_records is 8 M: the trace is about 5.1 M records.
+pattern: sparse_gather
+max_records: 8000000
+buffer_align: 4096
+table_bytes: 2097152
+lookups_per_step: 98304
+steps: 48
+update_every: 4
+updates: 256
+out_bytes: 4096
+access_bytes: 8

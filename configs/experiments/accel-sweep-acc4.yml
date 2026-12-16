@@ -1,0 +1,21 @@
+# Accelerator-count sweep, 4+4 point: 4 CPUs with 4096-line caches and 4 accelerators with
+# 16384 lines (workloads-headline-a8-accel.yml, 64 MB, P2's 8-agent accelerator-heavy
+# config). Synthetic workloads: partitioned_reuse and read_shared as in the headline, and
+# sparse_gather with its 32768-line table fixed and 8192 lookups per step per accelerator
+# (sparse_gather-headline-acc4; p2-agents-a8-accel.yml divided 8192 among the four). x0.5
+# and x0.25 are of L = 81920 cached lines. The fixed-size budgets are in
+# accel-sweep-acc4-fixed.yml and line mode at x1 in accel-sweep-acc4-linex1.yml.
+# Full YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline-a8-accel.yml
+workloads:
+  - partitioned_reuse-headline
+  - sparse_gather-headline-acc4
+  - read_shared-headline
+seeds: [1, 2, 3]
+modes: [line, region, region_sectored, dual, dual_pool, software]
+read_grants: [exclusive]
+budgets:
+  x0.5: 0.5
+  x0.25: 0.25
+sufficient_threshold: 0.05
+full_check_every: 1000

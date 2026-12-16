@@ -1,0 +1,1 @@
+EQUAL counters=28 leaves=606 diffs=0 only_a=0 only_b=0 line_evictions=0 region_evictions=27027

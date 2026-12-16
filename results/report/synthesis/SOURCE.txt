@@ -1,0 +1,25 @@
+area-equal-bits.csv
+  Transcribed on 2026-12-11 from ~/claude-scratch/ee544/run31/track-s/stepA/results.md, table "Equal bits: brackets and
+  interpolation": the "Interp. total mm2" cell of each mode's x1, x0.5 and x0.25 rows (dual: its "sum" row), and the
+  "/ line area" cell. The same ratios are in results/README.md, "Step A: tables at equal bits" (about line 3140).
+  Check: total_mm2 divided by line's total at the same budget reproduces the published ratio for every row (the script
+  asserts this to 0.002).
+  Label for every number: Sky130 synthesis; SRAM from CACTI (fakeram). Standard cells: Genus 21.12, sky130_fd_sc_hd,
+  ss_100C_1v60, cell area without nets, not placed or routed. Macros: CACTI through bsg_fakeram, one corner.
+  Area at budgets other than these three is not interpolated (docs/metrics.md allows only the labeled linear
+  interpolation in tracking bits between two bracketing synthesized points, which is what each value already is).
+
+design-cost.csv
+  read_path_2ns_ns: stepA/results.md, table "Lookup paths at a 2 ns clock", "Read path ns" column (slack in brackets
+    there: -2.27 line, -2.28 region, -2.33 dual region table, -2.80 pool, -2.74 sectored; no point met 2 ns).
+    The macro itself is 0.58-0.67 ns of each path. Macro timing from CACTI at one corner; path differences between
+    modes mostly reflect bank width and depth.
+  logic_over_line: results/README.md, "Step B: the RTL as it is", column "Logic / line": coarse region 1.01, sectored
+    region 1.47, dual two tables 1.81, dual shared pool 1.93 (pool + lazy merge is 1.99). Flip-flop tables, 64 entries
+    in 8 ways, 4 agents, 4-line regions, 20 ns, RTL at commit e8c446e: equal entries, not equal bits. README: logic
+    differences under about 20,000 um^2 (5-7% of a design) are unresolved.
+  rtl_cycles_over_line: results/README.md, "Modeled cycles against RTL cycles", bullet "Order": on the random cut, line
+    13.80 RTL cycles per operation, dual 1.025x, pool 1.050x, region 1.073x, sectored 1.119x. This is the first 100,000
+    records of random-headline at x0.25, memory seed 1, flip-flop tables (backend: rtl, synthetic trace, one trace).
+    The README gives these ratios for no other trace and no x1 or x0.5 point; the flag_queue cut is stated only for
+    the pool (0.993x of line).

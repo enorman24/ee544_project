@@ -51,3 +51,16 @@ verdiLog/
 
 # Per-user Claude Code settings
 /.claude/
+
+# Course report LaTeX, presentation and reading material: kept locally, not
+# published. The report's data, figure script and figures are tracked.
+/report/*.tex
+/report/*.bib
+/report/README.md
+/report/drafts/
+/report/tables/
+/report/worked-example/
+/slides/
+/presentation/
+/visuals/
+/more-papers/

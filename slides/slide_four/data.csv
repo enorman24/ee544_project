@@ -1,5 +1,0 @@
-design,entries,total_cell_area_um2,memory_area_um2,logic_area_um2,lookup_path_ns,source
-line,"32768 line",2782456,2665164,92001,7.92,"run31/track-s/stepC: areas summary-20ns.txt, lookup path summary-2ns.txt"
-region,"32768 region",2323055,2209519,89556,7.45,"run31/track-s/stepC: areas summary-20ns.txt, lookup path summary-2ns.txt"
-dual,"16384 line + 8192 region",2844461,2658202,148611,8.84,"run31/track-s/stepC: areas summary-20ns.txt, lookup path summary-2ns.txt"
-dual_pool,"16384 slots",2353965,2029898,271948,11.45,"run31/track-s/stepC: areas summary-20ns.txt, lookup path summary-2ns.txt"

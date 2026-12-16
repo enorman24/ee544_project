@@ -1,0 +1,10 @@
+prior-work.csv: transcribed by hand on 2026-12-11 from results/README.md, section "Side by side with the papers"
+(the table at lines 3101-3125; its heading is at line 3095). No row was changed except these:
+- the two "Paper's value" / "Unit, denominator, mean, system" columns kept as paper_value and paper_measures;
+  "Ours" and "Ours: what is counted" kept as ours and ours_counts;
+- "(chart)" written as "read from a chart"; "n/a" in the first row dropped from paper_measures;
+- superscripts and multiplication signs written in ASCII.
+The README's own caveat applies: the systems differ (CGCT: 4 processors with 1 MB caches; HSC: 2 CPU cores and
+32 compute units; MGD: 16 cores; ours as stated per row), so rows compare in kind, not as the same experiment.
+Ours are synthetic traces in the functional model (backend: model); the MGD area, energy and leakage rows are
+Sky130 synthesis; SRAM from CACTI (fakeram), ratios only.

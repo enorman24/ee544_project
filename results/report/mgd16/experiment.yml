@@ -1,0 +1,30 @@
+# MGD-shaped comparison (prior-work plan item 7, W1; Zebchuk et al., MICRO 2013, Figs.
+# 8 and 9a): 16 CPUs with 4096-line 8-way caches, 16-line regions, 8-way tables
+# (configs/workloads/workloads-mgd16.yml), on the -mgd presets, each sized so a CPU
+# reuses 0.6-0.8 of its cache. Each budget is the tracking_bits of line mode with
+# L = factor * 65536 cached lines; at 16 agents equal bits gives the pool about 0.94
+# of line's entries, so equal bits is close to equal entries. The hashed pool
+# (dual_pool_hash) runs only where its set count is a power of two, in
+# mgd16-hash.yml and the hand configurations. Broadcast runs once per workload and
+# seed. The adversarial presets are reported apart. Full YAML, read only by
+# scripts/compare_modes.py.
+base_config: configs/workloads/workloads-mgd16.yml
+workloads:
+  - bulk_shared-mgd
+  - read_shared-mgd
+  - partitioned_reuse-mgd
+  - phase_reclaim-mgd
+  - random-mgd
+  - adversarial-region_false_sharing-mgd
+  - adversarial-split_storm-mgd
+  - adversarial-sparse_regions-mgd
+seeds: [1, 2, 3]
+modes: [line, dual, dual_pool, dual_pool_merge, broadcast]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.375: 0.375
+  x0.25: 0.25
+sufficient_threshold: 0.05
+full_check_every: 1000

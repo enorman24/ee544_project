@@ -1,0 +1,29 @@
+# Final report: line mode at x2 (65536 line entries' bits) on the 13 headline-size
+# presets, the reference for excess misses (a mode's median total misses minus this).
+# Run in chunks with the seeds each preset's saved comparison used: 1-20 for
+# bulk_shared, sparse_gather, read_shared and random (headline.yml); 1-10 for the five
+# headline-v2.yml presets (d2-options at 10 seeds); seed 1 for handoff, gemm,
+# llm_decode and flag_queue, which choose no addresses by seed. Merged with
+# compare_modes.py --summarize-from. Synthetic workloads, model only. Full YAML, read
+# only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline.yml
+workloads:
+  - handoff-headline
+  - bulk_shared-headline
+  - gemm-headline
+  - llm_decode-headline
+  - sparse_gather-headline
+  - flag_queue-headline
+  - read_shared-headline
+  - random-headline
+  - partitioned_reuse-headline
+  - agentic_colocate-headline
+  - llm_serve_paged-headline
+  - taskq_steal-headline
+  - embed_zipf-headline
+seeds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+modes: [line]
+read_grants: [exclusive]
+budgets:
+  x2: 2
+full_check_every: 1000

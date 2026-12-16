@@ -1,0 +1,21 @@
+# Accelerator-count sweep, 4+1 point: 4 CPUs with 4096-line caches and 1 accelerator with
+# 16384 lines, on workloads-headline-m64.yml (headline caches, 64 MB of memory like every
+# point of the sweep; memory size alone changes no trace). Synthetic workloads:
+# partitioned_reuse and read_shared as in the headline, and sparse_gather with its
+# 32768-line table fixed and 8192 lookups per step per accelerator. x0.5 and x0.25 are of
+# L = 32768 cached lines; at this point they are also the fixed sizes of the -fixed files
+# at the other points, so 4+1 has none. Line mode at x1 is in accel-sweep-acc1-linex1.yml.
+# Full YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline-m64.yml
+workloads:
+  - partitioned_reuse-headline
+  - sparse_gather-headline
+  - read_shared-headline
+seeds: [1, 2, 3]
+modes: [line, region, region_sectored, dual, dual_pool, software]
+read_grants: [exclusive]
+budgets:
+  x0.5: 0.5
+  x0.25: 0.25
+sufficient_threshold: 0.05
+full_check_every: 1000

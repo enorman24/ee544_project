@@ -1,0 +1,14 @@
+# Distinct lines and 16-line regions touched by all agents in each report-reuse-sweep trace (identical for seeds 1-3), from the traces' manifests (trace_statistics) as tabulated in ~/claude-scratch/ee544/report-plan/10-model-runs.md section E, 2026-12-11. share is each agent's shard as a fraction of its cache; lines_per_region is the lines used in each touched region.
+share,lines_per_region,lines_touched,regions_touched
+0.25,4,8256,2064
+0.25,8,8256,1032
+0.25,16,8256,516
+0.5,4,16448,4112
+0.5,8,16448,2056
+0.5,16,16448,1028
+0.75,4,24640,6160
+0.75,8,24640,3080
+0.75,16,24640,1540
+1.0,4,32832,8208
+1.0,8,32832,4104
+1.0,16,32832,2052

@@ -1,0 +1,19 @@
+# p2-agents-a2.yml at 8 agents, accelerator-heavy (4 CPUs, 4 accelerators). The
+# 16-agent point is mgd16's CPU-only shape: the headline presets exceed their record
+# cap at 16 agents. Full YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline-a8-accel.yml
+workloads:
+  - bulk_shared-headline
+  - read_shared-headline
+  - sparse_gather-headline
+  - partitioned_reuse-headline
+  - random-headline
+seeds: [1, 2, 3]
+modes: [line, region, dual, dual_pool]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+sufficient_threshold: 0.05
+full_check_every: 1000

@@ -1,0 +1,15 @@
+# accel-sweep-acc1.yml's no-pressure baseline: line mode alone at x1 (L = 32768, every
+# cached line), so each mode's misses can be read as misses above line x1 at the same
+# point. Full YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline-m64.yml
+workloads:
+  - partitioned_reuse-headline
+  - sparse_gather-headline
+  - read_shared-headline
+seeds: [1, 2, 3]
+modes: [line]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+sufficient_threshold: 0.05
+full_check_every: 1000

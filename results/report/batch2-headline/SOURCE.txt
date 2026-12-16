@@ -1,0 +1,17 @@
+summary.csv, experiment.yml, run-details.json: saved model run (seeds 1-3; bulk_shared, read_shared, sparse_gather, random),
+copied earlier from ~/claude-scratch/ee544/run31/c1/merged/batch2-headline/. The seed-1 workloads are in ../batch2-headline-s1/.
+
+software-baseline-cells.csv: one row per cell and seed, written on 2026-12-11 by (from the repository root)
+
+  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH= .venv/bin/python scripts/software_baseline.py \
+    --csv software-baseline-cells.csv --cohmeleon-csv <scratch> --out <scratch> \
+    ~/claude-scratch/ee544/run31/c1/merged/batch2-headline/raw.csv \
+    ~/claude-scratch/ee544/run31/c1/results/batch2-headline-s1/raw.csv
+
+Exit code 0. No model run: the script only reads the two raw.csv files and prices them with scripts/latency_estimate.py at the
+base coefficients (software handoff 100 cycles on every mode, flush 10 and invalidate 5 cycles per line, messages 10, memory
+read and write 100; scan not priced, which would only lower k*). The k* columns used here are kstar_new_serial (budget x1),
+kstar_new_maint35 and kstar_new_maint50. The values reproduce results/README.md: k* 5.8 (flag_queue), 18.6 (handoff),
+20.5 (gemm), 51.5 (llm_decode), 53.3 (bulk_shared), 75.1 (sparse_gather), 77.8 (read_shared) at x1; maintenance at 35 or 50
+cycles per line gives 1.65 to 22.1 and 1.16 to 15.5. Model only; synthetic workloads; software is a best-case baseline with
+exact-line handoffs.

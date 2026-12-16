@@ -1,0 +1,2113 @@
+{
+  "command": "python scripts/compare_modes.py --experiment configs/experiments/report-line-hidden.yml --results-root /homes/enorman/claude-scratch/ee544/report-runs --summarize-from /homes/enorman/claude-scratch/ee544/report-runs/results/report-line-hidden--agentic_colocate-headline-s1/raw.csv /homes/enorman/claude-scratch/ee544/report-runs/results/report-line-hidden--agentic_colocate-headline-s2/raw.csv /homes/enorman/claude-scratch/ee544/report-runs/results/report-line-hidden--agentic_colocate-headline-s3/raw.csv /homes/enorman/claude-scratch/ee544/report-runs/results/report-line-hidden--llm_serve_paged-headline-s1/raw.csv /homes/enorman/claude-scratch/ee544/report-runs/results/report-line-hidden--llm_serve_paged-headline-s2/raw.csv /homes/enorman/claude-scratch/ee544/report-runs/results/report-line-hidden--llm_serve_paged-headline-s3/raw.csv /homes/enorman/claude-scratch/ee544/report-runs/results/report-line-hidden--partitioned_reuse-headline-s1/raw.csv /homes/enorman/claude-scratch/ee544/report-runs/results/report-line-hidden--partitioned_reuse-headline-s2/raw.csv /homes/enorman/claude-scratch/ee544/report-runs/results/report-line-hidden--partitioned_reuse-headline-s3/raw.csv",
+  "experiment": {
+    "name": "report-line-hidden",
+    "path": "configs/experiments/report-line-hidden.yml",
+    "sha256": "48ffd3c08e0bfd8304393a32f50496e0253c1e0117d9a93a9407288ead0ad706"
+  },
+  "git": {
+    "commit": "923bde1bc384afcd41f4a12eb47b481e53fe9403",
+    "modified": true
+  },
+  "python": "3.12.16",
+  "seed_invariant": [],
+  "summarized_from": [
+    {
+      "raw_csv": "/home/enorman/claude-scratch/ee544/report-runs/results/report-line-hidden--agentic_colocate-headline-s1/raw.csv",
+      "run_details": {
+        "backend": "model",
+        "command": "python scripts/compare_modes.py --experiment /homes/enorman/claude-scratch/ee544/report-runs/chunks/report-line-hidden--agentic_colocate-headline-s1.yml --binary /homes/enorman/claude-scratch/ee544/report-runs/model10/model_runner --build-info /homes/enorman/claude-scratch/ee544/report-runs/model10/model_runner.build.json --jobs 8 --work-root /homes/enorman/claude-scratch/ee544/report-runs/work/main --results-root /homes/enorman/claude-scratch/ee544/report-runs/results",
+        "completed": 12,
+        "experiment": {
+          "name": "report-line-hidden--agentic_colocate-headline-s1",
+          "path": "/homes/enorman/claude-scratch/ee544/report-runs/chunks/report-line-hidden--agentic_colocate-headline-s1.yml",
+          "sha256": "340a018d04ded6788fac3668749112c733fe8aa184146f3a187f0937373b13b7"
+        },
+        "failures": [],
+        "full_check_every": 1000,
+        "git": {
+          "commit": "923bde1bc384afcd41f4a12eb47b481e53fe9403",
+          "modified": true
+        },
+        "jobs": 8,
+        "model_binary": "/home/enorman/claude-scratch/ee544/report-runs/model10/model_runner",
+        "model_build_info": {
+          "binary": {
+            "path": "/homes/enorman/claude-scratch/ee544/report-runs/model10/model_runner",
+            "sha256": "b29690328ac956e9dd94f9fb0ca0feaf3b7c5de7346bed56b080850835b4a35d"
+          },
+          "build_inputs": {
+            "aggregate_sha256": "9e0166a2a6733c9aceeb8260a3bf96708ba771e2577dc9eeec9b331ec9f40e87",
+            "compiler": {
+              "command": [
+                "g++"
+              ],
+              "path": "/usr/bin/g++",
+              "version": "g++ (GCC) 8.5.0 20210514 (Red Hat 8.5.0-31)"
+            },
+            "files": [
+              {
+                "path": "Makefile",
+                "sha256": "540f9388652c8fe95ee43f428aca659ffadffa02bb0469d3149fc58fc64cb391"
+              },
+              {
+                "path": "docs/configuration.md",
+                "sha256": "bdd7fb14eb61e1bf2cb8b95ee31cce50d426bb545ad859fd03e9e1b329800c41"
+              },
+              {
+                "path": "docs/decisions/0002-line-mode-acceptance.md",
+                "sha256": "1e3d4e7e97c01237cfb6a63d123cd33ab58cd9f862c5283c4efd41ac9db55d08"
+              },
+              {
+                "path": "docs/metrics.md",
+                "sha256": "036d6178a7b98c840585592e3409a58f4344835c1dc989a711e235612b397fb7"
+              },
+              {
+                "path": "docs/protocol.md",
+                "sha256": "a2ab5a16d705ff7cdb04cfcf9ee0eea31f796d51eadcd6fb756df4cb7147f7fc"
+              },
+              {
+                "path": "docs/trace-format.md",
+                "sha256": "80e5d86a0c06b68dd80152d9e79b81fd8ba50df5bf9c0b12afd96ae065a022bd"
+              },
+              {
+                "path": "mk/env.mk",
+                "sha256": "7d95b281a18e1ff17b64621434dcac1dd2b70a49d478b2f821181b75654a660c"
+              },
+              {
+                "path": "model/include/dgc/coherence_model.hpp",
+                "sha256": "90bdbd79bbc97a55276bc53eb929dd74217b5820f84194181f68b5374b5d326f"
+              },
+              {
+                "path": "model/include/dgc/config.hpp",
+                "sha256": "7afde52fc2794da60ae4e88515197b9982755819aeda22dfb6b770562310aeb2"
+              },
+              {
+                "path": "model/include/dgc/metrics.hpp",
+                "sha256": "9e84d25b88381890dc1798a246bc5c8271ad01399399bb2f17f2ac7fa69f1ab6"
+              },
+              {
+                "path": "model/include/dgc/replay.hpp",
+                "sha256": "c816ef901fd13a05158ec9da86cfd6a927cae161a2377dcaa8c2bb4c172f61d3"
+              },
+              {
+                "path": "model/include/dgc/result.hpp",
+                "sha256": "f65f222e34871ed1ca81432481eab4544e756a064208f64d444ace23c2e639d3"
+              },
+              {
+                "path": "model/include/dgc/run_log.hpp",
+                "sha256": "29ab59f1073109936d572047fe3faf3914785ed5f31a585844b545d36d880546"
+              },
+              {
+                "path": "model/include/dgc/scoreboard.hpp",
+                "sha256": "e62f3fdeeb41ddd721c9b9d3a97ce31ef2777b7cc2b88fe21c55cb3d87da3699"
+              },
+              {
+                "path": "model/include/dgc/trace.hpp",
+                "sha256": "f29b6b9f477ebf720ff8a8168f4c628f2b316cd1ce5f2debba16fd511cb4c59e"
+              },
+              {
+                "path": "model/model.mk",
+                "sha256": "c82373ea6d09c0ad532bb85fa3e1286ac22bcd6a41e173577f6784d41876d2aa"
+              },
+              {
+                "path": "model/src/coherence_model.cc",
+                "sha256": "90515a7844c6e8f2be5cee94a278b390b9f49f52fddf7dfa675ec49e757ae386"
+              },
+              {
+                "path": "model/src/config.cc",
+                "sha256": "c5ac06404c5360aface19806e5366651cc53b1a1fde3744223d042e10bebccb6"
+              },
+              {
+                "path": "model/src/input.hpp",
+                "sha256": "18cfba1c15f21cc7062ccd43aa16708e0345564b632cdfee443bd43bcd7ffd34"
+              },
+              {
+                "path": "model/src/invariants.cc",
+                "sha256": "9798a0752ffeca081581026834e0950a55ab65410a6a72f55738c8bb616122bc"
+              },
+              {
+                "path": "model/src/main.cc",
+                "sha256": "cda7264a0d210a8621527c44637da15521740fc9f56340051cb000caa5c5d59b"
+              },
+              {
+                "path": "model/src/metrics.cc",
+                "sha256": "3c41602de5a830d3b8c5e849ca5998fc2c3bc9e9ccc077e0c6ca94415ff72356"
+              },
+              {
+                "path": "model/src/replay.cc",
+                "sha256": "18adad4ef46da2aa38377d17514e17c232b5eb3e68b9e0109e2eeb28e808c428"
+              },
+              {
+                "path": "model/src/result.cc",
+                "sha256": "a8e48b1b0e792e672d1854b49374e57924d77fae74d03d8fe7d802476d43aa82"
+              },
+              {
+                "path": "model/src/run_log.cc",
+                "sha256": "e6b00283a5497ae4676305d4e093727aeaf7c00c7a58c3e07be5c57de84ea520"
+              },
+              {
+                "path": "model/src/scoreboard.cc",
+                "sha256": "39ecad21b3345dbbf231cc505b3020ac1e201b998543584a72f12d61904889e4"
+              },
+              {
+                "path": "model/src/trace.cc",
+                "sha256": "49bae3240ad0327f3689060889a0840beab30d35e4fc17abb0f0cf1eaf0ce006"
+              },
+              {
+                "path": "model/tests/cfg_sv_test.cc",
+                "sha256": "61c01158758e935e9721b95c73613669536dd4535f26044887734c0500bae789"
+              },
+              {
+                "path": "model/tests/coherence_model_test.cc",
+                "sha256": "d092d05ab14aa671203b3a455c29b3a7adfa9ab5e11535141f71271082cceae7"
+              },
+              {
+                "path": "model/tests/parser_test.cc",
+                "sha256": "8938969169b4d07dc207e79e9a4e3770bdf6cc3b131e322a05fed49d132a3f88"
+              },
+              {
+                "path": "model/tests/replay_test.cc",
+                "sha256": "80c05b8e3e08d75c26948a407540ecbd6d112769eb27e45121901a01339e5cca"
+              },
+              {
+                "path": "model/tools/cfg_sv.cc",
+                "sha256": "7a5430b34abd9437798c2602d849145a54b5a5d08ecbf5a0a2f566343407db7e"
+              },
+              {
+                "path": "model/tools/cfg_sv.hpp",
+                "sha256": "70b8ec7fc7e1210f47ffc2b7b04abe19e84c836a47bd120a2bc8b80ade3e997a"
+              },
+              {
+                "path": "model/tools/cfg_sv_main.cc",
+                "sha256": "a604c09f2370b05c261d14eaaa1cb19131073e284b8beb31982e41d99386c440"
+              },
+              {
+                "path": "scripts/model_build_info.py",
+                "sha256": "1b5dc99260163803bdc3a8177cb9ff495bf50df23bc2e0085cd1cfdbc40d5b6e"
+              },
+              {
+                "path": "scripts/run_model.py",
+                "sha256": "c709a6b20e8b356238f8511550106e471636964245018057ad215a932229f381"
+              },
+              {
+                "path": "tb/dpi/dgc_dpi.cc",
+                "sha256": "ebc226123d0877d289bdee015552b3dcec938e03392a5929827bf26f818951b7"
+              },
+              {
+                "path": "tb/dpi/dgc_dpi.hpp",
+                "sha256": "bd1d62d42a41610e23f5be9e9f4406a2186b8c9a96a0d8f8e91a6028c66b7fb8"
+              },
+              {
+                "path": "tb/dpi/dgc_dpi_test.cc",
+                "sha256": "9ac919f636ce4e9327d22376cbb9d8668a1304aceb1f452933d8f4c3cc1b2db4"
+              }
+            ],
+            "flags": {
+              "compile": [
+                "-Imodel/include",
+                "-std=c++17",
+                "-O2",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Wpedantic"
+              ],
+              "link": [
+                "-std=c++17",
+                "-O2",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Wpedantic"
+              ]
+            },
+            "schema_version": 1
+          },
+          "linked_utc": "2026-12-12T01:32:38+00:00",
+          "schema_version": 1,
+          "source_revision": {
+            "commit": "923bde1bc384afcd41f4a12eb47b481e53fe9403",
+            "worktree_modified": true
+          }
+        },
+        "model_build_info_sha256": "ca7fa173728b72ebf999a15465478f8a69c705aa170e445f4c26f86736618140",
+        "per_run_details": "each result.json (raw.csv result_path) has the run's provenance",
+        "python": "3.12.16",
+        "runs": 12,
+        "started_utc": "2026-12-12T02:11:22+00:00",
+        "synthetic": {
+          "agentic_colocate-headline": true
+        },
+        "timeseries_every": 0,
+        "wall_seconds": 21.7,
+        "warmup_records": 0
+      },
+      "sha256": "3d2ec68d89e448c7b789f43baaa0380a6f2fd64350155d7a8f7d33b518863a8f"
+    },
+    {
+      "raw_csv": "/home/enorman/claude-scratch/ee544/report-runs/results/report-line-hidden--agentic_colocate-headline-s2/raw.csv",
+      "run_details": {
+        "backend": "model",
+        "command": "python scripts/compare_modes.py --experiment /homes/enorman/claude-scratch/ee544/report-runs/chunks/report-line-hidden--agentic_colocate-headline-s2.yml --binary /homes/enorman/claude-scratch/ee544/report-runs/model10/model_runner --build-info /homes/enorman/claude-scratch/ee544/report-runs/model10/model_runner.build.json --jobs 8 --work-root /homes/enorman/claude-scratch/ee544/report-runs/work/main --results-root /homes/enorman/claude-scratch/ee544/report-runs/results",
+        "completed": 12,
+        "experiment": {
+          "name": "report-line-hidden--agentic_colocate-headline-s2",
+          "path": "/homes/enorman/claude-scratch/ee544/report-runs/chunks/report-line-hidden--agentic_colocate-headline-s2.yml",
+          "sha256": "f6930fe69bc05fbc6b29bd665b793a6e51609a665345aefd48e15af781fb587e"
+        },
+        "failures": [],
+        "full_check_every": 1000,
+        "git": {
+          "commit": "923bde1bc384afcd41f4a12eb47b481e53fe9403",
+          "modified": true
+        },
+        "jobs": 8,
+        "model_binary": "/home/enorman/claude-scratch/ee544/report-runs/model10/model_runner",
+        "model_build_info": {
+          "binary": {
+            "path": "/homes/enorman/claude-scratch/ee544/report-runs/model10/model_runner",
+            "sha256": "b29690328ac956e9dd94f9fb0ca0feaf3b7c5de7346bed56b080850835b4a35d"
+          },
+          "build_inputs": {
+            "aggregate_sha256": "9e0166a2a6733c9aceeb8260a3bf96708ba771e2577dc9eeec9b331ec9f40e87",
+            "compiler": {
+              "command": [
+                "g++"
+              ],
+              "path": "/usr/bin/g++",
+              "version": "g++ (GCC) 8.5.0 20210514 (Red Hat 8.5.0-31)"
+            },
+            "files": [
+              {
+                "path": "Makefile",
+                "sha256": "540f9388652c8fe95ee43f428aca659ffadffa02bb0469d3149fc58fc64cb391"
+              },
+              {
+                "path": "docs/configuration.md",
+                "sha256": "bdd7fb14eb61e1bf2cb8b95ee31cce50d426bb545ad859fd03e9e1b329800c41"
+              },
+              {
+                "path": "docs/decisions/0002-line-mode-acceptance.md",
+                "sha256": "1e3d4e7e97c01237cfb6a63d123cd33ab58cd9f862c5283c4efd41ac9db55d08"
+              },
+              {
+                "path": "docs/metrics.md",
+                "sha256": "036d6178a7b98c840585592e3409a58f4344835c1dc989a711e235612b397fb7"
+              },
+              {
+                "path": "docs/protocol.md",
+                "sha256": "a2ab5a16d705ff7cdb04cfcf9ee0eea31f796d51eadcd6fb756df4cb7147f7fc"
+              },
+              {
+                "path": "docs/trace-format.md",
+                "sha256": "80e5d86a0c06b68dd80152d9e79b81fd8ba50df5bf9c0b12afd96ae065a022bd"
+              },
+              {
+                "path": "mk/env.mk",
+                "sha256": "7d95b281a18e1ff17b64621434dcac1dd2b70a49d478b2f821181b75654a660c"
+              },
+              {
+                "path": "model/include/dgc/coherence_model.hpp",
+                "sha256": "90bdbd79bbc97a55276bc53eb929dd74217b5820f84194181f68b5374b5d326f"
+              },
+              {
+                "path": "model/include/dgc/config.hpp",
+                "sha256": "7afde52fc2794da60ae4e88515197b9982755819aeda22dfb6b770562310aeb2"
+              },
+              {
+                "path": "model/include/dgc/metrics.hpp",
+                "sha256": "9e84d25b88381890dc1798a246bc5c8271ad01399399bb2f17f2ac7fa69f1ab6"
+              },
+              {
+                "path": "model/include/dgc/replay.hpp",
+                "sha256": "c816ef901fd13a05158ec9da86cfd6a927cae161a2377dcaa8c2bb4c172f61d3"
+              },
+              {
+                "path": "model/include/dgc/result.hpp",
+                "sha256": "f65f222e34871ed1ca81432481eab4544e756a064208f64d444ace23c2e639d3"
+              },
+              {
+                "path": "model/include/dgc/run_log.hpp",
+                "sha256": "29ab59f1073109936d572047fe3faf3914785ed5f31a585844b545d36d880546"
+              },
+              {
+                "path": "model/include/dgc/scoreboard.hpp",
+                "sha256": "e62f3fdeeb41ddd721c9b9d3a97ce31ef2777b7cc2b88fe21c55cb3d87da3699"
+              },
+              {
+                "path": "model/include/dgc/trace.hpp",
+                "sha256": "f29b6b9f477ebf720ff8a8168f4c628f2b316cd1ce5f2debba16fd511cb4c59e"
+              },
+              {
+                "path": "model/model.mk",
+                "sha256": "c82373ea6d09c0ad532bb85fa3e1286ac22bcd6a41e173577f6784d41876d2aa"
+              },
+              {
+                "path": "model/src/coherence_model.cc",
+                "sha256": "90515a7844c6e8f2be5cee94a278b390b9f49f52fddf7dfa675ec49e757ae386"
+              },
+              {
+                "path": "model/src/config.cc",
+                "sha256": "c5ac06404c5360aface19806e5366651cc53b1a1fde3744223d042e10bebccb6"
+              },
+              {
+                "path": "model/src/input.hpp",
+                "sha256": "18cfba1c15f21cc7062ccd43aa16708e0345564b632cdfee443bd43bcd7ffd34"
+              },
+              {
+                "path": "model/src/invariants.cc",
+                "sha256": "9798a0752ffeca081581026834e0950a55ab65410a6a72f55738c8bb616122bc"
+              },
+              {
+                "path": "model/src/main.cc",
+                "sha256": "cda7264a0d210a8621527c44637da15521740fc9f56340051cb000caa5c5d59b"
+              },
+              {
+                "path": "model/src/metrics.cc",
+                "sha256": "3c41602de5a830d3b8c5e849ca5998fc2c3bc9e9ccc077e0c6ca94415ff72356"
+              },
+              {
+                "path": "model/src/replay.cc",
+                "sha256": "18adad4ef46da2aa38377d17514e17c232b5eb3e68b9e0109e2eeb28e808c428"
+              },
+              {
+                "path": "model/src/result.cc",
+                "sha256": "a8e48b1b0e792e672d1854b49374e57924d77fae74d03d8fe7d802476d43aa82"
+              },
+              {
+                "path": "model/src/run_log.cc",
+                "sha256": "e6b00283a5497ae4676305d4e093727aeaf7c00c7a58c3e07be5c57de84ea520"
+              },
+              {
+                "path": "model/src/scoreboard.cc",
+                "sha256": "39ecad21b3345dbbf231cc505b3020ac1e201b998543584a72f12d61904889e4"
+              },
+              {
+                "path": "model/src/trace.cc",
+                "sha256": "49bae3240ad0327f3689060889a0840beab30d35e4fc17abb0f0cf1eaf0ce006"
+              },
+              {
+                "path": "model/tests/cfg_sv_test.cc",
+                "sha256": "61c01158758e935e9721b95c73613669536dd4535f26044887734c0500bae789"
+              },
+              {
+                "path": "model/tests/coherence_model_test.cc",
+                "sha256": "d092d05ab14aa671203b3a455c29b3a7adfa9ab5e11535141f71271082cceae7"
+              },
+              {
+                "path": "model/tests/parser_test.cc",
+                "sha256": "8938969169b4d07dc207e79e9a4e3770bdf6cc3b131e322a05fed49d132a3f88"
+              },
+              {
+                "path": "model/tests/replay_test.cc",
+                "sha256": "80c05b8e3e08d75c26948a407540ecbd6d112769eb27e45121901a01339e5cca"
+              },
+              {
+                "path": "model/tools/cfg_sv.cc",
+                "sha256": "7a5430b34abd9437798c2602d849145a54b5a5d08ecbf5a0a2f566343407db7e"
+              },
+              {
+                "path": "model/tools/cfg_sv.hpp",
+                "sha256": "70b8ec7fc7e1210f47ffc2b7b04abe19e84c836a47bd120a2bc8b80ade3e997a"
+              },
+              {
+                "path": "model/tools/cfg_sv_main.cc",
+                "sha256": "a604c09f2370b05c261d14eaaa1cb19131073e284b8beb31982e41d99386c440"
+              },
+              {
+                "path": "scripts/model_build_info.py",
+                "sha256": "1b5dc99260163803bdc3a8177cb9ff495bf50df23bc2e0085cd1cfdbc40d5b6e"
+              },
+              {
+                "path": "scripts/run_model.py",
+                "sha256": "c709a6b20e8b356238f8511550106e471636964245018057ad215a932229f381"
+              },
+              {
+                "path": "tb/dpi/dgc_dpi.cc",
+                "sha256": "ebc226123d0877d289bdee015552b3dcec938e03392a5929827bf26f818951b7"
+              },
+              {
+                "path": "tb/dpi/dgc_dpi.hpp",
+                "sha256": "bd1d62d42a41610e23f5be9e9f4406a2186b8c9a96a0d8f8e91a6028c66b7fb8"
+              },
+              {
+                "path": "tb/dpi/dgc_dpi_test.cc",
+                "sha256": "9ac919f636ce4e9327d22376cbb9d8668a1304aceb1f452933d8f4c3cc1b2db4"
+              }
+            ],
+            "flags": {
+              "compile": [
+                "-Imodel/include",
+                "-std=c++17",
+                "-O2",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Wpedantic"
+              ],
+              "link": [
+                "-std=c++17",
+                "-O2",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Wpedantic"
+              ]
+            },
+            "schema_version": 1
+          },
+          "linked_utc": "2026-12-12T01:32:38+00:00",
+          "schema_version": 1,
+          "source_revision": {
+            "commit": "923bde1bc384afcd41f4a12eb47b481e53fe9403",
+            "worktree_modified": true
+          }
+        },
+        "model_build_info_sha256": "ca7fa173728b72ebf999a15465478f8a69c705aa170e445f4c26f86736618140",
+        "per_run_details": "each result.json (raw.csv result_path) has the run's provenance",
+        "python": "3.12.16",
+        "runs": 12,
+        "started_utc": "2026-12-12T02:11:45+00:00",
+        "synthetic": {
+          "agentic_colocate-headline": true
+        },
+        "timeseries_every": 0,
+        "wall_seconds": 20.3,
+        "warmup_records": 0
+      },
+      "sha256": "10a67584861caa1c21bef34e9a6162eeae9133b947a24b49b20c99b56e30ce3c"
+    },
+    {
+      "raw_csv": "/home/enorman/claude-scratch/ee544/report-runs/results/report-line-hidden--agentic_colocate-headline-s3/raw.csv",
+      "run_details": {
+        "backend": "model",
+        "command": "python scripts/compare_modes.py --experiment /homes/enorman/claude-scratch/ee544/report-runs/chunks/report-line-hidden--agentic_colocate-headline-s3.yml --binary /homes/enorman/claude-scratch/ee544/report-runs/model10/model_runner --build-info /homes/enorman/claude-scratch/ee544/report-runs/model10/model_runner.build.json --jobs 8 --work-root /homes/enorman/claude-scratch/ee544/report-runs/work/main --results-root /homes/enorman/claude-scratch/ee544/report-runs/results",
+        "completed": 12,
+        "experiment": {
+          "name": "report-line-hidden--agentic_colocate-headline-s3",
+          "path": "/homes/enorman/claude-scratch/ee544/report-runs/chunks/report-line-hidden--agentic_colocate-headline-s3.yml",
+          "sha256": "673e485e9ebed72ec7ea366f1e701ae71081fee261fb52d1baf8909bd0b0efe2"
+        },
+        "failures": [],
+        "full_check_every": 1000,
+        "git": {
+          "commit": "923bde1bc384afcd41f4a12eb47b481e53fe9403",
+          "modified": true
+        },
+        "jobs": 8,
+        "model_binary": "/home/enorman/claude-scratch/ee544/report-runs/model10/model_runner",
+        "model_build_info": {
+          "binary": {
+            "path": "/homes/enorman/claude-scratch/ee544/report-runs/model10/model_runner",
+            "sha256": "b29690328ac956e9dd94f9fb0ca0feaf3b7c5de7346bed56b080850835b4a35d"
+          },
+          "build_inputs": {
+            "aggregate_sha256": "9e0166a2a6733c9aceeb8260a3bf96708ba771e2577dc9eeec9b331ec9f40e87",
+            "compiler": {
+              "command": [
+                "g++"
+              ],
+              "path": "/usr/bin/g++",
+              "version": "g++ (GCC) 8.5.0 20210514 (Red Hat 8.5.0-31)"
+            },
+            "files": [
+              {
+                "path": "Makefile",
+                "sha256": "540f9388652c8fe95ee43f428aca659ffadffa02bb0469d3149fc58fc64cb391"
+              },
+              {
+                "path": "docs/configuration.md",
+                "sha256": "bdd7fb14eb61e1bf2cb8b95ee31cce50d426bb545ad859fd03e9e1b329800c41"
+              },
+              {
+                "path": "docs/decisions/0002-line-mode-acceptance.md",
+                "sha256": "1e3d4e7e97c01237cfb6a63d123cd33ab58cd9f862c5283c4efd41ac9db55d08"
+              },
+              {
+                "path": "docs/metrics.md",
+                "sha256": "036d6178a7b98c840585592e3409a58f4344835c1dc989a711e235612b397fb7"
+              },
+              {
+                "path": "docs/protocol.md",
+                "sha256": "a2ab5a16d705ff7cdb04cfcf9ee0eea31f796d51eadcd6fb756df4cb7147f7fc"
+              },
+              {
+                "path": "docs/trace-format.md",
+                "sha256": "80e5d86a0c06b68dd80152d9e79b81fd8ba50df5bf9c0b12afd96ae065a022bd"
+              },
+              {
+                "path": "mk/env.mk",
+                "sha256": "7d95b281a18e1ff17b64621434dcac1dd2b70a49d478b2f821181b75654a660c"
+              },
+              {
+                "path": "model/include/dgc/coherence_model.hpp",
+                "sha256": "90bdbd79bbc97a55276bc53eb929dd74217b5820f84194181f68b5374b5d326f"
+              },
+              {
+                "path": "model/include/dgc/config.hpp",
+                "sha256": "7afde52fc2794da60ae4e88515197b9982755819aeda22dfb6b770562310aeb2"
+              },
+              {
+                "path": "model/include/dgc/metrics.hpp",
+                "sha256": "9e84d25b88381890dc1798a246bc5c8271ad01399399bb2f17f2ac7fa69f1ab6"
+              },
+              {
+                "path": "model/include/dgc/replay.hpp",
+                "sha256": "c816ef901fd13a05158ec9da86cfd6a927cae161a2377dcaa8c2bb4c172f61d3"
+              },
+              {
+                "path": "model/include/dgc/result.hpp",
+                "sha256": "f65f222e34871ed1ca81432481eab4544e756a064208f64d444ace23c2e639d3"
+              },
+              {
+                "path": "model/include/dgc/run_log.hpp",
+                "sha256": "29ab59f1073109936d572047fe3faf3914785ed5f31a585844b545d36d880546"
+              },
+              {
+                "path": "model/include/dgc/scoreboard.hpp",
+                "sha256": "e62f3fdeeb41ddd721c9b9d3a97ce31ef2777b7cc2b88fe21c55cb3d87da3699"
+              },
+              {
+                "path": "model/include/dgc/trace.hpp",
+                "sha256": "f29b6b9f477ebf720ff8a8168f4c628f2b316cd1ce5f2debba16fd511cb4c59e"
+              },
+              {
+                "path": "model/model.mk",
+                "sha256": "c82373ea6d09c0ad532bb85fa3e1286ac22bcd6a41e173577f6784d41876d2aa"
+              },
+              {
+                "path": "model/src/coherence_model.cc",
+                "sha256": "90515a7844c6e8f2be5cee94a278b390b9f49f52fddf7dfa675ec49e757ae386"
+              },
+              {
+                "path": "model/src/config.cc",
+                "sha256": "c5ac06404c5360aface19806e5366651cc53b1a1fde3744223d042e10bebccb6"
+              },
+              {
+                "path": "model/src/input.hpp",
+                "sha256": "18cfba1c15f21cc7062ccd43aa16708e0345564b632cdfee443bd43bcd7ffd34"
+              },
+              {
+                "path": "model/src/invariants.cc",
+                "sha256": "9798a0752ffeca081581026834e0950a55ab65410a6a72f55738c8bb616122bc"
+              },
+              {
+                "path": "model/src/main.cc",
+                "sha256": "cda7264a0d210a8621527c44637da15521740fc9f56340051cb000caa5c5d59b"
+              },
+              {
+                "path": "model/src/metrics.cc",
+                "sha256": "3c41602de5a830d3b8c5e849ca5998fc2c3bc9e9ccc077e0c6ca94415ff72356"
+              },
+              {
+                "path": "model/src/replay.cc",
+                "sha256": "18adad4ef46da2aa38377d17514e17c232b5eb3e68b9e0109e2eeb28e808c428"
+              },
+              {
+                "path": "model/src/result.cc",
+                "sha256": "a8e48b1b0e792e672d1854b49374e57924d77fae74d03d8fe7d802476d43aa82"
+              },
+              {
+                "path": "model/src/run_log.cc",
+                "sha256": "e6b00283a5497ae4676305d4e093727aeaf7c00c7a58c3e07be5c57de84ea520"
+              },
+              {
+                "path": "model/src/scoreboard.cc",
+                "sha256": "39ecad21b3345dbbf231cc505b3020ac1e201b998543584a72f12d61904889e4"
+              },
+              {
+                "path": "model/src/trace.cc",
+                "sha256": "49bae3240ad0327f3689060889a0840beab30d35e4fc17abb0f0cf1eaf0ce006"
+              },
+              {
+                "path": "model/tests/cfg_sv_test.cc",
+                "sha256": "61c01158758e935e9721b95c73613669536dd4535f26044887734c0500bae789"
+              },
+              {
+                "path": "model/tests/coherence_model_test.cc",
+                "sha256": "d092d05ab14aa671203b3a455c29b3a7adfa9ab5e11535141f71271082cceae7"
+              },
+              {
+                "path": "model/tests/parser_test.cc",
+                "sha256": "8938969169b4d07dc207e79e9a4e3770bdf6cc3b131e322a05fed49d132a3f88"
+              },
+              {
+                "path": "model/tests/replay_test.cc",
+                "sha256": "80c05b8e3e08d75c26948a407540ecbd6d112769eb27e45121901a01339e5cca"
+              },
+              {
+                "path": "model/tools/cfg_sv.cc",
+                "sha256": "7a5430b34abd9437798c2602d849145a54b5a5d08ecbf5a0a2f566343407db7e"
+              },
+              {
+                "path": "model/tools/cfg_sv.hpp",
+                "sha256": "70b8ec7fc7e1210f47ffc2b7b04abe19e84c836a47bd120a2bc8b80ade3e997a"
+              },
+              {
+                "path": "model/tools/cfg_sv_main.cc",
+                "sha256": "a604c09f2370b05c261d14eaaa1cb19131073e284b8beb31982e41d99386c440"
+              },
+              {
+                "path": "scripts/model_build_info.py",
+                "sha256": "1b5dc99260163803bdc3a8177cb9ff495bf50df23bc2e0085cd1cfdbc40d5b6e"
+              },
+              {
+                "path": "scripts/run_model.py",
+                "sha256": "c709a6b20e8b356238f8511550106e471636964245018057ad215a932229f381"
+              },
+              {
+                "path": "tb/dpi/dgc_dpi.cc",
+                "sha256": "ebc226123d0877d289bdee015552b3dcec938e03392a5929827bf26f818951b7"
+              },
+              {
+                "path": "tb/dpi/dgc_dpi.hpp",
+                "sha256": "bd1d62d42a41610e23f5be9e9f4406a2186b8c9a96a0d8f8e91a6028c66b7fb8"
+              },
+              {
+                "path": "tb/dpi/dgc_dpi_test.cc",
+                "sha256": "9ac919f636ce4e9327d22376cbb9d8668a1304aceb1f452933d8f4c3cc1b2db4"
+              }
+            ],
+            "flags": {
+              "compile": [
+                "-Imodel/include",
+                "-std=c++17",
+                "-O2",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Wpedantic"
+              ],
+              "link": [
+                "-std=c++17",
+                "-O2",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Wpedantic"
+              ]
+            },
+            "schema_version": 1
+          },
+          "linked_utc": "2026-12-12T01:32:38+00:00",
+          "schema_version": 1,
+          "source_revision": {
+            "commit": "923bde1bc384afcd41f4a12eb47b481e53fe9403",
+            "worktree_modified": true
+          }
+        },
+        "model_build_info_sha256": "ca7fa173728b72ebf999a15465478f8a69c705aa170e445f4c26f86736618140",
+        "per_run_details": "each result.json (raw.csv result_path) has the run's provenance",
+        "python": "3.12.16",
+        "runs": 12,
+        "started_utc": "2026-12-12T02:12:07+00:00",
+        "synthetic": {
+          "agentic_colocate-headline": true
+        },
+        "timeseries_every": 0,
+        "wall_seconds": 24.6,
+        "warmup_records": 0
+      },
+      "sha256": "6f79652342449ce9ffd3706bda932aff7179b4045bebfb97ee294e65fbe5a894"
+    },
+    {
+      "raw_csv": "/home/enorman/claude-scratch/ee544/report-runs/results/report-line-hidden--llm_serve_paged-headline-s1/raw.csv",
+      "run_details": {
+        "backend": "model",
+        "command": "python scripts/compare_modes.py --experiment /homes/enorman/claude-scratch/ee544/report-runs/chunks/report-line-hidden--llm_serve_paged-headline-s1.yml --binary /homes/enorman/claude-scratch/ee544/report-runs/model10/model_runner --build-info /homes/enorman/claude-scratch/ee544/report-runs/model10/model_runner.build.json --jobs 8 --work-root /homes/enorman/claude-scratch/ee544/report-runs/work/main --results-root /homes/enorman/claude-scratch/ee544/report-runs/results",
+        "completed": 12,
+        "experiment": {
+          "name": "report-line-hidden--llm_serve_paged-headline-s1",
+          "path": "/homes/enorman/claude-scratch/ee544/report-runs/chunks/report-line-hidden--llm_serve_paged-headline-s1.yml",
+          "sha256": "858176821658406035a109c85f48e1dbc9c81e1c60d7248f9d5591cb7ee000b3"
+        },
+        "failures": [],
+        "full_check_every": 1000,
+        "git": {
+          "commit": "923bde1bc384afcd41f4a12eb47b481e53fe9403",
+          "modified": true
+        },
+        "jobs": 8,
+        "model_binary": "/home/enorman/claude-scratch/ee544/report-runs/model10/model_runner",
+        "model_build_info": {
+          "binary": {
+            "path": "/homes/enorman/claude-scratch/ee544/report-runs/model10/model_runner",
+            "sha256": "b29690328ac956e9dd94f9fb0ca0feaf3b7c5de7346bed56b080850835b4a35d"
+          },
+          "build_inputs": {
+            "aggregate_sha256": "9e0166a2a6733c9aceeb8260a3bf96708ba771e2577dc9eeec9b331ec9f40e87",
+            "compiler": {
+              "command": [
+                "g++"
+              ],
+              "path": "/usr/bin/g++",
+              "version": "g++ (GCC) 8.5.0 20210514 (Red Hat 8.5.0-31)"
+            },
+            "files": [
+              {
+                "path": "Makefile",
+                "sha256": "540f9388652c8fe95ee43f428aca659ffadffa02bb0469d3149fc58fc64cb391"
+              },
+              {
+                "path": "docs/configuration.md",
+                "sha256": "bdd7fb14eb61e1bf2cb8b95ee31cce50d426bb545ad859fd03e9e1b329800c41"
+              },
+              {
+                "path": "docs/decisions/0002-line-mode-acceptance.md",
+                "sha256": "1e3d4e7e97c01237cfb6a63d123cd33ab58cd9f862c5283c4efd41ac9db55d08"
+              },
+              {
+                "path": "docs/metrics.md",
+                "sha256": "036d6178a7b98c840585592e3409a58f4344835c1dc989a711e235612b397fb7"
+              },
+              {
+                "path": "docs/protocol.md",
+                "sha256": "a2ab5a16d705ff7cdb04cfcf9ee0eea31f796d51eadcd6fb756df4cb7147f7fc"
+              },
+              {
+                "path": "docs/trace-format.md",
+                "sha256": "80e5d86a0c06b68dd80152d9e79b81fd8ba50df5bf9c0b12afd96ae065a022bd"
+              },
+              {
+                "path": "mk/env.mk",
+                "sha256": "7d95b281a18e1ff17b64621434dcac1dd2b70a49d478b2f821181b75654a660c"
+              },
+              {
+                "path": "model/include/dgc/coherence_model.hpp",
+                "sha256": "90bdbd79bbc97a55276bc53eb929dd74217b5820f84194181f68b5374b5d326f"
+              },
+              {
+                "path": "model/include/dgc/config.hpp",
+                "sha256": "7afde52fc2794da60ae4e88515197b9982755819aeda22dfb6b770562310aeb2"
+              },
+              {
+                "path": "model/include/dgc/metrics.hpp",
+                "sha256": "9e84d25b88381890dc1798a246bc5c8271ad01399399bb2f17f2ac7fa69f1ab6"
+              },
+              {
+                "path": "model/include/dgc/replay.hpp",
+                "sha256": "c816ef901fd13a05158ec9da86cfd6a927cae161a2377dcaa8c2bb4c172f61d3"
+              },
+              {
+                "path": "model/include/dgc/result.hpp",
+                "sha256": "f65f222e34871ed1ca81432481eab4544e756a064208f64d444ace23c2e639d3"
+              },
+              {
+                "path": "model/include/dgc/run_log.hpp",
+                "sha256": "29ab59f1073109936d572047fe3faf3914785ed5f31a585844b545d36d880546"
+              },
+              {
+                "path": "model/include/dgc/scoreboard.hpp",
+                "sha256": "e62f3fdeeb41ddd721c9b9d3a97ce31ef2777b7cc2b88fe21c55cb3d87da3699"
+              },
+              {
+                "path": "model/include/dgc/trace.hpp",
+                "sha256": "f29b6b9f477ebf720ff8a8168f4c628f2b316cd1ce5f2debba16fd511cb4c59e"
+              },
+              {
+                "path": "model/model.mk",
+                "sha256": "c82373ea6d09c0ad532bb85fa3e1286ac22bcd6a41e173577f6784d41876d2aa"
+              },
+              {
+                "path": "model/src/coherence_model.cc",
+                "sha256": "90515a7844c6e8f2be5cee94a278b390b9f49f52fddf7dfa675ec49e757ae386"
+              },
+              {
+                "path": "model/src/config.cc",
+                "sha256": "c5ac06404c5360aface19806e5366651cc53b1a1fde3744223d042e10bebccb6"
+              },
+              {
+                "path": "model/src/input.hpp",
+                "sha256": "18cfba1c15f21cc7062ccd43aa16708e0345564b632cdfee443bd43bcd7ffd34"
+              },
+              {
+                "path": "model/src/invariants.cc",
+                "sha256": "9798a0752ffeca081581026834e0950a55ab65410a6a72f55738c8bb616122bc"
+              },
+              {
+                "path": "model/src/main.cc",
+                "sha256": "cda7264a0d210a8621527c44637da15521740fc9f56340051cb000caa5c5d59b"
+              },
+              {
+                "path": "model/src/metrics.cc",
+                "sha256": "3c41602de5a830d3b8c5e849ca5998fc2c3bc9e9ccc077e0c6ca94415ff72356"
+              },
+              {
+                "path": "model/src/replay.cc",
+                "sha256": "18adad4ef46da2aa38377d17514e17c232b5eb3e68b9e0109e2eeb28e808c428"
+              },
+              {
+                "path": "model/src/result.cc",
+                "sha256": "a8e48b1b0e792e672d1854b49374e57924d77fae74d03d8fe7d802476d43aa82"
+              },
+              {
+                "path": "model/src/run_log.cc",
+                "sha256": "e6b00283a5497ae4676305d4e093727aeaf7c00c7a58c3e07be5c57de84ea520"
+              },
+              {
+                "path": "model/src/scoreboard.cc",
+                "sha256": "39ecad21b3345dbbf231cc505b3020ac1e201b998543584a72f12d61904889e4"
+              },
+              {
+                "path": "model/src/trace.cc",
+                "sha256": "49bae3240ad0327f3689060889a0840beab30d35e4fc17abb0f0cf1eaf0ce006"
+              },
+              {
+                "path": "model/tests/cfg_sv_test.cc",
+                "sha256": "61c01158758e935e9721b95c73613669536dd4535f26044887734c0500bae789"
+              },
+              {
+                "path": "model/tests/coherence_model_test.cc",
+                "sha256": "d092d05ab14aa671203b3a455c29b3a7adfa9ab5e11535141f71271082cceae7"
+              },
+              {
+                "path": "model/tests/parser_test.cc",
+                "sha256": "8938969169b4d07dc207e79e9a4e3770bdf6cc3b131e322a05fed49d132a3f88"
+              },
+              {
+                "path": "model/tests/replay_test.cc",
+                "sha256": "80c05b8e3e08d75c26948a407540ecbd6d112769eb27e45121901a01339e5cca"
+              },
+              {
+                "path": "model/tools/cfg_sv.cc",
+                "sha256": "7a5430b34abd9437798c2602d849145a54b5a5d08ecbf5a0a2f566343407db7e"
+              },
+              {
+                "path": "model/tools/cfg_sv.hpp",
+                "sha256": "70b8ec7fc7e1210f47ffc2b7b04abe19e84c836a47bd120a2bc8b80ade3e997a"
+              },
+              {
+                "path": "model/tools/cfg_sv_main.cc",
+                "sha256": "a604c09f2370b05c261d14eaaa1cb19131073e284b8beb31982e41d99386c440"
+              },
+              {
+                "path": "scripts/model_build_info.py",
+                "sha256": "1b5dc99260163803bdc3a8177cb9ff495bf50df23bc2e0085cd1cfdbc40d5b6e"
+              },
+              {
+                "path": "scripts/run_model.py",
+                "sha256": "c709a6b20e8b356238f8511550106e471636964245018057ad215a932229f381"
+              },
+              {
+                "path": "tb/dpi/dgc_dpi.cc",
+                "sha256": "ebc226123d0877d289bdee015552b3dcec938e03392a5929827bf26f818951b7"
+              },
+              {
+                "path": "tb/dpi/dgc_dpi.hpp",
+                "sha256": "bd1d62d42a41610e23f5be9e9f4406a2186b8c9a96a0d8f8e91a6028c66b7fb8"
+              },
+              {
+                "path": "tb/dpi/dgc_dpi_test.cc",
+                "sha256": "9ac919f636ce4e9327d22376cbb9d8668a1304aceb1f452933d8f4c3cc1b2db4"
+              }
+            ],
+            "flags": {
+              "compile": [
+                "-Imodel/include",
+                "-std=c++17",
+                "-O2",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Wpedantic"
+              ],
+              "link": [
+                "-std=c++17",
+                "-O2",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Wpedantic"
+              ]
+            },
+            "schema_version": 1
+          },
+          "linked_utc": "2026-12-12T01:32:38+00:00",
+          "schema_version": 1,
+          "source_revision": {
+            "commit": "923bde1bc384afcd41f4a12eb47b481e53fe9403",
+            "worktree_modified": true
+          }
+        },
+        "model_build_info_sha256": "ca7fa173728b72ebf999a15465478f8a69c705aa170e445f4c26f86736618140",
+        "per_run_details": "each result.json (raw.csv result_path) has the run's provenance",
+        "python": "3.12.16",
+        "runs": 12,
+        "started_utc": "2026-12-12T02:12:33+00:00",
+        "synthetic": {
+          "llm_serve_paged-headline": true
+        },
+        "timeseries_every": 0,
+        "wall_seconds": 45.1,
+        "warmup_records": 0
+      },
+      "sha256": "d00492f4df4d1aef4a4a26bebc7b051a2b532c7ca2cfdcd454130708c2c64760"
+    },
+    {
+      "raw_csv": "/home/enorman/claude-scratch/ee544/report-runs/results/report-line-hidden--llm_serve_paged-headline-s2/raw.csv",
+      "run_details": {
+        "backend": "model",
+        "command": "python scripts/compare_modes.py --experiment /homes/enorman/claude-scratch/ee544/report-runs/chunks/report-line-hidden--llm_serve_paged-headline-s2.yml --binary /homes/enorman/claude-scratch/ee544/report-runs/model10/model_runner --build-info /homes/enorman/claude-scratch/ee544/report-runs/model10/model_runner.build.json --jobs 8 --work-root /homes/enorman/claude-scratch/ee544/report-runs/work/main --results-root /homes/enorman/claude-scratch/ee544/report-runs/results",
+        "completed": 12,
+        "experiment": {
+          "name": "report-line-hidden--llm_serve_paged-headline-s2",
+          "path": "/homes/enorman/claude-scratch/ee544/report-runs/chunks/report-line-hidden--llm_serve_paged-headline-s2.yml",
+          "sha256": "b343fca8a5d1c8873f159662d251a8aa818be45a9ce60aed81773a68766115aa"
+        },
+        "failures": [],
+        "full_check_every": 1000,
+        "git": {
+          "commit": "923bde1bc384afcd41f4a12eb47b481e53fe9403",
+          "modified": true
+        },
+        "jobs": 8,
+        "model_binary": "/home/enorman/claude-scratch/ee544/report-runs/model10/model_runner",
+        "model_build_info": {
+          "binary": {
+            "path": "/homes/enorman/claude-scratch/ee544/report-runs/model10/model_runner",
+            "sha256": "b29690328ac956e9dd94f9fb0ca0feaf3b7c5de7346bed56b080850835b4a35d"
+          },
+          "build_inputs": {
+            "aggregate_sha256": "9e0166a2a6733c9aceeb8260a3bf96708ba771e2577dc9eeec9b331ec9f40e87",
+            "compiler": {
+              "command": [
+                "g++"
+              ],
+              "path": "/usr/bin/g++",
+              "version": "g++ (GCC) 8.5.0 20210514 (Red Hat 8.5.0-31)"
+            },
+            "files": [
+              {
+                "path": "Makefile",
+                "sha256": "540f9388652c8fe95ee43f428aca659ffadffa02bb0469d3149fc58fc64cb391"
+              },
+              {
+                "path": "docs/configuration.md",
+                "sha256": "bdd7fb14eb61e1bf2cb8b95ee31cce50d426bb545ad859fd03e9e1b329800c41"
+              },
+              {
+                "path": "docs/decisions/0002-line-mode-acceptance.md",
+                "sha256": "1e3d4e7e97c01237cfb6a63d123cd33ab58cd9f862c5283c4efd41ac9db55d08"
+              },
+              {
+                "path": "docs/metrics.md",
+                "sha256": "036d6178a7b98c840585592e3409a58f4344835c1dc989a711e235612b397fb7"
+              },
+              {
+                "path": "docs/protocol.md",
+                "sha256": "a2ab5a16d705ff7cdb04cfcf9ee0eea31f796d51eadcd6fb756df4cb7147f7fc"
+              },
+              {
+                "path": "docs/trace-format.md",
+                "sha256": "80e5d86a0c06b68dd80152d9e79b81fd8ba50df5bf9c0b12afd96ae065a022bd"
+              },
+              {
+                "path": "mk/env.mk",
+                "sha256": "7d95b281a18e1ff17b64621434dcac1dd2b70a49d478b2f821181b75654a660c"
+              },
+              {
+                "path": "model/include/dgc/coherence_model.hpp",
+                "sha256": "90bdbd79bbc97a55276bc53eb929dd74217b5820f84194181f68b5374b5d326f"
+              },
+              {
+                "path": "model/include/dgc/config.hpp",
+                "sha256": "7afde52fc2794da60ae4e88515197b9982755819aeda22dfb6b770562310aeb2"
+              },
+              {
+                "path": "model/include/dgc/metrics.hpp",
+                "sha256": "9e84d25b88381890dc1798a246bc5c8271ad01399399bb2f17f2ac7fa69f1ab6"
+              },
+              {
+                "path": "model/include/dgc/replay.hpp",
+                "sha256": "c816ef901fd13a05158ec9da86cfd6a927cae161a2377dcaa8c2bb4c172f61d3"
+              },
+              {
+                "path": "model/include/dgc/result.hpp",
+                "sha256": "f65f222e34871ed1ca81432481eab4544e756a064208f64d444ace23c2e639d3"
+              },
+              {
+                "path": "model/include/dgc/run_log.hpp",
+                "sha256": "29ab59f1073109936d572047fe3faf3914785ed5f31a585844b545d36d880546"
+              },
+              {
+                "path": "model/include/dgc/scoreboard.hpp",
+                "sha256": "e62f3fdeeb41ddd721c9b9d3a97ce31ef2777b7cc2b88fe21c55cb3d87da3699"
+              },
+              {
+                "path": "model/include/dgc/trace.hpp",
+                "sha256": "f29b6b9f477ebf720ff8a8168f4c628f2b316cd1ce5f2debba16fd511cb4c59e"
+              },
+              {
+                "path": "model/model.mk",
+                "sha256": "c82373ea6d09c0ad532bb85fa3e1286ac22bcd6a41e173577f6784d41876d2aa"
+              },
+              {
+                "path": "model/src/coherence_model.cc",
+                "sha256": "90515a7844c6e8f2be5cee94a278b390b9f49f52fddf7dfa675ec49e757ae386"
+              },
+              {
+                "path": "model/src/config.cc",
+                "sha256": "c5ac06404c5360aface19806e5366651cc53b1a1fde3744223d042e10bebccb6"
+              },
+              {
+                "path": "model/src/input.hpp",
+                "sha256": "18cfba1c15f21cc7062ccd43aa16708e0345564b632cdfee443bd43bcd7ffd34"
+              },
+              {
+                "path": "model/src/invariants.cc",
+                "sha256": "9798a0752ffeca081581026834e0950a55ab65410a6a72f55738c8bb616122bc"
+              },
+              {
+                "path": "model/src/main.cc",
+                "sha256": "cda7264a0d210a8621527c44637da15521740fc9f56340051cb000caa5c5d59b"
+              },
+              {
+                "path": "model/src/metrics.cc",
+                "sha256": "3c41602de5a830d3b8c5e849ca5998fc2c3bc9e9ccc077e0c6ca94415ff72356"
+              },
+              {
+                "path": "model/src/replay.cc",
+                "sha256": "18adad4ef46da2aa38377d17514e17c232b5eb3e68b9e0109e2eeb28e808c428"
+              },
+              {
+                "path": "model/src/result.cc",
+                "sha256": "a8e48b1b0e792e672d1854b49374e57924d77fae74d03d8fe7d802476d43aa82"
+              },
+              {
+                "path": "model/src/run_log.cc",
+                "sha256": "e6b00283a5497ae4676305d4e093727aeaf7c00c7a58c3e07be5c57de84ea520"
+              },
+              {
+                "path": "model/src/scoreboard.cc",
+                "sha256": "39ecad21b3345dbbf231cc505b3020ac1e201b998543584a72f12d61904889e4"
+              },
+              {
+                "path": "model/src/trace.cc",
+                "sha256": "49bae3240ad0327f3689060889a0840beab30d35e4fc17abb0f0cf1eaf0ce006"
+              },
+              {
+                "path": "model/tests/cfg_sv_test.cc",
+                "sha256": "61c01158758e935e9721b95c73613669536dd4535f26044887734c0500bae789"
+              },
+              {
+                "path": "model/tests/coherence_model_test.cc",
+                "sha256": "d092d05ab14aa671203b3a455c29b3a7adfa9ab5e11535141f71271082cceae7"
+              },
+              {
+                "path": "model/tests/parser_test.cc",
+                "sha256": "8938969169b4d07dc207e79e9a4e3770bdf6cc3b131e322a05fed49d132a3f88"
+              },
+              {
+                "path": "model/tests/replay_test.cc",
+                "sha256": "80c05b8e3e08d75c26948a407540ecbd6d112769eb27e45121901a01339e5cca"
+              },
+              {
+                "path": "model/tools/cfg_sv.cc",
+                "sha256": "7a5430b34abd9437798c2602d849145a54b5a5d08ecbf5a0a2f566343407db7e"
+              },
+              {
+                "path": "model/tools/cfg_sv.hpp",
+                "sha256": "70b8ec7fc7e1210f47ffc2b7b04abe19e84c836a47bd120a2bc8b80ade3e997a"
+              },
+              {
+                "path": "model/tools/cfg_sv_main.cc",
+                "sha256": "a604c09f2370b05c261d14eaaa1cb19131073e284b8beb31982e41d99386c440"
+              },
+              {
+                "path": "scripts/model_build_info.py",
+                "sha256": "1b5dc99260163803bdc3a8177cb9ff495bf50df23bc2e0085cd1cfdbc40d5b6e"
+              },
+              {
+                "path": "scripts/run_model.py",
+                "sha256": "c709a6b20e8b356238f8511550106e471636964245018057ad215a932229f381"
+              },
+              {
+                "path": "tb/dpi/dgc_dpi.cc",
+                "sha256": "ebc226123d0877d289bdee015552b3dcec938e03392a5929827bf26f818951b7"
+              },
+              {
+                "path": "tb/dpi/dgc_dpi.hpp",
+                "sha256": "bd1d62d42a41610e23f5be9e9f4406a2186b8c9a96a0d8f8e91a6028c66b7fb8"
+              },
+              {
+                "path": "tb/dpi/dgc_dpi_test.cc",
+                "sha256": "9ac919f636ce4e9327d22376cbb9d8668a1304aceb1f452933d8f4c3cc1b2db4"
+              }
+            ],
+            "flags": {
+              "compile": [
+                "-Imodel/include",
+                "-std=c++17",
+                "-O2",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Wpedantic"
+              ],
+              "link": [
+                "-std=c++17",
+                "-O2",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Wpedantic"
+              ]
+            },
+            "schema_version": 1
+          },
+          "linked_utc": "2026-12-12T01:32:38+00:00",
+          "schema_version": 1,
+          "source_revision": {
+            "commit": "923bde1bc384afcd41f4a12eb47b481e53fe9403",
+            "worktree_modified": true
+          }
+        },
+        "model_build_info_sha256": "ca7fa173728b72ebf999a15465478f8a69c705aa170e445f4c26f86736618140",
+        "per_run_details": "each result.json (raw.csv result_path) has the run's provenance",
+        "python": "3.12.16",
+        "runs": 12,
+        "started_utc": "2026-12-12T02:13:22+00:00",
+        "synthetic": {
+          "llm_serve_paged-headline": true
+        },
+        "timeseries_every": 0,
+        "wall_seconds": 45.6,
+        "warmup_records": 0
+      },
+      "sha256": "af5b19ab6376b10fb218d4ff6edee728b8952fedb7bf0d8438d0fc09824ca073"
+    },
+    {
+      "raw_csv": "/home/enorman/claude-scratch/ee544/report-runs/results/report-line-hidden--llm_serve_paged-headline-s3/raw.csv",
+      "run_details": {
+        "backend": "model",
+        "command": "python scripts/compare_modes.py --experiment /homes/enorman/claude-scratch/ee544/report-runs/chunks/report-line-hidden--llm_serve_paged-headline-s3.yml --binary /homes/enorman/claude-scratch/ee544/report-runs/model10/model_runner --build-info /homes/enorman/claude-scratch/ee544/report-runs/model10/model_runner.build.json --jobs 8 --work-root /homes/enorman/claude-scratch/ee544/report-runs/work/main --results-root /homes/enorman/claude-scratch/ee544/report-runs/results",
+        "completed": 12,
+        "experiment": {
+          "name": "report-line-hidden--llm_serve_paged-headline-s3",
+          "path": "/homes/enorman/claude-scratch/ee544/report-runs/chunks/report-line-hidden--llm_serve_paged-headline-s3.yml",
+          "sha256": "711eb4e473f5ab69bbb46a67d9c07bcdba9fe5e4c5c480b8019b6a555dd5e746"
+        },
+        "failures": [],
+        "full_check_every": 1000,
+        "git": {
+          "commit": "923bde1bc384afcd41f4a12eb47b481e53fe9403",
+          "modified": true
+        },
+        "jobs": 8,
+        "model_binary": "/home/enorman/claude-scratch/ee544/report-runs/model10/model_runner",
+        "model_build_info": {
+          "binary": {
+            "path": "/homes/enorman/claude-scratch/ee544/report-runs/model10/model_runner",
+            "sha256": "b29690328ac956e9dd94f9fb0ca0feaf3b7c5de7346bed56b080850835b4a35d"
+          },
+          "build_inputs": {
+            "aggregate_sha256": "9e0166a2a6733c9aceeb8260a3bf96708ba771e2577dc9eeec9b331ec9f40e87",
+            "compiler": {
+              "command": [
+                "g++"
+              ],
+              "path": "/usr/bin/g++",
+              "version": "g++ (GCC) 8.5.0 20210514 (Red Hat 8.5.0-31)"
+            },
+            "files": [
+              {
+                "path": "Makefile",
+                "sha256": "540f9388652c8fe95ee43f428aca659ffadffa02bb0469d3149fc58fc64cb391"
+              },
+              {
+                "path": "docs/configuration.md",
+                "sha256": "bdd7fb14eb61e1bf2cb8b95ee31cce50d426bb545ad859fd03e9e1b329800c41"
+              },
+              {
+                "path": "docs/decisions/0002-line-mode-acceptance.md",
+                "sha256": "1e3d4e7e97c01237cfb6a63d123cd33ab58cd9f862c5283c4efd41ac9db55d08"
+              },
+              {
+                "path": "docs/metrics.md",
+                "sha256": "036d6178a7b98c840585592e3409a58f4344835c1dc989a711e235612b397fb7"
+              },
+              {
+                "path": "docs/protocol.md",
+                "sha256": "a2ab5a16d705ff7cdb04cfcf9ee0eea31f796d51eadcd6fb756df4cb7147f7fc"
+              },
+              {
+                "path": "docs/trace-format.md",
+                "sha256": "80e5d86a0c06b68dd80152d9e79b81fd8ba50df5bf9c0b12afd96ae065a022bd"
+              },
+              {
+                "path": "mk/env.mk",
+                "sha256": "7d95b281a18e1ff17b64621434dcac1dd2b70a49d478b2f821181b75654a660c"
+              },
+              {
+                "path": "model/include/dgc/coherence_model.hpp",
+                "sha256": "90bdbd79bbc97a55276bc53eb929dd74217b5820f84194181f68b5374b5d326f"
+              },
+              {
+                "path": "model/include/dgc/config.hpp",
+                "sha256": "7afde52fc2794da60ae4e88515197b9982755819aeda22dfb6b770562310aeb2"
+              },
+              {
+                "path": "model/include/dgc/metrics.hpp",
+                "sha256": "9e84d25b88381890dc1798a246bc5c8271ad01399399bb2f17f2ac7fa69f1ab6"
+              },
+              {
+                "path": "model/include/dgc/replay.hpp",
+                "sha256": "c816ef901fd13a05158ec9da86cfd6a927cae161a2377dcaa8c2bb4c172f61d3"
+              },
+              {
+                "path": "model/include/dgc/result.hpp",
+                "sha256": "f65f222e34871ed1ca81432481eab4544e756a064208f64d444ace23c2e639d3"
+              },
+              {
+                "path": "model/include/dgc/run_log.hpp",
+                "sha256": "29ab59f1073109936d572047fe3faf3914785ed5f31a585844b545d36d880546"
+              },
+              {
+                "path": "model/include/dgc/scoreboard.hpp",
+                "sha256": "e62f3fdeeb41ddd721c9b9d3a97ce31ef2777b7cc2b88fe21c55cb3d87da3699"
+              },
+              {
+                "path": "model/include/dgc/trace.hpp",
+                "sha256": "f29b6b9f477ebf720ff8a8168f4c628f2b316cd1ce5f2debba16fd511cb4c59e"
+              },
+              {
+                "path": "model/model.mk",
+                "sha256": "c82373ea6d09c0ad532bb85fa3e1286ac22bcd6a41e173577f6784d41876d2aa"
+              },
+              {
+                "path": "model/src/coherence_model.cc",
+                "sha256": "90515a7844c6e8f2be5cee94a278b390b9f49f52fddf7dfa675ec49e757ae386"
+              },
+              {
+                "path": "model/src/config.cc",
+                "sha256": "c5ac06404c5360aface19806e5366651cc53b1a1fde3744223d042e10bebccb6"
+              },
+              {
+                "path": "model/src/input.hpp",
+                "sha256": "18cfba1c15f21cc7062ccd43aa16708e0345564b632cdfee443bd43bcd7ffd34"
+              },
+              {
+                "path": "model/src/invariants.cc",
+                "sha256": "9798a0752ffeca081581026834e0950a55ab65410a6a72f55738c8bb616122bc"
+              },
+              {
+                "path": "model/src/main.cc",
+                "sha256": "cda7264a0d210a8621527c44637da15521740fc9f56340051cb000caa5c5d59b"
+              },
+              {
+                "path": "model/src/metrics.cc",
+                "sha256": "3c41602de5a830d3b8c5e849ca5998fc2c3bc9e9ccc077e0c6ca94415ff72356"
+              },
+              {
+                "path": "model/src/replay.cc",
+                "sha256": "18adad4ef46da2aa38377d17514e17c232b5eb3e68b9e0109e2eeb28e808c428"
+              },
+              {
+                "path": "model/src/result.cc",
+                "sha256": "a8e48b1b0e792e672d1854b49374e57924d77fae74d03d8fe7d802476d43aa82"
+              },
+              {
+                "path": "model/src/run_log.cc",
+                "sha256": "e6b00283a5497ae4676305d4e093727aeaf7c00c7a58c3e07be5c57de84ea520"
+              },
+              {
+                "path": "model/src/scoreboard.cc",
+                "sha256": "39ecad21b3345dbbf231cc505b3020ac1e201b998543584a72f12d61904889e4"
+              },
+              {
+                "path": "model/src/trace.cc",
+                "sha256": "49bae3240ad0327f3689060889a0840beab30d35e4fc17abb0f0cf1eaf0ce006"
+              },
+              {
+                "path": "model/tests/cfg_sv_test.cc",
+                "sha256": "61c01158758e935e9721b95c73613669536dd4535f26044887734c0500bae789"
+              },
+              {
+                "path": "model/tests/coherence_model_test.cc",
+                "sha256": "d092d05ab14aa671203b3a455c29b3a7adfa9ab5e11535141f71271082cceae7"
+              },
+              {
+                "path": "model/tests/parser_test.cc",
+                "sha256": "8938969169b4d07dc207e79e9a4e3770bdf6cc3b131e322a05fed49d132a3f88"
+              },
+              {
+                "path": "model/tests/replay_test.cc",
+                "sha256": "80c05b8e3e08d75c26948a407540ecbd6d112769eb27e45121901a01339e5cca"
+              },
+              {
+                "path": "model/tools/cfg_sv.cc",
+                "sha256": "7a5430b34abd9437798c2602d849145a54b5a5d08ecbf5a0a2f566343407db7e"
+              },
+              {
+                "path": "model/tools/cfg_sv.hpp",
+                "sha256": "70b8ec7fc7e1210f47ffc2b7b04abe19e84c836a47bd120a2bc8b80ade3e997a"
+              },
+              {
+                "path": "model/tools/cfg_sv_main.cc",
+                "sha256": "a604c09f2370b05c261d14eaaa1cb19131073e284b8beb31982e41d99386c440"
+              },
+              {
+                "path": "scripts/model_build_info.py",
+                "sha256": "1b5dc99260163803bdc3a8177cb9ff495bf50df23bc2e0085cd1cfdbc40d5b6e"
+              },
+              {
+                "path": "scripts/run_model.py",
+                "sha256": "c709a6b20e8b356238f8511550106e471636964245018057ad215a932229f381"
+              },
+              {
+                "path": "tb/dpi/dgc_dpi.cc",
+                "sha256": "ebc226123d0877d289bdee015552b3dcec938e03392a5929827bf26f818951b7"
+              },
+              {
+                "path": "tb/dpi/dgc_dpi.hpp",
+                "sha256": "bd1d62d42a41610e23f5be9e9f4406a2186b8c9a96a0d8f8e91a6028c66b7fb8"
+              },
+              {
+                "path": "tb/dpi/dgc_dpi_test.cc",
+                "sha256": "9ac919f636ce4e9327d22376cbb9d8668a1304aceb1f452933d8f4c3cc1b2db4"
+              }
+            ],
+            "flags": {
+              "compile": [
+                "-Imodel/include",
+                "-std=c++17",
+                "-O2",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Wpedantic"
+              ],
+              "link": [
+                "-std=c++17",
+                "-O2",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Wpedantic"
+              ]
+            },
+            "schema_version": 1
+          },
+          "linked_utc": "2026-12-12T01:32:38+00:00",
+          "schema_version": 1,
+          "source_revision": {
+            "commit": "923bde1bc384afcd41f4a12eb47b481e53fe9403",
+            "worktree_modified": true
+          }
+        },
+        "model_build_info_sha256": "ca7fa173728b72ebf999a15465478f8a69c705aa170e445f4c26f86736618140",
+        "per_run_details": "each result.json (raw.csv result_path) has the run's provenance",
+        "python": "3.12.16",
+        "runs": 12,
+        "started_utc": "2026-12-12T02:14:08+00:00",
+        "synthetic": {
+          "llm_serve_paged-headline": true
+        },
+        "timeseries_every": 0,
+        "wall_seconds": 48.9,
+        "warmup_records": 0
+      },
+      "sha256": "ca3da7640625c9ddd90cb3dfa99f5baacc5de345181abc2c63b5c9d107963452"
+    },
+    {
+      "raw_csv": "/home/enorman/claude-scratch/ee544/report-runs/results/report-line-hidden--partitioned_reuse-headline-s1/raw.csv",
+      "run_details": {
+        "backend": "model",
+        "command": "python scripts/compare_modes.py --experiment /homes/enorman/claude-scratch/ee544/report-runs/chunks/report-line-hidden--partitioned_reuse-headline-s1.yml --binary /homes/enorman/claude-scratch/ee544/report-runs/model10/model_runner --build-info /homes/enorman/claude-scratch/ee544/report-runs/model10/model_runner.build.json --jobs 8 --work-root /homes/enorman/claude-scratch/ee544/report-runs/work/main --results-root /homes/enorman/claude-scratch/ee544/report-runs/results",
+        "completed": 12,
+        "experiment": {
+          "name": "report-line-hidden--partitioned_reuse-headline-s1",
+          "path": "/homes/enorman/claude-scratch/ee544/report-runs/chunks/report-line-hidden--partitioned_reuse-headline-s1.yml",
+          "sha256": "1c002289eb295aeb7b3a187b4530739ff4a66029766955c234e8fa7f0ec1fe66"
+        },
+        "failures": [],
+        "full_check_every": 1000,
+        "git": {
+          "commit": "923bde1bc384afcd41f4a12eb47b481e53fe9403",
+          "modified": true
+        },
+        "jobs": 8,
+        "model_binary": "/home/enorman/claude-scratch/ee544/report-runs/model10/model_runner",
+        "model_build_info": {
+          "binary": {
+            "path": "/homes/enorman/claude-scratch/ee544/report-runs/model10/model_runner",
+            "sha256": "b29690328ac956e9dd94f9fb0ca0feaf3b7c5de7346bed56b080850835b4a35d"
+          },
+          "build_inputs": {
+            "aggregate_sha256": "9e0166a2a6733c9aceeb8260a3bf96708ba771e2577dc9eeec9b331ec9f40e87",
+            "compiler": {
+              "command": [
+                "g++"
+              ],
+              "path": "/usr/bin/g++",
+              "version": "g++ (GCC) 8.5.0 20210514 (Red Hat 8.5.0-31)"
+            },
+            "files": [
+              {
+                "path": "Makefile",
+                "sha256": "540f9388652c8fe95ee43f428aca659ffadffa02bb0469d3149fc58fc64cb391"
+              },
+              {
+                "path": "docs/configuration.md",
+                "sha256": "bdd7fb14eb61e1bf2cb8b95ee31cce50d426bb545ad859fd03e9e1b329800c41"
+              },
+              {
+                "path": "docs/decisions/0002-line-mode-acceptance.md",
+                "sha256": "1e3d4e7e97c01237cfb6a63d123cd33ab58cd9f862c5283c4efd41ac9db55d08"
+              },
+              {
+                "path": "docs/metrics.md",
+                "sha256": "036d6178a7b98c840585592e3409a58f4344835c1dc989a711e235612b397fb7"
+              },
+              {
+                "path": "docs/protocol.md",
+                "sha256": "a2ab5a16d705ff7cdb04cfcf9ee0eea31f796d51eadcd6fb756df4cb7147f7fc"
+              },
+              {
+                "path": "docs/trace-format.md",
+                "sha256": "80e5d86a0c06b68dd80152d9e79b81fd8ba50df5bf9c0b12afd96ae065a022bd"
+              },
+              {
+                "path": "mk/env.mk",
+                "sha256": "7d95b281a18e1ff17b64621434dcac1dd2b70a49d478b2f821181b75654a660c"
+              },
+              {
+                "path": "model/include/dgc/coherence_model.hpp",
+                "sha256": "90bdbd79bbc97a55276bc53eb929dd74217b5820f84194181f68b5374b5d326f"
+              },
+              {
+                "path": "model/include/dgc/config.hpp",
+                "sha256": "7afde52fc2794da60ae4e88515197b9982755819aeda22dfb6b770562310aeb2"
+              },
+              {
+                "path": "model/include/dgc/metrics.hpp",
+                "sha256": "9e84d25b88381890dc1798a246bc5c8271ad01399399bb2f17f2ac7fa69f1ab6"
+              },
+              {
+                "path": "model/include/dgc/replay.hpp",
+                "sha256": "c816ef901fd13a05158ec9da86cfd6a927cae161a2377dcaa8c2bb4c172f61d3"
+              },
+              {
+                "path": "model/include/dgc/result.hpp",
+                "sha256": "f65f222e34871ed1ca81432481eab4544e756a064208f64d444ace23c2e639d3"
+              },
+              {
+                "path": "model/include/dgc/run_log.hpp",
+                "sha256": "29ab59f1073109936d572047fe3faf3914785ed5f31a585844b545d36d880546"
+              },
+              {
+                "path": "model/include/dgc/scoreboard.hpp",
+                "sha256": "e62f3fdeeb41ddd721c9b9d3a97ce31ef2777b7cc2b88fe21c55cb3d87da3699"
+              },
+              {
+                "path": "model/include/dgc/trace.hpp",
+                "sha256": "f29b6b9f477ebf720ff8a8168f4c628f2b316cd1ce5f2debba16fd511cb4c59e"
+              },
+              {
+                "path": "model/model.mk",
+                "sha256": "c82373ea6d09c0ad532bb85fa3e1286ac22bcd6a41e173577f6784d41876d2aa"
+              },
+              {
+                "path": "model/src/coherence_model.cc",
+                "sha256": "90515a7844c6e8f2be5cee94a278b390b9f49f52fddf7dfa675ec49e757ae386"
+              },
+              {
+                "path": "model/src/config.cc",
+                "sha256": "c5ac06404c5360aface19806e5366651cc53b1a1fde3744223d042e10bebccb6"
+              },
+              {
+                "path": "model/src/input.hpp",
+                "sha256": "18cfba1c15f21cc7062ccd43aa16708e0345564b632cdfee443bd43bcd7ffd34"
+              },
+              {
+                "path": "model/src/invariants.cc",
+                "sha256": "9798a0752ffeca081581026834e0950a55ab65410a6a72f55738c8bb616122bc"
+              },
+              {
+                "path": "model/src/main.cc",
+                "sha256": "cda7264a0d210a8621527c44637da15521740fc9f56340051cb000caa5c5d59b"
+              },
+              {
+                "path": "model/src/metrics.cc",
+                "sha256": "3c41602de5a830d3b8c5e849ca5998fc2c3bc9e9ccc077e0c6ca94415ff72356"
+              },
+              {
+                "path": "model/src/replay.cc",
+                "sha256": "18adad4ef46da2aa38377d17514e17c232b5eb3e68b9e0109e2eeb28e808c428"
+              },
+              {
+                "path": "model/src/result.cc",
+                "sha256": "a8e48b1b0e792e672d1854b49374e57924d77fae74d03d8fe7d802476d43aa82"
+              },
+              {
+                "path": "model/src/run_log.cc",
+                "sha256": "e6b00283a5497ae4676305d4e093727aeaf7c00c7a58c3e07be5c57de84ea520"
+              },
+              {
+                "path": "model/src/scoreboard.cc",
+                "sha256": "39ecad21b3345dbbf231cc505b3020ac1e201b998543584a72f12d61904889e4"
+              },
+              {
+                "path": "model/src/trace.cc",
+                "sha256": "49bae3240ad0327f3689060889a0840beab30d35e4fc17abb0f0cf1eaf0ce006"
+              },
+              {
+                "path": "model/tests/cfg_sv_test.cc",
+                "sha256": "61c01158758e935e9721b95c73613669536dd4535f26044887734c0500bae789"
+              },
+              {
+                "path": "model/tests/coherence_model_test.cc",
+                "sha256": "d092d05ab14aa671203b3a455c29b3a7adfa9ab5e11535141f71271082cceae7"
+              },
+              {
+                "path": "model/tests/parser_test.cc",
+                "sha256": "8938969169b4d07dc207e79e9a4e3770bdf6cc3b131e322a05fed49d132a3f88"
+              },
+              {
+                "path": "model/tests/replay_test.cc",
+                "sha256": "80c05b8e3e08d75c26948a407540ecbd6d112769eb27e45121901a01339e5cca"
+              },
+              {
+                "path": "model/tools/cfg_sv.cc",
+                "sha256": "7a5430b34abd9437798c2602d849145a54b5a5d08ecbf5a0a2f566343407db7e"
+              },
+              {
+                "path": "model/tools/cfg_sv.hpp",
+                "sha256": "70b8ec7fc7e1210f47ffc2b7b04abe19e84c836a47bd120a2bc8b80ade3e997a"
+              },
+              {
+                "path": "model/tools/cfg_sv_main.cc",
+                "sha256": "a604c09f2370b05c261d14eaaa1cb19131073e284b8beb31982e41d99386c440"
+              },
+              {
+                "path": "scripts/model_build_info.py",
+                "sha256": "1b5dc99260163803bdc3a8177cb9ff495bf50df23bc2e0085cd1cfdbc40d5b6e"
+              },
+              {
+                "path": "scripts/run_model.py",
+                "sha256": "c709a6b20e8b356238f8511550106e471636964245018057ad215a932229f381"
+              },
+              {
+                "path": "tb/dpi/dgc_dpi.cc",
+                "sha256": "ebc226123d0877d289bdee015552b3dcec938e03392a5929827bf26f818951b7"
+              },
+              {
+                "path": "tb/dpi/dgc_dpi.hpp",
+                "sha256": "bd1d62d42a41610e23f5be9e9f4406a2186b8c9a96a0d8f8e91a6028c66b7fb8"
+              },
+              {
+                "path": "tb/dpi/dgc_dpi_test.cc",
+                "sha256": "9ac919f636ce4e9327d22376cbb9d8668a1304aceb1f452933d8f4c3cc1b2db4"
+              }
+            ],
+            "flags": {
+              "compile": [
+                "-Imodel/include",
+                "-std=c++17",
+                "-O2",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Wpedantic"
+              ],
+              "link": [
+                "-std=c++17",
+                "-O2",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Wpedantic"
+              ]
+            },
+            "schema_version": 1
+          },
+          "linked_utc": "2026-12-12T01:32:38+00:00",
+          "schema_version": 1,
+          "source_revision": {
+            "commit": "923bde1bc384afcd41f4a12eb47b481e53fe9403",
+            "worktree_modified": true
+          }
+        },
+        "model_build_info_sha256": "ca7fa173728b72ebf999a15465478f8a69c705aa170e445f4c26f86736618140",
+        "per_run_details": "each result.json (raw.csv result_path) has the run's provenance",
+        "python": "3.12.16",
+        "runs": 12,
+        "started_utc": "2026-12-12T02:09:34+00:00",
+        "synthetic": {
+          "partitioned_reuse-headline": true
+        },
+        "timeseries_every": 0,
+        "wall_seconds": 35.6,
+        "warmup_records": 0
+      },
+      "sha256": "21de145938516f2b23582bc94c9521310cdd1074c19c292d07de85afdfd94455"
+    },
+    {
+      "raw_csv": "/home/enorman/claude-scratch/ee544/report-runs/results/report-line-hidden--partitioned_reuse-headline-s2/raw.csv",
+      "run_details": {
+        "backend": "model",
+        "command": "python scripts/compare_modes.py --experiment /homes/enorman/claude-scratch/ee544/report-runs/chunks/report-line-hidden--partitioned_reuse-headline-s2.yml --binary /homes/enorman/claude-scratch/ee544/report-runs/model10/model_runner --build-info /homes/enorman/claude-scratch/ee544/report-runs/model10/model_runner.build.json --jobs 8 --work-root /homes/enorman/claude-scratch/ee544/report-runs/work/main --results-root /homes/enorman/claude-scratch/ee544/report-runs/results",
+        "completed": 12,
+        "experiment": {
+          "name": "report-line-hidden--partitioned_reuse-headline-s2",
+          "path": "/homes/enorman/claude-scratch/ee544/report-runs/chunks/report-line-hidden--partitioned_reuse-headline-s2.yml",
+          "sha256": "7af490c53f9f7344d35aaf8586c759d3e7bb556eb357dc7d3b0e830f9817f876"
+        },
+        "failures": [],
+        "full_check_every": 1000,
+        "git": {
+          "commit": "923bde1bc384afcd41f4a12eb47b481e53fe9403",
+          "modified": true
+        },
+        "jobs": 8,
+        "model_binary": "/home/enorman/claude-scratch/ee544/report-runs/model10/model_runner",
+        "model_build_info": {
+          "binary": {
+            "path": "/homes/enorman/claude-scratch/ee544/report-runs/model10/model_runner",
+            "sha256": "b29690328ac956e9dd94f9fb0ca0feaf3b7c5de7346bed56b080850835b4a35d"
+          },
+          "build_inputs": {
+            "aggregate_sha256": "9e0166a2a6733c9aceeb8260a3bf96708ba771e2577dc9eeec9b331ec9f40e87",
+            "compiler": {
+              "command": [
+                "g++"
+              ],
+              "path": "/usr/bin/g++",
+              "version": "g++ (GCC) 8.5.0 20210514 (Red Hat 8.5.0-31)"
+            },
+            "files": [
+              {
+                "path": "Makefile",
+                "sha256": "540f9388652c8fe95ee43f428aca659ffadffa02bb0469d3149fc58fc64cb391"
+              },
+              {
+                "path": "docs/configuration.md",
+                "sha256": "bdd7fb14eb61e1bf2cb8b95ee31cce50d426bb545ad859fd03e9e1b329800c41"
+              },
+              {
+                "path": "docs/decisions/0002-line-mode-acceptance.md",
+                "sha256": "1e3d4e7e97c01237cfb6a63d123cd33ab58cd9f862c5283c4efd41ac9db55d08"
+              },
+              {
+                "path": "docs/metrics.md",
+                "sha256": "036d6178a7b98c840585592e3409a58f4344835c1dc989a711e235612b397fb7"
+              },
+              {
+                "path": "docs/protocol.md",
+                "sha256": "a2ab5a16d705ff7cdb04cfcf9ee0eea31f796d51eadcd6fb756df4cb7147f7fc"
+              },
+              {
+                "path": "docs/trace-format.md",
+                "sha256": "80e5d86a0c06b68dd80152d9e79b81fd8ba50df5bf9c0b12afd96ae065a022bd"
+              },
+              {
+                "path": "mk/env.mk",
+                "sha256": "7d95b281a18e1ff17b64621434dcac1dd2b70a49d478b2f821181b75654a660c"
+              },
+              {
+                "path": "model/include/dgc/coherence_model.hpp",
+                "sha256": "90bdbd79bbc97a55276bc53eb929dd74217b5820f84194181f68b5374b5d326f"
+              },
+              {
+                "path": "model/include/dgc/config.hpp",
+                "sha256": "7afde52fc2794da60ae4e88515197b9982755819aeda22dfb6b770562310aeb2"
+              },
+              {
+                "path": "model/include/dgc/metrics.hpp",
+                "sha256": "9e84d25b88381890dc1798a246bc5c8271ad01399399bb2f17f2ac7fa69f1ab6"
+              },
+              {
+                "path": "model/include/dgc/replay.hpp",
+                "sha256": "c816ef901fd13a05158ec9da86cfd6a927cae161a2377dcaa8c2bb4c172f61d3"
+              },
+              {
+                "path": "model/include/dgc/result.hpp",
+                "sha256": "f65f222e34871ed1ca81432481eab4544e756a064208f64d444ace23c2e639d3"
+              },
+              {
+                "path": "model/include/dgc/run_log.hpp",
+                "sha256": "29ab59f1073109936d572047fe3faf3914785ed5f31a585844b545d36d880546"
+              },
+              {
+                "path": "model/include/dgc/scoreboard.hpp",
+                "sha256": "e62f3fdeeb41ddd721c9b9d3a97ce31ef2777b7cc2b88fe21c55cb3d87da3699"
+              },
+              {
+                "path": "model/include/dgc/trace.hpp",
+                "sha256": "f29b6b9f477ebf720ff8a8168f4c628f2b316cd1ce5f2debba16fd511cb4c59e"
+              },
+              {
+                "path": "model/model.mk",
+                "sha256": "c82373ea6d09c0ad532bb85fa3e1286ac22bcd6a41e173577f6784d41876d2aa"
+              },
+              {
+                "path": "model/src/coherence_model.cc",
+                "sha256": "90515a7844c6e8f2be5cee94a278b390b9f49f52fddf7dfa675ec49e757ae386"
+              },
+              {
+                "path": "model/src/config.cc",
+                "sha256": "c5ac06404c5360aface19806e5366651cc53b1a1fde3744223d042e10bebccb6"
+              },
+              {
+                "path": "model/src/input.hpp",
+                "sha256": "18cfba1c15f21cc7062ccd43aa16708e0345564b632cdfee443bd43bcd7ffd34"
+              },
+              {
+                "path": "model/src/invariants.cc",
+                "sha256": "9798a0752ffeca081581026834e0950a55ab65410a6a72f55738c8bb616122bc"
+              },
+              {
+                "path": "model/src/main.cc",
+                "sha256": "cda7264a0d210a8621527c44637da15521740fc9f56340051cb000caa5c5d59b"
+              },
+              {
+                "path": "model/src/metrics.cc",
+                "sha256": "3c41602de5a830d3b8c5e849ca5998fc2c3bc9e9ccc077e0c6ca94415ff72356"
+              },
+              {
+                "path": "model/src/replay.cc",
+                "sha256": "18adad4ef46da2aa38377d17514e17c232b5eb3e68b9e0109e2eeb28e808c428"
+              },
+              {
+                "path": "model/src/result.cc",
+                "sha256": "a8e48b1b0e792e672d1854b49374e57924d77fae74d03d8fe7d802476d43aa82"
+              },
+              {
+                "path": "model/src/run_log.cc",
+                "sha256": "e6b00283a5497ae4676305d4e093727aeaf7c00c7a58c3e07be5c57de84ea520"
+              },
+              {
+                "path": "model/src/scoreboard.cc",
+                "sha256": "39ecad21b3345dbbf231cc505b3020ac1e201b998543584a72f12d61904889e4"
+              },
+              {
+                "path": "model/src/trace.cc",
+                "sha256": "49bae3240ad0327f3689060889a0840beab30d35e4fc17abb0f0cf1eaf0ce006"
+              },
+              {
+                "path": "model/tests/cfg_sv_test.cc",
+                "sha256": "61c01158758e935e9721b95c73613669536dd4535f26044887734c0500bae789"
+              },
+              {
+                "path": "model/tests/coherence_model_test.cc",
+                "sha256": "d092d05ab14aa671203b3a455c29b3a7adfa9ab5e11535141f71271082cceae7"
+              },
+              {
+                "path": "model/tests/parser_test.cc",
+                "sha256": "8938969169b4d07dc207e79e9a4e3770bdf6cc3b131e322a05fed49d132a3f88"
+              },
+              {
+                "path": "model/tests/replay_test.cc",
+                "sha256": "80c05b8e3e08d75c26948a407540ecbd6d112769eb27e45121901a01339e5cca"
+              },
+              {
+                "path": "model/tools/cfg_sv.cc",
+                "sha256": "7a5430b34abd9437798c2602d849145a54b5a5d08ecbf5a0a2f566343407db7e"
+              },
+              {
+                "path": "model/tools/cfg_sv.hpp",
+                "sha256": "70b8ec7fc7e1210f47ffc2b7b04abe19e84c836a47bd120a2bc8b80ade3e997a"
+              },
+              {
+                "path": "model/tools/cfg_sv_main.cc",
+                "sha256": "a604c09f2370b05c261d14eaaa1cb19131073e284b8beb31982e41d99386c440"
+              },
+              {
+                "path": "scripts/model_build_info.py",
+                "sha256": "1b5dc99260163803bdc3a8177cb9ff495bf50df23bc2e0085cd1cfdbc40d5b6e"
+              },
+              {
+                "path": "scripts/run_model.py",
+                "sha256": "c709a6b20e8b356238f8511550106e471636964245018057ad215a932229f381"
+              },
+              {
+                "path": "tb/dpi/dgc_dpi.cc",
+                "sha256": "ebc226123d0877d289bdee015552b3dcec938e03392a5929827bf26f818951b7"
+              },
+              {
+                "path": "tb/dpi/dgc_dpi.hpp",
+                "sha256": "bd1d62d42a41610e23f5be9e9f4406a2186b8c9a96a0d8f8e91a6028c66b7fb8"
+              },
+              {
+                "path": "tb/dpi/dgc_dpi_test.cc",
+                "sha256": "9ac919f636ce4e9327d22376cbb9d8668a1304aceb1f452933d8f4c3cc1b2db4"
+              }
+            ],
+            "flags": {
+              "compile": [
+                "-Imodel/include",
+                "-std=c++17",
+                "-O2",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Wpedantic"
+              ],
+              "link": [
+                "-std=c++17",
+                "-O2",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Wpedantic"
+              ]
+            },
+            "schema_version": 1
+          },
+          "linked_utc": "2026-12-12T01:32:38+00:00",
+          "schema_version": 1,
+          "source_revision": {
+            "commit": "923bde1bc384afcd41f4a12eb47b481e53fe9403",
+            "worktree_modified": true
+          }
+        },
+        "model_build_info_sha256": "ca7fa173728b72ebf999a15465478f8a69c705aa170e445f4c26f86736618140",
+        "per_run_details": "each result.json (raw.csv result_path) has the run's provenance",
+        "python": "3.12.16",
+        "runs": 12,
+        "started_utc": "2026-12-12T02:10:10+00:00",
+        "synthetic": {
+          "partitioned_reuse-headline": true
+        },
+        "timeseries_every": 0,
+        "wall_seconds": 34.7,
+        "warmup_records": 0
+      },
+      "sha256": "d7b8a6377d5dc61d03687a8bf24a83e5be2415c7bd6cf4f776e430ec5a481ac1"
+    },
+    {
+      "raw_csv": "/home/enorman/claude-scratch/ee544/report-runs/results/report-line-hidden--partitioned_reuse-headline-s3/raw.csv",
+      "run_details": {
+        "backend": "model",
+        "command": "python scripts/compare_modes.py --experiment /homes/enorman/claude-scratch/ee544/report-runs/chunks/report-line-hidden--partitioned_reuse-headline-s3.yml --binary /homes/enorman/claude-scratch/ee544/report-runs/model10/model_runner --build-info /homes/enorman/claude-scratch/ee544/report-runs/model10/model_runner.build.json --jobs 8 --work-root /homes/enorman/claude-scratch/ee544/report-runs/work/main --results-root /homes/enorman/claude-scratch/ee544/report-runs/results",
+        "completed": 12,
+        "experiment": {
+          "name": "report-line-hidden--partitioned_reuse-headline-s3",
+          "path": "/homes/enorman/claude-scratch/ee544/report-runs/chunks/report-line-hidden--partitioned_reuse-headline-s3.yml",
+          "sha256": "0c0317c10d5ae10e66dc2d8675932e0da0df98f332a3d996323804f11cbcd4ff"
+        },
+        "failures": [],
+        "full_check_every": 1000,
+        "git": {
+          "commit": "923bde1bc384afcd41f4a12eb47b481e53fe9403",
+          "modified": true
+        },
+        "jobs": 8,
+        "model_binary": "/home/enorman/claude-scratch/ee544/report-runs/model10/model_runner",
+        "model_build_info": {
+          "binary": {
+            "path": "/homes/enorman/claude-scratch/ee544/report-runs/model10/model_runner",
+            "sha256": "b29690328ac956e9dd94f9fb0ca0feaf3b7c5de7346bed56b080850835b4a35d"
+          },
+          "build_inputs": {
+            "aggregate_sha256": "9e0166a2a6733c9aceeb8260a3bf96708ba771e2577dc9eeec9b331ec9f40e87",
+            "compiler": {
+              "command": [
+                "g++"
+              ],
+              "path": "/usr/bin/g++",
+              "version": "g++ (GCC) 8.5.0 20210514 (Red Hat 8.5.0-31)"
+            },
+            "files": [
+              {
+                "path": "Makefile",
+                "sha256": "540f9388652c8fe95ee43f428aca659ffadffa02bb0469d3149fc58fc64cb391"
+              },
+              {
+                "path": "docs/configuration.md",
+                "sha256": "bdd7fb14eb61e1bf2cb8b95ee31cce50d426bb545ad859fd03e9e1b329800c41"
+              },
+              {
+                "path": "docs/decisions/0002-line-mode-acceptance.md",
+                "sha256": "1e3d4e7e97c01237cfb6a63d123cd33ab58cd9f862c5283c4efd41ac9db55d08"
+              },
+              {
+                "path": "docs/metrics.md",
+                "sha256": "036d6178a7b98c840585592e3409a58f4344835c1dc989a711e235612b397fb7"
+              },
+              {
+                "path": "docs/protocol.md",
+                "sha256": "a2ab5a16d705ff7cdb04cfcf9ee0eea31f796d51eadcd6fb756df4cb7147f7fc"
+              },
+              {
+                "path": "docs/trace-format.md",
+                "sha256": "80e5d86a0c06b68dd80152d9e79b81fd8ba50df5bf9c0b12afd96ae065a022bd"
+              },
+              {
+                "path": "mk/env.mk",
+                "sha256": "7d95b281a18e1ff17b64621434dcac1dd2b70a49d478b2f821181b75654a660c"
+              },
+              {
+                "path": "model/include/dgc/coherence_model.hpp",
+                "sha256": "90bdbd79bbc97a55276bc53eb929dd74217b5820f84194181f68b5374b5d326f"
+              },
+              {
+                "path": "model/include/dgc/config.hpp",
+                "sha256": "7afde52fc2794da60ae4e88515197b9982755819aeda22dfb6b770562310aeb2"
+              },
+              {
+                "path": "model/include/dgc/metrics.hpp",
+                "sha256": "9e84d25b88381890dc1798a246bc5c8271ad01399399bb2f17f2ac7fa69f1ab6"
+              },
+              {
+                "path": "model/include/dgc/replay.hpp",
+                "sha256": "c816ef901fd13a05158ec9da86cfd6a927cae161a2377dcaa8c2bb4c172f61d3"
+              },
+              {
+                "path": "model/include/dgc/result.hpp",
+                "sha256": "f65f222e34871ed1ca81432481eab4544e756a064208f64d444ace23c2e639d3"
+              },
+              {
+                "path": "model/include/dgc/run_log.hpp",
+                "sha256": "29ab59f1073109936d572047fe3faf3914785ed5f31a585844b545d36d880546"
+              },
+              {
+                "path": "model/include/dgc/scoreboard.hpp",
+                "sha256": "e62f3fdeeb41ddd721c9b9d3a97ce31ef2777b7cc2b88fe21c55cb3d87da3699"
+              },
+              {
+                "path": "model/include/dgc/trace.hpp",
+                "sha256": "f29b6b9f477ebf720ff8a8168f4c628f2b316cd1ce5f2debba16fd511cb4c59e"
+              },
+              {
+                "path": "model/model.mk",
+                "sha256": "c82373ea6d09c0ad532bb85fa3e1286ac22bcd6a41e173577f6784d41876d2aa"
+              },
+              {
+                "path": "model/src/coherence_model.cc",
+                "sha256": "90515a7844c6e8f2be5cee94a278b390b9f49f52fddf7dfa675ec49e757ae386"
+              },
+              {
+                "path": "model/src/config.cc",
+                "sha256": "c5ac06404c5360aface19806e5366651cc53b1a1fde3744223d042e10bebccb6"
+              },
+              {
+                "path": "model/src/input.hpp",
+                "sha256": "18cfba1c15f21cc7062ccd43aa16708e0345564b632cdfee443bd43bcd7ffd34"
+              },
+              {
+                "path": "model/src/invariants.cc",
+                "sha256": "9798a0752ffeca081581026834e0950a55ab65410a6a72f55738c8bb616122bc"
+              },
+              {
+                "path": "model/src/main.cc",
+                "sha256": "cda7264a0d210a8621527c44637da15521740fc9f56340051cb000caa5c5d59b"
+              },
+              {
+                "path": "model/src/metrics.cc",
+                "sha256": "3c41602de5a830d3b8c5e849ca5998fc2c3bc9e9ccc077e0c6ca94415ff72356"
+              },
+              {
+                "path": "model/src/replay.cc",
+                "sha256": "18adad4ef46da2aa38377d17514e17c232b5eb3e68b9e0109e2eeb28e808c428"
+              },
+              {
+                "path": "model/src/result.cc",
+                "sha256": "a8e48b1b0e792e672d1854b49374e57924d77fae74d03d8fe7d802476d43aa82"
+              },
+              {
+                "path": "model/src/run_log.cc",
+                "sha256": "e6b00283a5497ae4676305d4e093727aeaf7c00c7a58c3e07be5c57de84ea520"
+              },
+              {
+                "path": "model/src/scoreboard.cc",
+                "sha256": "39ecad21b3345dbbf231cc505b3020ac1e201b998543584a72f12d61904889e4"
+              },
+              {
+                "path": "model/src/trace.cc",
+                "sha256": "49bae3240ad0327f3689060889a0840beab30d35e4fc17abb0f0cf1eaf0ce006"
+              },
+              {
+                "path": "model/tests/cfg_sv_test.cc",
+                "sha256": "61c01158758e935e9721b95c73613669536dd4535f26044887734c0500bae789"
+              },
+              {
+                "path": "model/tests/coherence_model_test.cc",
+                "sha256": "d092d05ab14aa671203b3a455c29b3a7adfa9ab5e11535141f71271082cceae7"
+              },
+              {
+                "path": "model/tests/parser_test.cc",
+                "sha256": "8938969169b4d07dc207e79e9a4e3770bdf6cc3b131e322a05fed49d132a3f88"
+              },
+              {
+                "path": "model/tests/replay_test.cc",
+                "sha256": "80c05b8e3e08d75c26948a407540ecbd6d112769eb27e45121901a01339e5cca"
+              },
+              {
+                "path": "model/tools/cfg_sv.cc",
+                "sha256": "7a5430b34abd9437798c2602d849145a54b5a5d08ecbf5a0a2f566343407db7e"
+              },
+              {
+                "path": "model/tools/cfg_sv.hpp",
+                "sha256": "70b8ec7fc7e1210f47ffc2b7b04abe19e84c836a47bd120a2bc8b80ade3e997a"
+              },
+              {
+                "path": "model/tools/cfg_sv_main.cc",
+                "sha256": "a604c09f2370b05c261d14eaaa1cb19131073e284b8beb31982e41d99386c440"
+              },
+              {
+                "path": "scripts/model_build_info.py",
+                "sha256": "1b5dc99260163803bdc3a8177cb9ff495bf50df23bc2e0085cd1cfdbc40d5b6e"
+              },
+              {
+                "path": "scripts/run_model.py",
+                "sha256": "c709a6b20e8b356238f8511550106e471636964245018057ad215a932229f381"
+              },
+              {
+                "path": "tb/dpi/dgc_dpi.cc",
+                "sha256": "ebc226123d0877d289bdee015552b3dcec938e03392a5929827bf26f818951b7"
+              },
+              {
+                "path": "tb/dpi/dgc_dpi.hpp",
+                "sha256": "bd1d62d42a41610e23f5be9e9f4406a2186b8c9a96a0d8f8e91a6028c66b7fb8"
+              },
+              {
+                "path": "tb/dpi/dgc_dpi_test.cc",
+                "sha256": "9ac919f636ce4e9327d22376cbb9d8668a1304aceb1f452933d8f4c3cc1b2db4"
+              }
+            ],
+            "flags": {
+              "compile": [
+                "-Imodel/include",
+                "-std=c++17",
+                "-O2",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Wpedantic"
+              ],
+              "link": [
+                "-std=c++17",
+                "-O2",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Wpedantic"
+              ]
+            },
+            "schema_version": 1
+          },
+          "linked_utc": "2026-12-12T01:32:38+00:00",
+          "schema_version": 1,
+          "source_revision": {
+            "commit": "923bde1bc384afcd41f4a12eb47b481e53fe9403",
+            "worktree_modified": true
+          }
+        },
+        "model_build_info_sha256": "ca7fa173728b72ebf999a15465478f8a69c705aa170e445f4c26f86736618140",
+        "per_run_details": "each result.json (raw.csv result_path) has the run's provenance",
+        "python": "3.12.16",
+        "runs": 12,
+        "started_utc": "2026-12-12T02:10:47+00:00",
+        "synthetic": {
+          "partitioned_reuse-headline": true
+        },
+        "timeseries_every": 0,
+        "wall_seconds": 34.8,
+        "warmup_records": 0
+      },
+      "sha256": "6951e6f1d2e9eb5168dcc18ce48993aed04cd84652a65bdbcbe021c5f5df39d2"
+    }
+  ]
+}

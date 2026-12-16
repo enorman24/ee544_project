@@ -42,8 +42,10 @@ charged twin takes them out of it too. The experiment key bypass_filter_sizes
 adds the modes dual_bypass_bloom<m> and dual_bypass_bloom<m>_charged for each m:
 dual_bypass and dual_bypass_charged with the bypassed-line filter of m bits per
 agent, whose A * m bits count the same way, and with the resync and the
-recently-split filter off. Every other mode runs with the probe
-filters off. The modes region_buffer and region_buffer_charged are coarse region mode with
+recently-split filter off. The mode dual_pool_bypass_resync_charged is dual_pool
+with those bypass tables and the resync: its slot has the g = 1 bit, and the pool
+gets the most whole sets within the budget less the agents' bypass tables. Every
+other mode runs with the probe filters off. The modes region_buffer and region_buffer_charged are coarse region mode with
 region buffer tables of that size: region_buffer keeps them outside the budget,
 and region_buffer_charged sizes its region table within the budget less them.
 The mode region_sectored is region mode with sectored entries (region_entry:
@@ -184,6 +186,10 @@ BYPASS_MODES = ("dual_bypass", "dual_bypass_charged", "dual_bypass_resync", "dua
 # bypass_filter_sizes: dual_bypass with the bypassed-line filter alone (decision
 # 0012, Compare modes), its A * m bits charged in the twin.
 BLOOM = "dual_bypass_bloom"
+# dual_pool with the owner bypass and the resync (docs/metrics.md, Probe filter storage): the
+# slot carries the resync's one bypass-state bit, and the agents' bypass tables come out
+# of the budget before the pool is sized.
+POOL_BYPASS = "dual_pool_bypass_resync_charged"
 # The probe filters' off values, for every mode but the probe filter modes.
 PROBE_FILTERS_OFF = {"bypass_resync": "none", "bypass_filter_bits": 0, "split_filter_bits": 0,
                      "split_filter_period": 1, "filter_hashes": 2}
@@ -790,7 +796,7 @@ def valid_filter_bits(bits):
 
 def bypass_mode(mode):
     """Whether a mode is dual mode with the experiment's owner bypass tables."""
-    return mode in BYPASS_MODES or bloom_bits(mode) is not None
+    return mode in BYPASS_MODES or mode == POOL_BYPASS or bloom_bits(mode) is not None
 
 
 def cached_lines(config):
@@ -853,6 +859,18 @@ def budget_capacities(base, mode, line_entries):
         # The base mode's tables: software and uncached ranges free capacity at equal bits.
         budget, config = budget_capacities(base, RANGE_MODES[mode], line_entries)
         return budget, dict(config, range_policy="trace")
+    if mode == POOL_BYPASS:
+        budget, config = budget_capacities(base, "dual_pool", line_entries)
+        if base["owner_bypass_entries"] == 0:
+            raise ValueError(f"{mode} needs owner_bypass_entries")
+        # The bypass fields go in first: the slot's width and the agents' tables depend on them.
+        config.update(owner_bypass_entries=base["owner_bypass_entries"],
+                      owner_bypass_ways=base["owner_bypass_ways"], bypass_resync="held_mask")
+        pool_ways = (None if base["directory_line_ways"] == base["directory_line_entries"]
+                     else base["directory_line_ways"])
+        config["dual_pool_entries"], config["dual_pool_ways"] = largest_pool(
+            config, pool_ways, budget - bypass_table_bits(config))
+        return budget, config
     share, bloom = line_share(mode), bloom_bits(mode)
     if (mode not in MODES + TABLE_MODES + VARIANT_MODES + HIDDEN_MODES + (SECTORED, REGION_FILL, DUAL_FILL)
             and share is None and bloom is None):
@@ -996,7 +1014,8 @@ def load_experiment(path):
     choices("modes", MODES + TABLE_MODES + VARIANT_MODES + HIDDEN_MODES + tuple(ACCEL_MODES)
             + tuple(FEWEST_LINES_MODES) + tuple(ROLE_MODES) + tuple(RANGE_MODES) + tuple(MIXED_MODES)
             + SWITCH_MODES
-            + (SECTORED, REGION_FILL, DUAL_FILL, SOFTWARE, SOFTWARE_UNCACHED, SOFTWARE_MIXED, BROADCAST))
+            + (POOL_BYPASS, SECTORED, REGION_FILL, DUAL_FILL, SOFTWARE, SOFTWARE_UNCACHED, SOFTWARE_MIXED,
+               BROADCAST))
     # Decision 0025 row 12: the switch modes take their schedules from the fixed runs' time
     # series, which cover every record.
     switching = [m for m in experiment["modes"] if m in SWITCH_MODES]
@@ -1054,8 +1073,8 @@ def load_experiment(path):
     if type(entries) is not int or type(ways) is not int or ways < 1 or entries < 0 or entries % ways:
         raise ValueError(f"{path}: owner_bypass_entries must be a nonnegative multiple of the positive "
                          "owner_bypass_ways")
-    if set(TABLE_MODES) & set(experiment["modes"]) and entries == 0:
-        raise ValueError(f"{path}: {', '.join(TABLE_MODES)} need owner_bypass_entries")
+    if set(TABLE_MODES + (POOL_BYPASS,)) & set(experiment["modes"]) and entries == 0:
+        raise ValueError(f"{path}: {', '.join(TABLE_MODES + (POOL_BYPASS,))} need owner_bypass_entries")
     sizes = experiment["bypass_filter_sizes"]
     if not (isinstance(sizes, list) and all(valid_filter_bits(m) and m > 0 for m in sizes)):
         raise ValueError(f"{path}: bypass_filter_sizes must be a list of powers of two up to 2^24")

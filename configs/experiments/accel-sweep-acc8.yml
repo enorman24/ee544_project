@@ -1,0 +1,21 @@
+# Accelerator-count sweep, 4+8 point: 4 CPUs with 4096-line caches and 8 accelerators with
+# 16384 lines (workloads-headline-acc8.yml, 64 MB). Synthetic workloads: partitioned_reuse
+# as in the headline with an 8 M record cap (partitioned_reuse-headline-acc8; about 4.1 M
+# records), read_shared as in the headline, and sparse_gather with its 32768-line table
+# fixed and 8192 lookups per step per accelerator (sparse_gather-headline-acc8). x0.5 and
+# x0.25 are of L = 147456 cached lines. The fixed-size budgets are in
+# accel-sweep-acc8-fixed.yml and line mode at x1 in accel-sweep-acc8-linex1.yml.
+# Full YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline-acc8.yml
+workloads:
+  - partitioned_reuse-headline-acc8
+  - sparse_gather-headline-acc8
+  - read_shared-headline
+seeds: [1, 2, 3]
+modes: [line, region, region_sectored, dual, dual_pool, software]
+read_grants: [exclusive]
+budgets:
+  x0.5: 0.5
+  x0.25: 0.25
+sufficient_threshold: 0.05
+full_check_every: 1000
