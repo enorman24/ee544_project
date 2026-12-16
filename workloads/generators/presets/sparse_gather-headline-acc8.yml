@@ -1,0 +1,13 @@
+# sparse_gather-headline with 8 accelerators: needs configs/workloads/workloads-headline-acc8.yml.
+# The table stays 32768 lines; lookups_per_step is 8192 x 8, because the accelerators split
+# each step's lookups, so each still does 8192 per step and samples the table as at 4+1.
+pattern: sparse_gather
+max_records: 4000000
+buffer_align: 4096
+table_bytes: 2097152
+lookups_per_step: 65536
+steps: 48
+update_every: 4
+updates: 256
+out_bytes: 4096
+access_bytes: 8

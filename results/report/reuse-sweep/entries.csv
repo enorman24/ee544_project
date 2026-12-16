@@ -1,0 +1,17 @@
+# Entries each design can use for a region (line: for a line) at each budget of report-reuse-sweep, from scripts/compare_modes.py's table sizing (printed by ~/claude-scratch/ee544/report-runs/dryrun.py on configs/experiments/report-reuse-sweep.yml, 2026-12-11). dual is its region table; dual_pool is the whole pool.
+mode,budget_factor,entries
+line,1,32768
+line,0.5,16384
+line,0.25,8192
+region,1,39664
+region,0.5,19648
+region,0.25,9744
+region_sectored,1,6784
+region_sectored,0.5,3504
+region_sectored,0.25,1808
+dual,1,11408
+dual,0.5,5776
+dual,0.25,2912
+dual_pool,1,22832
+dual_pool,0.5,11552
+dual_pool,0.25,5840

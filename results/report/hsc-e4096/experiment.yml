@@ -1,0 +1,23 @@
+# hsc-e1024.yml with 4096 buffer entries per agent (8 ways), notify. Line and region
+# repeat here so each buffer size has both denominators in one summary. No broadcast
+# (it ran in hsc-e1024). hsc-e4096-s1.yml runs the seed-invariant presets. Full YAML,
+# read only by scripts/compare_modes.py. region_buffer_charged runs in
+# hsc-e4096-charged.yml: a charged 4096-entry buffer does not fit the x0.25 budget.
+base_config: configs/workloads/workloads-headline.yml
+workloads:
+  - bulk_shared-headline
+  - sparse_gather-headline
+  - read_shared-headline
+  - random-headline
+seeds: [1, 2, 3]
+modes: [line, region, region_buffer]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.75: 0.75
+  x0.5: 0.5
+  x0.25: 0.25
+owner_bypass_entries: 4096
+owner_bypass_ways: 8
+sufficient_threshold: 0.05
+full_check_every: 1000

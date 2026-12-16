@@ -1,0 +1,24 @@
+# d2-options.yml with seeds 1-10 on the workloads where a decider separates the best two
+# modes by less than 10% (run31/small/near.txt). Seeds 1-3 come from run31/d2; seeds 4-10
+# run here. Synthetic, model only.
+base_config: configs/workloads/workloads-headline.yml
+workloads:
+  - bulk_shared-headline
+  - sparse_gather-headline
+  - random-headline
+  - partitioned_reuse-headline
+  - agentic_colocate-headline
+  - llm_serve_paged-headline
+  - taskq_steal-headline
+  - embed_zipf-headline
+seeds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+modes: [line, region, region_sectored, dual, dual_pool,
+        dual_fewest_lines, dual_pool_fewest_lines, region_sectored_fewest_lines,
+        region_fill, dual_fill]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+sufficient_threshold: 0.05
+full_check_every: 1000

@@ -1,0 +1,22 @@
+# Final report: does the non-inclusive line directory (decision 0013, line_hidden)
+# avoid line mode's loss of reach on the three headline presets where line loses most?
+# line and line_hidden beside region_sectored and dual_pool. The hidden-copy filter is
+# filters-headline.yml's, 4096 buckets of 4 bits (16,384 bits, one bucket per 8 cached
+# lines), charged to the budget as 0013 rule 14 requires (no uncharged variant exists).
+# Synthetic workloads, model only. Full YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline.yml
+workloads:
+  - partitioned_reuse-headline
+  - agentic_colocate-headline
+  - llm_serve_paged-headline
+seeds: [1, 2, 3]
+modes: [line, line_hidden, region_sectored, dual_pool]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+hidden_filter_buckets: 4096
+hidden_filter_counter_bits: 4
+sufficient_threshold: 0.05
+full_check_every: 1000

@@ -1,0 +1,23 @@
+# Summary-only union of configs/experiments/storage-grid.yml and storage-grid-s1.yml
+# (gemm at seed 1 stands for its seeds), for compare_modes.py --summarize-from.
+base_config: configs/workloads/workloads-headline.yml
+workloads:
+  - bulk_shared-headline
+  - read_shared-headline
+  - sparse_gather-headline
+  - random-headline
+  - gemm-headline
+seeds: [1, 2, 3]
+modes: [line, region, dual, dual_pool, dual_pool_merge]
+read_grants: [exclusive]
+budgets:
+  x2: 2
+  x1: 1
+  x0.707: 0.7071
+  x0.5: 0.5
+  x0.354: 0.3536
+  x0.25: 0.25
+  x0.177: 0.1768
+  x0.125: 0.125
+sufficient_threshold: 0.05
+full_check_every: 1000

@@ -1,0 +1,30 @@
+Long RTL runs: 100,000 operations each, backend rtl, checked against the model at every
+completion and compared with a model run of the same trace on 28 counters.
+
+Eight folders here ran on commit 923bde1 (rtl/, tb/ and model/ sources equal to that
+commit), copied from ~/claude-scratch/ee544/report-runs/rtl/runs/. result.json is the
+testbench's result; compare.txt is the counter comparison with the model.
+  partitioned_reuse-{line,dual_pool,region_sectored}-x0.5-...: the first 100,000
+    operations of the seed-1 partitioned_reuse-headline trace at budget x0.5
+    (run 2026-12-11).
+  headline-{line,dual_pool}-x0.25-random-100000: reruns of two of the earlier runs
+    (run 2026-12-11).
+  headline-{region,region_sectored,dual}-x0.25-random-100000: reruns of the other
+    three earlier runs on random (run 2026-12-12).
+
+So all five designs have run random at x0.25 on commit 923bde1. Each of those five
+reruns equals its earlier run in every counter value both report (434 values), in
+trace_cycles, driver_gap_cycles and latency_cycles. The flag_queue runs exist only on
+the earlier RTL.
+
+earlier-2026-11-23/: the ten earlier runs (five designs on flag_queue and random at
+x0.25), copied from ~/claude-scratch/ee544/ovn23/rtl/runs/. Their RTL equals commit
+5609f6b plus a comment-only edit.
+
+Eighteen runs in all, covering thirteen design-and-workload pairs (five designs on
+flag_queue, five on random, three on partitioned_reuse). All were built with the
+per-slot and per-set assertions compiled out (DGC_NO_SLOT_SVA), flip-flop tables,
+simulation seed 1. Commands, table sizes and the latency tables:
+~/claude-scratch/ee544/report-plan/11-rtl-runs.md; the three runs of 2026-12-12 used
+the same build.sh and run.sh, configs from
+report-runs/rtl/scripts/make_configs_rest.py, log logs/cuts-100000-rest.txt.

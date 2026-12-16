@@ -1,0 +1,29 @@
+# Final report: where line mode's loss of reach starts and where sectored and dual-grain
+# tracking part ways. partitioned_reuse-headline varied in two properties set by
+# preset keys: each agent's shard as a share of its cache (u25 to u100: 0.25 to 1.0;
+# cpu_shard_bytes and accel_shard_bytes) and the lines used per 16-line region (l4, l8,
+# l16: present_lines). x1 is the reference for "line leaves its x1 level". Synthetic
+# workloads, model only. Full YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline.yml
+workloads:
+  - partitioned_reuse-headline-u25-l4
+  - partitioned_reuse-headline-u25-l8
+  - partitioned_reuse-headline-u25-l16
+  - partitioned_reuse-headline-u50-l4
+  - partitioned_reuse-headline-u50-l8
+  - partitioned_reuse-headline-u50-l16
+  - partitioned_reuse-headline-u75-l4
+  - partitioned_reuse-headline-u75-l8
+  - partitioned_reuse-headline-u75-l16
+  - partitioned_reuse-headline-u100-l4
+  - partitioned_reuse-headline-u100-l8
+  - partitioned_reuse-headline-u100-l16
+seeds: [1, 2, 3]
+modes: [line, region, region_sectored, dual, dual_pool]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+sufficient_threshold: 0.05
+full_check_every: 1000

@@ -1,0 +1,19 @@
+# Reuse sweep of partitioned_reuse-headline (configs/experiments/report-reuse-sweep.yml;
+# needs configs/workloads/workloads-headline.yml). Each agent's shard is 0.5 of its
+# cache (2048 lines per CPU, 8192 for the accelerator), plus the 64 shared lines, and
+# every buffer uses a seeded 4 lines of each 16-line region. Everything else is
+# partitioned_reuse-headline's.
+pattern: partitioned_reuse
+max_records: 4000000
+buffer_align: 4096
+cpu_shard_bytes: 131072
+accel_shard_bytes: 524288
+passes: 20
+chunk_lines: 64
+shared_lines: 64
+shared_updates: 16
+shared_with_shards: 0
+structure_handoffs: 1
+access_bytes: 8
+region_lines: 16
+present_lines: 4

@@ -1,0 +1,5 @@
+Copied on 2026-12-11, unchanged, from ~/claude-scratch/ee544/run31/batch1/merged/storage-grid-all/
+(summary.csv, experiment.yml, run-details.json). Model runs, synthetic workloads, exclusive grant, 8 budgets x2 to x0.125.
+Workloads bulk_shared, read_shared, sparse_gather, random at seeds 1-3 and gemm at seed 1 (stands for its seeds).
+Modes line, region, dual (two tables), dual_pool, dual_pool_merge. No sectored mode and no partitioned_reuse.
+Read by report/make_figures.py as the stand-in for results/report/storage-grid/summary.csv until that file exists.

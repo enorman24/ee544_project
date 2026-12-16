@@ -1,0 +1,7 @@
+# Per-design cost numbers for tab-cost.tex, transcribed by hand; columns and sources in SOURCE.txt. read_path_2ns_ns is Sky130 synthesis; SRAM from CACTI (fakeram), one table alone at its x1 equal-bits bracket, 2 ns clock (met by no point). logic_over_line is step B (flip-flop tables, equal entries, not equal bits). rtl_cycles_over_line is the 100,000-record cut of random-headline at x0.25.
+mode,read_path_2ns_ns,read_path_note,logic_over_line,rtl_cycles_over_line
+line,3.84,line-s2048,1.00,1.000
+region,3.88,region-s2048,1.01,1.073
+region_sectored,4.31,sectored-s256,1.47,1.119
+dual,3.94,dualregion-s512 (region half; the line half was not built at 2 ns),1.81,1.025
+dual_pool,4.55,pool-s1024,1.93,1.050

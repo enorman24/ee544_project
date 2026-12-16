@@ -1,0 +1,1014 @@
+{
+  "schema_version": 1,
+  "status": "success",
+  "backend": "rtl",
+  "mode": "line",
+  "measurement_scope": "diagnostics_v4",
+  "completed_records": 100000,
+  "configuration": {
+    "mode": "line",
+    "memory_bytes": 16777216,
+    "line_bytes": 64,
+    "region_lines": 16,
+    "agent_count": 5,
+    "cpu_agents": 4,
+    "cpu_cache_lines": 4096,
+    "accel_cache_lines": 16384,
+    "cache_ways": 8,
+    "directory_line_entries": 16384,
+    "directory_line_ways": 16,
+    "directory_region_entries": 2048,
+    "directory_region_ways": 16,
+    "replacement": "tree_plru",
+    "read_grant": "exclusive",
+    "dirty_transfer": "forward",
+    "upgrade_grant": "permission",
+    "clean_eviction": "notify",
+    "owner_bypass_entries": 0,
+    "owner_bypass_ways": 1,
+    "region_entry": "coarse",
+    "dual_merge": "none",
+    "dual_pool_entries": 0,
+    "dual_pool_ways": 1,
+    "dual_pool_index": "modulo",
+    "dual_region_owner": "any",
+    "region_victim_probe": "per_line",
+    "region_victim_choice": "replacement",
+    "region_fill": "none",
+    "bypass_resync": "none",
+    "bypass_filter_bits": 0,
+    "split_filter_bits": 0,
+    "split_filter_period": 1,
+    "filter_hashes": 2,
+    "hidden_filter_buckets": 0,
+    "hidden_filter_counter_bits": 4,
+    "accel_coherence": "tracked",
+    "tracked_accel_agents": 0,
+    "range_policy": "none",
+    "mode_switch_window": 0,
+    "mode_schedule": "none",
+    "switch_dual_line_entries": 0,
+    "switch_dual_region_entries": 0,
+    "seed": 1
+  },
+  "counters": {
+    "read_ops": 50048,
+    "write_ops": 49919,
+    "handoff_ops": 33,
+    "cache_read_hits": 14160,
+    "cache_write_hits": 49820,
+    "cache_data_misses": 35888,
+    "cache_permission_misses": 99,
+    "directory_demand_lookups": 35987,
+    "directory_release_lookups": 0,
+    "memory_line_reads": 35738,
+    "memory_line_writes": 19462,
+    "downgraded_lines": 159,
+    "invalidated_lines": {
+      "coherence": 112,
+      "cache_replacement": 0,
+      "directory_replacement": 19335,
+      "split_replacement": 0,
+      "software": 0
+    },
+    "dirty_writeback_lines": {
+      "coherence": 150,
+      "cache_replacement": 0,
+      "directory_replacement": 19312,
+      "split_replacement": 0,
+      "software": 0
+    },
+    "false_invalidated_lines": 0,
+    "collateral_downgraded_lines": 0,
+    "line_directory_evictions": 19327,
+    "region_directory_evictions": 0,
+    "peak_line_entries_live": 16384,
+    "peak_region_entries_live": 0,
+    "split_line_allocations": 0,
+    "split_owner_transfers": 0,
+    "forwarded_lines": 150,
+    "permission_only_grants": 99,
+    "silent_evictions": 0,
+    "empty_probe_targets": 0,
+    "traffic_by_opcode": {
+      "GetS": {
+        "coherence": {
+          "messages": 35888,
+          "control_bytes": 358880,
+          "payload_bytes": 0,
+          "logical_bytes": 358880
+        },
+        "cache_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "directory_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "split_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "software": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "prefetch": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        }
+      },
+      "GetM": {
+        "coherence": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "cache_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "directory_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "split_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "software": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "prefetch": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        }
+      },
+      "Upgrade": {
+        "coherence": {
+          "messages": 99,
+          "control_bytes": 990,
+          "payload_bytes": 0,
+          "logical_bytes": 990
+        },
+        "cache_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "directory_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "split_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "software": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "prefetch": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        }
+      },
+      "PutS": {
+        "coherence": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "cache_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "directory_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "split_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "software": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "prefetch": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        }
+      },
+      "PutM": {
+        "coherence": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "cache_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "directory_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "split_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "software": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "prefetch": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        }
+      },
+      "GrantS": {
+        "coherence": {
+          "messages": 27,
+          "control_bytes": 270,
+          "payload_bytes": 1728,
+          "logical_bytes": 1998
+        },
+        "cache_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "directory_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "split_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "software": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "prefetch": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        }
+      },
+      "GrantM": {
+        "coherence": {
+          "messages": 35810,
+          "control_bytes": 358100,
+          "payload_bytes": 2285504,
+          "logical_bytes": 2643604
+        },
+        "cache_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "directory_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "split_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "software": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "prefetch": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        }
+      },
+      "ReleaseAck": {
+        "coherence": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "cache_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "directory_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "split_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "software": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "prefetch": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        }
+      },
+      "ProbeS": {
+        "coherence": {
+          "messages": 159,
+          "control_bytes": 1590,
+          "payload_bytes": 0,
+          "logical_bytes": 1590
+        },
+        "cache_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "directory_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "split_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "software": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "prefetch": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        }
+      },
+      "ProbeI": {
+        "coherence": {
+          "messages": 112,
+          "control_bytes": 1120,
+          "payload_bytes": 0,
+          "logical_bytes": 1120
+        },
+        "cache_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "directory_replacement": {
+          "messages": 19335,
+          "control_bytes": 193350,
+          "payload_bytes": 0,
+          "logical_bytes": 193350
+        },
+        "split_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "software": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "prefetch": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        }
+      },
+      "ProbeData": {
+        "coherence": {
+          "messages": 150,
+          "control_bytes": 1500,
+          "payload_bytes": 9600,
+          "logical_bytes": 11100
+        },
+        "cache_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "directory_replacement": {
+          "messages": 19312,
+          "control_bytes": 193120,
+          "payload_bytes": 1235968,
+          "logical_bytes": 1429088
+        },
+        "split_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "software": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "prefetch": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        }
+      },
+      "ProbeDone": {
+        "coherence": {
+          "messages": 271,
+          "control_bytes": 2710,
+          "payload_bytes": 0,
+          "logical_bytes": 2710
+        },
+        "cache_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "directory_replacement": {
+          "messages": 19335,
+          "control_bytes": 193350,
+          "payload_bytes": 0,
+          "logical_bytes": 193350
+        },
+        "split_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "software": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "prefetch": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        }
+      },
+      "FwdData": {
+        "coherence": {
+          "messages": 150,
+          "control_bytes": 1500,
+          "payload_bytes": 9600,
+          "logical_bytes": 11100
+        },
+        "cache_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "directory_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "split_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "software": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "prefetch": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        }
+      },
+      "Commit": {
+        "coherence": {
+          "messages": 35987,
+          "control_bytes": 359870,
+          "payload_bytes": 0,
+          "logical_bytes": 359870
+        },
+        "cache_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "directory_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "split_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "software": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "prefetch": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        }
+      },
+      "CommitAck": {
+        "coherence": {
+          "messages": 35987,
+          "control_bytes": 359870,
+          "payload_bytes": 0,
+          "logical_bytes": 359870
+        },
+        "cache_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "directory_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "split_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "software": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "prefetch": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        }
+      },
+      "MemRead": {
+        "coherence": {
+          "messages": 35738,
+          "control_bytes": 357380,
+          "payload_bytes": 0,
+          "logical_bytes": 357380
+        },
+        "cache_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "directory_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "split_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "software": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "prefetch": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        }
+      },
+      "MemWrite": {
+        "coherence": {
+          "messages": 150,
+          "control_bytes": 1500,
+          "payload_bytes": 9600,
+          "logical_bytes": 11100
+        },
+        "cache_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "directory_replacement": {
+          "messages": 19312,
+          "control_bytes": 193120,
+          "payload_bytes": 1235968,
+          "logical_bytes": 1429088
+        },
+        "split_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "software": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "prefetch": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        }
+      },
+      "MemData": {
+        "coherence": {
+          "messages": 35738,
+          "control_bytes": 357380,
+          "payload_bytes": 2287232,
+          "logical_bytes": 2644612
+        },
+        "cache_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "directory_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "split_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "software": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "prefetch": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        }
+      },
+      "MemAck": {
+        "coherence": {
+          "messages": 150,
+          "control_bytes": 1500,
+          "payload_bytes": 0,
+          "logical_bytes": 1500
+        },
+        "cache_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "directory_replacement": {
+          "messages": 19312,
+          "control_bytes": 193120,
+          "payload_bytes": 0,
+          "logical_bytes": 193120
+        },
+        "split_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "software": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "prefetch": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        }
+      },
+      "ReadNC": {
+        "coherence": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "cache_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "directory_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "split_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "software": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "prefetch": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        }
+      },
+      "WriteNC": {
+        "coherence": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "cache_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "directory_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "split_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "software": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "prefetch": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        }
+      },
+      "DataNC": {
+        "coherence": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "cache_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "directory_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "split_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "software": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "prefetch": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        }
+      },
+      "AckNC": {
+        "coherence": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "cache_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "directory_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "split_replacement": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "software": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        },
+        "prefetch": {
+          "messages": 0,
+          "control_bytes": 0,
+          "payload_bytes": 0,
+          "logical_bytes": 0
+        }
+      }
+    },
+    "traffic_by_link": {
+      "cache_to_directory": {
+        "messages": 111042,
+        "control_bytes": 1110420,
+        "payload_bytes": 1245568,
+        "logical_bytes": 2355988
+      },
+      "directory_to_cache": {
+        "messages": 91430,
+        "control_bytes": 914300,
+        "payload_bytes": 2287232,
+        "logical_bytes": 3201532
+      },
+      "cache_to_cache": {
+        "messages": 150,
+        "control_bytes": 1500,
+        "payload_bytes": 9600,
+        "logical_bytes": 11100
+      },
+      "directory_to_memory": {
+        "messages": 55200,
+        "control_bytes": 552000,
+        "payload_bytes": 1245568,
+        "logical_bytes": 1797568
+      },
+      "memory_to_directory": {
+        "messages": 55200,
+        "control_bytes": 552000,
+        "payload_bytes": 2287232,
+        "logical_bytes": 2839232
+      }
+    }
+  },
+  "rtl": {
+    "fairness_bound_cycles": 8,
+    "watchdog_cycles": 432,
+    "simulation_seed": 1,
+    "latency_cycles": {
+      "read": {"count": 50048, "sum": 735345, "max": 35},
+      "write": {"count": 49919, "sum": 144651, "max": 14},
+      "handoff": {"count": 33, "sum": 38, "max": 5}
+    },
+    "trace_cycles": 1080032,
+    "driver_gap_cycles": {"count": 99999, "sum": 199998, "max": 2}
+  }
+}

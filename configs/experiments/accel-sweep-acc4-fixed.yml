@@ -1,0 +1,18 @@
+# accel-sweep-acc4.yml at fixed-size budgets: line mode's table held at the 4+1 sizes of
+# x0.5 and x0.25 while the cached lines grow, for the two workloads whose shared data does
+# not grow with the accelerators. The factors are 16384 and 8192 over 81920 cached lines,
+# which give L = 16384 (fixed16k) and 8192 (fixed8k) exactly. Every mode gets the bits of
+# that line table. No software run: it has no budget and runs in accel-sweep-acc4.yml.
+# Full YAML, read only by scripts/compare_modes.py.
+base_config: configs/workloads/workloads-headline-a8-accel.yml
+workloads:
+  - sparse_gather-headline-acc4
+  - read_shared-headline
+seeds: [1, 2, 3]
+modes: [line, region, region_sectored, dual, dual_pool]
+read_grants: [exclusive]
+budgets:
+  fixed16k: 0.2
+  fixed8k: 0.1
+sufficient_threshold: 0.05
+full_check_every: 1000

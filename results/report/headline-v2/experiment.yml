@@ -1,0 +1,35 @@
+# The five reach and coherence patterns at headline size: the -headline presets of
+# partitioned_reuse, agentic_colocate, llm_serve_paged, taskq_steal and embed_zipf on
+# configs/workloads/workloads-headline.yml (4 CPUs with 4096-line caches, 1 accelerator
+# with 16384 lines, 8-way caches, 16-way tables, tree_plru, 16-line regions; exclusive
+# grant, forward, permission, notify). Synthetic workloads. Unlike headline.yml's
+# presets, which overflow the caches, these are sized by reach: each agent's reused lines
+# fill 0.6-0.8 of its cache where the pattern allows, so most misses come from directory
+# reach and coherence. Exceptions: agentic_colocate's CPUs stream their index; every agent
+# shares taskq_steal's one queue (about 0.2 of the accelerator cache); llm_serve_paged's
+# CPUs serve a quarter of the sequences (about 0.5 of a CPU cache); embed_zipf's CPUs
+# reuse only the rows they update (about 0.2), and it adds capacity misses, as
+# embed_zipf-small does. llm_serve_paged touches more lines than x0.25's 8192 line
+# entries. embed_zipf-headline uses row handoffs, so its software run is the per-row
+# (best-case) software, unlike embed_zipf-small. Sizes in workloads/generators/README.md.
+# Full YAML, read only by scripts/compare_modes.py. Modes, budgets (x1, x0.5, x0.25 of
+# L = 32768 line entries) and bypass tables as in headline.yml; notify only.
+base_config: configs/workloads/workloads-headline.yml
+workloads:
+  - partitioned_reuse-headline
+  - agentic_colocate-headline
+  - llm_serve_paged-headline
+  - taskq_steal-headline
+  - embed_zipf-headline
+seeds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+modes: [line, region, region_sectored, dual, dual_merge, dual_pool, dual_pool_merge,
+        dual_bypass_charged, dual_bypass, software]
+read_grants: [exclusive]
+budgets:
+  x1: 1
+  x0.5: 0.5
+  x0.25: 0.25
+owner_bypass_entries: 16
+owner_bypass_ways: 4
+sufficient_threshold: 0.05
+full_check_every: 1000

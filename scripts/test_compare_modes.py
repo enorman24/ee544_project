@@ -917,6 +917,32 @@ class ExpansionTest(unittest.TestCase):
         self.assertIn("Region victim probe:", markdown)
         self.assertNotIn("Dual variant:", markdown)
 
+    def test_pool_bypass_budget(self):
+        # Budget 496 at L = 16 with 16-line regions. A pool slot is 41 bits, and 42 with the
+        # resync's bypass-state bit. The agents' tables take 2 * 4 * 23 = 184 bits, so the pool
+        # gets 312: 7 slots, where dual_pool has 12.
+        base = dict(DEFAULT, owner_bypass_entries=4, owner_bypass_ways=4, region_lines=16)
+        budget, plain = cm.budget_capacities(base, "dual_pool", 16)
+        self.assertEqual((budget, plain["dual_pool_entries"], plain["owner_bypass_entries"]), (496, 12, 0))
+        _, bypass = cm.budget_capacities(base, cm.POOL_BYPASS, 16)
+        self.assertEqual((bypass["mode"], bypass["bypass_resync"], bypass["owner_bypass_entries"],
+                          bypass["dual_pool_entries"], bypass["dual_pool_ways"]), ("dual", "held_mask", 4, 7, 7))
+        self.assertEqual((cm.tracking_bits(bypass), cm.bypass_table_bits(bypass)), (294, 184))
+        # Only the bypass fields and the pool's size differ from dual_pool.
+        changed = ("bypass_resync", "owner_bypass_entries", "owner_bypass_ways", "dual_pool_entries",
+                   "dual_pool_ways")
+        self.assertEqual({k: v for k, v in bypass.items() if k not in changed},
+                         {k: v for k, v in plain.items() if k not in changed})
+        self.assertTrue(cm.bypass_mode(cm.POOL_BYPASS))
+        with self.assertRaisesRegex(ValueError, "needs owner_bypass_entries"):
+            cm.budget_capacities(dict(DEFAULT, region_lines=16), cm.POOL_BYPASS, 16)
+        # An experiment gives the mode its bypass tables (one entry each, to fit the half budget).
+        experiment = self.experiment(modes=["dual_pool", cm.POOL_BYPASS], owner_bypass_entries=1,
+                                     owner_bypass_ways=1)
+        runs = {r["mode"]: r["config"] for r in cm.expand(experiment, DEFAULT) if r["budget"] == "full"}
+        self.assertEqual((runs[cm.POOL_BYPASS]["owner_bypass_entries"], runs[cm.POOL_BYPASS]["bypass_resync"],
+                          runs["dual_pool"]["owner_bypass_entries"]), (1, "held_mask", 0))
+
     def test_fewest_lines_modes(self):
         # docs/metrics.md, Region victim choice counters: each mode is its base mode with
         # region_victim_choice: fewest_lines at the same tables, so the same tracking bits.
